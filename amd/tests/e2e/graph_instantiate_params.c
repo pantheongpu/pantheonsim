@@ -2,10 +2,11 @@
  * its graphs with hipGraphInstantiateFlagUpload and an uploadStream, which was refused as an invalid value.
  * Declared by hand: the program needs no HIP header and no device code.
  *
- *  - Upload (2), alone or with AutoFreeOnLaunch (1), on a created stream or the null stream: the graph is
+ *  - Upload (2) on a created stream or the null stream: the graph is
  *    instantiated, result_out is hipGraphInstantiateSuccess, errNode_out is cleared, and the graph runs;
  *  - DeviceLaunch (4) is taken too, as ROCm takes it, and hipGraphExecGetFlags reports the flags given;
- *  - a flag outside the four is refused with hipErrorInvalidValue and result_out hipGraphInstantiateError;
+ *  - a flag outside the four, or a combination of them (ROCm compares the whole value), is refused with
+ *    hipErrorInvalidValue and result_out hipGraphInstantiateError;
  *  - hipGraphInstantiateWithFlags, which has no stream, still refuses Upload and DeviceLaunch, as ROCm does. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -93,8 +94,8 @@ int main(void) {
 
   instantiate_and_run(g, s, kUpload, s, "Upload on the launch stream (Colvars)");
   instantiate_and_run(g, s, kUpload, other, "Upload on another stream");
-  instantiate_and_run(g, s, kUpload | kAutoFree, NULL, "Upload|AutoFreeOnLaunch on the null stream");
-  instantiate_and_run(g, s, kUpload | kUseNodePriority, s, "Upload|UseNodePriority");
+  instantiate_and_run(g, s, kAutoFree, NULL, "AutoFreeOnLaunch");
+  instantiate_and_run(g, s, kUseNodePriority, NULL, "UseNodePriority");
   instantiate_and_run(g, s, kDeviceLaunch, NULL, "DeviceLaunch");
   instantiate_and_run(g, s, 0, NULL, "no flags");
 
@@ -102,6 +103,21 @@ int main(void) {
   Exec x = NULL;
   expect("a flag outside the four is refused", hipGraphInstantiateWithParams(&x, g, &bad), kInvalidValue);
   expect("with result_out hipGraphInstantiateError", bad.result_out, 1);
+  /* ROCm compares the whole value, so a combination is refused too, whatever uploadStream holds (hip-tests'
+   * Unit_hipGraphInstantiateWithParams_Negative passes 10 with an uninitialised stream). */
+  static const unsigned long long combos[] = {kUpload | kUseNodePriority, kUpload | kAutoFree,
+                                              kAutoFree | kUseNodePriority, kDeviceLaunch | kUpload, 100};
+  for (unsigned i = 0; i < sizeof combos / sizeof *combos; ++i) {
+    char what[96];
+    InstantiateParams c = {NULL, combos[i], 0, (void*)0x1234};
+    snprintf(what, sizeof what, "flags %llu is refused", combos[i]);
+    expect(what, hipGraphInstantiateWithParams(&x, g, &c), kInvalidValue);
+    snprintf(what, sizeof what, "flags %llu: result_out hipGraphInstantiateError", combos[i]);
+    expect(what, c.result_out, 1);
+    c.uploadStream = NULL;
+    c.result_out = 0;
+    expect(what, hipGraphInstantiateWithParams(&x, g, &c), kInvalidValue);
+  }
   expect("hipGraphInstantiateWithFlags refuses Upload", hipGraphInstantiateWithFlags(&x, g, kUpload), kInvalidValue);
   expect("hipGraphInstantiateWithFlags refuses DeviceLaunch", hipGraphInstantiateWithFlags(&x, g, kDeviceLaunch),
          kInvalidValue);
