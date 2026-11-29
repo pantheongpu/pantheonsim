@@ -250,6 +250,7 @@ add_library(vgpu STATIC
   amd/src/debugger.cpp
   amd/src/gcn_exec.cpp
   amd/src/gcn_tier.cpp
+  amd/src/rdna2_trans.cpp
   amd/src/gcn_tier_ds.cpp
   amd/src/gcn_blocks.cpp
   amd/src/gcn_matrix_kernels.cpp
@@ -1572,6 +1573,8 @@ vgpu_unit_test(test_atom_rmw)
 vgpu_unit_test(test_sass_code_at)
 # The SASS executor's block, kept between blocks and launches and set up again each time (Runner::init_block).
 vgpu_unit_test(test_sass_block_reuse)
+# BAR with its barrier or thread count in a register (opcodes 0x31d, 0x51d, 0x91d; #758).
+vgpu_unit_test(test_sass_bar_regs)
 # VGPU_EXACT_THREADS: a launch in order (VGPU_THREADS=1) on several host threads, kept only when a shadow of device memory proves it the
 # same (docs/exact-threads.md): same bits and counters as the run in order for independent, conflicting, faulting and SM-reading kernels; every
 # MemoryManager method noted by the shadow; a stopped trial undone to the byte.
@@ -1695,6 +1698,9 @@ vgpu_unit_test(test_wgmma_fp8)
 # The sums of mma.m8n8k4 (Volta's rule, recorded V100 vectors), wgmma (f16, bf16, tf32: recorded H100 vectors, MMA-Sim's claim) and tcgen05.mma, what each profile names.
 vgpu_unit_test(test_tc_forms)
 target_compile_definitions(test_tc_forms PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# cuBLAS's split-K table, the slices' sums and the epilogue forms (nvidia/src/cublas_splitk.hpp, gemm_tensor_sum.hpp), and which profile carries which table.
+vgpu_unit_test(test_cublas_splitk)
+target_include_directories(test_cublas_splitk PRIVATE nvidia/src)
 # tcgen05.mma reading its operands whole from shared memory against the element reads, bit for bit.
 vgpu_unit_test(test_tcgen05_fast)
 # tcgen05.mma through the tile kernels for the forms the whole-operand route leaves to the row loop (f16 D, layouts F, B, G, A in Tensor Memory, sparse A,
@@ -1960,6 +1966,9 @@ vgpu_unit_test(test_amd_gcn_ops amd/tests/unit/test_gcn_ops.cpp)
 target_compile_definitions(test_amd_gcn_ops PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # Doubles, packed halves, the modifiers, the transcendentals and the atomics.
 vgpu_unit_test(test_amd_gcn_math amd/tests/unit/test_gcn_math.cpp)
+# v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 against an RX 6800's hashes of all 2^32 operands (amd/src/rdna2_trans.cpp).
+vgpu_unit_test(test_amd_rdna2_trans amd/tests/unit/test_rdna2_trans.cpp)
+target_compile_definitions(test_amd_rdna2_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # The same one-instruction kernels on every AMD target and the same edge-case operands: where the targets differ, which side is the
 # hardware's (amd/tests/data/xarch.c, docs/amd-cross-arch.md).
 vgpu_unit_test(test_amd_gcn_cross_arch amd/tests/unit/test_gcn_cross_arch.cpp)
@@ -3318,6 +3327,17 @@ if(TARGET vgpucublas)
            COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_cublas_tc_gemm.sh)
   set_tests_properties(e2e_cublas_tc_gemm PROPERTIES
     DEPENDS "vgpucudart;vgpucublas"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
+
+  # PyTorch's default FP32 convolution on an Ampere or newer card is TF32 (cuDNN's engines that note TENSOR_CORE come first, torch.backends.cudnn.allow_tf32);
+  # a Turing card has none: the error class of cudnnConvolutionForward and of every backend-API engine, against a Tesla T4 and an A10G
+  # (nvidia/tests/e2e/dnn_conv_tf32.cu, nvidia/tests/data/dnn_conv_tf32.<card>.txt).
+  add_test(NAME e2e_dnn_conv_tf32
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_dnn_conv_tf32.sh)
+  set_tests_properties(e2e_dnn_conv_tf32 PROPERTIES
+    DEPENDS "vgpucudart;vgpucudnn"
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 600)
