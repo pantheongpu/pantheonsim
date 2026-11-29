@@ -2907,6 +2907,9 @@ add_test(NAME lint_fetch_frontend COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_f
 add_test(NAME lint_package_build COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_package_build.sh)
 set_tests_properties(lint_fetch_frontend PROPERTIES TIMEOUT 300)
 add_test(NAME lint_example_yaml COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_example_yaml.sh)
+# The card-run script for the Hopper and Blackwell issues parses and names only files that exist.
+add_test(NAME lint_card_xarch_run COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_card_xarch_run.sh)
+set_tests_properties(lint_card_xarch_run PROPERTIES TIMEOUT 60)
 set_tests_properties(lint_run_launcher PROPERTIES TIMEOUT 120)
 add_test(NAME run_launcher COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/run_launcher.sh)
 set_tests_properties(run_launcher PROPERTIES DEPENDS vgpu_cli
