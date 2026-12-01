@@ -2260,13 +2260,16 @@ hipError_t hipGraphInstantiateWithParams(void** exec, void* graph, vgpu::amd::ab
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!exec || !graph || !params) return record(s, hipErrorInvalidValue);
-  // ROCm's HIP takes all four flags here (kValidInstantiateParamsFlags in
-  // clr's hip_graph.cpp): AutoFreeOnLaunch (1), Upload (2), DeviceLaunch (4)
-  // and UseNodePriority (8). DeviceLaunch changes nothing in ROCm but the
-  // flags hipGraphExecGetFlags reports, since HIP has no launch from the
-  // device; here too. Upload uploads the graph on params->uploadStream, as
-  // hipGraphUpload would (pantheonsim #628).
-  if (params->flags & ~15ull) {
+  // ROCm's HIP (clr's hip_graph.cpp, rocm-6.4 to 7.1) takes one of the flags
+  // here, or none, and compares the whole value: 0, AutoFreeOnLaunch (1),
+  // Upload (2), DeviceLaunch (4) or UseNodePriority (8). A combination such as
+  // Upload|UseNodePriority (10) is refused with hipErrorInvalidValue, and
+  // result_out is hipGraphInstantiateError. DeviceLaunch changes nothing in
+  // ROCm but the flags hipGraphExecGetFlags reports, since HIP has no launch
+  // from the device; here too. Upload uploads the graph on params->uploadStream,
+  // as hipGraphUpload would (pantheonsim #628).
+  const unsigned long long f = params->flags;
+  if (f != 0 && f != 1 && f != 2 && f != 4 && f != 8) {
     params->result_out = 1;   // hipGraphInstantiateError
     return record(s, hipErrorInvalidValue);
   }
@@ -2277,7 +2280,7 @@ hipError_t hipGraphInstantiateWithParams(void** exec, void* graph, vgpu::amd::ab
   }
   params->result_out = 0;     // hipGraphInstantiateSuccess
   params->errNode_out = nullptr;
-  if (params->flags & 2) return record(s, graph_upload(s, *exec, static_cast<hipStream_t>(params->uploadStream)));
+  if (f == 2) return record(s, graph_upload(s, *exec, static_cast<hipStream_t>(params->uploadStream)));
   return record(s, hipSuccess);
 }
 hipError_t hipGraphExecGetFlags(void* exec, unsigned long long* flags) {

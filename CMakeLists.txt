@@ -1676,6 +1676,8 @@ vgpu_unit_test(test_launch_fp_flush)
 vgpu_unit_test(test_simd)
 # An RTX 3060's tensor-core sum (include/vgpu/exec/tc_ampere.hpp): card-measured vectors, an independent form, special values.
 vgpu_unit_test(test_tc_ampere)
+# Mikaitis's monotonicity result for the block adder (arXiv 2304.01407): a decrease exists for every block width and grid, and none at a fixed alignment.
+vgpu_unit_test(test_tc_monotonicity)
 # The vector kernels of that sum against its scalar form, bit for bit, over random and adversarial operands (on the tiles the dispatcher gives them).
 vgpu_unit_test(test_tc_ampere_fast)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
@@ -2907,6 +2909,9 @@ add_test(NAME lint_fetch_frontend COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_f
 add_test(NAME lint_package_build COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_package_build.sh)
 set_tests_properties(lint_fetch_frontend PROPERTIES TIMEOUT 300)
 add_test(NAME lint_example_yaml COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_example_yaml.sh)
+# The card-run script for the Hopper and Blackwell issues parses and names only files that exist.
+add_test(NAME lint_card_xarch_run COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_card_xarch_run.sh)
+set_tests_properties(lint_card_xarch_run PROPERTIES TIMEOUT 60)
 set_tests_properties(lint_run_launcher PROPERTIES TIMEOUT 120)
 add_test(NAME run_launcher COMMAND ${CMAKE_SOURCE_DIR}/tests/e2e/run_launcher.sh)
 set_tests_properties(run_launcher PROPERTIES DEPENDS vgpu_cli
