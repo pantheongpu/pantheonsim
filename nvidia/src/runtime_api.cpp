@@ -2897,11 +2897,11 @@ static void cluster_note(const char* api, const vgpu::DeviceProfile& p, const vg
     std::fprintf(stderr, "[vgpu] %s is not implemented for %s: %s\n", api, p.id.c_str(), a.why);
   if (a.status == S::Ok && a.uses_layout && !said_derived.exchange(true))
     std::fprintf(stderr,
-                 "[vgpu] %s: %s has %u GPCs and %u TPCs (%s), spread evenly over the GPCs because NVIDIA "
+                 "[vgpu] %s: %s has %u GPCs%s and %u TPCs (%s), spread evenly over the GPCs because NVIDIA "
                  "does not publish how many each has; the answer is derived from that and is not checked "
                  "against a card\n",
-                 api, p.id.c_str(), p.layout.gpcs, p.layout.tpcs,
-                 p.layout.counts_derived ? "figures of a part with the same SM count" : "NVIDIA's figures for this part");
+                 api, p.id.c_str(), p.layout.gpcs, p.layout.gpcs_alt ? " or another published count" : "", p.layout.tpcs,
+                 p.layout.counts_derived ? "inferred from the figures of the same die or of a part with the same SM count" : "NVIDIA's figures for this part");
 }
 
 static cudaError_t cluster_occupancy_query(const char* api, bool active, int* out, const void* func,
@@ -7582,6 +7582,25 @@ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v1(int dev
   } catch (const std::exception&) {
     return 0;
   }
+}
+
+// The same and the cuBLAS split-K table the profile carries (numerics.cublas_splitk: 0 none, 1 t4, 2 a10g). It is only in force when the model is
+// the Ampere rule (VGPU_TC_EXACT=0 turns the tensor-core sums and the slices off together).
+extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v2(int device, unsigned* chunk, unsigned* chunk_tf32, int* cc, int* splitk) {
+  const int model = vgpu_tensor_sum_v1(device, chunk, chunk_tf32, cc);
+  if (splitk) {
+    *splitk = 0;
+    if (model == 1) {
+      State& s = st();
+      std::lock_guard<std::recursive_mutex> lock(s.mu);
+      try {
+        ensure_init(s);
+        *splitk = static_cast<int>(s.rt->device(device).profile().numerics.cublas_splitk);
+      } catch (const std::exception&) {
+      }
+    }
+  }
+  return model;
 }
 
 // ---- What libcuda reaches by name, to order the driver API's work with the stream lanes (cuLaunchHostFunc, #487) -----------

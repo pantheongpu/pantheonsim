@@ -120,6 +120,7 @@ from the loaded profile**; no engine compares a compute capability for it (`tc86
 | `tensor_sum_tcgen05` | `sequential` or `hopper` (optional) | The same for the dense `.kind::f16` and `.kind::tf32` of `tcgen05.mma` (PTX) and `UTCHMMA` (SASS). |
 | `tensor_sum_m8n8k4` | `sequential`, `volta` or `chain_c_last` (optional) | The sum of `mma.m8n8k4` with f16 operands in the PTX engine. `volta`: one `HMMA.884` step, 4 products and C, terms cut at `2^(top - 24)` (Turing, as on Volta). `chain_c_last`: ptxas's emulation on sm_80 and later, `(((p0 + p1) + p2) + p3) + C` in f32, f32 accumulator only. |
 | `tensor_sum_sparse` | `sequential` or `ampere` (optional) | The sum of `mma.sp` (PTX) and `HMMA.SP` (SASS) with f16, bf16 and tf32 operands: the Ampere rule over the stored products, chunks of 8 (tf32 4), terms cut at `2^(top - 25)`; the places A does not store take no part. |
+| `cublas_splitk` | `none`, `t4` or `a10g` (optional) | Which cuBLAS split-K table the card's tensor-core GEMMs follow (`nvidia/src/cublas_splitk.hpp`). cuBLAS cuts some products over K into slices (each a chain of tensor-core chunks from zero, added in order in f32) and the cut is its heuristic's: a function of the shape, the transposes, the types and the multiprocessor count, so a table belongs to one (compute capability, multiprocessor count) pair. `t4` (40 multiprocessors, sm_75) and `a10g` (80, sm_86) were measured; an `a10g` on another profile (the RTX 3080 Ti) is `inferred` in `provenance`. `none`: every product is one chain. Needs a `tensor_sum` that is not `sequential`. |
 
 Rules the loader enforces (a profile that breaks one does not load, and the message names the file and the key):
 
@@ -222,9 +223,11 @@ because none was measured (the RTX 3080 Ti is a single card on its machine).
 
 ## GPC layout
 
-A profile may carry a `layout:` section (`gpcs`, `tpcs`, `sms_per_tpc`): the GPC and TPC counts NVIDIA's
-whitepapers publish for the part, which cluster occupancy needs. The spread of the SMs over the GPCs is always derived,
-and a part with no published GPC count has none. See [clusters.md](clusters.md) for the table and the rules.
+A profile may carry a `layout:` section (`gpcs`, `tpcs`, `sms_per_tpc`, optionally `gpcs_alt`, a second published GPC
+count, and `counts_derived`): the GPC and TPC counts NVIDIA's whitepapers publish for the part, which cluster occupancy
+needs. Its keys are classed: `documented` (published for this part; the word "published" elsewhere in the numerics notes)
+or `inferred` (`counts_derived: true`: the die's or a sibling's figures), never `measured`. The spread of the SMs over the
+GPCs is always derived, and a part with no published GPC count has none. See [clusters.md](clusters.md) for the table and the rules.
 
 ## Placeholder PCI ids
 

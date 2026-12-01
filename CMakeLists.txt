@@ -1573,6 +1573,8 @@ vgpu_unit_test(test_atom_rmw)
 vgpu_unit_test(test_sass_code_at)
 # The SASS executor's block, kept between blocks and launches and set up again each time (Runner::init_block).
 vgpu_unit_test(test_sass_block_reuse)
+# BAR with its barrier or thread count in a register (opcodes 0x31d, 0x51d, 0x91d; #758).
+vgpu_unit_test(test_sass_bar_regs)
 # VGPU_EXACT_THREADS: a launch in order (VGPU_THREADS=1) on several host threads, kept only when a shadow of device memory proves it the
 # same (docs/exact-threads.md): same bits and counters as the run in order for independent, conflicting, faulting and SM-reading kernels; every
 # MemoryManager method noted by the shadow; a stopped trial undone to the byte.
@@ -1674,6 +1676,8 @@ vgpu_unit_test(test_launch_fp_flush)
 vgpu_unit_test(test_simd)
 # An RTX 3060's tensor-core sum (include/vgpu/exec/tc_ampere.hpp): card-measured vectors, an independent form, special values.
 vgpu_unit_test(test_tc_ampere)
+# Mikaitis's monotonicity result for the block adder (arXiv 2304.01407): a decrease exists for every block width and grid, and none at a fixed alignment.
+vgpu_unit_test(test_tc_monotonicity)
 # The vector kernels of that sum against its scalar form, bit for bit, over random and adversarial operands (on the tiles the dispatcher gives them).
 vgpu_unit_test(test_tc_ampere_fast)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
@@ -1694,6 +1698,9 @@ vgpu_unit_test(test_wgmma_fp8)
 # The sums of mma.m8n8k4 (Volta's rule, recorded V100 vectors), wgmma (f16, bf16, tf32: recorded H100 vectors, MMA-Sim's claim) and tcgen05.mma, what each profile names.
 vgpu_unit_test(test_tc_forms)
 target_compile_definitions(test_tc_forms PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# cuBLAS's split-K table, the slices' sums and the epilogue forms (nvidia/src/cublas_splitk.hpp, gemm_tensor_sum.hpp), and which profile carries which table.
+vgpu_unit_test(test_cublas_splitk)
+target_include_directories(test_cublas_splitk PRIVATE nvidia/src)
 # tcgen05.mma reading its operands whole from shared memory against the element reads, bit for bit.
 vgpu_unit_test(test_tcgen05_fast)
 # tcgen05.mma through the tile kernels for the forms the whole-operand route leaves to the row loop (f16 D, layouts F, B, G, A in Tensor Memory, sparse A,
@@ -3320,6 +3327,17 @@ if(TARGET vgpucublas)
            COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_cublas_tc_gemm.sh)
   set_tests_properties(e2e_cublas_tc_gemm PROPERTIES
     DEPENDS "vgpucudart;vgpucublas"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
+
+  # PyTorch's default FP32 convolution on an Ampere or newer card is TF32 (cuDNN's engines that note TENSOR_CORE come first, torch.backends.cudnn.allow_tf32);
+  # a Turing card has none: the error class of cudnnConvolutionForward and of every backend-API engine, against a Tesla T4 and an A10G
+  # (nvidia/tests/e2e/dnn_conv_tf32.cu, nvidia/tests/data/dnn_conv_tf32.<card>.txt).
+  add_test(NAME e2e_dnn_conv_tf32
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_dnn_conv_tf32.sh)
+  set_tests_properties(e2e_dnn_conv_tf32 PROPERTIES
+    DEPENDS "vgpucudart;vgpucudnn"
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 600)
