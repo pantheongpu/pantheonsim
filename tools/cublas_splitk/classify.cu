@@ -20,6 +20,7 @@
 static int g_cc = 0;
 extern "C" int vgpu_tensor_sum_v2(int, unsigned* chunk, unsigned* chunk_tf32, int* cc, int* splitk) {
   *chunk = 8; *chunk_tf32 = 4; *cc = g_cc; *splitk = 0;
+  if (g_cc == 120) { *chunk = 16; *chunk_tf32 = 8; return 2; }   // sm_120: the Hopper rule (docs/matrix-numerics.md), FP16 and BF16 only (Model::takes)
   return g_cc >= 75 ? 1 : 0;
 }
 extern "C" int vgpu_tensor_sum_v1(int d, unsigned* a, unsigned* b, int* c) { int s; return vgpu_tensor_sum_v2(d, a, b, c, &s); }

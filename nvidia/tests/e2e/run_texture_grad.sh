@@ -44,3 +44,8 @@ for pair in sm_90:nvidia/h100 sm_100:nvidia/b200 sm_120:nvidia/rtx5090; do
   sed 's/^/    /' "$log" | tail -n 4
   [[ $rc == 0 && "$(tail -n 1 "$log")" == PASS ]] || { echo "FAIL: tex.grad on $arch"; sed 's/^/    /' "$log" | grep -v " ok$" | head -20; exit 1; }
 done
+
+# The same hashes an RTX PRO 6000 Blackwell Server Edition printed (texture_grad --print built for sm_120 with CUDA 13.0.88, AWS g7e.2xlarge, 2026-11-29, twice, the same,
+# and the card passes the program): so Blackwell's 3D tex.grad is the RTX 3060's rule (#753 for sm_120; Hopper is still unmeasured).
+if cmp -s "$root/nvidia/tests/data/texture_grad.rtx-pro-6000-server.txt" "$root/nvidia/tests/e2e/texture_grad_expected.inc"; then echo "ok   the sm_120 card printed the RTX 3060's hashes"
+else echo "FAIL: nvidia/tests/data/texture_grad.rtx-pro-6000-server.txt differs from texture_grad_expected.inc"; exit 1; fi

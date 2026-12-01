@@ -50,6 +50,7 @@ xarch_nodigest=" sched_pool "
 # the start of shared memory and the kernel's own data starts at 0x400), so the SASS engine, which runs that code, is right for those three and the PTX engine's sm_86
 # formula (the region after the kernel's data) is not what a card compiled from PTX gives. %reserved_smem_offset_end and _1 are driver words in bank 0 (c[0x68], c[0x6c] on
 # sm_90; c[0x278], c[0x27c] indexed by SR_CgaSize on sm_100 and sm_120) the SASS engine leaves at 0: one run of cg_multi_warp_tiles on an H100 and on a B200 or an RTX PRO 6000
-# Blackwell (CUDA 13.0, the card's own arch) prints them; then both engines get the card's values.
-xarch_groups[cg_multi_warp_tiles@native]="a100 a10g l4 | h100 h200 | b200 rtx5090"
+# Blackwell (CUDA 13.0, the card's own arch) prints them; then both engines get the card's values. DONE for sm_120 in the SASS engine (an RTX PRO 6000 printed end 0x160 and
+# offset_1 0x40, 2026-11-29, nvidia/tests/data/cg_multi_warp_tiles.rtx-pro-6000-server.txt); the PTX engine, the H100 and the B200 are still open.
+xarch_groups[cg_multi_warp_tiles@native]="a100 a10g l4 | h100 h200 | b200 | rtx5090"   # rtx5090: the sm_120 card's end (0x160) and offset_1 (0x40), measured; b200 keeps 0 (no card)
 xarch_groups[graph_capture_driver@native]="t4 a100 a10g l4 h100 h200 b200"           # sm_120's code makes other last bits (ptxas contracts differently); not a defect of the simulator; #754

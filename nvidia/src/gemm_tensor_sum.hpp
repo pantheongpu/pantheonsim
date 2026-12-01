@@ -3,8 +3,8 @@
 // A card's tensor-core GEMM adds a chunk of products and the accumulator in one step, chunk after chunk down K (the architecture's
 // rule: vgpu/exec/tc_ampere.hpp, docs/matrix-numerics.md). cuBLAS's kernels for these types walk K in order through that
 // instruction, so the answer is a chain of chunks, and not the sequential f32 sum the host loops make. Which architectures:
-//   * the profile must have a measured or inferred model (Ampere rule: compute capability 7.5, 8.x; the Hopper rule is not used
-//     here: cuBLAS on a Hopper card runs wgmma kernels, whose f16, bf16 and tf32 sums nobody has measured);
+//   * the profile must have a measured or inferred model (Ampere rule: compute capability 7.5, 8.x; the Hopper rule only for compute capability
+//     12.0 and FP16/BF16, see Model::takes: cuBLAS on a Hopper card runs wgmma kernels, whose f16, bf16 and tf32 sums nobody has measured);
 //   * FP16 needs a tensor core (7.0 and up), bfloat16 and TF32 an Ampere one (8.0 and up): a Turing card does bf16 products in its
 //     ordinary FP32 units (a Tesla T4's bf16 GEMM is the sequential sum, measured), and has no TF32 at all.
 // The check against the cards that were run is nvidia/tests/e2e/cublas_tc_gemm.cu.
@@ -30,10 +30,16 @@ enum class Format { F16, Bf16, Tf32 };
 struct Model {
   int kind = 0;               // 0 sequential, 1 Ampere rule, 2 Hopper rule
   unsigned chunk = 0, chunk_tf32 = 0;
+  int grid = 25;              // the rule's cut: 25 (Ampere), 26 (Hopper rule), see vgpu::TensorSumRule
   int cc = 0;                 // compute capability times ten
   int splitk = 0;             // 0 none, 1 t4, 2 a10g: the cuBLAS split-K table of the profile (cublas_splitk.hpp)
   // Is the product of these operands a tensor-core chain on this device (and so computed here, not by the host's loops)?
   bool takes(Format f) const {
+    // sm_120 (RTX PRO 6000 Blackwell Server Edition, measured 2026-11-29): cuBLAS runs its Ampere-style cutlass_80_* mma.sync kernels there, whose FP16 and BF16
+    // sums are the Hopper rule's chain of chunks of 16 (nvidia/tests/data/cublas_tc_gemm.rtx-pro-6000-server.txt). Its TF32 products are not that chain (K = 16 is
+    // slices of 4, K = 32 and 64 slices of 32: cuBLAS cuts them, and no table of the cuts exists), so they stay on the host sum. Hopper (wgmma) and sm_100
+    // (tcgen05) are not measured and stay on the host sum too.
+    if (kind == 2) return cc == 120 && f != Format::Tf32;
     if (kind != 1) return false;
     return f == Format::F16 ? cc >= 70 : cc >= 80;
   }
@@ -42,6 +48,7 @@ struct Model {
 inline Model model_of(int device) {
   Model m;
   m.kind = vgpu_tensor_sum_v2(device, &m.chunk, &m.chunk_tf32, &m.cc, &m.splitk);
+  m.grid = m.kind == 2 ? vgpu::exec::tc86::kHopperRule.grid : vgpu::exec::tc86::kAmpereRule.grid;
   return m;
 }
 
@@ -64,7 +71,7 @@ inline void product(const Model& md, Format f, bool ta, bool tb, int m, int n, i
     }
     return;
   }
-  const unsigned chunk = f == Format::Tf32 ? md.chunk_tf32 : md.chunk;
+  const vgpu::TensorSumRule rule{"", md.chunk, md.chunk_tf32, md.grid};
   const int emin = f == Format::F16 ? kEminF16 : kEminWide;
   const size_t M = static_cast<size_t>(m), N = static_cast<size_t>(n), K = static_cast<size_t>(k);
   P.assign(M * N, 0.0f);
@@ -89,7 +96,7 @@ inline void product(const Model& md, Format f, bool ta, bool tb, int m, int n, i
       std::fill(acc, acc + TM * TN, 0.0f);
       for (size_t k0 = 0; k0 < K; k0 += TK) {
         const size_t kk = std::min(TK, K - k0);
-        mma(static_cast<unsigned>(mi), static_cast<unsigned>(nj), static_cast<unsigned>(kk), chunk, emin, false, &Ad[i0 * K + k0], K,
+        mma(rule, f == Format::Tf32, static_cast<unsigned>(mi), static_cast<unsigned>(nj), static_cast<unsigned>(kk), emin, false, &Ad[i0 * K + k0], K,
             &Bd[k0 * N + j0], N, acc, TN, out, TN);
         std::copy(out, out + TM * TN, acc);
       }

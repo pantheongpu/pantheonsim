@@ -120,8 +120,22 @@ the simulator's answer for every tensor-core GemmEx with a non-power-of-two alph
   interleaved over 16-wide blocks and reduced pairwise (seen at 128x512x256 f16 on a T4), partial sums rounded to half precision
   (FP16 output with a split), and kernels that are not tensor-core at all (small TF32 products). The chain is used for them.
 * The TF32 math-mode route of `Sgemm` and the `FAST_16F` / `FAST_16BF` conversions: not measured, no slices.
-* Hopper and Blackwell profiles keep the host sequential sum (cuBLAS runs `wgmma` kernels there, whose sums nobody has measured:
-  see issue "Cross-architecture (cuBLAS tensor-core GEMM): Hopper and Blackwell").
+* Hopper and sm_100 profiles keep the host sequential sum (cuBLAS runs `wgmma` and `tcgen05` kernels there, whose sums nobody has measured:
+  see issue "Cross-architecture (cuBLAS tensor-core GEMM): Hopper and Blackwell"). sm_120 is below.
+
+**sm_120 (RTX PRO 6000 Blackwell Server Edition, 188 multiprocessors; AWS g7e.2xlarge, us-east-2, driver 620.70.06, CUDA 13.0.88 cuBLAS, 2026-11-29; #733).**
+cuBLAS does not run Blackwell kernels there: `nsys` names `cutlass_80_wmma_tensorop_s161616gemm_{f16,bf16}_16x16_128x2_*` and
+`cutlass_80_tensorop_s1688gemm_64x64_16x6_*` (TF32), i.e. `mma.sync` code, plus `cublasLt::splitKreduce_kernel` for the products it cuts over K. The FP16 and BF16
+products are the Hopper rule's chain (chunks of 16, grid 26, `Model::takes`: compute capability 12.0): every FP16 and BF16 line of the card's
+`cublas_tc_gemm` run reproduces except six products that cuBLAS cuts (`splitk bf16 f32 64x64x4096 NT`, `64x128x2048 NT`, `128x64x1536 TN`, `splitk f16 f16
+64x128x1536 NN`, `splitk f16 f32 64x64x1536 TT`, `64x64x4096 NN`), and the whole K sweep of `--sweep` (K = 16 to 1024 at 128x128, three formats) reproduces for
+FP16 and BF16 (`nvidia/tests/data/cublas_tc_gemm.rtx-pro-6000-server{,.sweep}.txt`, held by `e2e_cublas_tc_gemm`; the model was run on the card's host first
+and printed the card's lines). **TF32 is not that chain** and stays on the host sum: K = 16 matches slices of 4 (each from zero, added in f32), K = 32 and
+64 the chain of chunks of 8 in slices of 32, the rest of the sweep and every pinned TF32 line match neither (cuBLAS's own cuts, no table). The summation-tree
+survey of 4,320 products (`nvidia/tests/data/cublas_splitk_sm120/survey.txt`; `split_probe` with `PROBE_CHUNK=16`) says 3,827 are slices of chains ("ok") and
+1,050 of those are cut; the epilogue classification of the 349 cut products with m n k <= 2^25 (`classify.txt`) matched the sum form for 25 FP16-into-FP16 rows
+and no row with an FP32 output, so no split-K table is carried for this card (#734 stays open: the FP32-output epilogue is another form that needs the card
+again). Other sm_120 profiles (rtx5090, 170 multiprocessors; rtx-pro-6000 and max-q, 188) take the same chain, `inferred` from the server edition.
 The FP32 `Sgemm` without a tensor core is the host's
 sequential sum on every profile, and no two architectures' cuBLAS kernels associate it alike (a T4 and an RTX 3060 differ in 999 of 1280
 elements of a 32x48x40 product), so it agrees with a card to FP32 rounding, not bit for bit.

@@ -32,7 +32,7 @@ def inputs():
 
 def run(backend):
     q, k, v = inputs()
-    ctx = sdpa_kernel(backend) if backend is not None else sdpa_kernel(list(SDPBackend))
+    ctx = sdpa_kernel(backend) if backend is not None else sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.EFFICIENT_ATTENTION, SDPBackend.CUDNN_ATTENTION, SDPBackend.MATH])
     try:
         with ctx:
             F.scaled_dot_product_attention(q, k, v, is_causal=True)  # warm up

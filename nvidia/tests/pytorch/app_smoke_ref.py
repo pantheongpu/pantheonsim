@@ -47,7 +47,7 @@ TOLERANCES = {
 # architecture, so a T4's tensors are not an A10G's: gemm_f32 differs in 999 of 1280 values between them), else the RTX 3060's, which
 # makes the comparison a bound on another architecture's numbers and not that architecture's. Every compute capability that has a card in
 # nvidia/tests/data (pytorch_app_smoke.<slug>.ref) is here.
-CARD_OF_CC = {(7, 5): 't4', (8, 6): 'a10g'}
+CARD_OF_CC = {(7, 5): 't4', (8, 6): 'a10g', (12, 0): 'rtx-pro-6000-server'}
 FALLBACK_CARD = 'rtx3060'
 
 

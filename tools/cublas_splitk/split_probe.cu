@@ -132,7 +132,10 @@ static int survey() {
     if (!std::strcmp(in, "bf16")) c.in = BF16;
     if (!std::strcmp(in, "tf32")) { c.in = F32; c.tf32 = true; }
     if (!std::strcmp(out, "f16")) c.out = F16;
-    const int chunk = c.tf32 ? 4 : 8;
+    // The chunk of the tensor core's sum (PROBE_CHUNK, PROBE_CHUNK_TF32 in the environment): 8 and 4 on Turing, Ampere and Ada, 16 for FP16 and BF16 on
+    // Hopper and on sm_120 (nvidia/docs/matrix-numerics.md). A wrong chunk makes every row "odd".
+    const char* ec = std::getenv(c.tf32 ? "PROBE_CHUNK_TF32" : "PROBE_CHUNK");
+    const int chunk = ec ? std::atoi(ec) : (c.tf32 ? 4 : 8);
     const int probes = m < n ? m : n;
     long L = k;
     std::vector<int> bs;

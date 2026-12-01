@@ -87,8 +87,9 @@ authority; issue #754 is the list):
 | PTX with `.target sm_80` | refused on a T4 (a card run agrees) | `launch_cache`, `driver_entry_late` |
 
 Not settled, each needing a card of that generation (listed in `xarch_expect.sh` with its issue): cluster occupancy on B200 (no published GPC layout, #750),
-the sm_120 multicast bulk copy in SASS (#751), `%reserved_smem_offset_*` in SASS on sm_90 and later (#752: an H100) and 3D `tex.grad` on sm_90 and
-later (#753: an H100).
+the sm_120 multicast bulk copy in SASS (#751), `%reserved_smem_offset_*` in SASS on sm_90 and later (#752: an H100 and a B200; sm_120 is measured: begin 0,
+end 0x160, cap 0x400, offset_0 and offset_1 0x40 for every shared size, and the SASS engine gives them) and 3D `tex.grad` on sm_90 and later (#753: an H100 and a B200;
+sm_120 is measured and is the RTX 3060's rule).
 
 ## AMD
 

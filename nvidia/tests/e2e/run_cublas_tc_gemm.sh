@@ -56,4 +56,19 @@ run "cuBLAS tensor-core GEMMs, t4 profile = the Tesla T4"               "$tmp/t4
 run "cuBLAS tensor-core GEMMs, a10g profile = the A10G"                 "$tmp/a10g" a10g    "$data/cublas_tc_gemm.a10g.txt"    same
 FILTER_SPLITK=1 run "cuBLAS tensor-core GEMMs, rtx3060 profile = the A10G on the products that are not cut (28 multiprocessors: no split-K table)" "$tmp/a10g" rtx3060 "$data/cublas_tc_gemm.a10g.txt" same
 run "cuBLAS tensor-core GEMMs, t4 profile with VGPU_TC_EXACT=0 is not the T4" "$tmp/t4" t4  "$t4_pin"                          differ VGPU_TC_EXACT=0
+# The RTX PRO 6000 Blackwell Server Edition (sm_120; AWS g7e.2xlarge, us-east-2, driver 620.70.06, CUDA 13.0.88 toolkit and cuBLAS, 2026-11-29, each file run twice, the
+# same both times). cuBLAS runs cutlass_80_* mma.sync kernels there and the FP16 and BF16 sums are the Hopper rule's chain of chunks of 16, which the profile's model gives.
+# Held: every FP16 and BF16 line except six products cuBLAS cuts over K (a table for that card does not exist yet: issue #734), and the K sweep of --sweep. TF32 is left
+# out whole: the card's TF32 products are cut by cuBLAS too (nvidia/docs/cublas.md) and the profile keeps the host sum for them.
+cut_cases() { grep -v -e 'tf32' -e '^splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7:' -e '^splitk bf16 f32 64x128x2048 NT alpha beta:' \
+  -e '^splitk bf16 f32 128x64x1536 TN alpha beta 1.3 0.7:' -e '^splitk f16 f16 64x128x1536 NN alpha beta:' -e '^splitk f16 f32 64x64x1536 TT alpha beta 1.3 0.7:' \
+  -e '^splitk f16 f32 64x64x4096 NN:' "$1"; }
+run_sm120() {   # <label> <pinned file> [program argument]
+  env VGPU_QUIET=1 VGPU_GPU="nvidia/rtx-pro-6000-server" LD_LIBRARY_PATH="$shim" timeout 900 "$tmp/a10g" ${3:-} > "$tmp/out120.txt" 2> "$tmp/err120.txt" || true
+  cut_cases "$2" > "$tmp/want120.txt"; cut_cases "$tmp/out120.txt" > "$tmp/got120.txt"
+  if [[ -s "$tmp/want120.txt" ]] && diff "$tmp/want120.txt" "$tmp/got120.txt" > "$tmp/d120.txt"; then echo "ok   $1 ($(wc -l < "$tmp/want120.txt") lines)"
+  else echo "FAIL $1"; head -6 "$tmp/d120.txt" | cut -c1-200; head -3 "$tmp/err120.txt" | cut -c1-200; fails=1; fi
+}
+run_sm120 "cuBLAS FP16 and BF16 GEMMs, rtx-pro-6000-server profile = the RTX PRO 6000 Blackwell (sm_120)" "$data/cublas_tc_gemm.rtx-pro-6000-server.txt"
+run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), rtx-pro-6000-server profile = the RTX PRO 6000 Blackwell" "$data/cublas_tc_gemm.rtx-pro-6000-server.sweep.txt" --sweep
 (( fails == 0 ))

@@ -1107,6 +1107,13 @@ void Runner::build_bank0(const std::vector<std::vector<uint8_t>>& args) {
       put32(0x124, static_cast<uint32_t>(kernel_shared_));
     }
   }
+  // sm_120: the two reserved-region words ptxas reads for %reserved_smem_offset_end and _1 (indexed by SR_CgaSize, 0 here) as an RTX PRO 6000 Blackwell Server
+  // Edition holds them (#752, measured 2026-11-29): end 0x160 (0x40 + the 0x120 bytes the driver uses), _1 0x40; the other three registers are constants of the
+  // code (begin 0, cap 0x400, _0 0x40). The same for every static and dynamic size. sm_100 is not measured and keeps 0.
+  if (sm == 120 && bank0_.size() >= 0x280) {
+    put32(0x278, 0x160);
+    put32(0x27c, 0x40);
+  }
   // Where the non-global windows start (a pointer at or past it is not
   // global), and the parameter window: bank 0's own address before sm_90,
   // the parameters' from it.
