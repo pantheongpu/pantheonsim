@@ -30,10 +30,12 @@ Slowest jobs (run time, not queue time), run 38424481981:
 | job | seconds | where it goes |
 |---|---|---|
 | build + unit tests | 3937 | install 58, build 654, ctest 3205 |
-| ASan + UBSan | 2011 | build 102, ctest 1840 |
+| ASan + UBSan | 2011 | build 102, ctest 1840 (measured on 2026-11-01; since the 10 GiB container cap ctest runs at -j1 and the 1040 tests add up to 225 min, so the job runs in three shards, below) |
 | PyTorch/ROCm (`ml`) | 1689 | build 333, ML tests 395, the rest at `-j2` 956 |
 | pantheon workloads | 1667 | build 677, workloads 940 |
 | ThreadSanitizer | 1605 | build 99, ctest 1436 |
+
+ASan + UBSan runs as three jobs, each `ctest -I N,,3` (every third test) with `--timeout 2400` and `timeout-minutes: 240`. Under the burst containers' `--cpus=8 --memory=10g`, `ci/jobs.sh -g 6 -m 4` gives `-j1`; the one job then took 3 h 45 min on a quiet host and was cancelled at the 6 h limit three times on a busy one (PR #765, run 46060515719, stopped at `e2e_xarch_ptx`, which takes 11 min and was not hung). `tests/lint/check_sanitizer_shards.py` (`lint_sanitizer_shards`) keeps the matrix, the stride and the limits in step.
 | ollama on every GPU | 350 | |
 | SASS on every architecture | 213 | |
 

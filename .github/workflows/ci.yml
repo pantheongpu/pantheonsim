@@ -904,8 +904,17 @@ jobs:
         uses: ./.github/actions/clean-runner
 
   sanitizers:
-    name: ASan + UBSan
+    name: ASan + UBSan (${{ matrix.shard }}/3)
     if: github.event_name != 'push'
+    # The suite is run in three interleaved thirds (ctest -I N,,3 below), one job each. On the capped burst containers
+    # (--cpus=8 --memory=10g) ci/jobs.sh gives ctest -j1, and the 1040 tests added up to 225 min on a quiet host and over
+    # 6 h on a busy one: PR #765 was cancelled at the 6 h limit three times (run 46060515719), each time part-way through
+    # the list (e2e_xarch_ptx, 11 min on a quiet host, was merely the test running when the clock ran out; it was not
+    # hung). A third is about 75 min to 2 h. tests/lint/check_sanitizer_shards.py keeps the three and the strides in step.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     # GitHub's hosted runner unless the repository variable BURST_RUNS_ON names
     # another pool, e.g. ["pantheonsim-burst"]: AWS instances
     # started while the pull request backlog is long and terminated when it is
@@ -915,6 +924,7 @@ jobs:
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
     needs: image
+    timeout-minutes: 240
     container:
       image: ${{ needs.image.outputs.cuda12_0 }}
       credentials:
@@ -978,7 +988,7 @@ jobs:
         # minute the jobs queued behind this one wait. The ml job runs these
         # tests at -j2 on every run, and the tests that take the nvcc_memory lock
         # (CMakeLists.txt) still run one at a time.
-        run: ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E pantheon_workloads
+        run: ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E pantheon_workloads -I "${{ matrix.shard }},,3" --timeout 2400
 
       - name: Slowest tests
         # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).

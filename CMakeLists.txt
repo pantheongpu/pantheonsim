@@ -4478,7 +4478,7 @@ if(TARGET vgpucudart)
       ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_XARCH_MODE=${_m}"
       SKIP_REGULAR_EXPRESSION "^SKIP:"
       RESOURCE_LOCK nvcc_memory
-      TIMEOUT 3600)
+      TIMEOUT 1800)   # 11 min (ptx) and 3 min (native) under ASan on a quiet host; a hang fails in 30 min, not 6 h
   endforeach()
 endif()
 
@@ -4669,6 +4669,10 @@ if(Python3_Interpreter_FOUND)
   # (BURST_CONTAINER_OPTIONS, or BURST_MEM_LIMIT_GIB and BURST_JOBS_MAX for a job outside a container).
   add_test(NAME lint_burst_cap
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_burst_cap.py)
+  # The ASan job runs the suite in thirds (ctest -I N,,3, one matrix job each): the matrix, the stride and the job's own
+  # time limit must agree, or part of the suite silently stops running under the sanitizer.
+  add_test(NAME lint_sanitizer_shards
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_sanitizer_shards.py)
   # The AMD interpreter's instruction ladders are switches on the name's hash (amd/tools/ladder-to-switch.py): a merge that
   # brings an if-ladder back (or a `break` that makes the converter skip a chain) costs a hash comparison per rung per instruction.
   add_test(NAME lint_amd_ladders
