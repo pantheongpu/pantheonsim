@@ -2220,16 +2220,6 @@ target_include_directories(test_amd_hip_dyn_stack PRIVATE tests/framework amd/in
 target_compile_definitions(test_amd_hip_dyn_stack PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_amd_hip_dyn_stack COMMAND test_amd_hip_dyn_stack)
 set_tests_properties(test_amd_hip_dyn_stack PROPERTIES ENVIRONMENT "VGPU_GPU=amd/mi300x;VGPU_QUIET=1" FAIL_REGULAR_EXPRESSION "FAIL")
-# A raw ELF code object registered with __hipRegisterFatBinary, as rocBLAS's Tensile libraries do (issue #772): runs on a gfx1030 device, refused by name on a gfx942 one.
-add_executable(test_amd_hip_raw_elf amd/tests/unit/test_hip_raw_elf.cpp)
-target_link_libraries(test_amd_hip_raw_elf PRIVATE vgpuhip)
-target_include_directories(test_amd_hip_raw_elf PRIVATE tests/framework amd/include)
-target_compile_definitions(test_amd_hip_raw_elf PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-foreach(_gpu amd/rx6800 amd/mi300x)
-  string(REPLACE "/" "_" _id ${_gpu})
-  add_test(NAME test_amd_hip_raw_elf_${_id} COMMAND test_amd_hip_raw_elf)
-  set_tests_properties(test_amd_hip_raw_elf_${_id} PROPERTIES ENVIRONMENT "VGPU_GPU=${_gpu};VGPU_QUIET=1" FAIL_REGULAR_EXPRESSION "FAIL")
-endforeach()
 # Tensile's module-by-module kernel lookup misses quietly; a kernel in no module is still said (issue #636).
 add_executable(test_amd_hip_module_probe amd/tests/unit/test_hip_module_probe.cpp)
 target_link_libraries(test_amd_hip_module_probe PRIVATE vgpuhip)

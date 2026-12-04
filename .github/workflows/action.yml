@@ -71,6 +71,32 @@ jobs:
           # The pantheon workload runner, for a project that runs the workloads from its own CI.
           test -x "${{ steps.sim.outputs.source-dir }}/tests/workloads/run_pantheon_workloads.sh"
 
+  without-tests:
+    name: built from source without the repository's tests (build-tests false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: PantheonSim
+        id: sim
+        uses: ./
+        with:
+          gpu: nvidia/t4
+          prebuilt: 'false'
+          build-tests: 'false'
+
+      - name: The simulator works and none of the repository's test programs was built (#774)
+        run: |
+          nvidia-smi -L | grep -q 'Tesla T4'
+          "${{ steps.sim.outputs.build-dir }}/vgpu" list-gpus > /dev/null
+          test -e "${{ steps.sim.outputs.shim-dir }}/libcudart.so"
+          n=$(find "${{ steps.sim.outputs.build-dir }}" -maxdepth 1 -type f -perm -u+x -name 'test_*' | wc -l)
+          echo "test programs in the build: $n"
+          test "$n" = 0
+
   amd:
     name: compile and run HIP on simulated AMD GPUs
     runs-on: ubuntu-24.04
