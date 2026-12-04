@@ -2676,7 +2676,7 @@ class Parser {
       if (op.shape == LdmShape::M8N8) ok = ok && src == "b16";
       if (op.shape == LdmShape::M16N16) ok = ok && trans && count <= 2 && (src == "b8" || sub);
       if (op.shape == LdmShape::M8N16) ok = ok && !trans && (sub || src == "s4");
-      if (!ok) return unsupported("ldmatrix " + opcode.substr(9) + " is not a form the ISA defines");
+      if (!ok) return unsupported("ldmatrix " + opcode.substr(std::min<size_t>(9, opcode.size())) + " is not a form the ISA defines");
       op.count = count;
       op.trans = trans;
       op.shared_space = shared_space;
