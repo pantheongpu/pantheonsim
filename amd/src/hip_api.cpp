@@ -278,19 +278,8 @@ struct Function {
 // device has memory of its own for the module's variables. The bundle is only
 // read then: a library registers every one it carries as it loads, dozens,
 // some tens of megabytes once inflated, and a program uses few of them.
-// The length of an ELF code object, from its own header: the section header table is its last part.
-inline size_t elf_code_object_size(const uint8_t* bytes) {
-  uint64_t shoff = 0;
-  std::memcpy(&shoff, bytes + 0x28, 8);
-  uint16_t shentsize = 0, shnum = 0;
-  std::memcpy(&shentsize, bytes + 0x3A, 2);
-  std::memcpy(&shnum, bytes + 0x3C, 2);
-  return static_cast<size_t>(shoff + uint64_t{shentsize} * shnum);
-}
-
 struct FatBinary {
   const uint8_t* image = nullptr;                   // the bundle, in the program's own memory
-  const uint8_t* elf = nullptr;                     // or one raw code object (what rocBLAS's Tensile libraries register), #772
   std::map<int, std::unique_ptr<Module>> on_device;
 };
 
@@ -1287,18 +1276,15 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
   }
   vgpu::runtime::Device& d = s.rt->device(ordinal);
   const std::string& gfx = d.profile().gcn_arch;
-  if (!fb.image && !fb.elf) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  // One raw code object (#772) stands for the bundle's entry; the check that it is the device's comes after it is read.
-  const std::string_view raw = fb.elf ? std::string_view(reinterpret_cast<const char*>(fb.elf), elf_code_object_size(fb.elf)) : std::string_view();
-  std::unique_ptr<vgpu::amd::Bundle> none;
-  auto& bundle = fb.elf ? none : s.bundles[{fb.image, d.profile().gcn_arch_full}];
+  if (!fb.image) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+  auto& bundle = s.bundles[{fb.image, d.profile().gcn_arch_full}];
   try {
-    if (!fb.elf && !bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
+    if (!bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
   } catch (const std::exception& e) {
     return fail(hipErrorInvalidImage, e.what());
   }
-  if (!fb.elf && !bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  const std::string_view* code = fb.elf ? &raw : vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
+  if (!bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+  const std::string_view* code = vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
   if (!code)
     return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + vgpu::amd::target_list(*bundle) +
                                             ", and this device is " + d.profile().gcn_arch_full +
@@ -1306,17 +1292,6 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
   try {
     auto m = std::make_unique<Module>();
     m->object = vgpu::amd::load_code_object(*code, "the program's " + gfx + " code");
-    if (fb.elf) {   // (an object that names no target and is no other family's is taken as it is)
-      std::string isa = m->object.isa.substr(0, m->object.isa.find(':'));
-      // (No note names the target: the ELF header's machine still says whether it is an RDNA2 one, gfx1030 to gfx1036.)
-      const uint32_t mach = m->object.mach;
-      const bool rdna2 = mach == 0x36 || mach == 0x37 || mach == 0x38 || mach == 0x39 || mach == 0x3d || mach == 0x3e || mach == 0x45 || mach == 0x53;
-      if (isa.empty() && rdna2 != (gfx.rfind("gfx103", 0) == 0)) isa = rdna2 ? "an RDNA2 GPU" : "another architecture";
-      const bool same_family = isa.rfind("gfx103", 0) == 0 && gfx.rfind("gfx103", 0) == 0;   // (the RDNA2 parts the profiles map to one another)
-      if (!isa.empty() && isa != gfx && !same_family)
-        return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + isa + ", and this device is " + d.profile().gcn_arch_full +
-                                                ". Build it with --offload-arch=" + gfx + ".");
-    }
     m->device = ordinal;
     place(*m, d.memory());
     // Its __managed__ variables' pointers, to the memory each already has.
@@ -2800,13 +2775,11 @@ void** __hipRegisterFatBinary(const void* data) {
   std::lock_guard<std::mutex> lock(s.mutex);
   auto fb = std::make_unique<FatBinary>();
   const auto* wrapper = static_cast<const vgpu::amd::abi::FatbinWrapper*>(data);
-  const auto* bin = wrapper && wrapper->magic == vgpu::amd::abi::kFatbinMagic ? static_cast<const uint8_t*>(wrapper->binary) : nullptr;
-  if (bin && std::memcmp(bin, "\x7F" "ELF", 4) == 0)
-    fb->elf = bin;   // a raw code object, as rocBLAS's Tensile libraries register (#772)
-  else if (bin && vgpu::amd::is_bundle(bin))
-    fb->image = bin;
+  if (!wrapper || wrapper->magic != vgpu::amd::abi::kFatbinMagic || !wrapper->binary ||
+      !vgpu::amd::is_bundle(static_cast<const uint8_t*>(wrapper->binary)))
+    fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle this can read");
   else
-    fail(hipErrorInvalidImage, "the registered device code is neither a clang offload bundle nor an ELF code object");
+    fb->image = static_cast<const uint8_t*>(wrapper->binary);
   void** handle = reinterpret_cast<void**>(fb.get());
   s.fat_binaries.push_back(std::move(fb));
   return handle;
