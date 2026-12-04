@@ -313,8 +313,10 @@ if [[ $mode == check ]]; then
     if why=$(ledger_open); then
       id=$(reserve_id)
       # An AWS burst instance (runner burst-i-...) is 32 GiB with two runners and each container capped at
-      # 16 GiB (BURST_CONTAINER_OPTIONS), so it takes two heavy jobs; every other host takes one (#575).
-      cap_default=5; [[ ${RUNNER_NAME:-} == burst-* ]] && cap_default=10
+      # 16 GiB (BURST_CONTAINER_OPTIONS), so it takes two heavy jobs; so does server2 (runners server2-1, server2-2:
+      # 29 GiB, about 23 available beside its production Postgres and two other runners; with room for one job, 6 of
+      # 11 failures in 137 jobs on 2026-11-24..12-04 were memory-gate timeouts). Every other host takes one (#575).
+      cap_default=5; [[ ${RUNNER_NAME:-} == burst-* || ${RUNNER_NAME:-} == server2-* ]] && cap_default=10
       cap_gib=${CI_RESERVE_CAPACITY_GIB:-$cap_default}
       is_num "$cap_gib" || die "CI_RESERVE_CAPACITY_GIB is not a number: $cap_gib"
       # A share larger than the capacity could never be taken.

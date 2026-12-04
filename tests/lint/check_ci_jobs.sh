@@ -213,8 +213,19 @@ unset CI_RESERVE_CAPACITY_GIB
 RUNNER_NAME=burst-i-0123456789abcdef0-1 rj a --check sass >/dev/null 2>&1 || fail "burst default: the first was refused"
 RUNNER_NAME=burst-i-0123456789abcdef0-2 rj b --check sass >/dev/null 2>&1 || fail "burst default: the second was refused"
 RUNNER_NAME=burst-i-0123456789abcdef0-1 rj c --check sass >/dev/null 2>&1 && fail "burst default: the third was admitted"
-RUNNER_NAME=server2-1 rj c --check sass >/dev/null 2>&1 && fail "a non-burst runner took a second job"
+RUNNER_NAME=ubuntu-1 rj c --check sass >/dev/null 2>&1 && fail "a host that is not a burst runner or server2 took a third job"
 rj a --release >/dev/null; rj b --release >/dev/null
+# server2's two runners default to two heavy jobs as well (10 GiB); another host takes one, and the variable still wins.
+RUNNER_NAME=server2-1 rj a --check sass >/dev/null 2>&1 || fail "server2 default: the first was refused"
+RUNNER_NAME=server2-2 rj b --check sass >/dev/null 2>&1 || fail "server2 default: the second was refused"
+RUNNER_NAME=server2-1 rj c --check sass >/dev/null 2>&1 && fail "server2 default: the third was admitted"
+rj a --release >/dev/null; rj b --release >/dev/null
+RUNNER_NAME=server1-1 rj a --check sass >/dev/null 2>&1 || fail "another host: the first was refused"
+RUNNER_NAME=server1-2 rj b --check sass >/dev/null 2>&1 && fail "another host: a second job was admitted"
+rj a --release >/dev/null
+CI_RESERVE_CAPACITY_GIB=5 RUNNER_NAME=server2-1 rj a --check sass >/dev/null 2>&1 || fail "server2 with the variable: the first was refused"
+CI_RESERVE_CAPACITY_GIB=5 RUNNER_NAME=server2-2 rj b --check sass >/dev/null 2>&1 && fail "server2: CI_RESERVE_CAPACITY_GIB=5 did not win over the default"
+rj a --release >/dev/null
 # A capacity below the profile's minimum cannot lock a profile out for good.
 CI_RESERVE_CAPACITY_GIB=1 rj a --check sass >/dev/null 2>&1 || fail "a capacity of 1 GiB locked the 5 GiB profile out"
 rj a --release >/dev/null

@@ -14,6 +14,8 @@ by running the suite on a developer machine.
 | ollama (NVIDIA and each AMD GPU) | the burst pool, label `pantheonsim-burst` | `BURST_RUNS_ON` |
 | SASS, ASan + UBSan, ThreadSanitizer, and `find the toolchain images` | the burst pool too, unless `CONTAINER_RUNS_ON` is set | `CONTAINER_RUNS_ON`, else `BURST_RUNS_ON` |
 
+The memory ledger (`ci/jobs.sh --check`) lets one heavy job in at a time per host, 5 GiB of capacity, except on an AWS burst runner (`burst-*`) and on server2 (`server2-1`, `server2-2`), which take two, 10 GiB (`CI_RESERVE_CAPACITY_GIB` overrides it). server2 has 29 GiB, about 23 available beside its production Postgres and two other runners, so it stays at 10: in the 137 jobs of 2026-11-24..12-04 its two runners failed 11 (8%, the rate of hosted runners) and 6 of those were memory-gate timeouts behind a single heavy job. `tests/lint/check_ci_jobs.sh` holds the defaults.
+
 The burst pool on 2026-10-15 is one runner, `server2-1` (24 CPUs; 15 to 23 GiB
 available when the jobs in these logs started; `scripts/ci-pool.sh` lists it). Every container job of a run `needs:` the image
 finder, which also runs on the pool, so a pool that does not answer holds up
