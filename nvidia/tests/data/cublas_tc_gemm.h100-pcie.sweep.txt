@@ -1,0 +1,44 @@
+f16 f32 128x128x16 NN: status 0 checksum 0xece294a8891e2a8f first beb2e210 c0ec1b23 40415f00 40c63b60
+f16 f16 128x128x16 NN: status 0 checksum 0x338b47d12c70ac6e first b597 c761 420b 4632
+bf16 f32 128x128x16 NN: status 0 checksum 0x1bb3d731c64897b2 first bebff980 c0ec63b0 4040c534 40c604f4
+tf32 f32 128x128x16 NN: status 0 class tf32 checksum 0x243adfce0a3ab62d first beb2e210 c0ec1b23 40415f00 40c63b60
+f16 f32 128x128x32 NN: status 0 checksum 0xbc0eb23a9a0fe0c3 first 414a150d c01e7210 c1210d23 40a4cc49
+f16 f16 128x128x32 NN: status 0 checksum 0x6088b446a866b51f first 4a51 c0f4 c908 4526
+bf16 f32 128x128x32 NN: status 0 checksum 0x2df904f6a61f8367 first 414a30f5 c01f6466 c1210d8a 40a485ba
+tf32 f32 128x128x32 NN: status 0 class tf32 checksum 0xb2f913a08f326596 first 414a150d c01e7211 c1210d22 40a4cc4b
+f16 f32 128x128x48 NN: status 0 checksum 0x434a86a0ad617727 first 413899c4 c0a3ceb9 41a8377e 402079b2
+f16 f16 128x128x48 NN: status 0 checksum 0x031cddd4ca5964f0 first 49c5 c51e 4d42 4104
+bf16 f32 128x128x48 NN: status 0 checksum 0x743668ede0f5bdd1 first 41384aa6 c0a29148 41a8054f 4021b3e8
+tf32 f32 128x128x48 NN: status 0 class tf32 checksum 0x17b2c92766dbc58a first 413899c4 c0a3ceb9 41a8377e 402079b2
+f16 f32 128x128x64 NN: status 0 checksum 0xbb58c59bd310eaea first 3ec9f86c c0cccdf1 3ede26dc c13da297
+f16 f16 128x128x64 NN: status 0 checksum 0x11870ac53839d0ea first 3650 c666 36f1 c9ed
+bf16 f32 128x128x64 NN: status 0 checksum 0x59e47e7dcbfe27ed first 3edad500 c0cd614a 3edee4c0 c13db823
+tf32 f32 128x128x64 NN: status 0 class tf32 checksum 0x5ef8af282247f595 first 3ec9f86a c0cccdf2 3ede26dc c13da297
+f16 f32 128x128x96 NN: status 0 checksum 0x1bbdbba4af1591f3 first c1a1b9cd 4167222b 413b69a2 4188098a
+f16 f16 128x128x96 NN: status 0 checksum 0x0f9e057be903330b first cd0e 4b39 49db 4c40
+bf16 f32 128x128x96 NN: status 0 checksum 0xeae5a217e78444db first c1a15852 41675a1f 413bfc1f 4187bea0
+tf32 f32 128x128x96 NN: status 0 class tf32 checksum 0xe9279d414e5f213d first c1a1b9ca 4167222a 413b69a1 41880989
+f16 f32 128x128x128 NN: status 0 checksum 0x0ea9650cee265e4f first 41ed40ba 4121c649 4141b170 41da2c7b
+f16 f16 128x128x128 NN: status 0 checksum 0xa1cbba5c28cfe045 first 4f6a 490e 4a0e 4ed1
+bf16 f32 128x128x128 NN: status 0 checksum 0x60eeff4dab74c057 first 41ed5c74 4121be84 4142c7c4 41dab03c
+tf32 f32 128x128x128 NN: status 0 class tf32 checksum 0x8e05c0e6d65d426f first 41ed40b8 4121c64a 4141b16f 41da2c79
+f16 f32 128x128x192 NN: status 0 checksum 0x1b379ad3b3a31bd5 first c0d313d9 c1e3b425 c22e1603 c168565a
+f16 f16 128x128x192 NN: status 0 checksum 0xe523b047b1a45f17 first c699 cf1e d171 cb43
+bf16 f32 128x128x192 NN: status 0 checksum 0x5b8fcb3f5ab81948 first c0d1b2a0 c1e3b3c6 c22dfd8d c1692684
+tf32 f32 128x128x192 NN: status 0 class tf32 checksum 0x9983b00a1be691b6 first c0d313d9 c1e3b420 c22e1600 c1685655
+f16 f32 128x128x256 NN: status 0 checksum 0xf4adc0a81b88e772 first c027768f 408f3632 c0d98543 409ea97b
+f16 f16 128x128x256 NN: status 0 checksum 0xdeac132497b6d39d first c13c 447a c6cc 44f5
+bf16 f32 128x128x256 NN: status 0 checksum 0x42398bc005a7a8c9 first c0280d44 408e4bea c0da2a8b 409e1990
+tf32 f32 128x128x256 NN: status 0 class tf32 checksum 0x7ec9110bcf335db9 first c0277684 408f3626 c0d98537 409ea97a
+f16 f32 128x128x384 NN: status 0 checksum 0x675cebe2a6454220 first c2206010 41e75eef 4181b18a c23931b7
+f16 f16 128x128x384 NN: status 0 checksum 0xb2b09be16d342a0a first d103 4f3b 4c0e d1ca
+bf16 f32 128x128x384 NN: status 0 checksum 0x618e9208ac354f53 first c2208455 41e804ea 4181ee07 c2391bb7
+tf32 f32 128x128x384 NN: status 0 class tf32 checksum 0x22d4252a1bd1d2c6 first c2206011 41e75ef2 4181b18d c23931bc
+f16 f32 128x128x512 NN: status 0 checksum 0x81f1104ce148c137 first c134d369 408184e3 4217d98f 424637eb
+f16 f16 128x128x512 NN: status 0 checksum 0x391d22aa1d1eefad first c9a7 440c 50bf 5232
+bf16 f32 128x128x512 NN: status 0 checksum 0x167fbdb55d0a11b6 first c1363626 408222cc 4217aaad 424655de
+tf32 f32 128x128x512 NN: status 0 class tf32 checksum 0xaf7fc4c6c5730632 first c134d367 408184de 4217d992 424637f2
+f16 f32 128x128x1024 NN: status 0 checksum 0x9be74df413076a59 first c1b187b9 4191b4a2 41e47807 c233176e
+f16 f16 128x128x1024 NN: status 0 checksum 0x5d83b3bd9fe435e9 first cd8c 4c8e 4f24 d199
+bf16 f32 128x128x1024 NN: status 0 checksum 0x4652f76fc9e67e2c first c1b03467 419206aa 41e4c15a c23373ab
+tf32 f32 128x128x1024 NN: status 0 class tf32 checksum 0x4900145b4754b383 first c1b187a8 4191b4ab 41e47816 c2331780

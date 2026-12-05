@@ -63,12 +63,17 @@ run "cuBLAS tensor-core GEMMs, t4 profile with VGPU_TC_EXACT=0 is not the T4" "$
 cut_cases() { grep -v -e 'tf32' -e '^splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7:' -e '^splitk bf16 f32 64x128x2048 NT alpha beta:' \
   -e '^splitk bf16 f32 128x64x1536 TN alpha beta 1.3 0.7:' -e '^splitk f16 f16 64x128x1536 NN alpha beta:' -e '^splitk f16 f32 64x64x1536 TT alpha beta 1.3 0.7:' \
   -e '^splitk f16 f32 64x64x4096 NN:' "$1"; }
-run_sm120() {   # <label> <pinned file> [program argument]
-  env VGPU_QUIET=1 VGPU_GPU="nvidia/rtx-pro-6000-server" LD_LIBRARY_PATH="$shim" timeout 900 "$tmp/a10g" ${3:-} > "$tmp/out120.txt" 2> "$tmp/err120.txt" || true
+run_sm120() {   # <label> <pinned file> [program argument] [profile]
+  env VGPU_QUIET=1 VGPU_GPU="nvidia/${4:-rtx-pro-6000-server}" LD_LIBRARY_PATH="$shim" timeout 900 "$tmp/a10g" ${3:-} > "$tmp/out120.txt" 2> "$tmp/err120.txt" || true
   cut_cases "$2" > "$tmp/want120.txt"; cut_cases "$tmp/out120.txt" > "$tmp/got120.txt"
   if [[ -s "$tmp/want120.txt" ]] && diff "$tmp/want120.txt" "$tmp/got120.txt" > "$tmp/d120.txt"; then echo "ok   $1 ($(wc -l < "$tmp/want120.txt") lines)"
   else echo "FAIL $1"; head -6 "$tmp/d120.txt" | cut -c1-200; head -3 "$tmp/err120.txt" | cut -c1-200; fails=1; fi
 }
 run_sm120 "cuBLAS FP16 and BF16 GEMMs, rtx-pro-6000-server profile = the RTX PRO 6000 Blackwell (sm_120)" "$data/cublas_tc_gemm.rtx-pro-6000-server.txt"
 run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), rtx-pro-6000-server profile = the RTX PRO 6000 Blackwell" "$data/cublas_tc_gemm.rtx-pro-6000-server.sweep.txt" --sweep
+# The H100 PCIe (sm_90; Lambda gpu_1x_h100_pcie, 2026-12-04, driver 570.148.08, CUDA 13.0.88 cuBLAS through cuda-compat-13-0, each file run twice, the same both times). cuBLAS runs wgmma
+# kernels there, and its FP16 and BF16 sums are the same chain of chunks of 16 as the sm_120 card's: every FP16 and BF16 line of the pinned files is held except the same six
+# products cuBLAS cuts over K, TF32 is left out whole (cut by cuBLAS, host sum).
+run_sm120 "cuBLAS FP16 and BF16 GEMMs, h100-pcie profile = the H100 PCIe (sm_90)" "$data/cublas_tc_gemm.h100-pcie.txt" "" h100-pcie
+run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), h100-pcie profile = the H100 PCIe" "$data/cublas_tc_gemm.h100-pcie.sweep.txt" --sweep h100-pcie
 (( fails == 0 ))

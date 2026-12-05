@@ -4,7 +4,8 @@
 // rule: vgpu/exec/tc_ampere.hpp, docs/matrix-numerics.md). cuBLAS's kernels for these types walk K in order through that
 // instruction, so the answer is a chain of chunks, and not the sequential f32 sum the host loops make. Which architectures:
 //   * the profile must have a measured or inferred model (Ampere rule: compute capability 7.5, 8.x; the Hopper rule only for compute capability
-//     12.0 and FP16/BF16, see Model::takes: cuBLAS on a Hopper card runs wgmma kernels, whose f16, bf16 and tf32 sums nobody has measured);
+//     9.0 and 12.0 and FP16/BF16, see Model::takes: an H100 PCIe prints the same bytes as the sm_120 card on every FP16 and BF16 line that cuBLAS does not
+//     cut over K; its TF32 products are cut by cuBLAS and stay on the host sum);
 //   * FP16 needs a tensor core (7.0 and up), bfloat16 and TF32 an Ampere one (8.0 and up): a Turing card does bf16 products in its
 //     ordinary FP32 units (a Tesla T4's bf16 GEMM is the sequential sum, measured), and has no TF32 at all.
 // The check against the cards that were run is nvidia/tests/e2e/cublas_tc_gemm.cu.
@@ -37,9 +38,12 @@ struct Model {
   bool takes(Format f) const {
     // sm_120 (RTX PRO 6000 Blackwell Server Edition, measured 2026-11-29): cuBLAS runs its Ampere-style cutlass_80_* mma.sync kernels there, whose FP16 and BF16
     // sums are the Hopper rule's chain of chunks of 16 (nvidia/tests/data/cublas_tc_gemm.rtx-pro-6000-server.txt). Its TF32 products are not that chain (K = 16 is
-    // slices of 4, K = 32 and 64 slices of 32: cuBLAS cuts them, and no table of the cuts exists), so they stay on the host sum. Hopper (wgmma) and sm_100
-    // (tcgen05) are not measured and stay on the host sum too.
-    if (kind == 2) return cc == 120 && f != Format::Tf32;
+    // slices of 4, K = 32 and 64 slices of 32: cuBLAS cuts them, and no table of the cuts exists), so they stay on the host sum.
+    // sm_90 (H100 PCIe, Lambda gpu_1x_h100_pcie, driver 570.148.08 with the CUDA 13.0.88 toolkit and cuBLAS through cuda-compat-13-0, 2026-12-04, each file run twice,
+    // the same both times; nvidia/tests/data/cublas_tc_gemm.h100-pcie{,.sweep}.txt): its FP16 and BF16 lines are byte for byte the sm_120 card's, outside the six products
+    // cuBLAS cuts over K, and so is the K sweep. TF32 differs from sm_120 on the cut products only and is left on the host sum, as there. sm_100 (tcgen05) is not
+    // measured and stays on the host sum.
+    if (kind == 2) return (cc == 90 || cc == 120) && f != Format::Tf32;
     if (kind != 1) return false;
     return f == Format::F16 ? cc >= 70 : cc >= 80;
   }

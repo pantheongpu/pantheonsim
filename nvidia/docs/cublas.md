@@ -120,8 +120,15 @@ the simulator's answer for every tensor-core GemmEx with a non-power-of-two alph
   interleaved over 16-wide blocks and reduced pairwise (seen at 128x512x256 f16 on a T4), partial sums rounded to half precision
   (FP16 output with a split), and kernels that are not tensor-core at all (small TF32 products). The chain is used for them.
 * The TF32 math-mode route of `Sgemm` and the `FAST_16F` / `FAST_16BF` conversions: not measured, no slices.
-* Hopper and sm_100 profiles keep the host sequential sum (cuBLAS runs `wgmma` and `tcgen05` kernels there, whose sums nobody has measured:
-  see issue "Cross-architecture (cuBLAS tensor-core GEMM): Hopper and Blackwell"). sm_120 is below.
+* sm_100 profiles keep the host sequential sum (cuBLAS runs `tcgen05` kernels there, whose sums nobody has measured: see issue "Cross-architecture (cuBLAS
+  tensor-core GEMM): Hopper and Blackwell"). sm_90 and sm_120 are below.
+
+**sm_90 (H100 PCIe, Lambda gpu_1x_h100_pcie, 2026-12-04; #733).** The card's driver is 570.148.08 (CUDA 12.8): the CUDA 13.0.88 toolkit and cuBLAS 13 ran on it through the
+`cuda-compat-13-0` forward-compatibility package (datacenter cards only). Its FP16 and BF16 `cublas_tc_gemm` lines and its whole K sweep are byte for byte the sm_120
+card's below (82 of 100 pinned lines and 38 of 44 sweep lines agree outright; the others are the six cut FP16/BF16 products and TF32 products cuBLAS cuts over K), so the
+FP16 and BF16 products take the Hopper rule's chain (chunks of 16, grid 26, `Model::takes`: compute capability 9.0 and 12.0). TF32 stays on the host sum. A real
+`wgmma` reproduces the Khattak H100 and B200 vectors for f16, f16-into-f16, bf16 and tf32 (5,000 each, no mismatch:
+`nvidia/tests/data/card/h100-pcie/native/wgmma_counts.txt`). Files: `nvidia/tests/data/cublas_tc_gemm.h100-pcie{,.sweep}.txt`, held by `e2e_cublas_tc_gemm`.
 
 **sm_120 (RTX PRO 6000 Blackwell Server Edition, 188 multiprocessors; AWS g7e.2xlarge, us-east-2, driver 620.70.06, CUDA 13.0.88 cuBLAS, 2026-11-29; #733).**
 cuBLAS does not run Blackwell kernels there: `nsys` names `cutlass_80_wmma_tensorop_s161616gemm_{f16,bf16}_16x16_128x2_*` and
