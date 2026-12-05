@@ -99,6 +99,8 @@ hipError_t memory_error_code(const std::exception& e) {
 struct Module {
   CodeObject object;
   int device = 0;         // the device it was loaded for, which its functions launch on
+  // HIPK's code-object bytes must live as long as the module and profiler URI.
+  std::unique_ptr<void, void (*)(void*)> kpack_image{nullptr, nullptr};
   uint64_t globals = 0;   // where the module's own variables were placed
   // Where a linked module's image is (CodeObject::image): its code runs from
   // there, and its variables are in it, so `globals` is the same address.
@@ -278,8 +280,44 @@ struct Function {
 // device has memory of its own for the module's variables. The bundle is only
 // read then: a library registers every one it carries as it loads, dozens,
 // some tens of megabytes once inflated, and a program uses few of them.
+
+// Kpack is optional: ordinary HIP programs do not need ROCm installed. The
+// library owns the metadata parser, archive cache and extracted allocation.
+struct Kpack {
+  using Create = int (*)(void**);
+  using Destroy = void (*)(void*);
+  using Discover = int (*)(const void*, char*, size_t, size_t*);
+  using Load = int (*)(void*, const void*, const char*, uint32_t, const char* const*, size_t, void**, size_t*);
+  using Free = void (*)(void*);
+
+  std::unique_ptr<void, int (*)(void*)> lib{nullptr, dlclose};
+  void* cache = nullptr;
+  Destroy destroy = nullptr;
+  Discover discover = nullptr;
+  Load load = nullptr;
+  Free free = nullptr;
+
+  Kpack() {
+    lib.reset(dlopen("librocm_kpack.so.0", RTLD_NOW | RTLD_LOCAL));
+    if (!lib) throw vgpu::Error::make(vgpu::Err::Unsupported, "HIPK device code needs librocm_kpack.so.0: ", dlerror());
+    auto create = reinterpret_cast<Create>(dlsym(lib.get(), "kpack_cache_create"));
+    destroy = reinterpret_cast<Destroy>(dlsym(lib.get(), "kpack_cache_destroy"));
+    discover = reinterpret_cast<Discover>(dlsym(lib.get(), "kpack_discover_binary_path"));
+    load = reinterpret_cast<Load>(dlsym(lib.get(), "kpack_load_code_object"));
+    free = reinterpret_cast<Free>(dlsym(lib.get(), "kpack_free_code_object"));
+    if (!create || !destroy || !discover || !load || !free)
+      throw vgpu::Error::make(vgpu::Err::Unsupported, "librocm_kpack.so.0 lacks the HIPK loader API");
+    const int error = create(&cache);
+    if (error) throw vgpu::Error::make(vgpu::Err::Unsupported, "kpack cache creation failed (", error, ")");
+  }
+  ~Kpack() { if (cache) destroy(cache); }
+};
+
 struct FatBinary {
   const uint8_t* image = nullptr;                   // the bundle, in the program's own memory
+  const void* kpack_metadata = nullptr;             // metadata in the program's own memory
+  const void* kpack_wrapper = nullptr;              // address used to discover its binary
+  uint32_t kpack_index = 0;
   std::map<int, std::unique_ptr<Module>> on_device;
 };
 
@@ -389,6 +427,8 @@ struct State {
   std::mutex mutex;
   std::string hardware_gfx;   // the device's own target where HSA_OVERRIDE_GFX_VERSION makes it report another
   std::unique_ptr<vgpu::runtime::Runtime> rt;
+  // Destroyed after fat binaries and their extracted code objects.
+  std::unique_ptr<Kpack> kpack;
   std::vector<std::unique_ptr<Module>> modules;
   std::vector<std::unique_ptr<Function>> functions;
   std::vector<std::unique_ptr<FatBinary>> fat_binaries;
@@ -1276,22 +1316,52 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
   }
   vgpu::runtime::Device& d = s.rt->device(ordinal);
   const std::string& gfx = d.profile().gcn_arch;
-  if (!fb.image) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  auto& bundle = s.bundles[{fb.image, d.profile().gcn_arch_full}];
-  try {
-    if (!bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
-  } catch (const std::exception& e) {
-    return fail(hipErrorInvalidImage, e.what());
+  std::string_view code;
+  if (!fb.kpack_metadata) {
+    if (!fb.image) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+    auto& bundle = s.bundles[{fb.image, d.profile().gcn_arch_full}];
+    try {
+      if (!bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
+    } catch (const std::exception& e) {
+      return fail(hipErrorInvalidImage, e.what());
+    }
+    if (!bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+    const std::string_view* selected = vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
+    if (!selected)
+      return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + vgpu::amd::target_list(*bundle) +
+                                              ", and this device is " + d.profile().gcn_arch_full +
+                                              ". Build it with --offload-arch=" + gfx + ".");
+    code = *selected;
   }
-  if (!bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  const std::string_view* code = vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
-  if (!code)
-    return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + vgpu::amd::target_list(*bundle) +
-                                            ", and this device is " + d.profile().gcn_arch_full +
-                                            ". Build it with --offload-arch=" + gfx + ".");
   try {
     auto m = std::make_unique<Module>();
-    m->object = vgpu::amd::load_code_object(*code, "the program's " + gfx + " code");
+    if (fb.kpack_metadata) {
+      if (!s.kpack) s.kpack = std::make_unique<Kpack>();
+      Kpack& kpack = *s.kpack;
+      char path[PATH_MAX] = {};
+      const int discovered = kpack.discover(fb.kpack_wrapper, path, sizeof path, nullptr);
+      if (discovered)
+        return fail(hipErrorInvalidImage, "cannot discover the HIPK binary's path (kpack error " +
+                                             std::to_string(discovered) + ")");
+      const std::string native = "amdgcn-amd-amdhsa--" + d.profile().gcn_arch_full;
+      const std::string generic = vgpu::amd::generic_target(d.profile().gcn_arch_full);
+      const std::string generic_isa = generic.empty() ? "" : "amdgcn-amd-amdhsa--" + generic;
+      const char* targets[] = {native.c_str(), generic_isa.c_str()};
+      void* bytes = nullptr;
+      size_t size = 0;
+      const int error = kpack.load(kpack.cache, fb.kpack_metadata, path, fb.kpack_index, targets,
+                                   generic.empty() ? 1 : 2, &bytes, &size);
+      m->kpack_image = {bytes, kpack.free};
+      if (error) {
+        const hipError_t result = error == 13 || error == 14 ? hipErrorNoBinaryForGpu :
+                                  error == 7 ? hipErrorOutOfMemory : hipErrorInvalidImage;
+        return fail(result, "cannot load HIPK device code for " + d.profile().gcn_arch_full +
+                            " (kpack error " + std::to_string(error) + ")");
+      }
+      if (!bytes || !size) return fail(hipErrorInvalidImage, "kpack returned an empty code object");
+      code = std::string_view(static_cast<const char*>(bytes), size);
+    }
+    m->object = vgpu::amd::load_code_object(code, "the program's " + gfx + " code");
     m->device = ordinal;
     place(*m, d.memory());
     // Its __managed__ variables' pointers, to the memory each already has.
@@ -1301,7 +1371,7 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
           const uint64_t at = reinterpret_cast<uint64_t>(*v.pointer);
           d.memory().write(m->globals + g->offset, &at, sizeof at);
         }
-    report_loaded(*m, ordinal, code->data(), code->size());
+    report_loaded(*m, ordinal, code.data(), code.size());
     *out = m.get();
     fb.on_device.emplace(ordinal, std::move(m));
   } catch (const std::exception& e) {
@@ -2775,11 +2845,17 @@ void** __hipRegisterFatBinary(const void* data) {
   std::lock_guard<std::mutex> lock(s.mutex);
   auto fb = std::make_unique<FatBinary>();
   const auto* wrapper = static_cast<const vgpu::amd::abi::FatbinWrapper*>(data);
-  if (!wrapper || wrapper->magic != vgpu::amd::abi::kFatbinMagic || !wrapper->binary ||
-      !vgpu::amd::is_bundle(static_cast<const uint8_t*>(wrapper->binary)))
+  if (wrapper && wrapper->magic == vgpu::amd::abi::kKpackMagic && wrapper->version == 1 && wrapper->binary &&
+      reinterpret_cast<uintptr_t>(wrapper->unused) <= UINT32_MAX) {
+    fb->kpack_metadata = wrapper->binary;
+    fb->kpack_wrapper = wrapper;
+    fb->kpack_index = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wrapper->unused));
+  } else if (!wrapper || wrapper->magic != vgpu::amd::abi::kFatbinMagic || !wrapper->binary ||
+             !vgpu::amd::is_bundle(static_cast<const uint8_t*>(wrapper->binary))) {
     fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle this can read");
-  else
+  } else {
     fb->image = static_cast<const uint8_t*>(wrapper->binary);
+  }
   void** handle = reinterpret_cast<void**>(fb.get());
   s.fat_binaries.push_back(std::move(fb));
   return handle;
@@ -2843,13 +2919,16 @@ void __hipUnregisterFatBinary(void** modules) {
                        s.managed_vars.end());
   for (size_t i = 0; i < s.fat_binaries.size(); ++i)
     if (s.fat_binaries[i].get() == fb) {
-      for (auto& [ordinal, m] : fb->on_device)
+      for (auto& [ordinal, m] : fb->on_device) {
+        for (size_t f = s.functions.size(); f-- > 0;)
+          if (s.functions[f]->module == m.get()) s.functions.erase(s.functions.begin() + f);
         if (m->globals && s.rt && ordinal < s.rt->device_count()) {
           try {
             s.rt->device(ordinal).memory().free(m->globals);
           } catch (const std::exception&) {
           }
         }
+      }
       s.fat_binaries.erase(s.fat_binaries.begin() + static_cast<std::ptrdiff_t>(i));
       break;
     }

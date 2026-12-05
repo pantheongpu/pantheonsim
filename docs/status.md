@@ -37,6 +37,8 @@ Programs built by `nvcc` from CUDA 12 or 13 run. Kernels execute from SASS when 
 
 `hipcc` programs from ROCm 6.4, 7.0, 7.1 and 7.2 run on the simulator's own HIP and HSA runtimes. Supported targets are gfx90a, gfx942, gfx950, gfx1250, gfx1030, gfx1031, gfx1100 and gfx1201. rocBLAS, hipBLASLt, MIOpen, RCCL, PyTorch for ROCm, `rocprofv3`, `rocm-smi` and `amd-smi` run. rocBLAS passes 162,807 float and double tests of its own quick suite. See [amd/README.md](../amd/README.md) and [rocprofiler.md](../amd/docs/rocprofiler.md).
 
+HIPK/kpack device code is supported and requires `librocm_kpack.so.0`.
+
 ## Open work
 
 The main items are static cudart, asynchronous streams and host functions (#487), the `shfl.sync` wait (#488), and reading more profiles from physical cards. The full list is in [TODO.md](../TODO.md).

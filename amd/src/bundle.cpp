@@ -312,6 +312,13 @@ void inflate_zlib(const Compressed& c, const std::string& device, Plan* p, std::
 
 }  // namespace
 
+std::string generic_target(const std::string& device) {
+  std::string generic = generic_of(processor(device));
+  const size_t features = device.find(':');
+  if (!generic.empty() && features != std::string::npos) generic += device.substr(features);
+  return generic;
+}
+
 bool is_bundle(const uint8_t* b) {
   return std::memcmp(b, kMagic, 24) == 0 || std::memcmp(b, kCompressedMagic, 4) == 0;
 }

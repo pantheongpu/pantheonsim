@@ -53,6 +53,11 @@ VTEST(a_bundle_is_read_plain_or_compressed_with_zstd_or_zlib) {
   check_contents("bundle_zstd.bin");
   check_contents("bundle_zlib.bin");
 }
+VTEST(a_generic_target_preserves_device_features) {
+  VCHECK_EQ(amd::generic_target("gfx942:sramecc+:xnack-"), std::string("gfx9-4-generic:sramecc+:xnack-"));
+  VCHECK_EQ(amd::generic_target("gfx1100"), std::string("gfx11-generic"));
+  VCHECK(amd::generic_target("gfx90a:sramecc+:xnack-").empty());
+}
 
 VTEST(a_device_runs_the_code_built_for_its_target_and_features) {
   const std::string raw = file("bundle_zstd.bin");
