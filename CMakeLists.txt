@@ -3238,10 +3238,10 @@ if(TARGET vgpucublas)
   target_link_libraries(test_cublas_gemmex_mixed PRIVATE vgpucublas vgpucudart)
   target_include_directories(test_cublas_gemmex_mixed PRIVATE tests/framework ${CUDA_ABI_INCLUDE})
   add_test(NAME test_cublas_gemmex_mixed COMMAND test_cublas_gemmex_mixed)
-  # On the h100 profile: the host's sequential FP32 sum is what a GemmEx of FP16 or BF16 computes there (gemm_tensor_sum.hpp keeps the
-  # Hopper rule out), the loops this test holds it to. An Ampere-rule profile (rtx3060) sums by a tensor core's chunks instead, which
-  # e2e_cublas_tc_gemm holds to the cards.
-  set_tests_properties(test_cublas_gemmex_mixed PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/h100;VGPU_QUIET=1;VGPU_THREADS=2" TIMEOUT 600)
+  # On the b200 profile (compute capability 10.0): the host's sequential FP32 sum is what a GemmEx of FP16 or BF16 computes there (gemm_tensor_sum.hpp
+  # has no rule for it: tcgen05 is not measured), the loops this test holds it to. The h100 profile (the Hopper rule since the H100 PCIe card session)
+  # and an Ampere-rule profile (rtx3060) sum by a tensor core's chunks instead, which e2e_cublas_tc_gemm holds to the cards.
+  set_tests_properties(test_cublas_gemmex_mixed PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/b200;VGPU_QUIET=1;VGPU_THREADS=2" TIMEOUT 600)
 endif()
 
 # A cuBLAS call captured into a CUDA graph. The library computes on the host,
