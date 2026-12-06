@@ -6374,12 +6374,15 @@ class Interpreter {
   // Is there another path that can still run -- one not itself waiting at a
   // barrier? Used to decide whether a barrier is merely waiting for stragglers.
   // The member mask of a warp instruction that synchronizes the lanes it
-  // names (shfl.sync, vote.sync, match.sync, redux.sync), or null.
+  // names (shfl.sync, vote.sync, match.sync, redux.sync, elect.sync), or null.
   static const Operand* sync_members(const Instr& ins) {
     if (const auto* op = std::get_if<OpShfl>(&ins.op); op && op->has_members) return &op->member_mask;
     if (const auto* op = std::get_if<OpMatch>(&ins.op)) return &op->membermask;
     if (const auto* op = std::get_if<OpRedux>(&ins.op)) return &op->members;
     if (const auto* op = std::get_if<OpVote>(&ins.op); op && op->has_members) return &op->members;
+    // elect.sync: the lanes of the mask wait for each other, so one leader is
+    // chosen for all of them, not one per group that arrives separately.
+    if (const auto* op = std::get_if<OpElect>(&ins.op)) return &op->membermask;
     return nullptr;
   }
 

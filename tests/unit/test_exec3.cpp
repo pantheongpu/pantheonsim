@@ -9213,4 +9213,49 @@ VTEST(txq_queries_a_card_cannot_run_are_refused_by_name) {
   VCHECK(refused);
 }
 
+// elect.sync waits for the lanes its member mask names (PTX ISA, elect.sync: ".sync" makes the executing thread wait until all threads in
+// membermask execute the same instruction). Lanes 1-31 reach it long before lane 0, which spins first; each used to elect itself
+// among the lanes present, so the warp had two leaders (reported in #777).
+VTEST(elect_sync_waits_for_diverged_warp_members) {
+  std::string ptx = std::string(kHeader90) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    .reg .pred %p<4>;
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r1, %tid.x;
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra ELECT;
+    mov.u32 %r2, 0;
+WAIT:
+    add.u32 %r2, %r2, 1;
+    setp.lt.u32 %p2, %r2, 4096;
+    @%p2 bra WAIT;
+ELECT:
+    elect.sync %r3|%p3, 0xffffffff;
+    selp.u32 %r4, 1, 0, %p3;
+    mul.wide.u32 %rd2, %r1, 8;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r3;
+    st.global.u32 [%rd3+4], %r4;
+    ret;
+}
+)";
+  Env e;
+  e.prof = load_gpu("nvidia/h100");
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(32 * 8);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  // Every lane is told the same leader, and only that lane has the predicate.
+  const uint64_t leader = e.mem.load_scalar(out, 4);
+  VCHECK(leader < 32);
+  for (uint32_t lane = 0; lane < 32; ++lane) {
+    VCHECK_EQ(e.mem.load_scalar(out + lane * 8, 4), leader);
+    VCHECK_EQ(e.mem.load_scalar(out + lane * 8 + 4, 4), uint64_t{lane == leader ? 1u : 0u});
+  }
+}
+
 VTEST_MAIN
