@@ -12,7 +12,7 @@
 // What it does (only what the test needs, not what the real library does):
 //   * discover writes the path "kpack-stub-binary".
 //   * load wants the metadata to start with msgpack's fixmap byte 0x82 (the test's own metadata does), the path discover gave,
-//     and the device's own target "amdgcn-amd-amdhsa--gfx942" among the targets; otherwise it answers 13 (no code object for the
+//     and the device's own target "amdgcn-amd-amdhsa--gfx942[:features]" among the targets; otherwise it answers 13 (no code object for the
 //     targets, which the host turns into hipErrorNoBinaryForGpu). Index 0 gives vector_add.gfx942.hsaco, index 1 linked.gfx942.hsaco
 //     (read from the directory in KPACK_STUB_DATA); any other index answers 5 (a bad index, hipErrorInvalidImage).
 //   * kpack_stub_calls() (not part of the real API) says how many times each entry point ran, so a test can see the host used it.
@@ -52,7 +52,12 @@ int kpack_load_code_object(void* cache, const void* metadata, const char* path, 
   if (!cache || !metadata || !path || !bytes || !size) return 1;
   if (static_cast<const unsigned char*>(metadata)[0] != 0x82 || std::strcmp(path, "kpack-stub-binary") != 0) return 2;
   bool native = false;
-  for (size_t i = 0; i < target_count; ++i) native = native || std::strcmp(targets[i], "amdgcn-amd-amdhsa--gfx942") == 0;
+  // hip_api.cpp passes "amdgcn-amd-amdhsa--" + the device's full gfx name, feature-qualified ("...--gfx942:sramecc+:xnack-"); match the
+  // architecture before the first ':'.
+  const char* want = "amdgcn-amd-amdhsa--gfx942";
+  const size_t n = std::strlen(want);
+  for (size_t i = 0; i < target_count; ++i)
+    native = native || (std::strncmp(targets[i], want, n) == 0 && (targets[i][n] == '\0' || targets[i][n] == ':'));
   if (!native) return 13;
   if (index > 1) return 5;
   const char* dir = std::getenv("KPACK_STUB_DATA");
