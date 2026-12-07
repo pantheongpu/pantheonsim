@@ -64,7 +64,7 @@ build_arch() {
 # A pinned file as a build for <sm> prints it: without the four bf16 and tf32 tensor lines below sm_80.
 want_for() { if (( $1 < 80 )); then grep -v -e '^wmma_bf16_' -e '^wmma_tf32_' "$2"; else cat "$2"; fi; }
 if [[ "${1:-}" == --card ]]; then
-  cap="${VGPU_CARD_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')}"
+  cap="${VGPU_CARD_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | awk 'NR==1' | tr -d '. ')}"
   [[ -n "$cap" ]] || cap=86
   build_arch "$cap" "$out/app"
   cuda_root="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"

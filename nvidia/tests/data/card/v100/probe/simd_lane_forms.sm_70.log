@@ -1,0 +1,11 @@
+27,28c27,28
+< wmma_f16_f32acc        random 2d1055b6a5b8f10b
+< wmma_f16_f16acc        random 333f183029c4a7b9
+---
+> wmma_f16_f32acc        random ac37930197362353
+> wmma_f16_f16acc        random c77bbd99e5f34055
+56c56
+< wmma_f16_f16acc        edges bf08f1f8e0848d04
+---
+> wmma_f16_f16acc        edges 525b9c319dce7846
+FAIL: the card (sm_70) disagrees with simd_lane_forms.rtx3060.txt

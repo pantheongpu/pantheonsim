@@ -20,8 +20,8 @@
 #   B200 (p6-b200)                                sm_100: no card run of ours; the Hopper rule is in force as `inferred` from others' recorded vectors
 #   (done 2026-11-17: an RTX PRO 6000 Blackwell Server Edition, g7e.2xlarge, sm_120: the Hopper rule, measured; a Tesla T4, g4dn.xlarge:
 #    float_half_forms -DNO80 prints the RTX 3060's lines, half_form_30 among them)
+#   (done 2026-12-07: a Tesla V100-SXM2, AWS p3dn.24xlarge (p3.2xlarge no longer exists), sm_70, nvcc 12.3; an 8-GPU host needs the `awk 'NR==1'` of the compute_cap lines, a `head -1` there ends in SIGPIPE under pipefail)
 #   any Ampere / Ada / Hopper card                step 4 (R1, R3, R4 have no card run; S1, S2 only on the RTX 3060)
-#   V100 (p3)                                     sm_70 needs a CUDA 12 toolkit; the simulator has no V100 profile yet
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$(mkdir -p "${1:?usage: $0 <out-dir> [fttn-dir]}" && cd "$1" && pwd)"
@@ -32,13 +32,13 @@ nvcc_bin="${NVCC:-$(command -v nvcc || ls /usr/local/cuda*/bin/nvcc 2>/dev/null 
 export PATH="$(dirname "$nvcc_bin"):$PATH"
 cuda_root="$(dirname "$(dirname "$(readlink -f "$nvcc_bin")")")"
 export LD_LIBRARY_PATH="$cuda_root/lib64:${LD_LIBRARY_PATH:-}"
-cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -1 | tr -d '. ')"
-{ nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader | head -1; "$nvcc_bin" --version | tail -2; date -u +%Y-%m-%d; } > "$out/gpu.txt"
+cap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | awk 'NR==1' | tr -d '. ')"
+{ nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader | awk 'NR==1'; "$nvcc_bin" --version | tail -2; date -u +%Y-%m-%d; } > "$out/gpu.txt"
 cat "$out/gpu.txt"
 mkdir -p "$out/fttn" "$out/probe" "$out/dump/t4096/dump"
 # 1. FTTN
 "$root/tools/fttn/fetch.sh" "$fttn" > /dev/null && FTTN_NO_ROCWMMA=1 true
-archs=(); for a in 75 80 86 89 90 100 120; do (( a <= cap )) && archs+=("$a"); done
+archs=(); for a in 70 75 80 86 89 90 100 120; do (( a <= cap )) && archs+=("$a"); done
 "$root/tools/fttn/build.sh" nvidia "$fttn" "${archs[@]}" 2> "$out/fttn/build.err"
 for a in "${archs[@]}"; do
   for t in fp16in bf16in tf-fp32in fp64in motivating; do

@@ -42,13 +42,14 @@ build() { nvcc -std=c++17 -O1 -cudart shared -arch=sm_86 -Wno-deprecated-gpu-tar
 # The same program for another architecture; below sm_80 without what sm_75 lacks, and the card file without those lines.
 build_arch() {
   local a="$1" o="$2"; shift 2
-  local no80=(); (( a < 80 )) && no80=(-DNO80)
+  local no80=(); (( a < 80 )) && no80=(-DNO80); (( a < 75 )) && no80+=(-DNO75)
   nvcc -std=c++17 -O1 -cudart shared -arch="sm_$a" -Wno-deprecated-gpu-targets "${no80[@]}" "$@" "$src" -o "$o"
 }
 no80_lines=(-e '^float_form_09 ' -e '^float_form_10 ' -e '^half_form_32 ' -e '^half_form_33 ' -e '^wmma_tf32_truncated ' -e '^mma_f16_k16 ' -e '^mma_f16acc_k16 ' -e '^mma_bf16_' -e '^mma_tf32_')
-lines_for() { if (( $1 < 80 )); then grep -v "${no80_lines[@]}" "$2"; else cat "$2"; fi; }
+no75_lines=(-e '^mma_f16_k8 ' -e '^mma_edge_' -e '^float_form_18 ')   # (Volta, sm_70: no mma.sync m16n8k8, no tanh.approx)
+lines_for() { if (( $1 < 75 )); then grep -v "${no80_lines[@]}" "$2" | grep -v "${no75_lines[@]}"; elif (( $1 < 80 )); then grep -v "${no80_lines[@]}" "$2"; else cat "$2"; fi; }
 if [[ "${1:-}" == --card ]]; then
-  cap="${VGPU_CARD_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d '. ')}"
+  cap="${VGPU_CARD_ARCH:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | awk 'NR==1' | tr -d '. ')}"
   [[ -n "$cap" ]] || cap=86
   build_arch "$cap" "$out/app"
   cuda_root="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"

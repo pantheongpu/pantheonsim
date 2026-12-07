@@ -20,6 +20,7 @@ The family of rules tried is the one measured on an RTX 3060 (include/vgpu/exec/
 A rule belongs in the simulator only if it reproduces every result of every form.
 """
 import itertools
+import os
 import sys
 
 import numpy as np
@@ -223,6 +224,8 @@ def main():
         return 2
     d = sys.argv[1]
     styles = ('random', 'edges')
+    global FORMS
+    FORMS = tuple(f for f in FORMS if os.path.exists(f'{d}/out.{f}.random.bin'))   # (an sm_70 dump has the two f16 forms only)
     if '--rule' in sys.argv:
         rule = parse_rule(sys.argv[sys.argv.index('--rule') + 1])
         show = int(sys.argv[sys.argv.index('--show') + 1]) if '--show' in sys.argv else 0

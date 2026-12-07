@@ -1,0 +1,5 @@
+wmma_f16_f32acc    random results  1048576  same  1048365  differ     211  (with an infinity or a NaN among the operands: 1047987)
+wmma_f16_f32acc    edges  results  1048576  same  1048402  differ     174  (with an infinity or a NaN among the operands: 1048174)
+wmma_f16_f16acc    random results  1048576  same  1048174  differ     402  (with an infinity or a NaN among the operands: 1048103)
+wmma_f16_f16acc    edges  results  1048576  same  1048193  differ     383  (with an infinity or a NaN among the operands: 1048166)
+rule {'chunk': 16, 'grid': 26, 'cut': 'trunc', 'final': 'rz'}: 4193134 of 4194304 results reproduced (99.9721 %)

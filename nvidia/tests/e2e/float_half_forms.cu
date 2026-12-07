@@ -14,6 +14,8 @@
 // nothing or are absent, and that run_float_half_forms.sh leaves out of the comparison below sm_80: float_form_09 and _10 (min/max
 // .NaN), half_form_32 and _33 (cvt .relu to f16x2 and bf16x2), wmma_tf32_truncated, and every mma_ line but mma_f16_k8 and the
 // mma_edge cases (m16n8k8 in f16 with an f32 accumulator is the only one of these forms sm_75 has).
+// -DNO75 (with -DNO80) is the form a Volta card (sm_70) can build: no mma.sync m16n8k8 either (ptxas: sm_75 or higher), so no mma_ line
+// and no mma_edge case, and float_form_18 (tanh.approx) is not computed; the wmma, float and half lines are the same program.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -55,7 +57,11 @@ __global__ void float_forms(const float* in, uint32_t* out, int n, int shape) {
     asm("cos.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(fabsf(a))); o[15] = fbits_(r);
     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); o[16] = fbits_(r);
     asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(a)); o[17] = fbits_(r);
+#ifndef NO75   // (ptxas: tanh.approx needs sm_75 or higher; the line is left out of the comparison there)
     asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(a)); o[18] = fbits_(r);
+#else
+    o[18] = 0;
+#endif
     int si; unsigned ui;
     asm("cvt.rni.s32.f32 %0, %1;" : "=r"(si) : "f"(a)); o[19] = static_cast<uint32_t>(si);
     asm("cvt.rzi.u32.f32 %0, %1;" : "=r"(ui) : "f"(a)); o[20] = ui;
@@ -335,7 +341,9 @@ __device__ __forceinline__ uint32_t rc(int style, uint32_t seed, uint32_t lane, 
 #define MMA_ASM_k_mma_bf16_k8 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]))
 #define MMA_ASM_k_mma_tf32_k8 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]))
 #define MMA_ASM_k_mma_tf32_k4 asm volatile("mma.sync.aligned.m16n8k4.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%8,%9,%10};" : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b[0]), "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]))
+#ifndef NO75
 MMA_FORM(k_mma_f16_k8, 0, 0, 'h', 2, 1, 4, false)
+#endif
 #ifndef NO80   // (sm_75 has m16n8k8 in f16 with an f32 accumulator and nothing else of these)
 MMA_FORM(k_mma_f16_k16, 0, 0, 'h', 4, 2, 4, false)
 MMA_FORM(k_mma_f16acc_k16, 0, 0, 'h', 4, 2, 2, true)
@@ -347,6 +355,7 @@ MMA_FORM(k_mma_tf32_k4, 0, 0, 't', 2, 1, 4, false)
 
 // Hand-picked cases of the tensor core's rule (signs of zero, cancellation, subnormal and overflowing terms, infinities, NaNs, terms
 // below the alignment grid), one m16n8k8 f16 mma each: only element (0,0) is read. A row 0 = a[0..7], B column 0 = b[0..7], C(0,0) = c.
+#ifndef NO75
 __global__ void k_case(const uint16_t* a, const uint16_t* b, const float* c, float* d, int n) {
   const int lane = threadIdx.x, g = lane >> 2, t4 = lane & 3;
   const int cs = blockIdx.x;
@@ -360,6 +369,7 @@ __global__ void k_case(const uint16_t* a, const uint16_t* b, const float* c, flo
                : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3) : "r"(ra0), "r"(ra1), "r"(rb0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
   if (g == 0 && t4 == 0) d[cs] = d0;
 }
+#endif
 struct EdgeCase { const char* name; uint16_t a[8], b[8]; uint32_t c; };
 
 static uint64_t fnv_step(uint64_t h, uint64_t v, int bytes) {
@@ -565,9 +575,15 @@ int main() {
                           {"mma_bf16_k16", k_mma_bf16_k16, 128}, {"mma_bf16_k8", k_mma_bf16_k8, 128}, {"mma_tf32_k8", k_mma_tf32_k8, 128},
                           {"mma_tf32_k4", k_mma_tf32_k4, 128}};
 #else
+#ifdef NO75
+    const Form forms[] = {{"", nullptr, 0}};
+#else
     const Form forms[] = {{"mma_f16_k8", k_mma_f16_k8, 128}};
 #endif
+#endif
     for (const Form& f : forms)
+    {
+      if (!f.fn) continue;
       for (int style = 0; style < 2; ++style) {
         uint64_t hh = 1469598103934665603ull;
         for (uint32_t seed = 1; seed <= 24; ++seed) {
@@ -579,8 +595,10 @@ int main() {
         }
         std::printf("%s style%d %016llx\n", f.name, style, static_cast<unsigned long long>(hh));
       }
+    }
     CK(cudaFree(d));
   }
+#ifndef NO75
   {
     std::vector<EdgeCase> cs;
     auto add = [&](const char* nm, std::initializer_list<uint16_t> a, std::initializer_list<uint16_t> b, uint32_t c) {
@@ -636,5 +654,6 @@ int main() {
     }
     CK(cudaFree(da)); CK(cudaFree(db)); CK(cudaFree(dc)); CK(cudaFree(dd));
   }
+#endif
   return 0;
 }

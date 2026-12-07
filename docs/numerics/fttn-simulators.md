@@ -7,7 +7,7 @@ architecture where there is one; the device chooses its sum, not the cubin), on 
 the SASS executor, `VGPU_SASS=1`). Every run's line is in [fttn/simulator-main.txt](fttn/simulator-main.txt); `tools/fttn/sim_table.py` made
 the table below from it. FTTN's summary row is *subnormals / extra bits / rounding / block width*, per format; the last column of
 the motivating example is D of `D = C - A x B` at K = 2^13 (the real-number answer is 191.984375). The same programs ran on cards of ours
-(RTX 3060, RTX 3080 Ti, Tesla T4, A10G, L4, L40S, A100, H100 PCIe, RTX PRO 6000 Blackwell Server Edition): their rows are in
+(RTX 3060, RTX 3080 Ti, Tesla V100-SXM2, Tesla T4, A10G, L4, L40S, A100, H100 PCIe, RTX PRO 6000 Blackwell Server Edition): their rows are in
 [fttn/cards-fttn.txt](fttn/cards-fttn.txt), and the last column says whether the simulator's rows are those.
 
 ## The paper's Table IV (NVIDIA and AMD rows), as the paper prints it
@@ -74,7 +74,7 @@ Reading it:
 
 ## What was not covered
 
-- V100 (the paper's block of 4, no extra bit): no profile and CUDA 13 cannot build sm_70.
+- V100 (the paper's block of 4, no extra bit): no profile and CUDA 13 cannot build sm_70. A Tesla V100-SXM2 of ours ran FTTN's fp16 program and the motivating example on 2026-12-07 (nvcc 12.3; [fttn/cards-fttn.txt](fttn/cards-fttn.txt)): yes / 0 / truncate / 1 / RTN, the paper's yes / 0 / truncate / 4 except the width, and D = 0.
 - MI100 (the paper's block of 4, 3 bits, RTN-TE): no gfx908 profile or target.
 - The FP8 forms and `wgmma`: FTTN has no FP8 program. The FP8 `mma.sync` and dense FP8 `wgmma` forms are checked against recorded vectors in
   [fp8-vectors.md](fp8-vectors.md).

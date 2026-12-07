@@ -1,0 +1,2 @@
+Computing... using simple_wmma_gemm kernel
+MOTIVATING gpu="Tesla V100-SXM2-32GB" m=16 n=16 k=8192 D=0.000000 bits=0x00000000 elements=256 differ_from_first=0
