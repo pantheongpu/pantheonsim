@@ -69,6 +69,34 @@ does on Ada. `tests/unit/test_wgmma_fp8.cpp` holds 48 of the recorded vectors (t
 What is not known: the rule is checked with a zero accumulator only (a non-zero accumulator joining the chunk is MMA-Sim's model, not something these files show);
 an f16 accumulator has no recorded data for `wgmma`; the sparse FP8 forms keep the sequential sum; `wgmma` f16, bf16, tf32 and `tcgen05.mma` have no recorded data at all.
 
+## Khattak and Mikaitis's own B200 FP8 model against the vectors (2026-12-07)
+
+`tools/tcpapers/khattak_fp8_model.py` re-expresses the FP8 branches of the authors' MATLAB models (`B200TC.m`, `H100TC.m`, `AdaTC.m`, with
+`GEMM.m` and `Generic_BFMA_TC.m`, commit 79143bd, BSD-2-Clause; read, never run) in exact integer arithmetic, next to our `via_f16` and `ada` sums.
+Over all 5,000 vectors of each file (`khattak_convert.py` output; measured here, by a port, not on a card):
+
+| Model | Files | Bit for bit |
+|---|---|---|
+| `AdaTC.m` / `L40STC.m` FP8 (chunks of 16, 13 bits) | Ada and L40S e4m3, e5m2, f32 | 20,000 of 20,000 |
+| `H100TC.m` / `H200TC.m` FP8 (one chunk of 32, 13 bits), c = 0 | H100 and H200 e4m3, e5m2, f32 | 20,000 of 20,000 |
+| our `via_f16` | B200 e4m3, e5m2, f32 and f16 accumulator; H100 and H200 f16 accumulator | 20,000 of 20,000 (B200); 20,000 of 20,000 (H100, H200) |
+| `B200TC.m` FP8 (one block of 32, c in the alignment, 25 bits, forced f32 output) | B200 e4m3 f32 / e5m2 f32 | 3,207 / 3,236 of 5,000 |
+| the same | B200 e4m3 f16 / e5m2 f16 accumulator | 241 / 571 of 5,000 |
+| one block of 32, 25 bits, c added last in f32 (the `b200_mma_sync` preset of mmaemu 0.1.0, Apache-2.0) | B200 e4m3, e5m2, f32 | 10,000 of 10,000 |
+
+So the FP8 model that `B200TC.m` carries today (and `RTXPRO6000TC.m`, which forwards to it) is not a model of B200's `mma.sync`: the paper
+(arXiv 2512.07004v4, section 4.1.7 and Table 3) gives "N_FMA = 32 with 25 fractional bits" for `tcgen05.mma` `kind::f8f6f4` (UTCQMMA) on B200 and for the
+RTX PRO 6000's `mma.sync` (QMMA), and says of B200's `mma.sync` that the vectors are converted to f16, run on HMMA, and "computed in interleaved fashion ... by
+alternating pairs of elements", `c` added last with RNE: our `via_f16`. `B200TC.m` had that interleaved form (`fma = 16`, `inter_pattern = 1`) until the refactor of
+2026-02-12; its single block of 32 came later. A "25 fraction bits on the B200" therefore holds for the tcgen05 form, for which nobody has published
+vectors that we hold; the grid of our `via_f16` is also 25 fraction bits (the Hopper f16 rule, "top - 26"), cut per chunk of 16.
+
+What the vectors cannot do: tell `via_f16` from a single block of 32 with `c` added last. Both reproduce the 20,000 B200 vectors (the recorded operands are all below 8 in magnitude, so
+almost every cut is exact), and they are different functions: on random 32-term vectors with all FP8 codes they differ in
+26 to 28 percent (e4m3, e5m2, c = 0 or not; none differ when every operand is kept within 1/4..4 or below 1/64). The choice rests on the SASS of
+`ptxas` (two f16 `HMMA` and an `FADD`) and on the paper's targeted interleaving probe, not on these vectors. `python3 -I tools/tcpapers/khattak_fp8_model.py --check .`
+holds the 24-vector samples in `nvidia/tests/data/tcpapers/` to these counts (`tcpapers_khattak_fp8_model`).
+
 ## What the data also says, not implemented
 
 - **sm_120.** The B200 vectors do not describe an RTX PRO 6000 Blackwell: the sm_120 profiles give 164 to 183 mismatches of 500 on them. The card
