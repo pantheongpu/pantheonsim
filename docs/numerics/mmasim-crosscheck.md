@@ -109,7 +109,7 @@ columns are NVIDIA-only):
 "In-window": the exact-sum transcription works in 128-bit fixed point and skips a vector whose terms span more than 120 bits (25 percent of
 f16 vectors, 63 percent of bf16 ones); it is not MMA-Sim's own `exact_sum`.
 
-## The models of Khattak, Mikaitis and Graziani against the same transcription (2026-11-19)
+## The models of Khattak, Mikaitis and Graziani against the same transcription (2026-11-19; CDNA3 re-run 2026-12-07)
 
 A second published model per AMD card, opt-in `VGPU_MFMA_MODEL=khattak` ([../matrix-numerics.md](../matrix-numerics.md)), run as one more column of
 `mmasim_xcheck` (`g++ -std=c++20 -O2 -I include -I amd/src tools/mmasim/mmasim_xcheck.cpp`, then `run --n 40000 --seed S --filter CDNA --show 3`;
@@ -128,9 +128,29 @@ window"). "Finite" is the mismatches in which neither result is an infinity or a
 | CDNA3 bf16 | `TR_FDPA` | 2,878 (2) | 2,737 (5) |
 | CDNA3 xf32 | `TR_FDPA` | 2,202 (1) | 2,126 (11) |
 
+The CDNA3 rows above are the model as first written (2026-11-19). On 2026-12-07 the model gained the second round-down of the paper's
+Algorithm 1 (steps 12 and 13: Sacc normalised, rounded down to 31 fractional bits; see [../matrix-numerics.md](../matrix-numerics.md)), and
+the CDNA3 forms were run again, same build line, same vectors (40,000 a form, seeds 1 and 2; one core, `nice -n 19`, on server1;
+logs [mmasim/khattak-run-before-step13-seed1.txt](mmasim/khattak-run-before-step13-seed1.txt), `-seed2`, and
+[mmasim/khattak-run-after-step13-seed1.txt](mmasim/khattak-run-after-step13-seed1.txt), `-seed2`; the "before" ones are the model of
+`origin/main` at 3c77672e re-run, they reproduce the table above to the digit). Mismatches (finite):
+
+| Form | Seed 1 before | Seed 1 after | Seed 2 before | Seed 2 after |
+|---|---|---|---|---|
+| CDNA3 f16 | 10 (10) | **0 (0)** | 3 (3) | **0 (0)** |
+| CDNA3 bf16 | 2,878 (2) | 2,876 (**0**) | 2,737 (5) | 2,732 (**0**) |
+| CDNA3 xf32 | 2,202 (1) | 2,201 (**0**) | 2,126 (11) | 2,115 (**0**) |
+| CDNA3 fp8 | not in the harness | not in the harness | | |
+
+Every finite mismatch of CDNA3 is gone, on both seeds. The step has two halves, and the data say both are needed: the first (32
+significant bits, which is all the MATLAB code of b60e9f6 does) leaves bf16 with 2 and 3 and xf32 with 0 and 7 finite mismatches, in
+the ten of seed 2 that were looked at, a result below 2^-126; the second (a sum below 2^-126 keeps 31 fractional bits, the paper's text and MMA-Sim's `TR_FDPA`) removes the
+rest. Only the f16 form is cleared by the first half alone. The other mismatches (the overflow edge) and the other forms are unchanged
+(CDNA1, CDNA2 and the f32 chains: the same counts as in the table above). **FP8 is not compared here**: the harness has no transcription
+of MMA-Sim's `GTR_FDPA`, so the model's fp8 path is held only to `model_ref.py` and to the paper's own vectors.
 What the mismatches are:
 - **Finite, CDNA2 bf16 without `_1k` (about 600):** MMA-Sim adds the products of this form in pairs (P = 2); the MATLAB code sums them in fours (its comment says 2, its code does not).
-- **Finite, CDNA3 (1 to 11 in 40,000):** one unit in the last place, the two models cut or keep the bits of the smaller operand differently in rare cases (an example: `c = 0.5`, results `3f00001b` and `3f00001a`). Not analysed further.
+- **Finite, CDNA3 (1 to 11 in 40,000):** one unit in the last place (an example: `c = 0.5`, results `3f00001b` and `3f00001a`). Cause found 2026-12-07: the model lacked the second round-down of Algorithm 1; with it, none are left (table above).
 - **Overflow edge, bf16 and xf32 (2,100 to 3,400):** the sign of an infinity when a product passes 2^128 (the MATLAB code takes `max(prd) * Inf`; with the sign taken from the overflowing product instead, the CDNA2 bf16 `_1k` count falls from 3,425 to 1,854, CDNA3 bf16 from 2,878 to 966 and xf32 from 2,202 to 496, on seed 1; that variant is not in the code), and sums that overflow in MMA-Sim's f32 additions but not in the per-product check of the MATLAB code (NaN against an infinity).
 - **A subnormal times an infinity, f16 (CDNA2, 7 to 10) and CDNA1 bf16 (5):** the MATLAB code settles infinities before flushing (infinity), MMA-Sim flushes first (NaN).
 
