@@ -51,6 +51,7 @@ cuda:
   memory_bus_width_bits: 512
   clock_khz: 2407000
   persisting_l2_bytes: 75497472
+  peer_access: true   # the default, NOT a claim: see provenance (unknown)
 
 # How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
 # (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
@@ -72,6 +73,8 @@ numerics:
 provenance:
   documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
   inferred: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid]
+  unknown: [cuda.peer_access]
 evidence:
   layout: "NVIDIA RTX Blackwell GPU Architecture whitepaper, Table 1 (GeForce RTX 5090): GPCs 11, TPCs 85, SMs 170. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
   numerics: "not run on this model. Inferred from the same compute capability (12.0) as the card that was run on 2026-11-17: an RTX PRO 6000 Blackwell Server Edition (nvidia/profiles/rtx-pro-6000-server.yaml), whose tensor cores sum by the hopper rule bit for bit on every probe. docs/matrix-numerics.md"
+  cuda.peer_access: "Kept at the default (true). NVIDIA staff said on the NVIDIA developer forums that peer-to-peer is not supported on GeForce RTX 40-series (the RTX 4090 thread 'Standard nVidia CUDA tests fail with dual RTX 4090 Linux box') and on the RTX 5090 ('P2P issue using two RTX 5090 GPUs'), and a forum moderator said NVIDIA has no formal per-product P2P documentation. No NVIDIA specification, driver release note or documentation page was found that says so, and this project has not run a pair of these cards, so the value is not flipped. The two RTX 3060s that were run say false (nvidia/rtx3060, measured)."

@@ -54,13 +54,22 @@ expect "-q names the architecture" "Product Architecture : Turing" \
   "$(grep -m1 'Product Architecture' <<< "$q" | tr -s ' ' | sed 's/^ //')"
 
 # topo -m: the matrix scripts split on tabs. Links go through the host, so
-# every pair is PHB; no NVLink is claimed that no profile measured.
+# every pair is PHB on a profile without NVLinks.
 topo=$(smi topo -m)
 expect "topo -m header names each GPU and the affinity columns" \
   $'\tGPU0\tGPU1\tCPU Affinity\tNUMA Affinity\tGPU NUMA ID' "$(head -1 <<< "$topo")"
 expect "topo -m rows: self is X, peers are PHB" "GPU0| X |PHB GPU1|PHB| X " \
   "$(sed -n 2,3p <<< "$topo" | awk -F'\t' '{printf "%s|%s|%s ", $1, $2, $3}' | sed 's/ $//')"
 expect "topo -m has its legend" "yes" "$(grep -q '^  PHB  = ' <<< "$topo" && echo yes || echo no)"
+# Two devices of one profile that names its NVLinks print NV<links> (an HGX board, the data sheet's count);
+# a PCIe profile with no links keeps PHB (above), and the H100's PCIe sibling too.
+smi_gpu() { local g=$1; shift
+  VGPU_GPU=$g VGPU_DEVICE_COUNT=2 VGPU_TELEMETRY_PATH=/nonexistent-so-idle "$vgpu" smi "$@" 2>&1; }
+for pair in "nvidia/h100 NV18" "nvidia/a100 NV12" "nvidia/b200 NV18" "nvidia/h100-pcie PHB" "nvidia/rtx3060 PHB"; do
+  set -- $pair
+  expect "topo -m on two $1: peers are $2" "GPU0| X |$2 GPU1|$2| X " \
+    "$(smi_gpu "$1" topo -m | sed -n 2,3p | awk -F'\t' '{printf "%s|%s|%s ", $1, $2, $3}' | sed 's/ $//')"
+done
 smi topo >/dev/null 2>&1; expect "bare topo prints its usage, as nvidia-smi does" "0" "$?"
 smi topo -p2p r >/dev/null 2>&1; expect "a topo form without link data is refused" "2" "$?"
 

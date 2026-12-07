@@ -1025,11 +1025,12 @@ int numa_nodes() {
 // near each one. Tab-separated, like the real matrix, because that is what
 // scripts split it on.
 //
-// Every simulated device reaches every other through the host -- peer copies
-// and NCCL's transport both go through host memory -- and no profile carries
-// NVLink data measured from a card. So the honest link is PHB, "through a host
-// bridge". An NV# here would be a number made up for a machine that has no
-// links, and a topology-aware program would then act on it.
+// Two devices of one profile that names its NVLinks (the SXM parts: A100, H100, H200, B200, B300, GB200) are
+// shown as NV<links>, the way an HGX board with NVSwitch prints it: every GPU reaches every other of the
+// board by all of its links, so the count is the profile's (NV12 on an A100, NV18 on an H100). This is the
+// data sheet's count, not a measured topology: there is no per-pair graph yet, and the link counters stay
+// zero. Every other pair -- PCIe profiles, or two different profiles -- reaches the host bridge, PHB, as
+// before: peer copies and NCCL's transport go through host memory.
 void print_topology(const vgpu::telemetry::Shared& s) {
   const std::string affinity = cpu_affinity();
   const std::string numa = numa_nodes() == 1 ? "0" : "N/A";
@@ -1038,7 +1039,12 @@ void print_topology(const vgpu::telemetry::Shared& s) {
   std::printf("CPU Affinity\tNUMA Affinity\tGPU NUMA ID\n");
   for (uint32_t i = 0; i < s.device_count; ++i) {
     std::printf("GPU%u\t", i);
-    for (uint32_t j = 0; j < s.device_count; ++j) std::printf("%s\t", i == j ? " X " : "PHB");
+    for (uint32_t j = 0; j < s.device_count; ++j) {
+      const uint32_t nv = i == j ? 0 : vgpu::telemetry::nvlink_pair_links(s.devices[i], s.devices[j]);
+      if (i == j) std::printf(" X \t");
+      else if (nv) std::printf("NV%u\t", nv);
+      else std::printf("PHB\t");
+    }
     std::printf("%s\t%s\t\tN/A\n", affinity.c_str(), numa.c_str());
   }
   std::printf("\nLegend:\n\n"

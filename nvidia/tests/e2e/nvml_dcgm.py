@@ -244,10 +244,14 @@ if gpu == "nvidia/rtx3060":
 else:
     check("peer reads work", (rc, st.value) == (SUCCESS, 0), (rc, st.value))
 rc = lib.nvmlDeviceGetP2PStatus(h0, h1, 2, ctypes.byref(st))
-check("NVLink peer access is not offered", rc == SUCCESS and st.value != 0, (rc, st.value))
+if gpu == "nvidia/h100":
+    # Two H100s of one profile that names its links are joined by NVLink (`nvidia-smi topo -m`: NV18).
+    check("NVLink peer status is OK between two H100s", (rc, st.value) == (SUCCESS, 0), (rc, st.value))
+else:
+    check("NVLink peer access is not offered", rc == SUCCESS and st.value != 0, (rc, st.value))
 # NVLink: only the profiles that name their links have any (as the data sheet
 # does); a PCIe card answers NOT_SUPPORTED, which DCGM reads as zero links. The
-# remote end of a link is not modelled, so peer status has no NVLink either.
+# remote end of a link is not modelled, but a pair of one such profile is NVLink-joined (above).
 state = ctypes.c_int(-1)
 rc = lib.nvmlDeviceGetNvLinkState(h0, 0, ctypes.byref(state))
 if gpu == "nvidia/h100":
