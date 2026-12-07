@@ -5457,6 +5457,9 @@ add_test(NAME pantheon_workload_path
 # And the summary table, which names the machine whose job left no report.
 add_test(NAME pantheon_workload_matrix
          COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/workloads/workload_matrix_test.py)
+# The e4m3 / e5m2 FP8 sums against the 24-vector samples, by an independent exact Python port (tools/tcpapers/khattak_fp8_model.py); needs no GPU.
+add_test(NAME tcpapers_khattak_fp8_model
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/khattak_fp8_model.py --check ${CMAKE_SOURCE_DIR})
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES
