@@ -60,8 +60,10 @@ inputs:
       (several hundred executables, most of the compile time of a source build; the
       libraries, `vgpu` and the shims are all built either way). It matters only
       when the simulator is built from source (`prebuilt: false`, or no prebuilt
-      asset for this runner). The build cache is keyed by the source alone, so a
-      build saved without the tests is the one a later run restores whatever it asks.
+      asset for this runner; a prebuilt simulator is built with the tests, which does no harm).
+      The build cache key ends in `-notests` when this is `false`, so a build with the tests
+      never satisfies a request without them, and a request for the tests never restores a
+      build without them: each is built and cached once under its own key.
     default: 'true'
 
 outputs:
@@ -232,6 +234,7 @@ runs:
       shell: bash
       env:
         SRC: ${{ github.action_path }}
+        BUILD_TESTS: ${{ inputs.build-tests }}
       run: |
         build="$RUNNER_TEMP/pantheonsim-build"
         {
@@ -240,7 +243,8 @@ runs:
           echo "shim=$build/shim"
           # The cache key and the release asset name are the source itself, so a moving ref like @main
           # rebuilds exactly when the simulator changed -- and the toolkit version, because the CUDA
-          # libraries are built against its headers, and the OS release.
+          # libraries are built against its headers, and the OS release, and a -notests suffix when
+          # build-tests is false (a build with the test programs never answers a request without them).
           "$SRC/scripts/action-build-id.sh" "$SRC"
         } >> "$GITHUB_OUTPUT"
 
@@ -317,7 +321,7 @@ runs:
 
     # Saved here, right after the build, and not by actions/cache's post step: that one runs only when the
     # whole job succeeds, so a caller's failing test threw the build away and the next run built it again
-    # (8 to 24 minutes). The key is the source itself, so a save on a miss is always the right content.
+    # (8 to 24 minutes). The key is the source itself (and whether it has the tests), so a save on a miss is always the right content.
     - name: Save the build
       if: steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
