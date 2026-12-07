@@ -251,6 +251,7 @@ add_library(vgpu STATIC
   amd/src/gcn_exec.cpp
   amd/src/gcn_tier.cpp
   amd/src/rdna2_trans.cpp
+  amd/src/rdna2_exp.cpp
   amd/src/gcn_tier_ds.cpp
   amd/src/gcn_blocks.cpp
   amd/src/gcn_matrix_kernels.cpp

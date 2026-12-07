@@ -6,7 +6,9 @@
 // v_log_f32 read a denormal operand as a zero of its sign and write a denormal result as a zero of its sign, whatever MODE says; v_sin_f32
 // and v_cos_f32 count the angle in turns and keep only its fraction (a whole number of turns, of any size, is the angle 0).
 // What is not modelled: the low bits. The card's result is within one unit in the last place of the true value on most operands and
-// is not the nearest float on 1 to 50 percent of them; no model is known, so the result here is the host's, rounded once.
+// is not the nearest float on 1 to 50 percent of them; no model is known for v_log_f32, v_sin_f32 and v_cos_f32 (nor, on the targets but gfx1030
+// and gfx1031, for the other four), so the result here is the host's, rounded once. (gfx1030 and gfx1031 take v_rcp_f32, v_rsq_f32, v_sqrt_f32
+// and v_exp_f32 from rdna2_trans.hpp.)
 //
 // Measured on gfx1030 and gfx1031 only. The other targets are given the same rules (inferred, not measured): LLVM's AMDGPU lowering
 // of f32 sqrt, rsq, log and exp scales a denormal operand on every target, because the instruction does not take one, and AMD's ISA

@@ -501,8 +501,8 @@ only), with the card's exact zeros. The card's v_sin_f32 and v_cos_f32 of the mu
 floats next to the multiples from 1/64 to 1 (`tools/numerics/amd_trig_probe.cpp`, `tools/numerics/amd/gfx1030.trig64ths.txt`, the RX 6800
 on server2, ROCm 7.2.0): the sine of a multiple of 1/2 and the cosine of an odd multiple of 1/4 are +0, where 2 pi in a double
 leaves 1.2e-16 or 6.1e-17; everywhere else the card is within 4e-7 of the double's value on these 642 operands. What is still the host's:
-the low bits of the ordinary results of `v_exp_f32`, `v_log_f32`, `v_sin_f32`, `v_cos_f32`, on every target, and of all seven on the targets
-but gfx1030 and gfx1031 (issues #729, #741).
+the low bits of the ordinary results of `v_log_f32`, `v_sin_f32`, `v_cos_f32`, on every target, and of all seven on the targets
+but gfx1030 and gfx1031 (issues #729, #741; `v_exp_f32` is the card's on gfx1030 and gfx1031 since 2026-12-07, below).
 
 **Run on 2026-11-25 (issues #729, #741, `test_amd_rdna2_trans`): `v_rcp_f32`, `v_rsq_f32` and `v_sqrt_f32` are the RX 6800's, bit for bit
 over all 2^32 operands, on gfx1030 and gfx1031 (measured).** `amd/src/rdna2_trans.cpp`; the other targets keep the host's result (no card).
@@ -524,17 +524,35 @@ What the earlier attempts could not reach (a closed form) was not needed: the mo
   Special operands (zero, denormal, infinity, NaN, a negative operand of `rsq` and `sqrt`) are the rule above and are in the same hashes.
 - Not the card's but the same on both cards: an RX 6700 XT's hashes are the RX 6800's on all seven functions (2026-11-16), so gfx1031 gets
   the same table; it was not dumped separately. gfx1032 and the other RDNA2 parts the loader maps to gfx1030 are **inferred**.
-- Not done, and why: `v_exp_f32`, `v_log_f32`, `v_sin_f32`, `v_cos_f32` (measured 2026-11-27, RX 6800, `tools/numerics/amd_exp_binade_fit.py`).
-  - `v_exp_f32`: **not one mantissa table.** The card uses the whole operand (changes of the result occur at every operand index, so it is not a function of
-    the top 24 bits of a fraction), so each binade of the operand is its own function. The cubic-plus-exception method works on each binade it was tried on
-    (operands [0.25, 0.5): 68,055 exceptions of 2^23, 0.81 %; [0.5, 1): 67,024, 0.80 %; [1, 2): 65,999 to 76,660, 0.79 to 0.91 %: the same 0.8 % noise floor as
-    for `rcp`), so a table per binade would be exact. The count is the problem: a table per binade of the operand from about 2^-24 to 2^7, for each sign,
-    is 60 tables or more. Where the result changes rarely (small operands) the exceptions are a few runs, but the binades from about 2^-6 up carry (estimate) about 90 KB each (`rcp`'s 65,945 exceptions are 90 KB as gaps), so the whole is an estimated 3 MB of data (not built; the 0.8 % figure was measured on three binades only) against 700 KB for the three functions done, and the negative operands (a fraction of
-    1 + x) were not measured. Not done.
+- Not done, and why: `v_log_f32`, `v_sin_f32`, `v_cos_f32` (measured 2026-11-27, RX 6800, `tools/numerics/amd_exp_binade_fit.py`); `v_exp_f32` was done on 2026-12-07 (below).
+  - `v_exp_f32` (2026-11-27, superseded): the first measurement took it for a table per binade of the operand (about 3 MB, not built). It is one function of a
+    29-bit fraction, and the tables are 2.2 MB: see the next paragraph.
   - `v_log_f32`: **not reducible.** The result for [2, 4) is not `1 + ` the result for [1, 2) rounded (68 % agree), and each binade of the operand has a result that is
     its exponent plus a fixed-point logarithm: about 250 tables.
   - `v_sin_f32`, `v_cos_f32`: the card's error is absolute near the zeros and the exact zeros are at fractions of a turn, so no mantissa structure; no table was tried.
   Each of the three is documented and stopped here.
+
+**Run on 2026-12-07 (issue #729, `test_amd_rdna2_trans`): `v_exp_f32` is the RX 6800's, bit for bit over all 2^32 operands, on gfx1030 and gfx1031 (measured).**
+`amd/src/rdna2_exp.cpp`, `amd/src/rdna2_exp_data.inc` (2.2 MB of source, 1,101,739 exceptions), `tools/numerics/amd_exp_table_fit.py`; the other targets keep the host's result (no card).
+What the earlier analysis missed (it looked at one binade of the operand at a time) is that the operand's binade does not matter beyond the fraction it leaves:
+- **Measured: the mantissa of 2^x is a function G of one 29-bit fixed-point fraction F.** For x >= 1 the mantissa depends on the fractional part of x only (all 2^23 operands of [2, 4), [4, 8), [8, 16),
+  [32, 64) have the mantissa of the operand of [1, 2) with the same fraction, 100 %). Below 1 the card truncates the operand to 2^-29: in the binade [2^-16, 2^-15) the result changes only at multiples of
+  1,024 operands (2^-29), in each binade from 2^-24 to 2^-6 only at multiples of the number of operands that share a value of 2^-29 (the minimum over all changes: 2^18 for [2^-24, 2^-23) down to 1 for [2^-6, 2^-5)), and from
+  [2^-5, 2^-4) up at every operand (the grid is the coarser one). The even operands of
+  [0.5, 1) and every fourth of [0.25, 0.5) have the results of the operands of [1, 2) with the same value of F (100 %).
+- **Measured: a negative operand -a gives G of the complemented fraction.** With F_a the fraction of a truncated to 2^-29, the mantissa is G(2^29 - 1 - F_a) and the exponent -int(a) - 1 (all 524,288 operands
+  of [-1, -0.5) with 2^29 - 1 - F_a below 2^24, 100 %; the mantissa of the operands of [-4, -2), [-8, -4), [-16, -8), [-64, -32) and [-128, -64) is the one of [-2, -1) with the same fraction, 100 %). The fraction 0 is the exact power of two, and so is every
+  operand above -2^-24 (F_a below 32): 1.0. A positive operand below 2^-29 has F = 0 (result 1.0); a result below 2^-126 is +0 (the denormal range is flushed, the sign is always +); 128 and above is infinity.
+- **The samples of G.** The operands reach G on 14 sets of F, and each set is one table of consecutive samples: every F below 2^24 (positive operands below 2^-5), the 2^24 values of F from 2^29 - 2^24 (negative operands
+  below -2^-5), the multiples of 64 (operands of magnitude 1 and above: 23 fraction bits) and, for the negatives, 2^29 - 1 minus them, and one table for each of the binades [2^-5, 2^-4) to [0.5, 1) of each sign.
+- **The model of a table** is the one of `rcp`, `rsq` and `sqrt` above: a least-squares cubic per 2^18 samples, evaluated in 128-bit integers, plus the list of samples where the card is one unit in the last place
+  away from the cubic's floor (0.79 % to 0.86 % of the samples of each table, the same noise as for `rcp`; the direction is fixed by the fraction of the cubic and checked for every entry). No plain cubic is exact; a
+  quadratic with the squarer's low bits cleared (`rcp`'s `j`) does not help here (0.8 % either way, `j` = 0 to 2, 2^18-sample segments). The noise is regular, not random: where the result is a function of F alone and changes about every 92 units of F (F below 2^17), 6 consecutive
+  thresholds repeat with a period of 554 units of F and alternate between offsets of about 0 and 3 units from the ideal curve: a truncated term, for which no rule was found, so the exceptions stay (a rule would remove
+  them, and most of the 2.2 MB).
+- `test_amd_rdna2_trans` runs all 2^32 operands through `rdna2::exp2` and compares the 64 chunk hashes with `tools/numerics/amd/gfx1030.hashes.txt` (written 2026-11-16, before the model existed): all 64 equal. An RX 6700 XT's
+  `EXP` hashes (2026-12-07, `amd_trans_probe EXP hash` on gfx1031) are the RX 6800's, so gfx1031 gets the same tables. The binade dumps behind the fit are `amd_trans_probe EXP dump <first operand> 8388608`, 37 binades of each sign (2^23 results each, about 2.4 GB; the fit reads them in about five seconds).
+- Still open: `v_log_f32` (the same question; its result is its exponent plus a fixed-point logarithm, so a function of the operand's mantissa for each binade: not tried with this analysis), `v_sin_f32`, `v_cos_f32`.
 
 **Measured: the double forms are about 24 bits.** (Still not modelled. 2026-11-25: the instruction's result depends on the top 30 or so bits of the operand's mantissa, not 23
 (over 2^32 adjacent operands the result changes 434 times), the results of the operands that are floats are not the single-precision instruction's

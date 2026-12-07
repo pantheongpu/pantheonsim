@@ -1,4 +1,4 @@
-// v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 and gfx1031 (amd/src/rdna2_trans.cpp) against the RX 6800's results over all 2^32 operands
+// v_rcp_f32, v_rsq_f32, v_sqrt_f32 (amd/src/rdna2_trans.cpp) and v_exp_f32 (amd/src/rdna2_exp.cpp) of gfx1030 and gfx1031 against the RX 6800's results over all 2^32 operands
 // (issues #729, #741): tools/numerics/amd/gfx1030.hashes.txt holds, for each operation, 64 hashes of 2^26 consecutive operands' results
 // (the definition is in tools/numerics/amd_trans_probe.cpp: 4096-result blocks, FNV-1a 64 over the 32-bit results, a chunk is FNV-1a over
 // its blocks' hashes). Every chunk must have the card's hash; an RX 6700 XT gave the same hashes. A NaN operand is read as the card
@@ -86,5 +86,6 @@ int check_operation(const char* name, Fn fn) {
 VTEST(rcp_is_the_rx6800s_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("RCP", vgpu::amd::rdna2::rcp), 0); }
 VTEST(rsq_is_the_rx6800s_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("RSQ", vgpu::amd::rdna2::rsq), 0); }
 VTEST(sqrt_is_the_rx6800s_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("SQRT", vgpu::amd::rdna2::sqrt), 0); }
+VTEST(exp_is_the_rx6800s_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("EXP", vgpu::amd::rdna2::exp2), 0); }
 
 VTEST_MAIN

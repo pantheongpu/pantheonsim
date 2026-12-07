@@ -161,9 +161,9 @@ int check_column(const char* kernel, const std::vector<Vec>& rows, bool trig, co
 VTEST(gfx1030_transcendentals_on_the_cards_special_operands) {
   const char* const names[7] = {"k_rcp", "k_rsq", "k_sqrt", "k_exp", "k_log", "k_sin", "k_cos"};
   int wrong = 0;
-  // (v_rcp_f32, v_rsq_f32 and v_sqrt_f32 are the card's bits on every operand, rdna2_trans.cpp, test_amd_rdna2_trans; the other four are the host's
-  // result, within one unit)
-  for (int op = 0; op < 7; ++op) wrong += check_column(names[op], column("gfx1030.vectors.txt", op + 1, 8), op >= 5, "gfx1030", op < 3);
+  // (v_rcp_f32, v_rsq_f32, v_sqrt_f32 and v_exp_f32 are the card's bits on every operand, rdna2_trans.cpp, rdna2_exp.cpp, test_amd_rdna2_trans; the other three
+  // are the host's result, within one unit)
+  for (int op = 0; op < 7; ++op) wrong += check_column(names[op], column("gfx1030.vectors.txt", op + 1, 8), op >= 5, "gfx1030", op < 4);
   VCHECK_EQ(wrong, 0);
 }
 

@@ -2,7 +2,7 @@
 """How well the cubic-plus-exceptions model of amd_trans_table_fit.py does on one binade of v_exp_f32 operands (docs/numerics/math-functions.md, "AMD").
 usage: amd_exp_binade_fit.py            (edit the three run() lines: a dump of the card's results, written by
   amd_trans_probe EXP dump <first operand, hex> 8388608 > ex.bin, and the bits of the 2^x binade's base: 0x3f800000 for results in [1, 2), 0x40000000 for [2, 4))
-Prints the number of the 2^23 operands where the card is not the floor of the cubic of its 2^18-operand segment. Needs numpy. Our own code."""
+Prints the number of the 2^23 operands where the card is not the floor of the cubic of its 2^18-operand segment. Needs numpy. Our own code. (The first measurement of v_exp_f32; amd_exp_table_fit.py is the model that shipped, 2026-12-07.)"""
 import sys,numpy as np
 N=1<<18
 def run(fn,base):

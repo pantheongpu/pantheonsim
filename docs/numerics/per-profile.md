@@ -109,6 +109,6 @@ AMD vectors we could check were published, so they stay opt-in or absent until a
 
 Not matrix arithmetic, but also per profile and also mostly unmeasured: the NaN a float instruction returns (payload and sign; measured on gfx1030 and gfx1031, so
 `unknown` on the other five AMD targets, issue #727), the low bits of `v_rcp`, `v_rsq`, `v_sqrt` (the card's, bit for bit, on gfx1030 and gfx1031: measured, all 2^32 operands; the
-host's on the other six AMD targets, issues #729 and #741) and of `v_exp`, `v_log`, `v_sin`, `v_cos` (the host's on all
+host's on the other six AMD targets, issues #729 and #741), of `v_exp` (the same, since 2026-12-07) and of `v_log`, `v_sin`, `v_cos` (the host's on all
 targets; measured on gfx1030 and gfx1031, issue #729), and the f64 forms of the first three (exact in the simulator, 24 bits on gfx1030 and gfx1031, issue #728).
 [../amd-cross-arch.md](../amd-cross-arch.md) lists what the targets do differently from one another and which side was right.

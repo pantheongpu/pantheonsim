@@ -45,6 +45,7 @@
 // Every other digest is the baseline's.
 // Five more after gfx1030's v_rcp_f32 (e32, e64, iflag), v_rsq_f32 and v_sqrt_f32 became the RX 6800's bits (test_amd_rdna2_trans, issues #729 and #741), from the
 // tree that has it: lines 15973, 15974, 15976, 15989 and 15993 of same_bits_digests.txt (isa_corpus_gfx1030.txt) (found by a run with VGPU_SAME_BITS_ALL=1: nothing else differed).
+// One more after gfx1030's v_exp_f32 became the RX 6800's bits (test_amd_rdna2_trans, issue #729): line 15646 (v_exp_f32_e32 v14, v14 of isa_corpus_gfx1030.txt), the only one.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

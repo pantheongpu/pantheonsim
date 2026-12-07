@@ -7666,7 +7666,9 @@ struct Machine {
     if (!(op == "v_exp_f32_e32"_op)) goto L_ladder_9;
     {
       each([&](uint32_t lane) {
-        write_float(w, in, lane, trans::exp2(lane_float(w, in.src[0], lane)));
+        // gfx1030 (an RX 6800 and an RX 6700 XT) gives the card's bits (rdna2_exp.cpp).
+        const float x = lane_float(w, in.src[0], lane);
+        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::exp2(x) : trans::exp2(x));
       });
     }
     break;
