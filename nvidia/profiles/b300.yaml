@@ -72,8 +72,9 @@ layout:
 numerics:
   tensor_sum: sequential           # sequential | ampere | hopper
 provenance:
-  inferred: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
+  inferred: [layout.gpcs, layout.tpcs, layout.sms_per_tpc, telemetry.nvlink]
   unknown: [numerics.tensor_sum]
 evidence:
   layout: "NVIDIA developer blog 'Inside NVIDIA Blackwell Ultra' (the same two-die Blackwell data-centre GPU, 160 SMs in 8 GPCs in the full implementation, 'available SM count varies by SKU'): this profile's 148 SMs are 74 of its 80 TPCs, so 8 GPCs are carried over. NVIDIA does not say which TPCs are off, so the spread is derived (even, larger first; vgpu::GpuLayout). The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
   numerics.tensor_sum: "no card of compute capability 10.3 has been run by us and no published model covers it. The sequential f32 sum is what the simulator does until one is, not a claim about the card. docs/matrix-numerics.md"
+  telemetry.nvlink: "NVIDIA publishes 1.8 TB/s of fifth-generation NVLink per Blackwell Ultra GPU (DGX B300 and HGX B300 data sheets); the 18 links are that bandwidth divided by the 100 GB/s of a fifth-generation link, the B200 profile's count, derived and not read from a page that says 18. No card of ours has run."

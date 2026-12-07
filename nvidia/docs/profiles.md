@@ -221,6 +221,19 @@ Two facts about a board that the other profile fields do not say, both `true` un
 not known whether a GeForce pair under native Linux answers the same; no other GeForce profile says `false`
 because none was measured (the RTX 3080 Ti is a single card on its machine).
 
+The GeForce RTX 4090, 4080 and 5090 keep the default `true`, tagged `unknown` in `provenance`: NVIDIA staff said on the developer
+forums that peer-to-peer is not supported on those cards, but no NVIDIA specification, driver release note or documentation page
+says so, and none of those cards was run by us. A profile flips to `false` only on such a page or a measurement (`nvidia/rtx3060`
+is `measured`).
+
+NVLink and the topology views: two devices of one profile that names its links (`telemetry.nvlink`: the A100, H100, H200,
+B200, B300 and GB200 profiles; classed `documented` for the first four SXM parts and `inferred` for the Blackwell ones, whose link
+count is derived from the published bandwidth) print `NV<links>` in `nvidia-smi topo -m` (NV12 on an A100, NV18 on an H100) and
+answer `NVML_P2P_STATUS_OK` for the NVLink index of `nvmlDeviceGetP2PStatus`, as an HGX board with NVSwitch does. Any other pair
+(a PCIe profile, or two different profiles) stays `PHB` and NOT_SUPPORTED. `nvmlDeviceGetTopologyCommonAncestor` stays at the host
+bridge for every pair: NVML's topology levels have no NVLink level. The link counters stay zero; a per-pair topology is a later step
+(pantheonsim #787).
+
 ## GPC layout
 
 A profile may carry a `layout:` section (`gpcs`, `tpcs`, `sms_per_tpc`, optionally `gpcs_alt`, a second published GPC
