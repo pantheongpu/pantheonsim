@@ -62,7 +62,7 @@ had the right chain on sm_90 and sm_100 already; the PTX interpreter had the seq
 |---|---|---|---|---|
 | 7.5 (Turing) | t4, rtx2080ti | `Ampere` (f16 only: a Turing card has no bf16 or tf32 form) | measured | Tesla T4 |
 | 8.0 (GA100) | a100, a100-80gb-pcie, a100-sxm4-40gb, a30 | `Ampere` | measured | A100-SXM4-40GB |
-| 8.6 (GA10x) | rtx3060, rtx3070, rtx3080ti, rtx3090, a10, a10g, a40, rtx-a5000, rtx-a6000 | `Ampere` | measured | RTX 3060, A10G |
+| 8.6 (GA10x) | rtx3060, rtx3070, rtx3080ti, rtx3090, a10, a10g, a40, rtx-a5000, rtx-a6000 | `Ampere` | measured | RTX 3060, A10G, RTX 3080 Ti |
 | 8.9 (Ada) | l4, l40, l40s, rtx4080, rtx4090, rtx6000-ada | `Ampere` | measured | L4, L40S |
 | 9.0 (Hopper) | h100, h100-pcie, h100-nvl, h200, h200-nvl, gh200-480gb | `Hopper` | measured | H100 PCIe |
 | 10.0 (Blackwell) | b200, gb200 | `Hopper` by default (since 2026-11-16; before: `Sequential`) | inferred: data recorded by others on a B200, not run by us | Khattak-Mikaitis's 20,000 B200 vectors: 0 mismatches with `Hopper`, 8,020 with `Sequential`; MMA-Sim gives Blackwell the same numbers |
@@ -102,6 +102,7 @@ All built with `-cudart shared`; the two probes are `nvidia/tests/e2e/simd_lane_
 | Tesla T4 (sm_75) | AWS g4dn.xlarge | 595.112.07 | nvcc 13.0.88 and 13.2.51 | 2026-11-17 | float_half_forms built `-DNO80`: all 156 lines of that build are the RTX 3060's, `half_form_30` (the HMUL2.F32 line) and the f16 `mma_` lines among them; simd_lane_forms 56 of 56 again; FTTN fp16 and the motivating example (0); the corners S1 `0x0000` and R4 `0x0000` (f16 only); all ten approximate-math operations over 2^32 inputs and the 65,536-pattern half forms, the same as the RTX 3060; `mathfn` lines |
 | RTX PRO 6000 Blackwell Server Edition (sm_120) | AWS g7e.2xlarge (us-east-2) | 595.112.07 | nvcc 13.0.88 and 13.2.51 | 2026-11-17 | both probes print the **H100's** lines, 60 of 60 and 169 of 169 (`simd_lane_forms.h100.txt`, `float_half_forms.h100.txt`), the same from sm_86, sm_90, sm_100 and sm_120 builds; FTTN fp16 width 16, bf16 width 10 as FTTN prints it (16), tf32 width 4, fp64 as every card, motivating example 191.875, the same from every cubin architecture; the six corners; a dump of 8,388,608 wmma results, every one the `Hopper` rule's (`tc_dump_check`; `fit_tc_model.py` agrees: chunk 16, grid 26, cut trunc, final rz; the `Ampere` rule 8,366,093); the ten approximate-math operations over 2^32 inputs, the same as the RTX 3060; `mathfn` lines |
 | A10G (sm_86) | AWS | 595.112.07 | CUDA 13.0 | 2026-11-15 | both probes: the RTX 3060's lines, 60 of 60 and 169 of 169; FTTN |
+| RTX 3080 Ti (sm_86) | local (server1) | 595.99.02 | nvcc 12.0.140 | 2026-12-07 | both probes: the RTX 3060's lines, 60 of 60 and 169 of 169, byte for byte the A10G's (same sha256, `fttn/cards-probe-sha256.txt`); FTTN fp16 (sm_75, sm_80, sm_86 builds), bf16, tf32, fp64 and the motivating example (0), every row the RTX 3060's; a dump of 8,388,608 wmma results, every one the `Ampere` rule's (`fit_tc_model.py --rule chunk=8,grid=25,cut=trunc,final=rz`; the `Hopper` rule 8,366,093); the six corners, the RTX 3060's and the published Ampere model's (S1 `0x0000`, S2 `0x00000041`, R1 `0x006b1f35`, R2 `0x00000000`, R3 `0x00411fcd`, R4 `0x0000`). Raw: `nvidia/tests/data/card/rtx3080ti/` |
 | L4, L40S (sm_89) | AWS | 595.112.07 | CUDA 13.0 | 2026-11-15 | both probes, sm_86 and sm_89 builds: the RTX 3060's lines; FTTN |
 | A100-SXM4-40GB (sm_80) | Lambda | 570.148.08 | nvcc 12.8.93 | 2026-11-15 | both probes: the RTX 3060's lines; FTTN; a dump of 8,388,608 wmma results, every one the `Ampere` rule's |
 | H100 PCIe (sm_90) | Lambda | 570.148.08 | nvcc 12.8.93 | 2026-11-15 | both probes, its own lines (`simd_lane_forms.h100.txt`: 7 tensor lines differ from the RTX 3060's; `float_half_forms.h100.txt`: the 14 `mma_` lines of random operands differ, the 30 `mma_edge` cases and all else are equal), the same from sm_80, sm_86 and sm_89 builds; FTTN; a dump of 8,388,608 wmma results, every one the `Hopper` rule's |
@@ -312,7 +313,7 @@ Its results table against the simulator, per FTTN's own summary row (subnormals 
 
 Where the table and FTTN's own programs disagree, the cards side with neither blindly:
 
-- **TF32 on A100, "RTN-TE"**: FTTN's tf32 program prints "Trucate" on every Ampere-rule card (RTX 3060, A10G, A100, L4, L40S)
+- **TF32 on A100, "RTN-TE"**: FTTN's tf32 program prints "Trucate" on every Ampere-rule card (RTX 3060, RTX 3080 Ti, A10G, A100, L4, L40S)
   and the bits are truncation. The table's cell is not what the program prints.
 - **H100, "1 extra bit"**: on our H100 FTTN prints 1 where the paper says two or more. The card has two (the cut is one bit
   lower than Ampere's); FTTN's one-bit test passes and its summary does not report the second.
@@ -322,7 +323,7 @@ The motivating example (`D = C - A x B`, the real-number answer is 191.984375):
 
 | | Paper | Simulator before | Simulator now | Our card |
 |---|---|---|---|---|
-| t4, rtx3060, a10g, a100, l4, l40s | A100, V100: 0 | 0 | 0 | 0 on all six |
+| t4, rtx3060, rtx3080ti, a10g, a100, l4, l40s | A100, V100: 0 | 0 | 0 | 0 on all seven (the RTX 3080 Ti: 2026-12-07; the simulator's rtx3080ti profile has the RTX 3060's rule, so the same rows, not rerun) |
 | h100 | 191.875 | 0 | 191.875 | 191.875 |
 | b200 | - | 0 | 191.875 (from 2026-11-16; 0 with `VGPU_TC_EXACT=0`) | none |
 | rtx-pro-6000-server | - | 0 | 191.875 (from 2026-11-17; 0 with `VGPU_TC_EXACT=0`) | 191.875 (RTX PRO 6000 Blackwell Server Edition) |
@@ -363,7 +364,7 @@ class `measured` and the run as its evidence, and into the other profiles of its
 | Card | Why |
 |---|---|
 | B200 (sm_100) | no run of ours; the Hopper rule is in force on b200 and gb200 as `inferred` from others' recorded vectors, until a card of ours says `measured` (tcgen05 and the GB200 itself are unmeasured) |
-| any Ampere, Ada or Hopper card | the corners R1, R3, R4 (S1 and S2 are on the RTX 3060 only; an H100's S1 and S2 are the published model's word) |
+| any Ada or Hopper card | the corners R1, R3, R4 (S1 and S2 are on the RTX 3060 and the RTX 3080 Ti only; an H100's S1 and S2 are the published model's word; R1, R3, R4 have a card run on the RTX 3080 Ti, 2026-12-07, as the published Ampere model has them) |
 | any Ada, Hopper or datacenter Blackwell card | an FP8 `mma.sync` run: `khattak_fp8_vectors` on the card makes the `ada` and `via_f16` rules `measured` (and says whether a driver's own `ptxas` lowers it as ours does) |
 | H100 | FP8 `wgmma` with a nonzero accumulator or an f16 accumulator (the rule is implemented from zero-accumulator vectors), and f16, bf16, tf32 `wgmma`: no recorded data |
 | V100 (sm_70) | block 4 and no extra bit are published; needs a CUDA 12 toolkit and a new profile |

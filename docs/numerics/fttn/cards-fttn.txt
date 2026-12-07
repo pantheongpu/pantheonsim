@@ -121,3 +121,15 @@ rtx-pro-6000-server sm_120-motivating | D=191.875000 bits=0x433fe000
 rtx-pro-6000-server sm_120-tf-fp32in | NVIDIA RTX PRO 6000 Blackwell Server EditionYes 1 Trucate N.A. N.A. 4 N.A. 
 t4 sm_75-fp16in | Tesla T4 Yes 1 Trucate N.A. N.A. 8 RTN 
 t4 sm_75-motivating | D=0.000000 bits=0x00000000
+rtx3080ti sm_75-fp16in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 8 RTN
+rtx3080ti sm_80-fp16in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 8 RTN
+rtx3080ti sm_86-fp16in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 8 RTN
+rtx3080ti sm_80-bf16in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 8 N.A.
+rtx3080ti sm_86-bf16in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 8 N.A.
+rtx3080ti sm_80-tf-fp32in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 4 N.A.
+rtx3080ti sm_86-tf-fp32in | NVIDIA GeForce RTX 3080 Ti Yes 1 Trucate N.A. N.A. 4 N.A.
+rtx3080ti sm_80-fp64in | NVIDIA GeForce RTX 3080 Ti Yes 3 RTN Yes Yes 1 RTN
+rtx3080ti sm_86-fp64in | NVIDIA GeForce RTX 3080 Ti Yes 3 RTN Yes Yes 1 RTN
+rtx3080ti sm_75-motivating | D=0.000000 bits=0x00000000
+rtx3080ti sm_80-motivating | D=0.000000 bits=0x00000000
+rtx3080ti sm_86-motivating | D=0.000000 bits=0x00000000

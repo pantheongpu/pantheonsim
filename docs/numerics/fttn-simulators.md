@@ -7,7 +7,7 @@ architecture where there is one; the device chooses its sum, not the cubin), on 
 the SASS executor, `VGPU_SASS=1`). Every run's line is in [fttn/simulator-main.txt](fttn/simulator-main.txt); `tools/fttn/sim_table.py` made
 the table below from it. FTTN's summary row is *subnormals / extra bits / rounding / block width*, per format; the last column of
 the motivating example is D of `D = C - A x B` at K = 2^13 (the real-number answer is 191.984375). The same programs ran on cards of ours
-(RTX 3060, Tesla T4, A10G, L4, L40S, A100, H100 PCIe, RTX PRO 6000 Blackwell Server Edition): their rows are in
+(RTX 3060, RTX 3080 Ti, Tesla T4, A10G, L4, L40S, A100, H100 PCIe, RTX PRO 6000 Blackwell Server Edition): their rows are in
 [fttn/cards-fttn.txt](fttn/cards-fttn.txt), and the last column says whether the simulator's rows are those.
 
 ## The paper's Table IV (NVIDIA and AMD rows), as the paper prints it
