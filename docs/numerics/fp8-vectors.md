@@ -46,6 +46,10 @@ separate f32 `FADD` (`HADD2` for an f16 accumulator). The device's f16 rule (chu
 13.0.88) emits; a card's driver compiles PTX itself, and we have not seen its code. The recorded vectors agree with the lowering above on 40,000 of
 40,000 f16- and f32-accumulator vectors of B200, H100 and H200 (the f16-accumulator ones for H100 and H200), which is the evidence for it.
 
+On the sm_90 profiles (h100, h100-pcie, h100-nvl, h200, h200-nvl, gh200-480gb) the f16-accumulator form is checked against vectors recorded on an H100 and an H200; the
+f32-accumulator form of `mma.sync` is **inferred, sm_100 data only**: the H100 and H200 f32-accumulator files were recorded through `wgmma` (below), so only the B200 vectors
+and the SASS of nvcc 13.0.88 stand behind the `FADD` of C after the two `HMMA`s on Hopper. No rule or number changed.
+
 Ada has a native FP8 instruction and its own sum: chunks of 16 products in order, each term cut toward zero 13 bits below the largest term's
 exponent (a product's exponent is the sum of its factors' exponents), the exact sum cut toward zero to a 14-bit significand (f32), or rounded to
 nearest even to binary16; the f16 accumulator goes in rounded to binary16, as the paper's own program converts it. This is MMA-Sim's Ada rule

@@ -36,7 +36,11 @@ def fp8_cell(d):
     if sm == "ada":
         return f"`ada`: chunks of {n['tensor_sum_fp8_chunk']}, grid {n['tensor_sum_fp8_grid']}, result cut to {n['tensor_sum_fp8_out_bits']} bits; **{cls(d, 'numerics.tensor_sum_fp8')}** (vectors recorded by others, reproduced bit for bit)"
     if sm == "via_f16":
-        return f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{cls(d, 'numerics.tensor_sum_fp8')}** (vectors recorded by others, reproduced bit for bit)"
+        c = cls(d, 'numerics.tensor_sum_fp8')
+        if ccv(d) == (9, 0):
+            return (f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{c}** (f16 accumulator: vectors recorded by others on an H100 and an H200, "
+                    f"reproduced bit for bit; f32 accumulator: **{c}, sm_100 data only**, B200 vectors and nvcc 13.0.88's SASS)")
+        return f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{c}** (vectors recorded by others, reproduced bit for bit)"
     if cc.startswith("12.0"):
         who = "measured" if d["id"].endswith("rtx-pro-6000-server") else "inferred"
         return (f"exact sum of the products and C cut toward zero (`mma_narrow_sum`); **{who}**"
