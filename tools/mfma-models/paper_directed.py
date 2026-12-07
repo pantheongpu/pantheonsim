@@ -337,7 +337,7 @@ def build():
 
     S = "4.3.2"
     for s in (1, -1):
-        add(S, "overflow%+d" % s, "cdna3", "b", 16, None, F(0), s * INF, "|p1| >= 2^128: +-Inf (a1 = +-2^64, b1 = 2^64)", ab={0: (s * P2(64), P2(64))})
+        add(S, "overflow%+d" % s, "cdna3", "b", 16, None, F(0), s * INF, "abs(p1) >= 2^128: +-Inf (a1 = +-2^64, b1 = 2^64)", ab={0: (s * P2(64), P2(64))})
     add(S, "overflow-nan", "cdna3", "b", 16, None, F(0), NAN, "a1 = a2 = 1.5 x 2^64, b1 = -b2 = 1.5 x 2^63: p = +-2.25 x 2^127, overflow by magnitude: -NaN",
         ab={0: (F(3, 2) * P2(64), F(3, 2) * P2(63)), 1: (F(3, 2) * P2(64), -F(3, 2) * P2(63))})
     for i in range(24):
