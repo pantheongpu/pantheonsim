@@ -55,6 +55,8 @@ uint16_t bf16_bits(double v);
 // else the infinity. `terms` are the products (and their block scales) as exact doubles. Measured on an RTX PRO 6000
 // (18 of 27 dense forms of nvidia/tests/data/lowprec/ptx120.rtx-pro-6000-server.txt, bit for bit; nvidia/docs/lowprec.md).
 // A sum whose terms span more than 118 bits drops the bits below that (toward minus infinity).
+// Not the plain e4m3 / e5m2 forms of a profile that names numerics.tensor_sum_fp8: sm120 (one chunk of 32 cut 25 bits down, include/vgpu/exec/tc_fp8.hpp): those
+// take fp8_dot. This stays the sum of the FP4, FP6, mixed and block-scaled forms.
 float mma_narrow_sum(const double* terms, size_t n, float c);
 
 // Where stored element k of chunk `chunk` in row `row` of a structured-sparse

@@ -727,7 +727,16 @@ VTEST(the_fp8_sum_is_named_with_its_numbers_and_only_the_implemented_ones_are_ac
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 15\n  tensor_sum_fp8_out_bits: 13\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 8\n  tensor_sum_fp8_grid: 14\n  tensor_sum_fp8_out_bits: 13\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 14\n" + tail(true), "missing required key: tensor_sum_fp8_out_bits");
-  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: hopper\n" + tail(false), "must be sequential, ada or via_f16");
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: hopper\n" + tail(false), "must be sequential, ada, via_f16 or sm120");
+  // sm120: one chunk of 32, grid 26, 23 result bits (an RTX PRO 6000's plain FP8 mma.sync)
+  const std::string sm120 = "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 32\n  tensor_sum_fp8_grid: 26\n  tensor_sum_fp8_out_bits: 23\n";
+  const DeviceProfile s = with_sections(std::string(kAmpereNumerics) + sm120 + tail(true));
+  VCHECK(s.numerics.tensor_sum_fp8 == vgpu::Fp8Sum::Sm120);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_chunk, 32u);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_grid, 26);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_out_bits, 23);
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 32\n  tensor_sum_fp8_grid: 14\n  tensor_sum_fp8_out_bits: 23\n" + tail(true), "the engines have no such sum");
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 26\n  tensor_sum_fp8_out_bits: 23\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8_chunk: 16\n" + tail(true), "need numerics.tensor_sum_fp8");
   refused(std::string(kAmpereNumerics) + ada + tail(false), "numerics.tensor_sum_fp8_chunk has no provenance class");
 }

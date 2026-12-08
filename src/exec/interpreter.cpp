@@ -10269,7 +10269,7 @@ class Interpreter {
         return false;   // the chunked sum of an RTX 3060
       if (op.sparse && sum86(op.ab_type) && op.b_type == op.ab_type && vgpu::exec::tc86::sparse_rule(profile_)) return false;   // the sparse forms' own sum (tc_forms.hpp)
       if (profile_.cc_major == 12 && narrow(op.ab_type) && narrow(op.b_type) && !op.acc_f16) return false;   // sm_120's narrow-float sum
-      if (narrow(op.ab_type) && narrow(op.b_type) && !op.sparse && profile_.cc_major != 12 &&
+      if (narrow(op.ab_type) && narrow(op.b_type) && !op.sparse &&
           (vgpu::exec::tc86::fp8_rule(profile_) || vgpu::exec::tc86::fp8_via_f16(profile_)))
         return false;   // the device's own FP8 sum (tc_fp8.hpp)
     }
@@ -10628,10 +10628,11 @@ class Interpreter {
     // in f32: D for the whole tile first, then taken instead of the sequential sum below. Not the sparse, block-scaled or narrow forms.
     const vgpu::exec::tc86::SumRule* const tc_rule = vgpu::exec::tc86::sum_rule(profile_);
     // The e4m3 and e5m2 forms (vgpu/exec/tc_fp8.hpp): an Ada core's own sum, or, where ptxas lowers them to f16 and HMMA (Hopper, datacenter
-    // Blackwell), the f16 sum of the device. sm_120's narrow-float core is the branch below.
+    // Blackwell), the f16 sum of the device; sm_120's plain FP8 sum (Fp8Sum::Sm120) is the same fp8_dot with its own numbers. A sm_120 profile
+    // that does not name one keeps the narrow-float core's branch below.
     const auto fp8_elem = [](MmaElem t) { return t == MmaElem::E4M3 || t == MmaElem::E5M2; };
     const bool fp8_forms = fp8_elem(op.ab_type) && fp8_elem(op.b_type) && !op.sparse && !op.block_scale && !op.acc_int && !op.acc_f64;
-    const vgpu::Fp8SumRule* const fp8_rule = fp8_forms && profile_.cc_major != 12 ? vgpu::exec::tc86::fp8_rule(profile_) : nullptr;
+    const vgpu::Fp8SumRule* const fp8_rule = fp8_forms ? vgpu::exec::tc86::fp8_rule(profile_) : nullptr;
     const bool fp8_f16 = fp8_forms && tc_rule && K % 8 == 0 && vgpu::exec::tc86::fp8_via_f16(profile_);
     const bool tc86_sum = (tc_rule && !op.sparse && !op.block_scale &&
                            (op.ab_type == MmaElem::F16 || op.ab_type == MmaElem::BF16 || op.ab_type == MmaElem::TF32) &&

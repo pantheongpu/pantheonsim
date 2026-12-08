@@ -205,7 +205,7 @@ VTEST(the_corners) {
 }
 
 VTEST(profiles_name_their_fp8_sum) {
-  int ada = 0, via = 0, seq = 0;
+  int ada = 0, via = 0, sm120 = 0, seq = 0;
   for (const std::string& id : available_gpus()) {
     const DeviceProfile p = load_gpu(id);
     if (p.vendor != "nvidia") {
@@ -213,19 +213,20 @@ VTEST(profiles_name_their_fp8_sum) {
       continue;
     }
     const int cc = p.cc_major * 10 + p.cc_minor;
-    const Fp8Sum want = cc == 89 ? Fp8Sum::Ada : (cc == 90 || cc == 100) ? Fp8Sum::ViaF16 : Fp8Sum::Sequential;
+    const Fp8Sum want = cc == 89 ? Fp8Sum::Ada : (cc == 90 || cc == 100) ? Fp8Sum::ViaF16 : cc == 120 ? Fp8Sum::Sm120 : Fp8Sum::Sequential;
     if (p.numerics.tensor_sum_fp8 != want) throw vtest::Failure(id + ": numerics.tensor_sum_fp8 is not what its compute capability's evidence gives");
-    (want == Fp8Sum::Ada ? ada : want == Fp8Sum::ViaF16 ? via : seq)++;
+    (want == Fp8Sum::Ada ? ada : want == Fp8Sum::ViaF16 ? via : want == Fp8Sum::Sm120 ? sm120 : seq)++;
     if (want == Fp8Sum::Sequential) {
       VCHECK(!p.provenance_of("numerics.tensor_sum_fp8"));   // not stated, so no class is claimed
       continue;
     }
-    // no card of ours ran an FP8 form: nothing may say measured
+    // only the RTX PRO 6000 Blackwell Server Edition ran a plain FP8 mma.sync on a card of ours: everything else says inferred
+    const bool carded = id == "nvidia/rtx-pro-6000-server";
     for (const char* key : {"numerics.tensor_sum_fp8", "numerics.tensor_sum_fp8_chunk", "numerics.tensor_sum_fp8_grid", "numerics.tensor_sum_fp8_out_bits"}) {
       const auto c = p.provenance_of(key);
       if (want == Fp8Sum::ViaF16 && std::string(key) != "numerics.tensor_sum_fp8") continue;
       if (!c) throw vtest::Failure(id + ": " + key + " has no class");
-      VCHECK(*c == Provenance::Inferred);
+      if (*c != (carded ? Provenance::Measured : Provenance::Inferred)) throw vtest::Failure(id + ": " + key + " has the wrong class");
       VCHECK(!p.evidence_of(key).empty());
     }
     if (const Fp8SumRule* r = fp8_sum_rule(want)) {
@@ -237,6 +238,7 @@ VTEST(profiles_name_their_fp8_sum) {
   }
   VCHECK_EQ(ada, 6);   // l4 l40 l40s rtx4080 rtx4090 rtx6000-ada
   VCHECK_EQ(via, 8);   // h100 h100-pcie h100-nvl h200 h200-nvl gh200-480gb b200 gb200
+  VCHECK_EQ(sm120, 5);   // rtx-pro-6000-server (measured), rtx-pro-6000, rtx-pro-6000-max-q, rtx-pro-4500, rtx5090 (inferred); gb10 (12.1) stays sequential
   VCHECK(seq > 0);
   // VGPU_TC_EXACT=0 turns both off
   const DeviceProfile l = load_gpu("nvidia/l40s"), h = load_gpu("nvidia/h100");

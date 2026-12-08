@@ -1,7 +1,8 @@
 // The sum an Ada (sm_89) tensor core makes of e4m3 and e5m2 products (mma.sync m16n8k32, QMMA), and the choice between the FP8 sums a profile
 // can name (vgpu::Fp8Sum, include/vgpu/profile.hpp; the evidence is in docs/matrix-numerics.md).
 // The same arithmetic, with the numbers of kHopperWgmmaFp8Rule (one chunk of 32, grid 14, 13 result bits), is the sum of the dense FP8 forms of wgmma
-// and QGMMA on a Hopper device (vgpu::WgmmaFp8Sum; docs/numerics/fp8-vectors.md).
+// and QGMMA on a Hopper device (vgpu::WgmmaFp8Sum; docs/numerics/fp8-vectors.md). With kSm120Fp8Rule (chunk 32, grid 26, 23 result bits) it is the plain
+// e4m3 / e5m2 mma.sync of an RTX PRO 6000 (vgpu::Fp8Sum::Sm120), recorded on a card: 20,000 of 20,000 vectors.
 //
 // K is cut into chunks of `chunk` products, in order. A chunk is its exact products and the accumulator, each cut toward zero at
 // 2^(e_max - (grid - 1)), where e_max is the largest of the terms' exponents (a product's exponent is the sum of its factors', each

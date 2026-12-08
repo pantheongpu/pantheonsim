@@ -1692,6 +1692,10 @@ vgpu_unit_test(test_tc_hawkeye)
 vgpu_unit_test(test_tc_ampere_fast)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
 vgpu_unit_test(test_tc_fp8)
+# The plain e4m3 / e5m2 mma.sync sum of sm_120 (tc_fp8.hpp, Fp8Sum::Sm120): the 20,000 vectors recorded on an RTX PRO 6000 Blackwell Server Edition (read with gzip -dc),
+# the neighbouring rules that miss them, and which profiles carry the rule.
+vgpu_unit_test(test_tc_fp8_sm120)
+target_compile_definitions(test_tc_fp8_sm120 PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # IMMA.16816 / 16832 (8-bit operands) straight from the registers (include/vgpu/exec/imma_frag.hpp) against the definition, every sign combination.
 vgpu_unit_test(test_imma_frag)
 # LDSM's data movement (include/vgpu/exec/ldsm.hpp) against the element-at-a-time form it replaced, rows anywhere in the array and at a page's end.

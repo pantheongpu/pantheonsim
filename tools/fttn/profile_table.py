@@ -37,10 +37,11 @@ def fp8_cell(d):
         return f"`ada`: chunks of {n['tensor_sum_fp8_chunk']}, grid {n['tensor_sum_fp8_grid']}, result cut to {n['tensor_sum_fp8_out_bits']} bits; **{cls(d, 'numerics.tensor_sum_fp8')}** (vectors recorded by others, reproduced bit for bit)"
     if sm == "via_f16":
         return f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{cls(d, 'numerics.tensor_sum_fp8')}** (vectors recorded by others, reproduced bit for bit)"
-    if cc.startswith("12.0"):
-        who = "measured" if d["id"].endswith("rtx-pro-6000-server") else "inferred"
-        return (f"exact sum of the products and C cut toward zero (`mma_narrow_sum`); **{who}**"
-                + (" (18 of 27 forms bit for bit on the card, 9 wide ones differ)" if who == "measured" else " (from the server edition)"))
+    if sm == "sm120":
+        c = cls(d, "numerics.tensor_sum_fp8")
+        return (f"`sm120`: one chunk of {n['tensor_sum_fp8_chunk']}, grid {n['tensor_sum_fp8_grid']}, f32 result cut toward zero ({n['tensor_sum_fp8_out_bits']} bits), f16 result rounded to nearest even; **{c}** "
+                + ("(20,000 of 20,000 vectors recorded on the card)" if c == "measured" else "(from the server edition)")
+                + "; the other narrow forms: exact sum cut toward zero (`mma_narrow_sum`)")
     return "sequential f32 sum, **unknown**"
 
 def form_cell(d, key, label, what):

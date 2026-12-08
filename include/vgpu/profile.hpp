@@ -227,7 +227,11 @@ inline constexpr const char* tensor_sum_name(TensorSum m) {
 //   ViaF16      the f16 rule of numerics.tensor_sum: ptxas turns an FP8 mma.sync on these devices into a conversion to f16 and HMMA, so the
 //               tensor core sums the products as it does f16 ones (chunks of 16 for Hopper). The SASS engine runs that code as it stands;
 //               the PTX engine does the same sum.
-enum class Fp8Sum : uint8_t { Sequential, Ada, ViaF16 };
+//   Sm120       one chunk of 32 products and C, each term cut toward zero at 2^(top - 25), an f32 result cut toward zero (all 23 fraction bits
+//               kept) or an f16 result rounded to nearest even. Recorded on an RTX PRO 6000 Blackwell Server Edition (sm_120), 5,000 vectors
+//               of each of e4m3 and e5m2, f32 and f16 accumulator (docs/numerics/fp8-vectors.md). Plain e4m3 / e5m2 only: the FP4, FP6 and
+//               block-scaled forms of sm_120 keep exec::mma_narrow_sum.
+enum class Fp8Sum : uint8_t { Sequential, Ada, ViaF16, Sm120 };
 struct Fp8SumRule {
   const char* name;
   unsigned chunk;      // products to a chunk
@@ -235,8 +239,13 @@ struct Fp8SumRule {
   int out_bits;        // fraction bits an f32 result keeps (23: all of them)
 };
 inline constexpr Fp8SumRule kAdaFp8Rule{"ada: chunks of 16, cut at 2^(top-14), f32 results cut to 13 fraction bits", 16, 14, 13};
-inline constexpr const Fp8SumRule* fp8_sum_rule(Fp8Sum m) { return m == Fp8Sum::Ada ? &kAdaFp8Rule : nullptr; }   // ViaF16 has no numbers of its own
-inline constexpr const char* fp8_sum_name(Fp8Sum m) { return m == Fp8Sum::Ada ? "ada" : m == Fp8Sum::ViaF16 ? "via_f16" : "sequential"; }
+inline constexpr Fp8SumRule kSm120Fp8Rule{"sm120: one chunk of 32, cut at 2^(top-25), f32 results cut toward zero (23 fraction bits)", 32, 26, 23};
+inline constexpr const Fp8SumRule* fp8_sum_rule(Fp8Sum m) {   // ViaF16 has no numbers of its own
+  return m == Fp8Sum::Ada ? &kAdaFp8Rule : m == Fp8Sum::Sm120 ? &kSm120Fp8Rule : nullptr;
+}
+inline constexpr const char* fp8_sum_name(Fp8Sum m) {
+  return m == Fp8Sum::Ada ? "ada" : m == Fp8Sum::ViaF16 ? "via_f16" : m == Fp8Sum::Sm120 ? "sm120" : "sequential";
+}
 
 // The sum of the e4m3 and e5m2 forms of wgmma (Hopper's warpgroup MMA, HGMMA/QGMMA in SASS), which is not the sum of the same operands in
 // mma.sync. Same arithmetic as Fp8Sum::Ada (vgpu/exec/tc_fp8.hpp) with other numbers; dense forms only.

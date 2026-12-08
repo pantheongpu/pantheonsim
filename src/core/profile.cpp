@@ -146,12 +146,12 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
   if (n.map.count("tensor_sum_fp8")) {
     const std::string name = get_str(n, "tensor_sum_fp8", origin);
     bool known = false;
-    for (Fp8Sum m : {Fp8Sum::Sequential, Fp8Sum::Ada, Fp8Sum::ViaF16})
+    for (Fp8Sum m : {Fp8Sum::Sequential, Fp8Sum::Ada, Fp8Sum::ViaF16, Fp8Sum::Sm120})
       if (name == fp8_sum_name(m)) {
         p.numerics.tensor_sum_fp8 = m;
         known = true;
       }
-    if (!known) fail(origin, "numerics.tensor_sum_fp8 must be sequential, ada or via_f16, got: " + name);
+    if (!known) fail(origin, "numerics.tensor_sum_fp8 must be sequential, ada, via_f16 or sm120, got: " + name);
     const Fp8SumRule* r8 = fp8_sum_rule(p.numerics.tensor_sum_fp8);
     if (!r8) {
       if (fp8_numbers) fail(origin, "numerics.tensor_sum_fp8_* have no meaning with tensor_sum_fp8: " + name);

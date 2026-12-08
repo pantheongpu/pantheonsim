@@ -113,8 +113,8 @@ from the loaded profile**; no engine compares a compute capability for it (`tc86
 | `tensor_sum_grid` | integer | A chunk's terms are cut at `2^(top - grid)`: 25, 26, 24. |
 | `tensor_sum_published` | `ampere` or `hopper` (optional, only beside `tensor_sum: sequential`) | The model the literature gives the device, which no card of ours has checked and no recorded data covers. Never in force by default: `VGPU_TC_EXACT=published` turns it on (no profile uses it now: `b200` and `gb200` have the rule in force). |
 
-| `tensor_sum_fp8` | `sequential`, `ada` or `via_f16` (optional) | The sum of the e4m3 and e5m2 `mma.sync` forms (`vgpu::Fp8Sum`, `include/vgpu/exec/tc_fp8.hpp`). Absent is `sequential`. `ada`: chunks of 16, terms cut at `2^(top - 14)`, an f32 result cut to 13 fraction bits. `via_f16`: ptxas turns the form into f16 `HMMA`s, so the `tensor_sum` rule sums them and C is added afterwards (needs a `tensor_sum` that is not `sequential`). |
-| `tensor_sum_fp8_chunk`, `_grid`, `_out_bits` | integers (with `ada` only) | 16, 14, 13: written out as the f16 numbers are. Absent with `sequential` and `via_f16`. |
+| `tensor_sum_fp8` | `sequential`, `ada`, `via_f16` or `sm120` (optional) | The sum of the e4m3 and e5m2 `mma.sync` forms (`vgpu::Fp8Sum`, `include/vgpu/exec/tc_fp8.hpp`). Absent is `sequential`. `ada`: chunks of 16, terms cut at `2^(top - 14)`, an f32 result cut to 13 fraction bits. `via_f16`: ptxas turns the form into f16 `HMMA`s, so the `tensor_sum` rule sums them and C is added afterwards (needs a `tensor_sum` that is not `sequential`). `sm120`: one chunk of 32 products and C, terms cut at `2^(top - 25)`, an f32 result cut toward zero (23 bits), an f16 result rounded to nearest even; plain e4m3 / e5m2 only (the FP4, FP6, mixed and block-scaled forms of sm_120 keep `exec::mma_narrow_sum`). |
+| `tensor_sum_fp8_chunk`, `_grid`, `_out_bits` | integers (with `ada` or `sm120`) | `ada`: 16, 14, 13; `sm120`: 32, 26, 23; written out as the f16 numbers are. Absent with `sequential` and `via_f16`. |
 | `tensor_sum_wgmma_fp8` | `sequential` or `hopper` (optional) | The sum of the dense e4m3 and e5m2 forms of `wgmma` (PTX) and `QGMMA` (SASS) (`vgpu::WgmmaFp8Sum`, `include/vgpu/exec/tc_fp8.hpp`). Absent is `sequential`. `hopper`: one chunk of 32 products and the accumulator, terms cut at `2^(top - 14)`, an f32 result cut to 13 fraction bits. |
 | `tensor_sum_wgmma_fp8_chunk`, `_grid`, `_out_bits` | integers (with `hopper` only) | 32, 14, 13: written out as the others are. Absent with `sequential`. |
 | `tensor_sum_wgmma` | `sequential` or `hopper` (optional) | The sum of the dense f16, bf16 and tf32 forms of `wgmma` (PTX) and `HGMMA` (SASS) (`vgpu::FormSum`, `include/vgpu/exec/tc_forms.hpp`): `hopper` is the rule of an `mma.sync` on a Hopper device (chunks of 16, tf32 8, terms cut at `2^(top - 26)`), the accumulator in the chunk. Absent is `sequential`. |
@@ -125,7 +125,7 @@ from the loaded profile**; no engine compares a compute capability for it (`tc86
 
 Rules the loader enforces (a profile that breaks one does not load, and the message names the file and the key):
 
-- `tensor_sum_fp8: ada` needs its three numbers and they must be 16, 14 and 13; `sequential` and `via_f16` must have none; `via_f16` needs a
+- `tensor_sum_fp8: ada` needs its three numbers and they must be 16, 14 and 13, `sm120` its three and they must be 32, 26 and 23; `sequential` and `via_f16` must have none; `via_f16` needs a
   `tensor_sum` other than `sequential`; the numbers without the name are refused (`test_profile`).
 - `tensor_sum_wgmma_fp8: hopper` needs its three numbers and they must be 32, 14 and 13; `sequential` must have none; the numbers without the name are refused (`test_profile`).
 

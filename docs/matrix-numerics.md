@@ -43,14 +43,15 @@ and sm_90 builds of the same program, and an RTX 3060 its own for sm_75 and sm_8
 
 Until 2026-11-18 these took the sequential f32 sum on every device but sm_120. Recorded vectors (Khattak and Mikaitis, arXiv 2512.07004: 5,000
 a file for an RTX 1000 Ada, an L40S, an H100, an H200 and a B200) show three different things, and all three are reproduced bit for bit by both
-engines now ([numerics/fp8-vectors.md](numerics/fp8-vectors.md): the files, the fit, the SASS). **No card of ours ran an FP8 form: every rule
-here is `inferred`.** Profile key `numerics.tensor_sum_fp8`; `VGPU_TC_EXACT=0` gives the sequential sum back.
+engines now ([numerics/fp8-vectors.md](numerics/fp8-vectors.md): the files, the fit, the SASS). **The `ada`, `via_f16` and `wgmma` rules are `inferred`
+(vectors others recorded); the `sm120` rule is `measured` on the RTX PRO 6000 Blackwell Server Edition, where we recorded 20,000 vectors on 2026-12-08.** Profile key `numerics.tensor_sum_fp8`; `VGPU_TC_EXACT=0` gives the sequential sum back.
 
 | `tensor_sum_fp8` | Devices | What it is | Evidence |
 |---|---|---|---|
 | `ada` | sm_89: l4, l40, l40s, rtx4080, rtx4090, rtx6000-ada | chunks of 16 products, terms cut toward zero 13 bits below the largest (`grid 14` in the f16 rule's terms), an f32 result cut to 13 fraction bits (an f16 one rounded to nearest even); numbers in the profile | 30,000 of 30,000 recorded Ada and L40S vectors; MMA-Sim's Ada rule |
 | `via_f16` | sm_90 and sm_100: the h100, h200 and gh200 profiles, b200, gb200 | ptxas converts to f16 and issues two f16 `HMMA.16816` that start from zero, K split by bit 1 of the index; C is added afterwards by `FADD` (`HADD2` for f16). The device's own f16 rule (`tensor_sum`, Hopper numbers) sums each `HMMA` | 40,000 of 40,000 recorded H100 (f16 accumulator), H200 (f16) and B200 (f32 and f16) vectors; the SASS of both cubins |
-| (absent: sequential) | sm_120: its own narrow-float sum, measured, see below (**2026-12-08: the plain `mma.sync` e4m3 / e5m2 forms on an RTX PRO 6000 are one chunk of 32 cut 25 bits below the largest, not the exact sum: [numerics/fp8-vectors.md](numerics/fp8-vectors.md), "What the data also says"; not in the simulator yet**); b300, vr200, thor, gb10: unknown | | |
+| `sm120` | sm_120 (compute capability 12.0): rtx-pro-6000-server (**measured**), rtx-pro-6000, rtx-pro-6000-max-q, rtx-pro-4500, rtx5090 (inferred from the server edition) | one chunk of 32 products and C, each term cut toward zero 25 bits below the largest (`grid 26`), an f32 result cut toward zero (23 bits, `out_bits 23`), an f16 result rounded to nearest even. Plain e4m3 / e5m2 only: the FP4, FP6, mixed and block-scaled forms keep the exact sum cut toward zero (`mma_narrow_sum`, below) | 20,000 of 20,000 vectors recorded on an RTX PRO 6000 Blackwell Server Edition, 2026-12-08 (5,000 each: e4m3, e5m2, f32 and f16 accumulator; [numerics/fp8-vectors.md](numerics/fp8-vectors.md)) |
+| (absent: sequential) | b300, vr200, thor: unknown; gb10 (12.1): the narrow-float sum, unknown | | |
 
 The H100 and H200 f32-accumulator files were recorded through `wgmma` and are not `mma.sync` results; a rule fits all 20,000 of them (one chunk of 32, cut
 13 bits down, result cut to 13 bits) and is the `wgmma` FP8 rule since 2026-11-19 (profile key `numerics.tensor_sum_wgmma_fp8: hopper`, `inferred`; dense forms; numerics/fp8-vectors.md). The SASS engine runs a cubin as built, so it
