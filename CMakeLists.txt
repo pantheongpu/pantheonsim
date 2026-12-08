@@ -1683,6 +1683,8 @@ vgpu_unit_test(test_simd)
 vgpu_unit_test(test_tc_ampere)
 # Mikaitis's monotonicity result for the block adder (arXiv 2304.01407): a decrease exists for every block width and grid, and none at a fixed alignment.
 vgpu_unit_test(test_tc_monotonicity)
+# Hawkeye's published tensor-core test vectors (arXiv 2603.20421, MLSys 2026): Ampere's two-stage and Hopper's single-stage sum, truncation, floors, overflow.
+vgpu_unit_test(test_tc_hawkeye)
 # The vector kernels of that sum against its scalar form, bit for bit, over random and adversarial operands (on the tiles the dispatcher gives them).
 vgpu_unit_test(test_tc_ampere_fast)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
