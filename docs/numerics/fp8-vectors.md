@@ -101,6 +101,18 @@ holds the 24-vector samples in `nvidia/tests/data/tcpapers/` to these counts (`t
 
 - **sm_120.** The B200 vectors do not describe an RTX PRO 6000 Blackwell: the sm_120 profiles give 164 to 183 mismatches of 500 on them. The card
   of ours measured the narrow-float sum there (exact sum cut toward zero: 18 of 27 forms bit for bit, nine not).
+  **Plain `mma.sync` e4m3 / e5m2 on the card, 2026-12-08** (RTX PRO 6000 Blackwell Server Edition, AWS g7e.2xlarge Spot, driver 620.70.10, nvcc 13.5.37; recorded
+  by `tools/tcpapers/fp8-card-run.sh`, files `nvidia/tests/data/tcpapers/fp8-card/`, fits in [fp8/rtx-pro-6000-card-fit.txt](fp8/rtx-pro-6000-card-fit.txt)): 5,000 vectors
+  a file of `mma.sync.m16n8k32` (four files: e4m3 and e5m2, f32 and f16 accumulator; inputs from `tools/tcpapers/fp8_gen_inputs.py`: wide exponents, one or two binades,
+  cancellation with a large C, extremes; nonzero C three times in four). **The card's sum is one chunk of 32 products and C, each term cut toward zero 25 bits below the
+  largest (`fit_fp8.py`: L=32, F=25), the f32 result cut toward zero (rz23): 5,000 of 5,000 e4m3 and 5,000 of 5,000 e5m2 f32-accumulator vectors; F=26 gives 4,459 and 4,407.**
+  With an f16 accumulator, rounded to nearest even: every finite vector (2,858 e4m3, 1,183 e5m2;
+  the others overflow to infinity), F=25 and F=26 both. The rule in force on this profile for these forms (`exec::mma_narrow_sum`: the exact sum cut toward zero once) is **not** the
+  card's for plain FP8: `tools/tcpapers/fp8_exact_sum.py` (that rule written again, not a simulator run) reproduces 3,887 of 5,000 e4m3 and 3,298 of 5,000 e5m2 f32 vectors, and
+  2,853 of 2,858 and 1,061 of 1,183 f16 ones. The simulator was **not** changed (the instruction: report); the block-scaled forms (`ptx120`, 18 of 29 hashes) are a different instruction and
+  were not touched by this recording. The recorded B200 FP8 files give 1,793 (e4m3) and 1,764 (e5m2) mismatches of 5,000 on this card with a nonzero C; `fit_fp8.py` fits the
+  first 500 of the B200 e4m3 f32 vectors with 335 at best (L=32, F=25), so the B200 files were not recorded by the same path as the card's `mma.sync` (H100 and H200 were wgmma
+  with a zero accumulator; the B200 files' path is not stated in the paper's data).
 - **Sparse forms, the FP6 and FP4 forms, block-scaled forms on sm_90 and sm_100:** no recorded data.
 
 ## Evidence files

@@ -15,7 +15,7 @@
 //   mufu_probe <cubin> <op> --vectors <n>                       edge inputs and n sampled inputs with the card's results, as text
 //   mufu_probe <cubin> <op> --cubin-out <file>                  only write the rewritten cubin
 //   mufu_probe <cubin> <op> --f16 --hash16                      one hash of the results for the 65,536 half patterns (FNV-1a 64, a result a step)
-//   --f16 [--h1]                                                the half-precision form, MUFU.<op>.F16 (--h1: reading the register's high half)
+//   --f16 [--f16-bit72] [--h1]                                                the half-precision form, MUFU.<op>.F16 (--h1: reading the register's high half)
 //   --abs, --neg (with any of them)                             the instruction with the operand modifier: MUFU.<op> Rd, |Rs| or -Rs
 //
 // <op>: COS SIN EX2 LG2 RCP RSQ RCP64H RSQ64H SQRT TANH (TANH: Ampere and later). The input is the 32-bit pattern itself:
@@ -51,6 +51,8 @@ static void ok(CUresult r, const char* what) {
 }
 
 // Rewrites the sub-operation of every MUFU in the ELF's .text sections; returns how many.
+static bool g_f16_bit72 = false;   // --f16-bit72: sm_90 and later put .F16 at instruction bit 72 (bit 73 is .BF16 there)
+
 static int patch(std::vector<uint8_t>& elf, unsigned op, bool src_abs, bool src_neg, bool f16, unsigned part) {
   if (elf.size() < 64 || memcmp(elf.data(), "\177ELF", 4) != 0 || elf[4] != 2) { fprintf(stderr, "mufu_probe: not a 64-bit ELF\n"); exit(2); }
   auto rd = [&](size_t off, int bytes) { uint64_t v = 0; memcpy(&v, elf.data() + off, bytes); return v; };
@@ -68,7 +70,7 @@ static int patch(std::vector<uint8_t>& elf, unsigned op, bool src_abs, bool src_
       memcpy(&lo, elf.data() + p, 8); memcpy(&hi, elf.data() + p + 8, 8);
       if ((lo & 0x1ff) != 0x108) continue;
       hi = (hi & ~(0xfull << 10)) | (static_cast<uint64_t>(op) << 10);
-      hi = (hi & ~(1ull << 9)) | (static_cast<uint64_t>(f16) << 9);   // bit 73: .F16, the half-precision form
+      hi = (hi & ~(3ull << 8)) | (static_cast<uint64_t>(f16) << (g_f16_bit72 ? 8 : 9));   // bit 73: .F16, the half-precision form (sm_75 .. sm_89); bit 72 on sm_90 and later, where bit 73 is .BF16
       memcpy(elf.data() + p + 8, &hi, 8);
       lo = (lo & ~(3ull << 60)) | (static_cast<uint64_t>(part) << 60);   // bits 60-61: the half of the register a .F16 form reads (.H1)
       lo = (lo & ~(3ull << 62)) | (static_cast<uint64_t>(src_abs) << 62) | (static_cast<uint64_t>(src_neg) << 63);   // MUFU Rd, |Rs| / -Rs
@@ -120,6 +122,7 @@ int main(int argc, char** argv) {
     else if (a == "--count" && i + 1 < argc) count = strtoull(argv[++i], nullptr, 0);
     else if (a == "--chunk-bits" && i + 1 < argc) chunk_bits = strtoul(argv[++i], nullptr, 0);
     else if (a == "--f16") f16 = true;
+    else if (a == "--f16-bit72") g_f16_bit72 = true;   // with --f16, for an sm_90 or later cubin: the true MUFU.<op>.F16 (bit 72)
     else if (a == "--bf16") f16 = bf16 = true;   // the same instruction bit on sm_90: MUFU.<op>.BF16, the bfloat16 form (checked against the same unit, widened by a shift)
     else if (a == "--h1") part = 1;
     else if (a == "--abs") src_abs = true;
