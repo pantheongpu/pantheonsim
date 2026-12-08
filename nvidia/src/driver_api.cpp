@@ -7683,6 +7683,8 @@ static CUresult cuGetProcAddress_impl(const char* symbol, void** pfn, int cudaVe
 #include "driver_sweep.inc"
 // And the ones only the CUDA 13.2 header declares.
 #include "driver_132.inc"
+// And the ones only the CUDA 13.3 to 13.5 headers declare.
+#include "driver_133.inc"
 
 /* ===================================================================== */
 /* Per-thread default stream                                             */

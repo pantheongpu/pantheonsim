@@ -789,6 +789,57 @@ VGPU_EXPORT nvrtcResult nvrtcGetSupportedArchs(int* out) {
   return NVRTC_SUCCESS;
 }
 
+// The bundled headers, which nvrtc.h declares from CUDA 13.3 (nvrtcInstallBundledHeaders, nvrtcGetBundledHeadersInfo,
+// nvrtcRemoveBundledHeaders; read from the 13.3 to 13.5 headers, 2026-12-08, never run against NVIDIA's library). The
+// real library extracts the headers it carries in libnvrtc-builtins; this one carries none (its compiles use the
+// toolkit's include search, above), so it says what the header documents for "none": the info call succeeds with
+// available = 0, an install or a removal fails with NVRTC_ERROR_BUILTIN_OPERATION_FAILURE and names why in *errorLog,
+// and a null path or a null info is NVRTC_ERROR_INVALID_INPUT, as is a flag other than FORCE_OVERWRITE (1) and NO_WAIT (2).
+#if CUDA_VERSION >= 13030
+using VgBundledHeadersInfo = nvrtcBundledHeadersInfo;
+#else
+struct VgBundledHeadersInfo {   // the layout 13.3's nvrtc.h gives nvrtcBundledHeadersInfo
+  int available;
+  size_t compressedSize;
+  size_t uncompressedSize;
+  int cudaVersionMajor;
+  int cudaVersionMinor;
+  unsigned int numFiles;
+};
+#endif
+namespace {
+const char* bundled_headers_reason() {
+  return "this NVRTC (VirtualGPU) carries no bundled headers; use the toolkit's include directories";
+}
+}  // namespace
+VGPU_EXPORT nvrtcResult nvrtcInstallBundledHeaders(const char* installPath, unsigned int flags, const char** errorLog) {
+  if (errorLog) *errorLog = nullptr;
+  if (!installPath || !*installPath || (flags & ~3u)) {
+    if (errorLog) *errorLog = "invalid install path or flags";
+    return NVRTC_ERROR_INVALID_INPUT;
+  }
+  if (errorLog) *errorLog = bundled_headers_reason();
+  return static_cast<nvrtcResult>(7);   // NVRTC_ERROR_BUILTIN_OPERATION_FAILURE
+}
+VGPU_EXPORT nvrtcResult nvrtcGetBundledHeadersInfo(VgBundledHeadersInfo* info, const char** errorLog) {
+  if (errorLog) *errorLog = nullptr;
+  if (!info) {
+    if (errorLog) *errorLog = "info is null";
+    return NVRTC_ERROR_INVALID_INPUT;
+  }
+  *info = VgBundledHeadersInfo{};   // available = 0, nothing to extract
+  return NVRTC_SUCCESS;
+}
+VGPU_EXPORT nvrtcResult nvrtcRemoveBundledHeaders(const char* installPath, const char** errorLog) {
+  if (errorLog) *errorLog = nullptr;
+  if (!installPath || !*installPath) {
+    if (errorLog) *errorLog = "invalid install path";
+    return NVRTC_ERROR_INVALID_INPUT;
+  }
+  if (errorLog) *errorLog = bundled_headers_reason();
+  return static_cast<nvrtcResult>(7);   // NVRTC_ERROR_BUILTIN_OPERATION_FAILURE
+}
+
 VGPU_EXPORT nvrtcResult nvrtcCreateProgram(nvrtcProgram* prog, const char* src, const char* name,
                                            int num_headers, const char* const* headers,
                                            const char* const* include_names) {
