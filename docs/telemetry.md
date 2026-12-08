@@ -141,8 +141,8 @@ and MPS process lists. For DCGM's other watches:
 - brand (Tesla for datacenter cards, from the profile's name) and board id (the
   card's place on the bus), the bus type, and no multi-GPU board;
 - topology and peer-to-peer: every pair of GPUs shares the host bridge, with peer
-  read, write, atomics and PCIe status OK and the NVLink index NOT_SUPPORTED
-  (the far end of a link is not modelled);
+  read, write, atomics and PCIe status OK; the NVLink index is OK for two devices of one profile that names its
+  links and NOT_SUPPORTED otherwise. `VGPU_TOPOLOGY` replaces this per pair (see "Topology file" below);
 - CPU affinity (the host's CPUs) and memory affinity (one node);
 - the energy counter (`GetTotalEnergyConsumption`, field 83), the synthetic
   power model integrated from the process's first reading, so it is monotonic
@@ -175,7 +175,12 @@ What is not real, because nothing public gives it:
 - NVLink links are all up, the capabilities are an x86 host's (peer access and
   peer atomics, no system-memory access), error counters are zero (nothing
   injects them yet), and the remote end is not modelled, so remote type and PCI
-  address are NOT_SUPPORTED. `nvlink -s` prints speeds only for NVLink 3 and 4. `nvlink -p`, `-R`, `-ec`,
+  address are NOT_SUPPORTED (with `fabric nvswitch` in a `VGPU_TOPOLOGY` file the remote type is SWITCH; the PCI
+  address stays NOT_SUPPORTED). The traffic counters, NVML fields 138-141 (`NVLINK_THROUGHPUT_DATA_TX/RX`,
+  `RAW_TX/RX`), are NOT_SUPPORTED per field: nothing counts the bytes of a simulated peer copy per link (a copy goes
+  through host memory), a kernel's loads and stores through a peer pointer are not counted at all, and the
+  protocol overhead of the RAW fields is not measured, so a number would be made up. The deprecated
+  utilization-counter entry points are not in current `nvml.h` and are not exported. `nvlink -s` prints speeds only for NVLink 3 and 4. `nvlink -p`, `-R`, `-ec`,
   `-gLowPwrInfo`, `-gBwMode`, `-gLWidth` and `-info` are refused on a GPU with links
   (a GPU without prints its name only, as the real tool does).
 - Accounting mode lives in the process that set it (the simulator has no
@@ -467,3 +472,38 @@ processes can read it: in the directory `$XDG_RUNTIME_DIR/vgpu-telemetry.d`, or
 Override with `VGPU_TELEMETRY_PATH`; disable with `VGPU_TELEMETRY=0`. Readers
 use a seqlock, so a snapshot is never half-updated, and a segment left behind
 by a dead process reports no devices rather than phantom hardware.
+
+
+## Topology file (`VGPU_TOPOLOGY`, pantheonsim #787)
+
+`VGPU_TOPOLOGY=<file>` gives the listed GPU pairs their own link type. Unset, nothing changes. The format, with
+its parser and validator, is in `include/vgpu/topology.hpp`:
+
+```
+fabric nvswitch                          # optional: NVLinks end at NVSwitch chips (an HGX board)
+link 0 1 NV12 pcie=PIX                   # n bonded NVLinks; pcie= is the PCIe path between the two (default PHB)
+link 0 2 SYS p2p=0                       # across sockets, and no peer path
+link 1 2 PXB                             # PIX, PXB, PHB, NODE, SYS: nvidia-smi's legend
+```
+
+What reads it, and with which answer for a listed pair (an unlisted pair keeps the default):
+
+| Query | Answer |
+| --- | --- |
+| `nvidia-smi topo -m` | the type, `NV<n>` or the PCIe name |
+| `nvmlDeviceGetTopologyCommonAncestor` | PIX 10 (single), PXB 20 (multiple), PHB 30 (host bridge), NODE 40, SYS 50 (system); an NVLink pair its `pcie=` path, because NVML's levels have no NVLink level |
+| `nvmlDeviceGetP2PStatus`, NVLink index | OK for an NV pair, NOT_SUPPORTED for any other listed pair |
+| `nvmlDeviceGetP2PStatus`, other indices; `cudaDeviceCanAccessPeer`, `cuDeviceCanAccessPeer`, the P2P attributes, `cudaDeviceEnablePeerAccess`, `cuCtxEnablePeerAccess` | the profiles' answer, except that `p2p=0` takes the path away (CNS for reads and writes, NOT_SUPPORTED for the rest, 0 and `PeerAccessUnsupported`) |
+| `nvmlDeviceGetNvLinkRemoteDeviceType` | SWITCH with `fabric nvswitch`, else NOT_SUPPORTED |
+
+Rules: ordinals are the machine's (`VGPU_DEVICE_COUNT`); `nvidia-smi topo -m` refuses (exit 2) a file that cannot be
+read, has a syntax error (the message names the line), names a device the machine does not have, or gives an NV pair
+more links than either profile's `nvlink` count; the NVML topology queries answer `NVML_ERROR_UNKNOWN` and say why
+once on stderr; the CUDA calls ignore an unusable file. Per-link NVLink state stays "all up" from the profile.
+`p2p=1` does not exist: a file cannot give a pair a peer path its profiles lack.
+
+Provenance of what is built in. `documented`: nvidia-smi's legend for the type names, `nvml.h` for the levels,
+status codes and `NVML_NVLINK_DEVICE_TYPE_SWITCH`. `inferred`: that a PCIe-path level for an NVLink pair is the
+`pcie=` path (NVML has no NVLink level; what a real HGX board answers has not been captured), and that links end at
+a switch on an HGX board. `measured`: nothing yet; a layout copied from a real machine's `nvidia-smi topo -m` is the
+measurement, and needs a machine (an AWS p4d or p5). Not modelled: link bandwidth and latency (functional-only).

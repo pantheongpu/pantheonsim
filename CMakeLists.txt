@@ -1796,6 +1796,8 @@ vgpu_unit_test(test_intel_profile)
 vgpu_unit_test(test_hostmap_cache)
 vgpu_unit_test(test_devrt)
 vgpu_unit_test(test_telemetry)
+# The VGPU_TOPOLOGY file format (include/vgpu/topology.hpp): parse, refuse, validate against the profiles, NVML levels.
+vgpu_unit_test(test_topology)
 vgpu_unit_test(test_ras)
 vgpu_unit_test(test_regs)
 target_compile_definitions(test_regs PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -2982,6 +2984,9 @@ set_tests_properties(nvml_health PROPERTIES DEPENDS vgpu_cli
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" TIMEOUT 300)
 add_test(NAME nvml_dcgm COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_nvml_dcgm.sh)
 set_tests_properties(nvml_dcgm PROPERTIES ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" TIMEOUT 120)
+# NVML's topology and peer queries under a VGPU_TOPOLOGY file (pantheonsim #787 step 2).
+add_test(NAME nvml_topology COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_nvml_topology.sh)
+set_tests_properties(nvml_topology PROPERTIES ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" TIMEOUT 120)
 
 # With no `unshare`, vgpu shell must not touch the host's mounts.
 add_test(NAME isolation_fallback COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_isolation_fallback.sh)

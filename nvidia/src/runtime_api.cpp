@@ -96,6 +96,7 @@ static_assert(sizeof(cudaDeviceProp) == 1032,
 #include "vgpu/registry.hpp"
 #include "vgpu/runtime/runtime.hpp"
 #include "vgpu/runtime/shim_memory.hpp"
+#include "vgpu/topology.hpp"
 
 namespace {
 
@@ -3032,7 +3033,8 @@ VGPU_EXPORT cudaError_t cudaFuncGetParamInfo(const void* func, size_t paramIndex
 // (CudaClass::peer_access). Two RTX 3060s have none (measured), a data-centre pair does.
 static bool peer_path(State& s, int device, int peer) {
   return device != peer && s.rt->device(device).profile().cuda.peer_access &&
-         s.rt->device(peer).profile().cuda.peer_access;
+         s.rt->device(peer).profile().cuda.peer_access &&
+         !vgpu::topology::blocks_peer(static_cast<uint32_t>(device), static_cast<uint32_t>(peer));   // VGPU_TOPOLOGY p2p=0
 }
 
 // What one device can do with another's memory. The answers follow

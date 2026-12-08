@@ -168,7 +168,14 @@ health-surface refusals, which are far more numerous than the ones named here.
 - **Runtime**: exporting a virtual-memory-management handle to another process
   (device memory here is this process's own sparse backing; cuMemAddressReserve,
   cuMemCreate, cuMemMap, cuMemSetAccess and the rest are done, with the faults
-  named for unmapped, no-access and read-only mappings). `cudaLaunchCooperativeKernelMultiDevice`
+  named for unmapped, no-access and read-only mappings). **Known gap, `cuMemSetAccess` is not per device**
+  (found by `test_driver_peer_kernel`, pantheonsim #787): CUDA's documentation grants access "for each location specified in desc"
+  (`CUmemAccessDesc.location`), and `cuMemGetAccess` asks per location, but a mapping here keeps one read/write flag pair for
+  every device (the union of the descriptors, `MemoryManager::set_access`), the device id is only range-checked, and a peer
+  kernel's access is decided by `cuCtxEnablePeerAccess`, not by the grant. So revoking the owner's access, or granting a peer
+  without enabling peer access, behaves as the mapping's single flags say. Fixing it needs the accessing device passed into
+  `resolve_mapped`, which is on the hot path of every access; it is not done, and no test pins the wrong behaviour as right (the
+  two `vmm` groups of `test_driver_peer_kernel` print what happens). `cudaLaunchCooperativeKernelMultiDevice`
   and grids too large to be resident are refused (docs/cooperative.md). The
   async copy that this item used to name is done: `cp.async`, `cp.async.bulk`,
   `cp.reduce.async.bulk`, stream-ordered allocation, and AMD's queued
@@ -478,7 +485,8 @@ Still open, each with the reason:
 
 ### Health, RAS and registers (docs/telemetry.md, docs/registers.md, docs/machine-simulator.md)
 
-- NVML/NVIDIA: the far end of an NVLink is not modelled and its index is NOT_SUPPORTED (telemetry.md:145);
+- NVML/NVIDIA: the far end of an NVLink is modelled only by a `VGPU_TOPOLOGY` file (the type SWITCH with `fabric nvswitch`; the far
+  end's PCI address stays NOT_SUPPORTED); NVLink traffic fields 138-141 are NOT_SUPPORTED, nothing counts a copy per link;
   NVLink error counters read zero and `nvlink -s` speeds exist for NVLink 3 and 4 only (:176); ECC mode cannot be
   changed (:181); some paths cannot arm ECC errors (:236); `--on alu` is bit flips with no counting (:210);
   rocm-smi's RAS table columns are not checked against a card (src/cli/smi.cpp:1716); resetting ECC errors
