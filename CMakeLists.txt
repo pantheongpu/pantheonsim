@@ -1486,6 +1486,8 @@ vgpu_unit_test(test_ptx_approx_forms)
 # executor on the card probe's own kernel, the PTX interpreter on every approximate form, and VGPU_MUFU_EXACT=0.
 vgpu_unit_test(test_mufu_model)
 target_compile_definitions(test_mufu_model PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+vgpu_unit_test(test_mufu_sfu_sim)   # no framework: the A100 rows of SFU-Sim (arXiv:2611.13879) and the paper's special-value rules
+target_compile_definitions(test_mufu_sfu_sim PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # Hopper (sm_90a): the warpgroup MMA, against the ISA's own layout examples.
 vgpu_unit_test(test_hopper)
 # Blackwell (sm_100a): Tensor Memory and tcgen05, against the ISA's figures.
