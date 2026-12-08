@@ -1880,8 +1880,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t a, nvm
   return NVML_SUCCESS;
 }
 // Peer reads, writes and atomics work between two devices that have a peer path (cuDeviceCanAccessPeer
-// says so), over PCIe; the NVLink index is NOT_SUPPORTED because no link's remote end is modelled, so no pair
-// of devices is known to be joined by one. A pair without a path -- two RTX 3060s, measured with
+// says so). The NVLink index is OK for two devices of one profile that names its NVLinks (an HGX board's
+// NVSwitch joins them, as `nvidia-smi topo -m` shows NV#); for any other pair it is NOT_SUPPORTED, because
+// no link's remote end is modelled beyond that. The topology level above stays the host bridge: NVML's
+// topology levels (internal, single, multiple, host bridge, node, system) have no NVLink level. A pair without a path -- two RTX 3060s, measured with
 // `nvidia-smi topo -p2p` -- reads and writes as CHIPSET_NOT_SUPPORTED ("CNS") and answers
 // the NVLink, atomics and PCIe-property indices NOT_SUPPORTED ("NS").
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t a, nvmlDevice_t b,
@@ -1903,7 +1905,11 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t a, nvmlDevice_t b,
     // The PCIe capability: NVML_P2P_CAPS_INDEX_PCI in current headers, NVML_P2P_CAPS_INDEX_PROP in
     // CUDA 12.0's (the same value, 4; the newer name does not exist there).
     case 4: *status = path ? NVML_P2P_STATUS_OK : NVML_P2P_STATUS_NOT_SUPPORTED; break;
-    case NVML_P2P_CAPS_INDEX_NVLINK: *status = NVML_P2P_STATUS_NOT_SUPPORTED; break;
+    case NVML_P2P_CAPS_INDEX_NVLINK: {
+      const bool linked = path && vgpu::telemetry::nvlink_pair_links(g_snap.devices[ia], g_snap.devices[ib]) != 0;
+      *status = linked ? NVML_P2P_STATUS_OK : NVML_P2P_STATUS_NOT_SUPPORTED;
+      break;
+    }
     default: return NVML_ERROR_INVALID_ARGUMENT;
   }
   return NVML_SUCCESS;

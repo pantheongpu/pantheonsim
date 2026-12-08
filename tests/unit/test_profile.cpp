@@ -619,7 +619,7 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       {"nvidia/v100", M},                                                                                                         // 7.0 (a Tesla V100-SXM2-32GB, 2026-12-08)
       {"nvidia/rtx2080ti", I},                                                                                                    // 7.5
       {"nvidia/a100", I}, {"nvidia/a100-80gb-pcie", I}, {"nvidia/a30", I},                                                        // 8.0
-      {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", I}, {"nvidia/rtx3070", I}, {"nvidia/rtx3080ti", I}, {"nvidia/rtx3090", I},   // 8.6
+      {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", I}, {"nvidia/rtx3070", I}, {"nvidia/rtx3080ti", M}, {"nvidia/rtx3090", I},   // 8.6
       {"nvidia/l40", I}, {"nvidia/rtx4080", I}, {"nvidia/rtx4090", I}, {"nvidia/rtx6000-ada", I},                                 // 8.9
       {"nvidia/h100", I}, {"nvidia/h100-nvl", I}, {"nvidia/h200", I}, {"nvidia/h200-nvl", I}, {"nvidia/gh200-480gb", I},          // 9.0
       {"nvidia/b200", I}, {"nvidia/gb200", I}, {"nvidia/b300", U}, {"nvidia/vr200", U}, {"nvidia/thor", U},                       // 10.x, 11.0
@@ -669,8 +669,8 @@ VTEST(every_builtin_profile_tags_its_numerics) {
   }
   VCHECK_EQ(nvidia, 39);
   VCHECK_EQ(static_cast<int>(std::size(rows)), 39);
-  VCHECK_EQ(measured, 9);
-  VCHECK_EQ(inferred, 26);
+  VCHECK_EQ(measured, 10);
+  VCHECK_EQ(inferred, 25);
   VCHECK_EQ(unknown, 4);
   // A Turing card has no tf32 form, so the T4's tf32 chunk is the model's number and not its own measurement.
   VCHECK(vgpu::load_gpu("nvidia/t4").provenance_of("numerics.tensor_sum_chunk_tf32") == Provenance::Inferred);

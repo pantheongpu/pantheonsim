@@ -467,8 +467,9 @@ VTEST(profiles_name_their_form_sums) {
     const auto cls = [&](const char* key) { return *p.provenance_of(key); };
     if (want_m8 != FormSum::Sequential) VCHECK((cls("numerics.tensor_sum_m8n8k4") == Provenance::Measured) == (id == "nvidia/t4" || id == "nvidia/a10g"));
     if (want_sp != FormSum::Sequential) VCHECK((cls("numerics.tensor_sum_sparse") == Provenance::Measured) == (id == "nvidia/a10g"));
-    // no card of ours ran a wgmma or a tcgen05: those are inferred, never measured
-    if (want_wg != FormSum::Sequential) VCHECK(*p.provenance_of("numerics.tensor_sum_wgmma") == Provenance::Inferred);
+    // no card of ours ran a tcgen05, and only the H100 PCIe ran a wgmma (2026-12-04): every other one is inferred, never measured
+    if (want_wg != FormSum::Sequential)
+      VCHECK(*p.provenance_of("numerics.tensor_sum_wgmma") == (id == "nvidia/h100-pcie" ? Provenance::Measured : Provenance::Inferred));
     if (want_tc != FormSum::Sequential) VCHECK(*p.provenance_of("numerics.tensor_sum_tcgen05") == Provenance::Inferred);
   }
   VCHECK_EQ(wg, 6);   // h100 h100-pcie h100-nvl h200 h200-nvl gh200-480gb

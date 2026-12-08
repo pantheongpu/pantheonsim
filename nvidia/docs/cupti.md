@@ -427,9 +427,13 @@ All measured on an RTX 3060 and compared by cases of `run_cupti_case.sh`:
   it has no expected file because none could be made, and
   `run_cupti_case.sh peer --card --update` makes it on a machine with two GPUs
   that can reach each other (it skips where there is no path). It is not part
-  of CTest. Note that the shim's two simulated RTX 3060s *do* report a peer
-  path (profiles do not model the platform), where a real pair on this machine
-  does not.
+  of CTest. The shim's two simulated RTX 3060s agree with the real pair: the
+  profile says `peer_access: false` (measured), so the simulated pair has no
+  peer path either, and its copies are the two host copies. The one-record
+  form is made by a pair whose profile has a path (two H100s). The simulator
+  counts a copy as direct when peer access is enabled in either direction
+  between the two devices; NVIDIA's documentation does not say which direction
+  a direct copy needs, so that rule is open until a pair of cards shows it.
 
 `nvidia/tests/e2e/run_cupti_case.sh trace` runs one program that traces itself
 through both APIs and compares what it prints, with timestamps and id values

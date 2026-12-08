@@ -2237,6 +2237,20 @@ target_include_directories(test_amd_hip_module_probe PRIVATE amd/include)
 target_compile_definitions(test_amd_hip_module_probe PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME test_amd_hip_module_probe COMMAND test_amd_hip_module_probe)
 set_tests_properties(test_amd_hip_module_probe PROPERTIES ENVIRONMENT "VGPU_GPU=amd/mi300x" FAIL_REGULAR_EXPRESSION "FAIL")
+# HIPK (kpack) device code without ROCm: a stub librocm_kpack.so.0 with the five functions hip_api.cpp resolves, on LD_LIBRARY_PATH for one
+# run; and the run with no such library, which gets the documented error.
+add_library(kpack_stub SHARED amd/tests/unit/kpack_stub.cpp)
+set_target_properties(kpack_stub PROPERTIES OUTPUT_NAME rocm_kpack SUFFIX ".so.0" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/kpack_stub")
+add_executable(test_amd_hip_kpack_stub amd/tests/unit/test_hip_kpack_stub.cpp)
+target_link_libraries(test_amd_hip_kpack_stub PRIVATE vgpuhip)
+target_include_directories(test_amd_hip_kpack_stub PRIVATE amd/include)
+add_dependencies(test_amd_hip_kpack_stub kpack_stub)
+add_test(NAME test_amd_hip_kpack_stub COMMAND test_amd_hip_kpack_stub with-stub)
+set_tests_properties(test_amd_hip_kpack_stub PROPERTIES
+  ENVIRONMENT "VGPU_GPU=amd/mi300x;LD_LIBRARY_PATH=${CMAKE_BINARY_DIR}/kpack_stub;KPACK_STUB_DATA=${CMAKE_SOURCE_DIR}/amd/tests/data"
+  FAIL_REGULAR_EXPRESSION "FAIL")
+add_test(NAME test_amd_hip_kpack_missing COMMAND test_amd_hip_kpack_stub missing)
+set_tests_properties(test_amd_hip_kpack_missing PROPERTIES ENVIRONMENT "VGPU_GPU=amd/mi300x" FAIL_REGULAR_EXPRESSION "FAIL")
 # v_div_fmas / v_div_fixup with the clamp bit or an output modifier (issue #613).
 vgpu_unit_test(test_amd_gcn_div_clamp amd/tests/unit/test_gcn_div_clamp.cpp)
 target_compile_definitions(test_amd_gcn_div_clamp PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -3128,6 +3142,19 @@ if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
   target_include_directories(test_driver_launch_extra PRIVATE tests/framework ${CUDA_ABI_INCLUDE})
   add_test(NAME test_driver_launch_extra COMMAND test_driver_launch_extra)
   set_tests_properties(test_driver_launch_extra PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/a100;VGPU_QUIET=1")
+endif()
+# A kernel reaching another device's memory through the driver API from PTX text, no nvcc (pantheonsim #787): peer access by
+# cuCtxEnablePeerAccess, the fault without it, and a VMM mapping granted to one device. One process per group (a fault ends the context).
+if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
+  add_executable(test_driver_peer_kernel nvidia/tests/unit/test_driver_peer_kernel.cpp)
+  target_link_libraries(test_driver_peer_kernel PRIVATE vgpucuda)
+  target_include_directories(test_driver_peer_kernel PRIVATE tests/framework ${CUDA_ABI_INCLUDE})
+  set(_peer_groups ok without disabled vmm_enabled vmm_noenable)
+  foreach(_group ${_peer_groups})
+    add_test(NAME test_driver_peer_kernel_${_group} COMMAND test_driver_peer_kernel group_${_group}_)
+    set_tests_properties(test_driver_peer_kernel_${_group} PROPERTIES
+      ENVIRONMENT "VGPU_GPU=nvidia/h100;VGPU_DEVICE_COUNT=2;VGPU_QUIET=1")
+  endforeach()
 endif()
 # The OpenGL, EGL and VDPAU interop names of libcuda, exported and refused (pantheonsim #470).
 if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)

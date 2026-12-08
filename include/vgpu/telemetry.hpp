@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -102,6 +103,15 @@ struct DeviceSample {
   uint32_t proc_count;
   ProcSample procs[kMaxProcs];
 };
+
+// Links joining two devices of one profile that names its NVLinks (an HGX board's NVSwitch reaches every GPU
+// of the board by all of its links): the profile's count, else 0. Two different profiles, or a profile
+// without NVLinks, have none. The profile's data-sheet count, not a measured topology.
+inline uint32_t nvlink_pair_links(const DeviceSample& a, const DeviceSample& b) {
+  if (a.nvlink_count == 0 || a.nvlink_count != b.nvlink_count || a.nvlink_version != b.nvlink_version) return 0;
+  if (a.pci_device_id != b.pci_device_id || std::strcmp(a.name, b.name) != 0) return 0;
+  return a.nvlink_count;
+}
 
 struct Shared {
   uint32_t magic;

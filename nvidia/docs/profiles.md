@@ -194,8 +194,8 @@ The text is one quoted line and may not contain a double quote.
 
 | Class of `numerics.tensor_sum` | Profiles | Why |
 | --- | --- | --- |
-| `measured` (9) | `rtx3060`, `a10g`, `t4`, `l4`, `l40s`, `a100-sxm4-40gb` (`ampere`); `h100-pcie`, `rtx-pro-6000-server` (`hopper`); `v100` (`volta`, 2026-12-07 card, profile 2026-12-08) | A card of exactly this model was run (2026-11-15 and, for the RTX 3060, before). The T4's `tensor_sum_chunk_tf32` alone is `inferred`: a Turing card has no tf32 form to measure; so is the V100's, and its `tensor_sum_m8n8k4` (vectors recorded by others, reproduced). The V100 profile is `verified: false`: the card was run for its tensor-core sum only (`test_profile` allows exactly that one exception to "measured implies verified"). |
-| `inferred` (26) | 7.5: `rtx2080ti`. 8.0: `a100` (the SXM4 80 GB), `a100-80gb-pcie`, `a30`. 8.6: `a10`, `a40`, `rtx-a5000`, `rtx-a6000`, `rtx3070`, `rtx3080ti`, `rtx3090`. 8.9: `l40`, `rtx4080`, `rtx4090`, `rtx6000-ada`. 9.0: `h100` (the SXM5 80 GB, **the default profile**), `h100-nvl`, `h200`, `h200-nvl`, `gh200-480gb`. 10.0 (`hopper`, since 2026-11-16): `b200`, `gb200`. 12.0 (`hopper`, since 2026-11-17): `rtx5090`, `rtx-pro-4500`, `rtx-pro-6000`, `rtx-pro-6000-max-q` | Another model of the same compute capability was run, not this one; the sum is the measured card's. For `b200` and `gb200` no card of ours was run at all: the sum is inferred from 20,000 vectors recorded by others on a B200 (docs/numerics/tcpapers.md). |
+| `measured` (10) | `rtx3060`, `rtx3080ti`, `a10g`, `t4`, `l4`, `l40s`, `a100-sxm4-40gb` (`ampere`); `h100-pcie`, `rtx-pro-6000-server` (`hopper`); `v100` (`volta`, 2026-12-07 card, profile 2026-12-08) | A card of exactly this model was run (2026-11-15 and, for the RTX 3060, before). The T4's `tensor_sum_chunk_tf32` alone is `inferred`: a Turing card has no tf32 form to measure; so is the V100's, and its `tensor_sum_m8n8k4` (vectors recorded by others, reproduced). The V100 profile is `verified: false`: the card was run for its tensor-core sum only (`test_profile` allows exactly that one exception to "measured implies verified"). |
+| `inferred` (25) | 7.5: `rtx2080ti`. 8.0: `a100` (the SXM4 80 GB), `a100-80gb-pcie`, `a30`. 8.6: `a10`, `a40`, `rtx-a5000`, `rtx-a6000`, `rtx3070`, `rtx3090`. 8.9: `l40`, `rtx4080`, `rtx4090`, `rtx6000-ada`. 9.0: `h100` (the SXM5 80 GB, **the default profile**), `h100-nvl`, `h200`, `h200-nvl`, `gh200-480gb`. 10.0 (`hopper`, since 2026-11-16): `b200`, `gb200`. 12.0 (`hopper`, since 2026-11-17): `rtx5090`, `rtx-pro-4500`, `rtx-pro-6000`, `rtx-pro-6000-max-q` | Another model of the same compute capability was run, not this one; the sum is the measured card's. For `b200` and `gb200` no card of ours was run at all: the sum is inferred from 20,000 vectors recorded by others on a B200 (docs/numerics/tcpapers.md). |
 | `unknown` (4) | 10.3 `b300`, 10.7 `vr200`, 11.0 `thor`, 12.1 `gb10` (nothing published) | No card of the compute capability was run. They keep the sequential sum. |
 
 Moving the sum from a table keyed on the compute capability into the profiles changed no result: `test_exec3`
@@ -221,6 +221,19 @@ Two facts about a board that the other profile fields do not say, both `true` un
 `managed_paths.cpp` does, and its profile keeps the default). The `false` of `peer_access` is the pair's, and it is
 not known whether a GeForce pair under native Linux answers the same; no other GeForce profile says `false`
 because none was measured (the RTX 3080 Ti is a single card on its machine).
+
+The GeForce RTX 4090, 4080 and 5090 keep the default `true`, tagged `unknown` in `provenance`: NVIDIA staff said on the developer
+forums that peer-to-peer is not supported on those cards, but no NVIDIA specification, driver release note or documentation page
+says so, and none of those cards was run by us. A profile flips to `false` only on such a page or a measurement (`nvidia/rtx3060`
+is `measured`).
+
+NVLink and the topology views: two devices of one profile that names its links (`telemetry.nvlink`: the A100, H100, H200,
+B200, B300 and GB200 profiles; classed `documented` for the first four SXM parts and `inferred` for the Blackwell ones, whose link
+count is derived from the published bandwidth) print `NV<links>` in `nvidia-smi topo -m` (NV12 on an A100, NV18 on an H100) and
+answer `NVML_P2P_STATUS_OK` for the NVLink index of `nvmlDeviceGetP2PStatus`, as an HGX board with NVSwitch does. Any other pair
+(a PCIe profile, or two different profiles) stays `PHB` and NOT_SUPPORTED. `nvmlDeviceGetTopologyCommonAncestor` stays at the host
+bridge for every pair: NVML's topology levels have no NVLink level. The link counters stay zero; a per-pair topology is a later step
+(pantheonsim #787).
 
 ## GPC layout
 
