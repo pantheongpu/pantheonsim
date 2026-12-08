@@ -212,7 +212,7 @@ VTEST(profiles_name_their_wgmma_fp8_sum) {
     for (const char* key : {"numerics.tensor_sum_wgmma_fp8", "numerics.tensor_sum_wgmma_fp8_chunk", "numerics.tensor_sum_wgmma_fp8_grid", "numerics.tensor_sum_wgmma_fp8_out_bits"}) {
       const auto c = p.provenance_of(key);
       if (!c) throw vtest::Failure(id + ": " + key + " has no class");
-      VCHECK(*c == Provenance::Inferred);   // no card of ours ran a wgmma
+      VCHECK(*c == Provenance::Inferred);   // FP8 wgmma: vectors of others only
       VCHECK(!p.evidence_of(key).empty());
     }
     const Fp8SumRule* r = wgmma_fp8_sum_rule(want);
