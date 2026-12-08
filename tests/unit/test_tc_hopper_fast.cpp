@@ -33,6 +33,10 @@ using vgpu::simd::f16_to_f32;
 float f(uint32_t u) { return std::bit_cast<float>(u); }
 uint32_t bits(float x) { return std::bit_cast<uint32_t>(x); }
 
+float g_operand_normal_f16(uint32_t h, uint32_t sign) {
+  return f16_to_f32(static_cast<uint16_t>((sign >> 16) | ((10 + (h >> 8) % 10) << 10) | ((h >> 20) & 0x3ffu)));
+}
+
 struct Gen {
   std::mt19937_64 rng;
   explicit Gen(uint64_t seed) : rng(seed) {}
@@ -64,6 +68,9 @@ struct Gen {
       case 6: return fmt == 0 ? (sign ? -65504.0f : 65504.0f) : f(sign | 0x7f7f0000u);   // the largest finite
       case 7: return f(sign | ((127u + (h >> 8) % 41 - 20) << 23));                     // +-2^k
       case 8: return f((h & 0xffff0000u));                                                // any bf16 pattern (f16: below)
+      case 10:   // bf16 between 2^-64 and 2^-55: products low enough that 2^-g is past the float range (the lanes the scalar rule finishes)
+        if (fmt == 0) return g_operand_normal_f16(h, sign);
+        return f(sign | ((63u + (h >> 8) % 9) << 23) | (((h >> 20) & 0x7fu) << 16));
       default: return f(sign | (127u << 23)) * (2047.0f / 1024.0f);                       // +-(2 - 2^-10): the top of a frame
     }
   }
@@ -83,6 +90,7 @@ struct Gen {
 
 // The operand classes of a case: `mix` 0 is ordinary numbers only, the others add one adversarial class in a share of the places.
 float pick(Gen& g, int fmt, int mix, bool wide) {
+  if (mix == 10) return g.operand(fmt, 10, wide);   // (every operand: a chunk is low only if all of it is)
   if (mix == 0 || g.u() % 4 != 0) return g.operand(fmt, 0, wide);
   const int cls = mix;
   float v = g.operand(fmt, cls, wide);
@@ -122,7 +130,7 @@ bool one_tile(const Shape& sh, int fmt, const std::vector<float>& A, const std::
     if (!avx512 && sh.N % 8) continue;
     if (avx512 && !tc86::mma_avx512_f_shape(sh.M, sh.N)) continue;
     for (int fmt = 0; fmt < 2; ++fmt)
-      for (int mix = 0; mix <= 9; ++mix)
+      for (int mix = 0; mix <= 10; ++mix)
         for (int ac = 0; ac <= 6; ++ac)
           for (int rep = 0; rep < 3; ++rep) {
             const bool wide = rep == 2;
@@ -220,7 +228,7 @@ VTEST(the_dispatcher_is_the_scalar_rule) {
   Gen g(0xd15);
   for (const Shape& sh : kShapes)
     for (int fmt = 0; fmt < 2; ++fmt)
-      for (int mix = 0; mix <= 9; ++mix)
+      for (int mix = 0; mix <= 10; ++mix)
         for (int ac = 0; ac <= 6; ++ac) {
           std::vector<float> A(sh.M * sh.K), B(sh.K * sh.N), C(sh.M * sh.N);
           for (auto& x : A) x = pick(g, fmt, mix, ac % 2);
@@ -269,7 +277,7 @@ void product_cases(const Model& md, const char* name) {
   for (const S& s : shapes)
     for (int fm = 0; fm < 2; ++fm)
       for (int tr = 0; tr < 4; ++tr)
-        for (int mix : {0, 3, 4, 7, 9}) {
+        for (int mix : {0, 3, 4, 7, 9, 10}) {
           const bool ta = tr & 1, tb = tr & 2;
           const int pad = (tr + mix) % 3;
           const int lda = (ta ? s.k : s.m) + pad, ldb = (tb ? s.n : s.k) + pad;
