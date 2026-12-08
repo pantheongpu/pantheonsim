@@ -2431,10 +2431,11 @@ const ErrorText* error_text(int e) {
 #undef E
     return t;
   }();
-  // ROCm 7.1's own HIP knows neither texture code its header names
-  // (hipErrorInvalidChannelDescriptor, hipErrorInvalidTexture): to it they
-  // are unknown errors.
-  if (e == 911 || e == 912) return nullptr;
+  // ROCm 7.1's own HIP knew neither texture code its header names
+  // (hipErrorInvalidChannelDescriptor, hipErrorInvalidTexture); ROCm 7.2.0's
+  // libamdhip64 answers both (observed 2026-12-08 under AMD's emulator, a
+  // host-side lookup the device does not touch), and this library presents
+  // itself as 7.2.
   const auto it = table.find(e);
   return it == table.end() ? nullptr : &it->second;
 }
