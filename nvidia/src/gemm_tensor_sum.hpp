@@ -18,6 +18,7 @@
 #include <tuple>
 #include <vector>
 
+#include "host_parallel.hpp"
 #include "vgpu/exec/tc_ampere.hpp"
 
 extern "C" int vgpu_tensor_sum_v1(int device, unsigned* chunk, unsigned* chunk_tf32, int* cc);
@@ -80,47 +81,45 @@ inline void product(const Model& md, Format f, bool ta, bool tb, int m, int n, i
   const size_t M = static_cast<size_t>(m), N = static_cast<size_t>(n), K = static_cast<size_t>(k);
   P.assign(M * N, 0.0f);
   if (!M || !N || !K) return;
-  // Dense row-major operands: A is M x K, B is K x N, the layout mma() takes.
-  std::vector<float> Ad(M * K), Bd(K * N);
+  // Dense row-major operands: A is M x K, B is K x N, the layout mma() takes, padded with zeros to Kp, a multiple of 16, and B to Np columns, a
+  // multiple of 8. The padding changes no output: a column of zeros in B makes only its own outputs, which are dropped; the zeros added to K meet
+  // zeros (no infinity or NaN meets them) and so add zero products, which take no part in a chunk's largest frame position and add nothing,
+  // and a chunk of nothing but zero products gives back its accumulator, which here is never -0 (a chain from +0 has no -0: a zero sum is +0),
+  // a canonical NaN (as chunk_special makes them) or an infinity, unchanged. tests/unit/test_tc_hopper_fast.cpp holds every output to its own
+  // chain of the true K.
+  const size_t Kp = (K + 15) / 16 * 16, Np = (N + 7) / 8 * 8;
+  std::vector<float> Ad(M * Kp, 0.0f), Bd(Kp * Np, 0.0f);
   for (size_t i = 0; i < M; ++i)
     for (size_t p = 0; p < K; ++p)
-      Ad[i * K + p] = ta ? A[p + i * static_cast<size_t>(lda)] : A[i + p * static_cast<size_t>(lda)];
+      Ad[i * Kp + p] = ta ? A[p + i * static_cast<size_t>(lda)] : A[i + p * static_cast<size_t>(lda)];
   for (size_t p = 0; p < K; ++p)
     for (size_t j = 0; j < N; ++j)
-      Bd[p * N + j] = tb ? B[j + p * static_cast<size_t>(ldb)] : B[p + j * static_cast<size_t>(ldb)];
-  // Tiles of 16 rows and 8 columns (an m16n8k16 mma.sync, the shape the vector kernels are written for), K in blocks of 16, which hold whole chunks (16 is a
-  // multiple of 8, 4 and 16), the accumulator carried from block to block. Row bands go to threads.
-  constexpr size_t TM = 16, TN = 8, TK = 16;
+      Bd[p * Np + j] = tb ? B[j + p * static_cast<size_t>(ldb)] : B[p + j * static_cast<size_t>(ldb)];
+  // Tiles of up to 32 rows and 32 columns (the largest the vector kernels take; their columns a multiple of 8, their lanes), K in blocks of 16, which
+  // hold whole chunks (16 is a multiple of 8, 4 and 16), the accumulator carried from block to block. An output's chain is its own: it is the same
+  // bits whatever tile it sits in, so the tile shape and the padding are only a matter of speed (the 16 x 8 tiles of the first form decoded every
+  // operand four times as often, and an edge tile narrower than 8 columns, or a K block shorter than 16, went to the scalar form of the rule: with
+  // the Hopper rule, MoE experts' token counts made those a large part of a prefill). Row bands go to threads (host_parallel.hpp: VGPU_THREADS and
+  // the CPUs the process may use).
+  constexpr size_t TM = 32, TN = 32, TK = 16;
   const size_t bands = (M + TM - 1) / TM;
   auto band = [&](size_t b) {
     const size_t i0 = b * TM, mi = std::min(TM, M - i0);
     float acc[TM * TN], out[TM * TN] = {};
-    for (size_t j0 = 0; j0 < N; j0 += TN) {
-      const size_t nj = std::min(TN, N - j0);
+    for (size_t j0 = 0; j0 < Np; j0 += TN) {
+      const size_t nj = std::min(TN, Np - j0);
       std::fill(acc, acc + TM * TN, 0.0f);
-      for (size_t k0 = 0; k0 < K; k0 += TK) {
-        const size_t kk = std::min(TK, K - k0);
-        mma(rule, f == Format::Tf32, static_cast<unsigned>(mi), static_cast<unsigned>(nj), static_cast<unsigned>(kk), emin, false, &Ad[i0 * K + k0], K,
-            &Bd[k0 * N + j0], N, acc, TN, out, TN);
+      for (size_t k0 = 0; k0 < Kp; k0 += TK) {
+        mma(rule, f == Format::Tf32, static_cast<unsigned>(mi), static_cast<unsigned>(nj), static_cast<unsigned>(TK), emin, false, &Ad[i0 * Kp + k0], Kp,
+            &Bd[k0 * Np + j0], Np, acc, TN, out, TN);
         std::copy(out, out + TM * TN, acc);
       }
       for (size_t i = 0; i < mi; ++i)
-        for (size_t j = 0; j < nj; ++j) P[(i0 + i) + (j0 + j) * M] = acc[i * TN + j];
+        for (size_t j = 0; j < nj && j0 + j < N; ++j) P[(i0 + i) + (j0 + j) * M] = acc[i * TN + j];
     }
   };
-  const size_t macs = M * N * K;
-  size_t threads = macs < (size_t{1} << 22) ? 1 : std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), 8);
-  threads = std::min(threads, bands);
-  if (threads <= 1) {
-    for (size_t b = 0; b < bands; ++b) band(b);
-    return;
-  }
-  std::vector<std::thread> pool;
-  for (size_t t = 0; t < threads; ++t)
-    pool.emplace_back([&, t] {
-      for (size_t b = t; b < bands; b += threads) band(b);
-    });
-  for (auto& th : pool) th.join();
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(M) * N * K, static_cast<int64_t>(bands), uint64_t{1} << 22);
+  vgpu::hostpar::parallel_for(threads, static_cast<int64_t>(bands), [&](int64_t b) { band(static_cast<size_t>(b)); });
 }
 
 // A product kept apart from the compiler's contraction: the card's epilogue fuses some multiplies and adds and not others (below), so

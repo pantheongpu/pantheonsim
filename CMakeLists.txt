@@ -1685,6 +1685,10 @@ vgpu_unit_test(test_tc_ampere)
 vgpu_unit_test(test_tc_monotonicity)
 # The vector kernels of that sum against its scalar form, bit for bit, over random and adversarial operands (on the tiles the dispatcher gives them).
 vgpu_unit_test(test_tc_ampere_fast)
+# The Hopper rule's vector kernels (chunks of 16, cut at 2^(top - 26)) and the tiles of the host product for cuBLAS's FP16/BF16 GemmEx (gemm_tensor_sum.hpp)
+# against the scalar form of the rule, bit for bit: the kernels that made cc 9.0 and 12.0 GemmEx fast again (nvidia/docs/cublas.md).
+vgpu_unit_test(test_tc_hopper_fast)
+target_include_directories(test_tc_hopper_fast PRIVATE nvidia/src)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
 vgpu_unit_test(test_tc_fp8)
 # IMMA.16816 / 16832 (8-bit operands) straight from the registers (include/vgpu/exec/imma_frag.hpp) against the definition, every sign combination.
@@ -1717,7 +1721,7 @@ vgpu_unit_test(test_wmma_generic_fast)
 # results against their general forms must not move a bit with the level.
 # The AVX-512 table is the default on a host that has it, so the 256-bit tile kernels are pinned with VGPU_SIMD=avx2 in a third run (a host without
 # AVX-512 runs the default as AVX2 and these as the same code).
-foreach(_t test_mma_fast test_mma_tiles test_wgmma_fast test_tcgen05_tiles test_wmma_generic_fast test_tile_mma test_tc_ampere_fast)
+foreach(_t test_mma_fast test_mma_tiles test_wgmma_fast test_tcgen05_tiles test_wmma_generic_fast test_tile_mma test_tc_ampere_fast test_tc_hopper_fast)
   add_test(NAME ${_t}_simd_avx512 COMMAND ${_t})
   set_tests_properties(${_t}_simd_avx512 PROPERTIES ENVIRONMENT "VGPU_SIMD=avx512")
   add_test(NAME ${_t}_simd_avx2 COMMAND ${_t})
