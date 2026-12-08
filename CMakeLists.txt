@@ -4655,6 +4655,10 @@ if(Python3_Interpreter_FOUND)
   # The profile counts in docs/status.md (and the digits restated in README, CONTRIBUTING, ARCHITECTURE) match the profile files.
   add_test(NAME lint_profile_counts
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_profile_counts.py ${CMAKE_SOURCE_DIR})
+  # Architecture facts of five microbenchmark papers (arXiv 2507.10789, 2501.12084, 2605.04178, 2508.12743, 2610.20354) against the profiles
+  # (docs/numerics/architecture-microbenchmark-papers.md; seconds, no build, no GPU).
+  add_test(NAME lint_paper_arch_facts
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_paper_arch_facts.py ${CMAKE_SOURCE_DIR})
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})
