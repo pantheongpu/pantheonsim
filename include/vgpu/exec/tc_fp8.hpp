@@ -90,6 +90,7 @@ inline double fp8_round(int64_t S, int g, bool f16, int out_bits) {
     }
     at = lsb;
   }
+  if (r == 0) return 0.0;   // a negative sum that rounds to nothing is +0 (RTX PRO 6000, e5m2 f16 accumulator, vectors 3445 3901 4033)
   const double v = std::ldexp(static_cast<double>(r), at);
   return neg ? -v : v;
 }

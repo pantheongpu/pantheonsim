@@ -70,13 +70,21 @@ double to_half(double x) {
 // How many vectors of a file a rule reproduces bit for bit (a NaN matches a NaN: the canonical pattern is the engine's business).
 size_t reproduced(const Fp8SumRule& r, bool f16, bool e5m2, const std::vector<Vec>& vs) {
   const int emin = e5m2 ? kEminE5M2 : kEminE4M3;
-  size_t ok = 0;
+  size_t ok = 0, shown = 0;
   for (const Vec& v : vs) {
     double a[32], b[32];
     for (int k = 0; k < 32; ++k) a[k] = v.a[k], b[k] = v.b[k];
     const double c = f16 ? to_half(v.c) : static_cast<double>(v.c);
     const float got = static_cast<float>(fp8_dot(r, f16, emin, emin, a, 1, b, 1, 32, c));
-    if (std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(v.d) || (std::isnan(got) && std::isnan(v.d))) ++ok;
+    if (std::bit_cast<uint32_t>(got) == std::bit_cast<uint32_t>(v.d) || (std::isnan(got) && std::isnan(v.d))) {
+      ++ok;
+    } else if (shown < 5) {
+      ++shown;
+      std::fprintf(stderr, "  vector %zu: c 0x%08x, a[0..3] 0x%08x 0x%08x 0x%08x 0x%08x, b[0..3] 0x%08x 0x%08x 0x%08x 0x%08x, expected 0x%08x, got 0x%08x\n", static_cast<size_t>(&v - vs.data()),
+                   std::bit_cast<uint32_t>(v.c), std::bit_cast<uint32_t>(v.a[0]), std::bit_cast<uint32_t>(v.a[1]), std::bit_cast<uint32_t>(v.a[2]), std::bit_cast<uint32_t>(v.a[3]),
+                   std::bit_cast<uint32_t>(v.b[0]), std::bit_cast<uint32_t>(v.b[1]), std::bit_cast<uint32_t>(v.b[2]), std::bit_cast<uint32_t>(v.b[3]), std::bit_cast<uint32_t>(v.d),
+                   std::bit_cast<uint32_t>(got));
+    }
   }
   return ok;
 }
@@ -102,6 +110,21 @@ VTEST(the_card_vectors) {
     VCHECK_EQ(vs.size(), size_t{5000});
     const size_t ok = reproduced(*r, f.f16, f.e5m2, vs);
     if (ok != vs.size()) throw vtest::Failure(std::string(f.name) + ": the rule reproduces " + std::to_string(ok) + " of " + std::to_string(vs.size()));
+  }
+}
+
+// Three vectors of the e5m2 f16-accumulator file whose sum is negative and rounds to nothing (C is +0): the card gives +0 (0x00000000), the engine gave -0.
+VTEST(a_negative_sum_that_rounds_to_nothing_is_plus_zero) {
+  const std::vector<Vec> vs = read_gz("rtx-pro-6000-server.mma.e5m2.fp16.txt.gz");
+  const Fp8SumRule* r = fp8_sum_rule(Fp8Sum::Sm120);
+  for (size_t i : {size_t{3445}, size_t{3901}, size_t{4033}}) {
+    VCHECK(i < vs.size());
+    const Vec& v = vs[i];
+    VCHECK_EQ(std::bit_cast<uint32_t>(v.d), uint32_t{0});
+    double a[32], b[32];
+    for (int k = 0; k < 32; ++k) a[k] = v.a[k], b[k] = v.b[k];
+    const double got = fp8_dot(*r, true, kEminE5M2, kEminE5M2, a, 1, b, 1, 32, to_half(v.c));
+    VCHECK(got == 0.0 && !std::signbit(got));
   }
 }
 
