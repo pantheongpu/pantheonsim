@@ -688,11 +688,27 @@ inline float chunk_finite_raw(const float* a, size_t astride, const float* b, si
   return chunk_finite(da, 1, db, 1, n, acc, acc_f16);
 }
 
+// The same for a rule with other numbers (the general form at the end of this file: chunk_finite_wide), and the Ampere one for GRID 25.
+inline float chunk_finite_wide(const Dec* a, size_t astride, const Dec* b, size_t bstride, unsigned n, float acc, bool acc_f16, int grid);
+template <int GRID>
+inline float chunk_finite_raw_g(const float* a, size_t astride, const float* b, size_t bstride, unsigned n, float acc, bool acc_f16, int emin) {
+  if constexpr (GRID == 25) {
+    return chunk_finite_raw(a, astride, b, bstride, n, acc, acc_f16, emin);
+  } else {
+    Dec da[16], db[16];
+    for (unsigned t = 0; t < n; ++t) {
+      da[t] = decode_operand(a[t * astride], emin);
+      db[t] = decode_operand(b[t * bstride], emin);
+    }
+    return chunk_finite_wide(da, 1, db, 1, n, acc, acc_f16, GRID);
+  }
+}
+
 #ifdef VGPU_TC86_AVX2
 // The chunks of eight lanes that mma_avx2_chunked_f does not finish in vector form: the lanes with an infinity or a NaN (`special`), those whose scale
 // 2^-g is out of range (`bad`) and those whose sum needs the rounding of the scalar form (`redo`); the other lanes of `res` stay. Out of line and cold,
 // so that the hot loop is only its vector code (the eight rows' copies of this were a third of the function, between the hot lines).
-template <unsigned NC, bool ACC16>
+template <unsigned NC, bool ACC16, int GRID = 25>
 __attribute__((target("avx2"), noinline, cold)) __m256i mma_f_fix(__m256i S, __m256i g, __m256i accb, __m256i res, unsigned redo, unsigned special, unsigned bad,
                                                                   const float* a, const float* b, size_t ldb, int emin) {
   alignas(32) int32_t Sv[8], gv[8];
@@ -705,11 +721,22 @@ __attribute__((target("avx2"), noinline, cold)) __m256i mma_f_fix(__m256i S, __m
     if (special >> l & 1)
       out[l] = std::bit_cast<uint32_t>(chunk_special(a, 1, b + l, ldb, NC, std::bit_cast<float>(accv[l])));
     else if (bad >> l & 1)
-      out[l] = std::bit_cast<uint32_t>(chunk_finite_raw(a, 1, b + l, ldb, NC, std::bit_cast<float>(accv[l]), ACC16, emin));
+      out[l] = std::bit_cast<uint32_t>(chunk_finite_raw_g<GRID>(a, 1, b + l, ldb, NC, std::bit_cast<float>(accv[l]), ACC16, emin));
     else if (redo >> l & 1)
       out[l] = std::bit_cast<uint32_t>(ACC16 ? detail::to_f16_rn(Sv[l], gv[l]) : detail::to_f32_rz(Sv[l], gv[l]));
   }
   return _mm256_load_si256(reinterpret_cast<const __m256i*>(out));
+}
+
+// A chunk of sixteen terms (the Hopper rule's) can pass 2^31: each is below 2^27 and the accumulator's below 2^26, so sixteen and the
+// accumulator reach 16 x (2^27 - 1) + 2^26 (tests/unit/test_tc_ampere.cpp, the overflow case). The first eight and the accumulator (below
+// 2^30 + 2^26) and the last eight (below 2^30) are summed apart and added once; a lane whose 32-bit total wrapped, or is -2^31 (whose magnitude
+// the conversions cannot take), is marked to be done by the scalar rule. A lane that did not wrap has the exact sum.
+__attribute__((target("avx2"))) inline __m256i add_halves_avx2(__m256i S1, __m256i S2, __m256i& wrapped) {
+  const __m256i sum = _mm256_add_epi32(S1, S2);
+  wrapped = _mm256_or_si256(_mm256_srai_epi32(_mm256_and_si256(_mm256_xor_si256(S1, sum), _mm256_xor_si256(S2, sum)), 31),
+                            _mm256_cmpeq_epi32(sum, _mm256_set1_epi32(static_cast<int>(0x80000000u))));
+  return sum;
 }
 
 // mma_avx2_chunked with the products formed in floating point. A tf32, bf16 or f16 operand has at most 11 significant bits, so the product of
@@ -721,9 +748,13 @@ __attribute__((target("avx2"), noinline, cold)) __m256i mma_f_fix(__m256i S, __m
 // below 1 after the scaling truncates to 0 whatever the multiply does with it, and a term is below 2^27 (the sum of nine is below 2^31).
 // What the float form cannot say stays on the old path: a chunk whose g puts 2^-g outside the float range (a subnormal accumulator and
 // nothing to speak of beside it) is finished by the scalar rule, as are the chunks with an infinity or a NaN.
-template <unsigned NC, bool ACC16>
+//
+// GRID: the rule's cut, 25 (Ampere: chunks of 8 or 4) or 26 (the Hopper rule, with NC 16 and an f32 accumulator only: a chunk_finite_wide
+// in vector form, the lanes the vector code does not finish by chunk_finite_wide itself; add_halves_avx2 for the sum's width).
+template <unsigned NC, bool ACC16, int GRID = 25>
 __attribute__((target("avx2"), aligned(64))) inline bool mma_avx2_chunked_f(unsigned M, unsigned N, unsigned K, int emin, const float* A, size_t lda, const float* B,
                                                               size_t ldb, const float* C, size_t ldc, float* D, size_t ldd) {
+  static_assert((GRID == 25 && NC <= 8) || (GRID == 26 && NC == 16 && !ACC16), "the Ampere rule's chunks, or the Hopper rule's with an f32 accumulator");
   constexpr unsigned kMaxM = 32, kMaxN = 32, kMaxK = 16;
   alignas(32) float bf[kMaxK * kMaxN];
   alignas(32) int32_t bterm[kMaxK * kMaxN];
@@ -731,7 +762,7 @@ __attribute__((target("avx2"), aligned(64))) inline bool mma_avx2_chunked_f(unsi
   alignas(32) float af[kMaxM * kMaxK + 8];
   alignas(32) int32_t aterm[kMaxM * kMaxK + 8];
   const __m256i zero = _mm256_setzero_si256(), c255 = _mm256_set1_epi32(255), cff = _mm256_set1_epi32(0xff), c7fffff = _mm256_set1_epi32(0x7fffff),
-                one = _mm256_set1_epi32(1), c25 = _mm256_set1_epi32(25), c127 = _mm256_set1_epi32(127), c150 = _mm256_set1_epi32(150),
+                one = _mm256_set1_epi32(1), c25 = _mm256_set1_epi32(GRID), c127 = _mm256_set1_epi32(127), c150 = _mm256_set1_epi32(150),
                 cnoterm = _mm256_set1_epi32(kNoTerm), cemin = _mm256_set1_epi32(emin), cmask = _mm256_set1_epi32(static_cast<int>(0xffffe000u));
   // The exponent fields seen, per side: the largest (an infinity or a NaN counts as 255, which sends the call to the integer kernel when the
   // other side has anything but zeros) and, as an unsigned number, the smallest minus one (a zero is then the largest); and whether a float
@@ -853,10 +884,26 @@ __attribute__((target("avx2"), aligned(64))) inline bool mma_avx2_chunked_f(unsi
         VGPU_TC86_UNROLL
         for (unsigned r = 0; r < R; ++r) {
           const float* const ap = afl + size_t{i0 + r} * Kl + k0;
-          VGPU_TC86_UNROLL
-          for (unsigned t = 0; t < NC; ++t) {
-            const __m256 x = _mm256_mul_ps(_mm256_broadcast_ss(ap + t), _mm256_load_ps(bp + size_t{t} * Nl));
-            S[r] = _mm256_add_epi32(S[r], _mm256_cvttps_epi32(_mm256_mul_ps(x, scale[r])));
+          if constexpr (NC <= 8) {
+            VGPU_TC86_UNROLL
+            for (unsigned t = 0; t < NC; ++t) {
+              const __m256 x = _mm256_mul_ps(_mm256_broadcast_ss(ap + t), _mm256_load_ps(bp + size_t{t} * Nl));
+              S[r] = _mm256_add_epi32(S[r], _mm256_cvttps_epi32(_mm256_mul_ps(x, scale[r])));
+            }
+          } else {   // (sixteen terms: two halves, see add_halves_avx2; a lane that wrapped is done by the scalar rule)
+            __m256i S2 = zero, wrapped;
+            VGPU_TC86_UNROLL
+            for (unsigned t = 0; t < 8; ++t) {
+              const __m256 x = _mm256_mul_ps(_mm256_broadcast_ss(ap + t), _mm256_load_ps(bp + size_t{t} * Nl));
+              S[r] = _mm256_add_epi32(S[r], _mm256_cvttps_epi32(_mm256_mul_ps(x, scale[r])));
+            }
+            VGPU_TC86_UNROLL
+            for (unsigned t = 8; t < NC; ++t) {
+              const __m256 x = _mm256_mul_ps(_mm256_broadcast_ss(ap + t), _mm256_load_ps(bp + size_t{t} * Nl));
+              S2 = _mm256_add_epi32(S2, _mm256_cvttps_epi32(_mm256_mul_ps(x, scale[r])));
+            }
+            S[r] = add_halves_avx2(S[r], S2, wrapped);
+            badg[r] = _mm256_or_si256(badg[r], wrapped);
           }
         }
         __m256i res[R], snz[R], inrange[R];
@@ -873,7 +920,7 @@ __attribute__((target("avx2"), aligned(64))) inline bool mma_avx2_chunked_f(unsi
           const unsigned special = static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(acc_nonfin[r])));
           const unsigned bad = static_cast<unsigned>(_mm256_movemask_ps(_mm256_castsi256_ps(badg[r])));
           if (__builtin_expect(redo | special | bad, 0))
-            res[r] = mma_f_fix<NC, ACC16>(S[r], g[r], accb[r], res[r], redo, special, bad, &Al[(i0 + r) * lda + k0], &Bl[k0 * ldbl + jb * 8], ldbl, emin_l);
+            res[r] = mma_f_fix<NC, ACC16, GRID>(S[r], g[r], accb[r], res[r], redo, special, bad, &Al[(i0 + r) * lda + k0], &Bl[k0 * ldbl + jb * 8], ldbl, emin_l);
           accb[r] = res[r];
         }
       }
@@ -956,7 +1003,7 @@ __attribute__((VGPU_TC86_T512)) inline void sum_to_f16_avx512(__m512i S, __m512i
 }
 
 // mma_f_fix on sixteen lanes (a unit as described above): the lanes the vector form does not finish.
-template <unsigned NC, bool ACC16, bool PAIR>
+template <unsigned NC, bool ACC16, bool PAIR, int GRID = 25>
 __attribute__((VGPU_TC86_T512, noinline, cold)) __m512i mma_f_fix512(__m512i S, __m512i g, __m512i accb, __m512i res, unsigned redo, unsigned special, unsigned bad,
                                                                      const float* a, size_t lda, const float* b, size_t ldb, int emin) {
   alignas(64) int32_t Sv[16], gv[16];
@@ -971,7 +1018,7 @@ __attribute__((VGPU_TC86_T512, noinline, cold)) __m512i mma_f_fix512(__m512i S, 
     if (special >> l & 1)
       out[l] = std::bit_cast<uint32_t>(chunk_special(al, 1, bl, ldb, NC, std::bit_cast<float>(accv[l])));
     else if (bad >> l & 1)
-      out[l] = std::bit_cast<uint32_t>(chunk_finite_raw(al, 1, bl, ldb, NC, std::bit_cast<float>(accv[l]), ACC16, emin));
+      out[l] = std::bit_cast<uint32_t>(chunk_finite_raw_g<GRID>(al, 1, bl, ldb, NC, std::bit_cast<float>(accv[l]), ACC16, emin));
     else if (redo >> l & 1)
       out[l] = std::bit_cast<uint32_t>(ACC16 ? detail::to_f16_rn(Sv[l], gv[l]) : detail::to_f32_rz(Sv[l], gv[l]));
   }
@@ -982,9 +1029,11 @@ __attribute__((VGPU_TC86_T512, noinline, cold)) __m512i mma_f_fix512(__m512i S, 
 // the caller checks mma_avx512_f_shape first).
 inline bool mma_avx512_f_shape(unsigned M, unsigned N) { return N % 16 == 0 || (N == 8 && M % 2 == 0); }
 
-template <unsigned NC, bool ACC16>
+// (GRID as for mma_avx2_chunked_f.)
+template <unsigned NC, bool ACC16, int GRID = 25>
 __attribute__((VGPU_TC86_T512, aligned(64), noinline)) inline bool mma_avx512_chunked_f(unsigned M, unsigned N, unsigned K, int emin, const float* A, size_t lda, const float* B,
                                                                               size_t ldb, const float* C, size_t ldc, float* D, size_t ldd) {
+  static_assert((GRID == 25 && NC <= 8) || (GRID == 26 && NC == 16 && !ACC16), "the Ampere rule's chunks, or the Hopper rule's with an f32 accumulator");
   constexpr unsigned kMaxM = 32, kMaxN = 32, kMaxK = 16;
   alignas(64) float bf[kMaxK * kMaxN];
   alignas(64) int32_t bterm[kMaxK * kMaxN];
@@ -1116,7 +1165,7 @@ __attribute__((VGPU_TC86_T512, aligned(64), noinline)) inline bool mma_avx512_ch
     const size_t bstride = PAIR ? 16 : Nl;
     const int emin_l = emin;
     const __m512i cff = _mm512_set1_epi32(0xff), c7fffff = _mm512_set1_epi32(0x7fffff), c255 = _mm512_set1_epi32(255), c150 = _mm512_set1_epi32(150),
-                  c127 = _mm512_set1_epi32(127), c25 = _mm512_set1_epi32(25), one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512(),
+                  c127 = _mm512_set1_epi32(127), c25 = _mm512_set1_epi32(GRID), one = _mm512_set1_epi32(1), zero = _mm512_setzero_si512(),
                   idx_in = _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15),     // lane 2j + r <- r * 8 + j
                   idx_out = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);    // r * 8 + j <- lane 2j + r
     // (the A side of unit u at k: a broadcast of one number, or of a pair)
@@ -1172,10 +1221,30 @@ __attribute__((VGPU_TC86_T512, aligned(64), noinline)) inline bool mma_avx512_ch
         }
         VGPU_TC86_UNROLL
         for (unsigned r = 0; r < R; ++r) {
-          VGPU_TC86_UNROLL
-          for (unsigned t = 0; t < NC; ++t) {
-            const __m512 x = _mm512_mul_ps(bcast_f(u0 + r, k0 + t), _mm512_load_ps(bp + size_t{t} * bstride));
-            S[r] = _mm512_add_epi32(S[r], _mm512_cvttps_epi32(_mm512_mul_ps(x, scale[r])));
+          if constexpr (NC <= 8) {
+            VGPU_TC86_UNROLL
+            for (unsigned t = 0; t < NC; ++t) {
+              const __m512 x = _mm512_mul_ps(bcast_f(u0 + r, k0 + t), _mm512_load_ps(bp + size_t{t} * bstride));
+              S[r] = _mm512_add_epi32(S[r], _mm512_cvttps_epi32(_mm512_mul_ps(x, scale[r])));
+            }
+          } else {   // (sixteen terms: two halves, as in mma_avx2_chunked_f; a lane that wrapped, or reads -2^31, is done by the scalar rule)
+            __m512i S2 = zero;
+            VGPU_TC86_UNROLL
+            for (unsigned t = 0; t < 8; ++t) {
+              const __m512 x = _mm512_mul_ps(bcast_f(u0 + r, k0 + t), _mm512_load_ps(bp + size_t{t} * bstride));
+              S[r] = _mm512_add_epi32(S[r], _mm512_cvttps_epi32(_mm512_mul_ps(x, scale[r])));
+            }
+            VGPU_TC86_UNROLL
+            for (unsigned t = 8; t < NC; ++t) {
+              const __m512 x = _mm512_mul_ps(bcast_f(u0 + r, k0 + t), _mm512_load_ps(bp + size_t{t} * bstride));
+              S2 = _mm512_add_epi32(S2, _mm512_cvttps_epi32(_mm512_mul_ps(x, scale[r])));
+            }
+            const __m512i sum = _mm512_add_epi32(S[r], S2);
+            const __mmask16 wrapped = static_cast<__mmask16>(
+                _mm512_movepi32_mask(_mm512_and_si512(_mm512_xor_si512(S[r], sum), _mm512_xor_si512(S2, sum))) |
+                _mm512_cmpeq_epi32_mask(sum, _mm512_set1_epi32(static_cast<int>(0x80000000u))));
+            S[r] = sum;
+            badg[r] = static_cast<__mmask16>(badg[r] | wrapped);
           }
         }
         VGPU_TC86_UNROLL
@@ -1189,7 +1258,7 @@ __attribute__((VGPU_TC86_T512, aligned(64), noinline)) inline bool mma_avx512_ch
           const unsigned redo = static_cast<unsigned>(snz & ~inrange & 0xffffu), special = acc_nonfin[r], bad = badg[r];
           if (__builtin_expect(redo | special | bad, 0)) {
             const size_t row = PAIR ? 2 * size_t{u0 + r} : size_t{u0 + r};
-            res = mma_f_fix512<NC, ACC16, PAIR>(S[r], g[r], accb[r], res, redo, special, bad, &Al[row * ldal + k0], ldal, &Bl[size_t{k0} * ldbl + (PAIR ? 0 : jb * 16)], ldbl, emin_l);
+            res = mma_f_fix512<NC, ACC16, PAIR, GRID>(S[r], g[r], accb[r], res, redo, special, bad, &Al[row * ldal + k0], ldal, &Bl[size_t{k0} * ldbl + (PAIR ? 0 : jb * 16)], ldbl, emin_l);
           }
           accb[r] = res;
         }
@@ -1588,10 +1657,24 @@ inline void mma_wide(unsigned M, unsigned N, unsigned K, unsigned chunk, int gri
 inline void mma(const SumRule& r, bool tf32, unsigned M, unsigned N, unsigned K, int emin, bool acc_f16, const float* A, size_t lda, const float* B,
                 size_t ldb, const float* C, size_t ldc, float* D, size_t ldd, unsigned max_chunk = 16) {
   const unsigned chunk = std::min(tf32 ? r.chunk_tf32 : r.chunk, max_chunk);
-  if (r.grid == kAmpereRule.grid && chunk == (tf32 ? kAmpereRule.chunk_tf32 : kAmpereRule.chunk))
+  if (r.grid == kAmpereRule.grid && chunk == (tf32 ? kAmpereRule.chunk_tf32 : kAmpereRule.chunk)) {
     mma(M, N, K, chunk, emin, acc_f16, A, lda, B, ldb, C, ldc, D, ldd);
-  else
-    mma_wide(M, N, K, chunk, r.grid, emin, acc_f16, A, lda, B, ldb, C, ldc, D, ldd);
+    return;
+  }
+#ifdef VGPU_TC86_AVX2
+  // The Hopper rule's f16 and bf16 chunks of 16 with an f32 accumulator (cuBLAS's FP16/BF16 products on compute capability 9.0 and 12.0, and an
+  // H100's HMMA) in vector form: the float-product kernels with the cut at 2^(top - 26), which decline a call (having written nothing) whose
+  // products are not all exact normal floats or that holds an infinity or a NaN, and finish by chunk_finite_wide every lane they cannot say
+  // (tests/unit/test_tc_hopper_fast.cpp holds them to mma_wide). Everything else is the general form.
+  static_assert(kHopperRule.grid == 26 && kHopperRule.chunk == 16, "the kernels below are instantiated for these numbers");
+  if (r.grid == kHopperRule.grid && chunk == 16 && !acc_f16 && K == 16 && N % 8 == 0 && simd::enabled() && simd::kernels().level != simd::Level::Base) {
+    const bool done = simd::kernels().level == simd::Level::Avx512 && mma_avx512_f_shape(M, N)
+                          ? mma_avx512_chunked_f<16, false, 26>(M, N, K, emin, A, lda, B, ldb, C, ldc, D, ldd)
+                          : mma_avx2_chunked_f<16, false, 26>(M, N, K, emin, A, lda, B, ldb, C, ldc, D, ldd);
+    if (done) return;
+  }
+#endif
+  mma_wide(M, N, K, chunk, r.grid, emin, acc_f16, A, lda, B, ldb, C, ldc, D, ldd);
 }
 
 }  // namespace vgpu::exec::tc86
