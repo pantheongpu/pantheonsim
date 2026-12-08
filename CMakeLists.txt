@@ -3195,6 +3195,18 @@ if(TARGET vgpucudart)
   add_test(NAME test_runtime_gl_exports COMMAND test_runtime_gl_exports)
   set_tests_properties(test_runtime_gl_exports PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/rtx3060;VGPU_DEVICE_COUNT=2;VGPU_QUIET=1")
 endif()
+# The entry points CUDA 13.1 to 13.5 added or renamed (nvidia/docs/newer-cuda.md): no toolkit header is needed, the test spells
+# its own prototypes. The cublasLt names are checked when that shim is built.
+if(TARGET vgpucuda AND TARGET vgpucudart AND TARGET vgpunvjitlink AND TARGET vgpunvrtc)
+  add_executable(test_newer_cuda_exports nvidia/tests/unit/test_newer_cuda_exports.cpp)
+  target_link_libraries(test_newer_cuda_exports PRIVATE -Wl,--no-as-needed vgpucuda vgpucudart vgpunvjitlink vgpunvrtc ${CMAKE_DL_LIBS})
+  if(TARGET vgpucublaslt)
+    target_link_libraries(test_newer_cuda_exports PRIVATE -Wl,--no-as-needed vgpucublaslt)
+  endif()
+  add_test(NAME test_newer_cuda_exports COMMAND test_newer_cuda_exports)
+  set_tests_properties(test_newer_cuda_exports PROPERTIES
+    ENVIRONMENT "VGPU_GPU=nvidia/rtx3060;VGPU_QUIET=1;ASAN_OPTIONS=detect_leaks=1:detect_odr_violation=0")
+endif()
 # The structures the driver shim declares for itself are cuda.h's (compile-time checks only).
 if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
   add_executable(test_driver_abi_sweep nvidia/tests/unit/test_driver_abi_sweep.cpp)

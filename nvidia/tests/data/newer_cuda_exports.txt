@@ -1,0 +1,55 @@
+# Entry points the CUDA 13.3, 13.4 and 13.5 headers declare and the 13.2 headers do not, and what this simulator does with each.
+# Made 2026-12-08 by diffing the declarations in the NVIDIA apt packages (ubuntu2404 x86_64 repository) cuda-cudart-dev,
+# cuda-nvrtc-dev, libnvjitlink-dev, libcublas-dev, libcusolver-dev, libcusparse-dev, cuda-cupti-dev and cuda-nvml-dev of
+# 13.2.x, 13.3.x, 13.4.x and 13.5.x (libcublas-dev and libcufft-dev of 13.2 and 13.5 only). Nothing was built or run against
+# NVIDIA's libraries; the header is the only source, and it gives parameter lists, not results.
+# columns: library | name | first CUDA version whose header declares it | what this repository does (see nvidia/docs/newer-cuda.md)
+# refuse = exported, answers NOT_SUPPORTED once on stderr; forward = same as the earlier form; open = still missing from the shim
+driver|cuLogicalEndpointAddDevice|13.3|refuse
+driver|cuLogicalEndpointBindAddr|13.3|refuse
+driver|cuLogicalEndpointBindMem|13.3|refuse
+driver|cuLogicalEndpointCreate|13.3|refuse
+driver|cuLogicalEndpointDestroy|13.3|refuse
+driver|cuLogicalEndpointExport|13.3|refuse
+driver|cuLogicalEndpointGetLimits|13.3|refuse
+driver|cuLogicalEndpointIdRelease|13.3|refuse
+driver|cuLogicalEndpointIdReserve|13.3|refuse
+driver|cuLogicalEndpointImport|13.3|refuse
+driver|cuLogicalEndpointQuery|13.3|refuse
+driver|cuLogicalEndpointUnbind|13.3|refuse
+driver|cuStreamBeginRecaptureToGraph|13.3|refuse
+driver|cuCheckpointOperationComplete|13.4|refuse
+driver|cuDeviceGetCliqueCount|13.4|refuse
+driver|cuDeviceGetCliqueInfo|13.4|refuse
+driver|cuDeviceGetFabricClusterUuid|13.4|refuse
+driver|cuGraphAddNode_v3|13.4|forward
+driver|cuGraphNodeSetParams_v2|13.4|forward
+driver|cuMemGetLocationInfo|13.4|refuse
+driver|cuFabricCpyBatchAsync|13.5|refuse
+driver|cuTensorMapSetAllocationClass|13.5|refuse
+runtime|cudaStreamBeginRecaptureToGraph|13.3|refuse
+runtime|cudaMemGetLocationInfo|13.4|refuse
+nvrtc|nvrtcGetBundledHeadersInfo|13.3|answered (none bundled)
+nvrtc|nvrtcInstallBundledHeaders|13.3|answered (fails: none bundled)
+nvrtc|nvrtcRemoveBundledHeaders|13.3|answered (fails: none bundled)
+nvjitlink|nvJitLinkGetLinkedLTOIRSize|13.3|answered (no LTO-IR output)
+nvjitlink|nvJitLinkGetLinkedLTOIR|13.3|answered (no LTO-IR output)
+nvjitlink|__nvJitLink*_13_1 .. _13_5 (the versioned names every 13.x nvJitLink.h imports)|13.1|exported
+cublasLt|cublasLtMatmulAlgoGetHeuristicForStream|13.5|forward
+cublasLt|cublasLtMatmulAlgoCheckForStream|13.5|forward
+cusolver|cusolverDnXsytrf_bufferSize|13.4|open
+cusolver|cusolverDnXsytrf|13.4|open
+cusolver|cusolverDnXhetrf_bufferSize|13.4|open
+cusolver|cusolverDnXhetrf|13.4|open
+cusolver|cusolverDnXhetrs_bufferSize|13.4|open
+cusolver|cusolverDnXhetrs|13.4|open
+cusolver|cusolverDnXsygvStridedBatched_bufferSize|13.5|open
+cusolver|cusolverDnXsygvStridedBatched|13.5|open
+cusparse|cusparseSpGEAM, _bufferSize, _createDescr, _destroyDescr, _nnz|13.3|open
+cusparse|cusparseSpMVGeneric, _bufferSize, _preprocess, cusparseSpMV_createDescr, _destroyDescr, cusparseSpMVDescrGetParam, cusparseSpMVDescrSetParam|13.5|open
+cusparse|cusparseSpMatConvert, _analysis, _bufferSize, cusparseSpMatConvertDescrCreate, cusparseSpMatConvertDescrDestroy, cusparseSpMatGetPointers, cusparseSpMatGetSizes, cusparseSpMatSetPointers|13.5|open
+cupti|cuptiActivityEnableDriverApi_v2, cuptiActivityEnableRuntimeApi_v2, cuptiActivityGetNextRecord_v2, cuptiActivityGetNumDroppedRecords_v2, cuptiActivityPopExternalCorrelationId_v2, cuptiActivityPushExternalCorrelationId_v2, cuptiGetTimestamp_v2, cuptiProfilerHostSetDevicePartitionInfo, cuptiRangeProfilerGetDevicePartitionInfo|13.3|open
+cupti|cuptiClockControlGetStatus, cuptiClockControlLock, cuptiClockControlUnlock, cuptiGetCudaEventId|13.4|open
+nvml|nvmlDeviceGetAccountingStats_v2, nvmlDeviceGetBBXTimeData_v1, nvmlSystemGetCPER_v1|13.3|open
+nvml|15 names (adaptive TGP, bank remapper, fabric info v4, memory limits, NVLink telemetry, perf metrics samples, NVLink BW mode, event-set context and operational events, nvmlEventSetWait_v3)|13.4|open
+nvml|nvmlDeviceGetGpuFabricInfo_v5, nvmlDeviceGetGpuUptime_v1, nvmlDeviceGetNvLinkInfo_v3, five NVLink NVLE and remap-table names, nvmlSystemGetConfComputeSettings_v2|13.5|open

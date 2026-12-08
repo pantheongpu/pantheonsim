@@ -13173,6 +13173,8 @@ VGPU_EXPORT cudaError_t cudaStreamIsCapturing(cudaStream_t stream, cudaStreamCap
 #include "runtime_sweep.inc"
 // And the ones only the CUDA 13.2 header declares.
 #include "runtime_132.inc"
+// And the ones only the CUDA 13.3 and 13.4 headers declare.
+#include "runtime_133.inc"
 
 /* ===================================================================== */
 /* Per-thread default stream                                             */
@@ -13202,6 +13204,7 @@ VGPU_PT_ALIAS(cudaMemset_ptds, cudaMemset)
 VGPU_PT_ALIAS(cudaMemset2D_ptds, cudaMemset2D)
 VGPU_PT_ALIAS(cudaMemset3D_ptds, cudaMemset3D)
 VGPU_PT_ALIAS(cudaMemset3DAsync_ptsz, cudaMemset3DAsync)
+VGPU_PT_ALIAS(cudaStreamBeginRecaptureToGraph_ptsz, cudaStreamBeginRecaptureToGraph)
 VGPU_PT_ALIAS(cudaMemcpy2DToArrayAsync_ptsz, cudaMemcpy2DToArrayAsync)
 VGPU_PT_ALIAS(cudaMemcpy2DFromArrayAsync_ptsz, cudaMemcpy2DFromArrayAsync)
 VGPU_PT_ALIAS(cudaMemcpy2DArrayToArray_ptds, cudaMemcpy2DArrayToArray)

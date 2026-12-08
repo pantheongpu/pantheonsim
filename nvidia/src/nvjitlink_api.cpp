@@ -860,3 +860,48 @@ VGPU_EXPORT nvJitLinkResult nvJitLinkVersion(unsigned int* major, unsigned int* 
 
 VGPU_NVJITLINK_VERSIONED(12_0)
 VGPU_NVJITLINK_VERSIONED(13_0)
+// Every 13.x toolkit's header names its own minor: nvJitLink.h of 13.1, 13.2, 13.3, 13.4 and 13.5 calls
+// __nvJitLinkCreate_13_1 ... _13_5 (read from the headers of those packages, 2026-12-08; none was built against), so a
+// program built with any of them imported names this library did not export and failed to load. The functions are the
+// same under every one of them.
+VGPU_NVJITLINK_VERSIONED(13_1)
+VGPU_NVJITLINK_VERSIONED(13_2)
+VGPU_NVJITLINK_VERSIONED(13_3)
+VGPU_NVJITLINK_VERSIONED(13_4)
+VGPU_NVJITLINK_VERSIONED(13_5)
+
+// The linked LTO-IR, which nvJitLink.h declares from CUDA 13.3 (nvJitLinkGetLinkedLTOIRSize, nvJitLinkGetLinkedLTOIR;
+// the header says it is only available with -lto and is in the LTO-IR container format). This library never produces
+// LTO-IR (its linker's inputs are PTX and SASS, and LTO-IR goes to the toolkit's linker, which hands back a cubin or
+// PTX), so a link made without -lto answers NVJITLINK_ERROR_LTO_NOT_ENABLED, as the header documents for it, and a
+// link made with it answers NVJITLINK_ERROR_INTERNAL with a line in the error log. Not measured against NVIDIA's.
+static nvJitLinkResult ltoir_unavailable(Link* L) {
+  if (!L->lto) {
+    L->error_log += "ERROR: the linked LTO-IR is only available when linking with -lto\n";
+    return NVJITLINK_ERROR_LTO_NOT_ENABLED;
+  }
+  L->error_log += "ERROR: VirtualGPU's nvJitLink does not produce linked LTO-IR\n";
+  return NVJITLINK_ERROR_INTERNAL;
+}
+VGPU_EXPORT nvJitLinkResult nvJitLinkGetLinkedLTOIRSize(nvJitLinkHandle handle, size_t* size) {
+  Link* L = get(handle);
+  if (!L) return handle ? NVJITLINK_ERROR_INVALID_INPUT : NVJITLINK_ERROR_NULL_INPUT;
+  if (!size) return NVJITLINK_ERROR_NULL_INPUT;
+  return ltoir_unavailable(L);
+}
+VGPU_EXPORT nvJitLinkResult nvJitLinkGetLinkedLTOIR(nvJitLinkHandle handle, void* ltoir) {
+  Link* L = get(handle);
+  if (!L) return handle ? NVJITLINK_ERROR_INVALID_INPUT : NVJITLINK_ERROR_NULL_INPUT;
+  if (!ltoir) return NVJITLINK_ERROR_NULL_INPUT;
+  return ltoir_unavailable(L);
+}
+#define VGPU_NVJITLINK_LTOIR(ver)                                                                  \
+  VGPU_EXPORT nvJitLinkResult __nvJitLinkGetLinkedLTOIRSize_##ver(nvJitLinkHandle h, size_t* s) {  \
+    return nvJitLinkGetLinkedLTOIRSize(h, s);                                                      \
+  }                                                                                                \
+  VGPU_EXPORT nvJitLinkResult __nvJitLinkGetLinkedLTOIR_##ver(nvJitLinkHandle h, void* l) {        \
+    return nvJitLinkGetLinkedLTOIR(h, l);                                                          \
+  }
+VGPU_NVJITLINK_LTOIR(13_3)
+VGPU_NVJITLINK_LTOIR(13_4)
+VGPU_NVJITLINK_LTOIR(13_5)
