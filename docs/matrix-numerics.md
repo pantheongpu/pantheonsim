@@ -68,7 +68,7 @@ had the right chain on sm_90 and sm_100 already; the PTX interpreter had the seq
 | 10.0 (Blackwell) | b200, gb200 | `Hopper` by default (since 2026-11-16; before: `Sequential`) | inferred: data recorded by others on a B200, not run by us | Khattak-Mikaitis's 20,000 B200 vectors: 0 mismatches with `Hopper`, 8,020 with `Sequential`; MMA-Sim gives Blackwell the same numbers |
 | 12.0 (Blackwell) | rtx5090, rtx-pro-4500, rtx-pro-6000, rtx-pro-6000-server, rtx-pro-6000-max-q | `Hopper` by default (since 2026-11-17; before: `Sequential`, with `Hopper` opt-in) | measured on rtx-pro-6000-server (RTX PRO 6000 Blackwell Server Edition); inferred on the other four | both probes print the H100's lines, FTTN width 16 and 191.875, the six corners and 8,388,608 of 8,388,608 dump results are the `Hopper` rule's; MMA-Sim gives RTX PRO 6000 Blackwell the same numbers |
 | 10.3, 10.7, 11.0, 12.1, 8.7 | b300, vr200, thor, gb10 | `Sequential` | unmeasured | no source covers them |
-| 7.0 (Volta) | no profile | - | published, and a card of ours run 2026-12-07 (no profile yet) | block 4, no extra bit (`G` 24). A Tesla V100-SXM2-32GB (AWS p3dn.24xlarge, nvcc 12.3) reproduces 4,194,304 of 4,194,304 wmma f16 results (both accumulators) with `chunk=4,grid=24,trunc,rz`; the `Ampere` rule (chunk 8, grid 25) reproduces 4,193,628 and the `Hopper` rule 4,193,134. A V100 profile would be new, and CUDA 13 cannot build sm_70. **Disagreement with the t4 and rtx2080ti profiles**: their `Ampere` wmma f16 rule is not the V100's (3 of 56 `simd_lane_forms` lines differ from `simd_lane_forms.t4.txt`: `wmma_f16_f32acc random`, `wmma_f16_f16acc random`, `wmma_f16_f16acc edges`; vectors in `nvidia/tests/data/card/v100/dump/fit-ampere.txt`) |
+| 7.0 (Volta) | v100 | `Volta` (f16 only: a Volta card has no bf16 or tf32 form; chunks of 4, grid 24) | measured (profile `nvidia/v100`, 2026-12-08) | block 4, no extra bit (`G` 24). A Tesla V100-SXM2-32GB (AWS p3dn.24xlarge, nvcc 12.3) reproduces 4,194,304 of 4,194,304 wmma f16 results (both accumulators) with `chunk=4,grid=24,trunc,rz`; the `Ampere` rule (chunk 8, grid 25) reproduces 4,193,628 and the `Hopper` rule 4,193,134. The profile `nvidia/v100` (new 2026-12-08, `verified: false`: only the sum was run) carries it as `TensorSum::Volta` (`kVoltaSumRule`, the rule `numerics.tensor_sum_m8n8k4: volta` already used); the engines' general form runs it, and the C++ form has not yet been run against the card's dump (no CUDA 13 build of sm_70, and the 4 M results are not in the repository: `tools/fttn/tc_dump_check.cpp <dir> volta` does it where the dump is), only the Python fit that produced the table. cuBLAS on a V100 is **not** measured, so the library shims keep the host sum. **The t4 and rtx2080ti profiles' `Ampere` rule is not the V100's** (they are Turing, whose own card, a T4, was run, so this is a difference between generations, not a fault in either): their `Ampere` wmma f16 rule is not the V100's (3 of 56 `simd_lane_forms` lines differ from `simd_lane_forms.t4.txt`: `wmma_f16_f32acc random`, `wmma_f16_f16acc random`, `wmma_f16_f16acc edges`; vectors in `nvidia/tests/data/card/v100/dump/fit-ampere.txt`) |
 
 For Turing (7.5) the same rule is **measured** for `mma.m8n8k4` (Tesla T4: the 10,000 vectors a V100 recorded, 0 mismatches), `numerics.tensor_sum_m8n8k4`.
 
@@ -79,7 +79,7 @@ is `inferred`; a profile whose capability no card of ours has run is `unknown` a
 
 | Class of `numerics.tensor_sum` in the profile | Profiles |
 |---|---|
-| `measured` | rtx3060, a10g, t4 (its tf32 chunk is `inferred`: no tf32 form on Turing), l4, l40s, a100-sxm4-40gb, h100-pcie, **rtx-pro-6000-server** (`hopper`, 2026-11-17) |
+| `measured` | rtx3060, a10g, t4 (its tf32 chunk is `inferred`: no tf32 form on Turing), l4, l40s, a100-sxm4-40gb, h100-pcie, **rtx-pro-6000-server** (`hopper`, 2026-11-17), **v100** (`volta`, 2026-12-08; its tf32 chunk and `m8n8k4` are `inferred`) |
 | `inferred` | rtx2080ti; a100, a100-80gb-pcie, a30; a10, a40, rtx-a5000, rtx-a6000, rtx3070, rtx3080ti, rtx3090; l40, rtx4080, rtx4090, rtx6000-ada; h100 (the default profile), h100-nvl, h200, h200-nvl, gh200-480gb; **b200, gb200** (`hopper`, from the B200 vectors recorded by Khattak and Mikaitis, 2026-11-16: not a card run of ours, and not run on a GB200); **rtx5090, rtx-pro-4500, rtx-pro-6000, rtx-pro-6000-max-q** (`hopper`, 2026-11-17: from the RTX PRO 6000 Blackwell Server Edition that was run; the same compute capability, other models) |
 | `unknown` | b300, vr200, thor, gb10 (nothing published, no card, no recorded data) |
 
@@ -319,7 +319,7 @@ Its results table against the simulator, per FTTN's own summary row (subnormals 
 |---|---|---|---|---|
 | FP16 A100 | yes / 1 / truncate / 8 | a100: yes / 3 / RTN / 1 (different) | same as paper | A100: same as paper |
 | FP16 H100 | yes / >= 2 / truncate / >= 16 | h100: yes / 3 / RTN / 1 (different) | yes / 1 / truncate / 16 | H100: yes / 1 / truncate / 16 |
-| FP16 V100 | yes / 0 / truncate / 4 | no profile | no profile | V100-SXM2: yes / 0 / truncate / **1** (2026-12-07; FTTN prints block width 1 against the paper's 4, and the card's own chunk from the dump is 4) |
+| FP16 V100 | yes / 0 / truncate / 4 | not run (profile from 2026-12-08) | not run (profile from 2026-12-08) | V100-SXM2: yes / 0 / truncate / **1** (2026-12-07; FTTN prints block width 1 against the paper's 4, and the card's own chunk from the dump is 4) |
 | FP16 MI250X | no / 3 / RTN-TE / 1 | mi250x: yes / 3 / RTN / 16 (different) | default unchanged; opt-in: same as paper | none |
 | FP16 MI100 | yes / 3 / RTN-TE / 4 | no profile | no profile | none |
 | BF16 A100 | yes / 1 / truncate / 8 | different | same as paper | same as paper |
@@ -343,7 +343,7 @@ The motivating example (`D = C - A x B`, the real-number answer is 191.984375):
 
 | | Paper | Simulator before | Simulator now | Our card |
 |---|---|---|---|---|
-| v100 | A100, V100: 0 | no profile | no profile | 0 (Tesla V100-SXM2-32GB, 2026-12-07) |
+| v100 | A100, V100: 0 | not run (profile from 2026-12-08) | not run (profile from 2026-12-08) | 0 (Tesla V100-SXM2-32GB, 2026-12-07) |
 | t4, rtx3060, rtx3080ti, a10g, a100, l4, l40s | A100, V100: 0 | 0 | 0 | 0 on all seven (the RTX 3080 Ti: 2026-12-07; the simulator's rtx3080ti profile has the RTX 3060's rule, so the same rows, not rerun) |
 | h100 | 191.875 | 0 | 191.875 | 191.875 |
 | b200 | - | 0 | 191.875 (from 2026-11-16; 0 with `VGPU_TC_EXACT=0`) | none |
@@ -388,7 +388,7 @@ class `measured` and the run as its evidence, and into the other profiles of its
 | any Ada or Hopper card | the corners R1, R3, R4 (S1 and S2 are on the RTX 3060 and the RTX 3080 Ti only; an H100's S1 and S2 are the published model's word; R1, R3, R4 have a card run on the RTX 3080 Ti, 2026-12-07, as the published Ampere model has them) |
 | any Ada, Hopper or datacenter Blackwell card | an FP8 `mma.sync` run: `khattak_fp8_vectors` on the card makes the `ada` and `via_f16` rules `measured` (and says whether a driver's own `ptxas` lowers it as ours does) |
 | H100 | FP8 `wgmma` with a nonzero accumulator or an f16 accumulator (the rule is implemented from zero-accumulator vectors), and f16, bf16, tf32 `wgmma`: no recorded data |
-| V100 (sm_70) | run 2026-12-07 (card table above); what is open is a profile (none exists: the card's wmma f16 rule, chunk 4 grid 24, is not in the simulator, and the t4 and rtx2080ti profiles' `Ampere` rule disagrees with it on 676 of 4,194,304 dump results) and FTTN's block-width cell (1 on the card, 4 in the paper) |
+| V100 (sm_70) | run 2026-12-07 (card table above); the profile `nvidia/v100` has the card's wmma f16 rule since 2026-12-08 (the t4 and rtx2080ti profiles' `Ampere` rule disagrees with it on 676 of 4,194,304 dump results, as expected of another generation). What is open: FTTN's block-width cell (1 on the card, 4 in the paper), the card's limits and memory (not read), cuBLAS and `mma.m8n8k4` on the card, and the simulator's own C++ run against the dump |
 | MI250X, MI300X, MI100 | everything AMD |
 
 ## The other place bits can differ: math functions

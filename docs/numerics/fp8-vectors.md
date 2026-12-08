@@ -97,6 +97,15 @@ almost every cut is exact), and they are different functions: on random 32-term 
 `ptxas` (two f16 `HMMA` and an `FADD`) and on the paper's targeted interleaving probe, not on these vectors. `python3 -I tools/tcpapers/khattak_fp8_model.py --check .`
 holds the 24-vector samples in `nvidia/tests/data/tcpapers/` to these counts (`tcpapers_khattak_fp8_model`).
 
+## A Zenodo "D2 / m1_mma" dataset: not found, nothing changed (2026-12-08)
+
+A follow-up asked for the `m1_mma` check of a Zenodo dataset "D2" to tell `via_f16` from a single block of 32 on Blackwell `mma.sync` FP8. No page of this
+repository names that record, and a search found none: Zenodo's own search for `m1_mma` returns 0 records; the arXiv pages of MMA-Sim (2511.10909) and of the
+Blackwell microbenchmark paper (2512.02189) name no Zenodo dataset (the second has a software record, doi 10.5281/zenodo.18716313, `IPDPS_26_B200_Microbenchmark.zip`,
+CC-BY-4.0, which was not opened and is not known to hold vectors). **Nothing was read from any dataset, so no claim here rests on one and the model is unchanged.** If the
+record is found: it would have to hold FP8 `mma.sync` operands and results with operands spanning many binades (the B200 vectors above are all below 8 in magnitude, which is why
+they cannot tell the two functions apart), and a licence that allows use.
+
 ## What the data also says, not implemented
 
 - **sm_120.** The B200 vectors do not describe an RTX PRO 6000 Blackwell: the sm_120 profiles give 164 to 183 mismatches of 500 on them. The card

@@ -7578,6 +7578,7 @@ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v1(int dev
     if (chunk) *chunk = rule ? rule->chunk : 0;
     if (chunk_tf32) *chunk_tf32 = rule ? rule->chunk_tf32 : 0;
     if (cc) *cc = p.cc_major * 10 + p.cc_minor;
+    // (Volta is 0 here: its wmma sum is measured, but no cuBLAS product on a V100 has been, so the shims keep the host sum for it.)
     return model == vgpu::TensorSum::Ampere ? 1 : model == vgpu::TensorSum::Hopper ? 2 : 0;
   } catch (const std::exception&) {
     return 0;

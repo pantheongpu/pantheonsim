@@ -317,7 +317,8 @@ void describe_device(const DeviceProfile& p, int ordinal, DeviceSample* d) {
   // GDDR and remaps rows, while a T4 (also GDDR) retires pages. A profile that
   // says hbm is remapped either way. A card without ECC has neither.
   const std::string& arch = p.architecture;
-  const bool remaps = p.telemetry.hbm || arch == "ampere" || arch == "ada" || arch == "ada_lovelace" ||
+  // (A Volta V100 has HBM2 and still retires pages: row remapping starts with Ampere.)
+  const bool remaps = (p.telemetry.hbm && arch != "volta") || arch == "ampere" || arch == "ada" || arch == "ada_lovelace" ||
                       arch == "hopper" || arch == "blackwell";
   d->memory_retirement = !p.telemetry.ecc ? 0 : remaps ? 2 : 1;
   d->nvlink_version = p.telemetry.nvlink_version;

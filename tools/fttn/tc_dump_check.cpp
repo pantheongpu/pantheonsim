@@ -32,9 +32,9 @@ static uint32_t bits(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 static uint16_t half_at(const std::vector<uint32_t>& w, size_t i) { return static_cast<uint16_t>(w[i / 2] >> (16 * (i % 2))); }
 
 int main(int argc, char** argv) {
-  if (argc < 3) return std::fprintf(stderr, "usage: %s <dump-dir> ampere|hopper\n", argv[0]), 2;
+  if (argc < 3) return std::fprintf(stderr, "usage: %s <dump-dir> ampere|hopper|volta\n", argv[0]), 2;
   const std::string dir = argv[1];
-  const tc::SumRule& rule = std::string(argv[2]) == "hopper" ? tc::kHopperRule : tc::kAmpereRule;
+  const tc::SumRule& rule = std::string(argv[2]) == "hopper" ? tc::kHopperRule : std::string(argv[2]) == "volta" ? tc::kVoltaRule : tc::kAmpereRule;
   std::printf("rule: %s\n", rule.name);
   long all = 0, same = 0;
   for (const char* style : {"random", "edges"}) {

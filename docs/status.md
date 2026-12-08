@@ -14,7 +14,7 @@ This is what runs today and what does not. [TODO.md](../TODO.md) has the long li
 
 ## GPU profiles
 
-There are 48 (`vgpu list-gpus`): 38 NVIDIA and 10 AMD. Fourteen NVIDIA profiles and three AMD profiles were read from a physical card (`verified: true`). The other 31 come from public documents and nothing in them was measured. Rubin (`vr200`) and Thor carry placeholder PCI ids because NVIDIA has published none. Each profile's header says where its values came from.
+There are 49 (`vgpu list-gpus`): 39 NVIDIA and 10 AMD. Fourteen NVIDIA profiles and three AMD profiles were read from a physical card (`verified: true`). The other 32 come from public documents and nothing in them was measured, but for the V100's tensor-core sum (`nvidia/v100` is `verified: false`: a Tesla V100 was run for its wmma numerics only). Rubin (`vr200`) and Thor carry placeholder PCI ids because NVIDIA has published none. Each profile's header says where its values came from.
 
 - Verified NVIDIA: T4, A10, A10G, A100 (`a100` and `a100-sxm4-40gb`), H100, H100 PCIe, L4, L40S, RTX 3060, RTX 3080 Ti, GH200, RTX PRO 6000 Server Edition, RTX PRO 4500.
 - Verified AMD: MI325X, RX 6800, RX 6700 XT.

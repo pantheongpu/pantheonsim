@@ -87,7 +87,7 @@ bool has_key(const Value& doc, const std::string& key) {
 }
 
 bool parse_tensor_sum(const std::string& s, TensorSum& out) {
-  for (TensorSum m : {TensorSum::Sequential, TensorSum::Ampere, TensorSum::Hopper})
+  for (TensorSum m : {TensorSum::Sequential, TensorSum::Ampere, TensorSum::Hopper, TensorSum::Volta})
     if (s == tensor_sum_name(m)) {
       out = m;
       return true;
@@ -115,7 +115,7 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
     fail(origin, "'numerics' holds NVIDIA tensor-core properties only; an " + p.vendor + " profile cannot carry it");
   p.numerics.present = true;
   if (!parse_tensor_sum(get_str(n, "tensor_sum", origin), p.numerics.tensor_sum))
-    fail(origin, "numerics.tensor_sum must be sequential, ampere or hopper, got: " + get_str(n, "tensor_sum", origin));
+    fail(origin, "numerics.tensor_sum must be sequential, ampere, hopper or volta, got: " + get_str(n, "tensor_sum", origin));
   const TensorSumRule* rule = tensor_sum_rule(p.numerics.tensor_sum);
   if (!rule) {
     for (const char* key : {"tensor_sum_chunk", "tensor_sum_chunk_tf32", "tensor_sum_grid"})
@@ -136,7 +136,8 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
   }
   if (n.map.count("tensor_sum_published")) {
     const std::string pub = get_str(n, "tensor_sum_published", origin);
-    if (!parse_tensor_sum(pub, p.numerics.tensor_sum_published) || p.numerics.tensor_sum_published == TensorSum::Sequential)
+    if (!parse_tensor_sum(pub, p.numerics.tensor_sum_published) || p.numerics.tensor_sum_published == TensorSum::Sequential ||
+        p.numerics.tensor_sum_published == TensorSum::Volta)
       fail(origin, "numerics.tensor_sum_published must be ampere or hopper, got: " + pub);
     if (rule) fail(origin, "numerics.tensor_sum_published is for a device whose own sum is not known: it needs tensor_sum: sequential");
   }

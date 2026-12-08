@@ -116,13 +116,13 @@ VTEST(l40s_and_rtx_pro_6000_server_match_their_cards) {
 
 // The single- to double-precision ratio follows NVIDIA's "Throughput of Native
 // Arithmetic Instructions" table (CUDA C++ Best Practices Guide 13.4), fp32 over
-// fp64 results per clock per multiprocessor: 7.5 is 64/2, 8.0 is 64/32, 8.6 and
+// fp64 results per clock per multiprocessor: 7.0 (V100: its datasheet, 7.8 / 15.7 TFLOPS, see device_attributes.cpp) is 2, 7.5 is 64/2, 8.0 is 64/32, 8.6 and
 // 8.9 are 128/2, 9.0 and 10.0 are 128/64, and 10.3 and 12.x are 128/2. The 10.3
 // column shares its fp64 cell with 12.x, so a B300 is not a B200 here. 10.7 (Rubin)
 // is derived from the 130 and 33 TFLOPS in NVIDIA's Rubin blog, and 11.0 (Thor)
 // has no published rate, so it carries the 12.x stand-in (see device_attributes.cpp).
 VTEST(single_to_double_ratio_follows_the_arithmetic_table) {
-  const std::pair<int, int> want[] = {{75, 32}, {80, 2}, {86, 64}, {89, 64}, {90, 2}, {100, 2},
+  const std::pair<int, int> want[] = {{70, 2}, {75, 32}, {80, 2}, {86, 64}, {89, 64}, {90, 2}, {100, 2},
                                       {103, 64}, {107, 4}, {110, 64}, {120, 64}, {121, 64}};
   int seen = 0;
   for (const std::string& id : nvidia_gpus()) {
@@ -167,7 +167,7 @@ VTEST(every_nvidia_profile_answers_every_attribute_and_stays_consistent) {
     if (!l2_unpublished) VCHECK(attr(p, A::kL2CacheSize) > 0);
     VCHECK(attr(p, A::kGlobalMemoryBusWidth) >= 128);
     VCHECK(attr(p, A::kClockRate) >= 1000000);
-    VCHECK(attr(p, A::kMemoryClockRate) >= 1000000);
+    VCHECK(attr(p, A::kMemoryClockRate) >= 800000);   // (HBM2 of a V100 runs at 877 MHz; a unit error would be off by a thousand)
     VCHECK(attr(p, A::kAsyncEngineCount) >= 1);
     VCHECK(attr(p, A::kMaxPersistingL2CacheSize) <= attr(p, A::kL2CacheSize));
     const int cc = p.cc_major * 10 + p.cc_minor;

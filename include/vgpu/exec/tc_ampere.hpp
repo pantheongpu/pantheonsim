@@ -110,6 +110,10 @@ inline bool exact_enabled() { return exact_mode() != kModeOff; }
 //                 10.0 (b200, gb200: since 2026-11-16, class `inferred`) -- the 20,000 test vectors Khattak and Mikaitis recorded on a
 //                      B200 are reproduced bit for bit (the sequential sum mismatches 8,020); NOT run by us on a card. VGPU_TC_EXACT=0 is the
 //                      way back to the earlier sequential results.
+//   Volta       the same rule with other numbers: chunks of 4 products, terms cut at 2^(top - 24) (one HMMA.884 step, no extra bit).
+//                 7.0  measured: Tesla V100-SXM2-32GB (2026-12-07) -- 4,194,304 of 4,194,304 wmma f16 results (f16 and f32 accumulators, random and
+//                      special values) reproduced by chunk 4, grid 24, terms truncated, result rounded toward zero (tools/fttn/fit_tc_model.py); the
+//                      Ampere rule reproduces 4,193,628 and the Hopper rule 4,193,134. f16 only: a Volta tensor core has no bf16 or tf32 form.
 //               published, NOT measured by us and with no recorded data, and so not a device's model by default
 //               (`numerics.tensor_sum_published` in the profile, VGPU_TC_EXACT=published):
 //                 12.0  Blackwell (rtx5090, rtx-pro-*): MMA-Sim (Xie et al., arXiv 2511.10909) and Khattak and Mikaitis (arXiv 2512.07004) give
@@ -117,10 +121,11 @@ inline bool exact_enabled() { return exact_mode() != kModeOff; }
 // The same two papers give this rule and these numbers for every card above; the four corners in the subnormal range (the cut of a
 // subnormal f32 result, the floor under a zero accumulator, a subnormal accumulator's position, +0 for a negative sum that rounds to
 // zero) are theirs, and the first two are confirmed on an RTX 3060 (tests/unit/test_tc_ampere.cpp, the_subnormal_corners).
-using SumModel = vgpu::TensorSum;       // { Sequential, Ampere, Hopper }
+using SumModel = vgpu::TensorSum;       // { Sequential, Ampere, Hopper, Volta }
 using SumRule = vgpu::TensorSumRule;    // { name, chunk, chunk_tf32, grid }
 inline constexpr const SumRule& kAmpereRule = vgpu::kAmpereSumRule;
 inline constexpr const SumRule& kHopperRule = vgpu::kHopperSumRule;
+inline constexpr const SumRule& kVoltaRule = vgpu::kVoltaSumRule;
 
 // The model a device's profile gives it (its `numerics.tensor_sum`; a profile without the section has the sequential sum).
 inline SumModel device_sum_model(const vgpu::DeviceProfile& p) { return p.numerics.tensor_sum; }
@@ -139,11 +144,11 @@ inline const SumRule* rule_of(SumModel m) { return vgpu::tensor_sum_rule(m); }
 // The rule in force for a device, or null for the sequential sum.
 inline const SumRule* sum_rule(const vgpu::DeviceProfile& p) { return rule_of(sum_model(p)); }
 inline bool applies(const vgpu::DeviceProfile& p) { return sum_model(p) != SumModel::Sequential; }
-// The bits simd::Kernels::hmma's `kind` carries for the model: 16 Ampere, 32 Hopper, 0 the sequential sum.
-inline constexpr unsigned kKindAmpere = 16, kKindHopper = 32;
+// The bits simd::Kernels::hmma's `kind` carries for the model: 16 Ampere, 32 Hopper, 64 Volta, 0 the sequential sum.
+inline constexpr unsigned kKindAmpere = 16, kKindHopper = 32, kKindVolta = 64;
 inline unsigned kernel_kind_bits(const vgpu::DeviceProfile& p) {
   const SumModel m = sum_model(p);
-  return m == SumModel::Ampere ? kKindAmpere : m == SumModel::Hopper ? kKindHopper : 0u;
+  return m == SumModel::Ampere ? kKindAmpere : m == SumModel::Hopper ? kKindHopper : m == SumModel::Volta ? kKindVolta : 0u;
 }
 
 // The format of the multiplicands: the smallest normal exponent, for the frame positions.

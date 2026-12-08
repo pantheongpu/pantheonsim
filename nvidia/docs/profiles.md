@@ -53,6 +53,7 @@ before trusting a number.
 | `nvidia/h200-nvl` | Hopper | 9.0 | 132 | 141 GiB HBM3e | SM count and clock derived the same way |
 | `nvidia/rtx4080` | Ada Lovelace | 8.9 | 76 | 16 GiB GDDR6X | none |
 | `nvidia/rtx3070` | Ampere | 8.6 | 46 | 8 GiB GDDR6 | none |
+| `nvidia/v100` (Tesla V100-SXM2-32GB) | Volta | 7.0 | 80 | 32 GiB HBM2 | **everything but the tensor-core sum**: a card was run (2026-12-07) for its wmma numerics only (`numerics.tensor_sum` is `measured`), so limits, memory, clocks and the PCI id are data-sheet figures; no `layout` (Volta has no clusters) and no `async_engine_count` |
 
 The memory column is NVIDIA's "GB", which for these boards is binary (an A100
 40 GB reports 40960 MiB). A real card shows a little less in `nvidia-smi`
@@ -106,10 +107,10 @@ from the loaded profile**; no engine compares a compute capability for it (`tc86
 
 | Key | Value | Meaning |
 | --- | --- | --- |
-| `tensor_sum` | `sequential`, `ampere` or `hopper` (required when the section is there) | The model in force by default (`vgpu::TensorSum`). `sequential` is `acc += a * b` in f32: what no card is known to do, and what a device gets whose tensor core has not been measured. |
-| `tensor_sum_chunk` | integer | Products to a chunk, f16 and bf16: 8 (`ampere`), 16 (`hopper`). |
-| `tensor_sum_chunk_tf32` | integer | The same for tf32: 4, 8. |
-| `tensor_sum_grid` | integer | A chunk's terms are cut at `2^(top - grid)`: 25, 26. |
+| `tensor_sum` | `sequential`, `ampere`, `hopper` or `volta` (required when the section is there) | The model in force by default (`vgpu::TensorSum`). `sequential` is `acc += a * b` in f32: what no card is known to do, and what a device gets whose tensor core has not been measured. |
+| `tensor_sum_chunk` | integer | Products to a chunk, f16 and bf16: 8 (`ampere`), 16 (`hopper`), 4 (`volta`). |
+| `tensor_sum_chunk_tf32` | integer | The same for tf32: 4, 8, 4 (a Volta tensor core has no tf32 form). |
+| `tensor_sum_grid` | integer | A chunk's terms are cut at `2^(top - grid)`: 25, 26, 24. |
 | `tensor_sum_published` | `ampere` or `hopper` (optional, only beside `tensor_sum: sequential`) | The model the literature gives the device, which no card of ours has checked and no recorded data covers. Never in force by default: `VGPU_TC_EXACT=published` turns it on (no profile uses it now: `b200` and `gb200` have the rule in force). |
 
 | `tensor_sum_fp8` | `sequential`, `ada` or `via_f16` (optional) | The sum of the e4m3 and e5m2 `mma.sync` forms (`vgpu::Fp8Sum`, `include/vgpu/exec/tc_fp8.hpp`). Absent is `sequential`. `ada`: chunks of 16, terms cut at `2^(top - 14)`, an f32 result cut to 13 fraction bits. `via_f16`: ptxas turns the form into f16 `HMMA`s, so the `tensor_sum` rule sums them and C is added afterwards (needs a `tensor_sum` that is not `sequential`). |
@@ -176,7 +177,7 @@ or `documented` by a rule. What is said of an unlisted key is what was said befo
   profile) and `verified: false` does not make every key documented (many are copied from the nearest profile), so the flag is not
   translated into a class. `vgpu info` prints only the keys that have a class.
 
-Keys get a class when somebody checks what they rest on. Today that is the tensor-core sum on all 38 NVIDIA profiles and the
+Keys get a class when somebody checks what they rest on. Today that is the tensor-core sum on all 39 NVIDIA profiles and the
 values of the two Radeon cards that were read (`amd/profiles/rx6800.yaml`, `rx6700xt.yaml`: what HIP, rocminfo and amd-smi
 reported on the card, kept in `amd/registers/measurements/`, is `measured`; the per-multiprocessor block limit, which no tool
 reports, is `inferred` from the RX 6900 XT profile). No AMD matrix arithmetic is in any profile, and none is measured.
@@ -193,12 +194,12 @@ The text is one quoted line and may not contain a double quote.
 
 | Class of `numerics.tensor_sum` | Profiles | Why |
 | --- | --- | --- |
-| `measured` (8) | `rtx3060`, `a10g`, `t4`, `l4`, `l40s`, `a100-sxm4-40gb` (`ampere`); `h100-pcie`, `rtx-pro-6000-server` (`hopper`) | A card of exactly this model was run (2026-11-15 and, for the RTX 3060, before). The T4's `tensor_sum_chunk_tf32` alone is `inferred`: a Turing card has no tf32 form to measure. |
+| `measured` (9) | `rtx3060`, `a10g`, `t4`, `l4`, `l40s`, `a100-sxm4-40gb` (`ampere`); `h100-pcie`, `rtx-pro-6000-server` (`hopper`); `v100` (`volta`, 2026-12-07 card, profile 2026-12-08) | A card of exactly this model was run (2026-11-15 and, for the RTX 3060, before). The T4's `tensor_sum_chunk_tf32` alone is `inferred`: a Turing card has no tf32 form to measure; so is the V100's, and its `tensor_sum_m8n8k4` (vectors recorded by others, reproduced). The V100 profile is `verified: false`: the card was run for its tensor-core sum only (`test_profile` allows exactly that one exception to "measured implies verified"). |
 | `inferred` (26) | 7.5: `rtx2080ti`. 8.0: `a100` (the SXM4 80 GB), `a100-80gb-pcie`, `a30`. 8.6: `a10`, `a40`, `rtx-a5000`, `rtx-a6000`, `rtx3070`, `rtx3080ti`, `rtx3090`. 8.9: `l40`, `rtx4080`, `rtx4090`, `rtx6000-ada`. 9.0: `h100` (the SXM5 80 GB, **the default profile**), `h100-nvl`, `h200`, `h200-nvl`, `gh200-480gb`. 10.0 (`hopper`, since 2026-11-16): `b200`, `gb200`. 12.0 (`hopper`, since 2026-11-17): `rtx5090`, `rtx-pro-4500`, `rtx-pro-6000`, `rtx-pro-6000-max-q` | Another model of the same compute capability was run, not this one; the sum is the measured card's. For `b200` and `gb200` no card of ours was run at all: the sum is inferred from 20,000 vectors recorded by others on a B200 (docs/numerics/tcpapers.md). |
 | `unknown` (4) | 10.3 `b300`, 10.7 `vr200`, 11.0 `thor`, 12.1 `gb10` (nothing published) | No card of the compute capability was run. They keep the sequential sum. |
 
 Moving the sum from a table keyed on the compute capability into the profiles changed no result: `test_exec3`
-(`tc_model_devices`) holds each of the 38 profiles to the model that table gave it, in every `VGPU_TC_EXACT` mode, except `b200` and `gb200` (the deliberate departure of 2026-11-16) and the five 12.0 profiles (2026-11-17): Hopper instead of sequential. A card run
+(`tc_model_devices`) holds each of the 39 profiles to the model that table gave it, in every `VGPU_TC_EXACT` mode, except `b200` and `gb200` (the deliberate departure of 2026-11-16), the five 12.0 profiles (2026-11-17): Hopper instead of sequential, and `v100` (2026-12-08): Volta instead of sequential. A card run
 that turns an `inferred` or `unknown` into `measured` changes the profile, its row in `test_profile` and, if the model changes,
 its pin in `test_exec3` together.
 

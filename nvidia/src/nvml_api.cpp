@@ -742,7 +742,12 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetArchitecture(nvmlDevice_t device,
   const auto* d = sample(device);
   if (!d || !arch) return bad(device);
   const std::string a = d->architecture;
-  *arch = a == "turing"   ? NVML_DEVICE_ARCH_TURING
+  *arch =
+#ifdef NVML_DEVICE_ARCH_VOLTA
+          a == "volta"    ? NVML_DEVICE_ARCH_VOLTA
+        :
+#endif
+          a == "turing"   ? NVML_DEVICE_ARCH_TURING
         : a == "ampere"   ? NVML_DEVICE_ARCH_AMPERE
         : a == "ada" || a == "ada_lovelace" ? NVML_DEVICE_ARCH_ADA
         : a == "hopper"   ? NVML_DEVICE_ARCH_HOPPER

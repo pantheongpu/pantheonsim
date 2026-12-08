@@ -195,7 +195,10 @@ struct XeClass {
 //               tensor core has not been measured gets.
 //   Ampere      chunks of 8 products (tf32: 4), a chunk's terms cut at 2^(top - 25).
 //   Hopper      the same rule with other numbers: chunks of 16 (tf32: 8), cut at 2^(top - 26).
-enum class TensorSum : uint8_t { Sequential, Ampere, Hopper };
+//   Volta       the same rule with other numbers: chunks of 4 (one HMMA.884 step; a Volta tensor core has no tf32 form, the number is
+//               written so the rule is complete), cut at 2^(top - 24), no extra alignment bit. Measured on a Tesla V100-SXM2-32GB (wmma f16).
+// (Volta is last so that the numbers the enum hashes to, in the memo key, of the other models do not move.)
+enum class TensorSum : uint8_t { Sequential, Ampere, Hopper, Volta };
 struct TensorSumRule {
   const char* name;
   unsigned chunk;        // products to a chunk, f16 and bf16
@@ -204,14 +207,15 @@ struct TensorSumRule {
 };
 inline constexpr TensorSumRule kAmpereSumRule{"ampere: chunks of 8 (tf32 4), cut at 2^(top-25)", 8, 4, 25};
 inline constexpr TensorSumRule kHopperSumRule{"hopper: chunks of 16 (tf32 8), cut at 2^(top-26)", 16, 8, 26};
-// The rule of a model, or null for the sequential sum. These two are the rules the engines implement (scalar code for both, vector
+inline constexpr TensorSumRule kVoltaSumRule{"volta: chunks of 4, cut at 2^(top-24)", 4, 4, 24};
+// The rule of a model, or null for the sequential sum. These are the rules the engines implement (scalar code for all, vector
 // kernels for the first), so a profile may name no other numbers: the loader refuses them.
 inline constexpr const TensorSumRule* tensor_sum_rule(TensorSum m) {
-  return m == TensorSum::Ampere ? &kAmpereSumRule : m == TensorSum::Hopper ? &kHopperSumRule : nullptr;
+  return m == TensorSum::Ampere ? &kAmpereSumRule : m == TensorSum::Hopper ? &kHopperSumRule : m == TensorSum::Volta ? &kVoltaSumRule : nullptr;
 }
 // The model's name as a profile writes it.
 inline constexpr const char* tensor_sum_name(TensorSum m) {
-  return m == TensorSum::Ampere ? "ampere" : m == TensorSum::Hopper ? "hopper" : "sequential";
+  return m == TensorSum::Ampere ? "ampere" : m == TensorSum::Hopper ? "hopper" : m == TensorSum::Volta ? "volta" : "sequential";
 }
 
 // The sum of the 8-bit float forms (e4m3 and e5m2 operands, mma.sync). A tensor core adds them as the f16 rule does -- chunks of products and
@@ -260,7 +264,6 @@ inline constexpr const char* wgmma_fp8_sum_name(WgmmaFp8Sum m) { return m == Wgm
 //   Ampere      the Ampere rule over the stored products: chunks of 8 (tf32: 4), cut at 2^(top - 25). A stored product's partner in B is the one the
 //               metadata selects; the places A does not store take no part (an infinity or a NaN there does not reach the sum).
 enum class FormSum : uint8_t { Sequential, Hopper, Volta, ChainCLast, Ampere };
-inline constexpr TensorSumRule kVoltaSumRule{"volta: chunks of 4, cut at 2^(top-24)", 4, 4, 24};
 inline constexpr const TensorSumRule* form_sum_rule(FormSum m) {
   return m == FormSum::Hopper ? &kHopperSumRule : m == FormSum::Volta ? &kVoltaSumRule : m == FormSum::Ampere ? &kAmpereSumRule : nullptr;
 }

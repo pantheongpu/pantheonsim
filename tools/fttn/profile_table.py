@@ -54,7 +54,7 @@ def other_cell(d):
     v = ccv(d)
     n = d["numerics"]
     parts = []
-    if v == (7, 5):
+    if v in ((7, 0), (7, 5)):
         parts.append(form_cell(d, "tensor_sum_m8n8k4", "`m8n8k4`", "one HMMA.884 step: 4 products and C, grid 24"))
     elif v[0] == 8 and v != (8, 7):
         parts.append(form_cell(d, "tensor_sum_m8n8k4", "`m8n8k4` f32 accumulator", "ptxas's emulation: products added in order, C last") + "; f16 accumulator: sequential f32 sum, **unknown**")

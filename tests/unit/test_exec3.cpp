@@ -775,7 +775,7 @@ VTEST(wmma_accumulator_is_added) {
 //
 // The model comes from the profile (numerics.tensor_sum, numerics.tensor_sum_published). Until the profiles carried it, it came from
 // a table keyed on the compute capability; legacy_device_sum_model and legacy_published_sum_model below are that table, kept here word
-// for word, and kTensorSumPins is what it gave each of the 38 profiles. Moving the property into the profiles changed no result:
+// for word, and kTensorSumPins is what it gave each of the 38 profiles that existed then (nvidia/v100, 2026-12-08, is a 39th with a pin of its own). Moving the property into the profiles changed no result:
 // tc_model_devices holds every profile to its pin and to the old table, in each VGPU_TC_EXACT mode. (A pin changes only with a card
 // run that says so: docs/matrix-numerics.md.)
 namespace {
@@ -812,7 +812,12 @@ bool is_sm120_class(const std::string& id) {
          id == "nvidia/rtx-pro-6000-max-q";
 }
 bool is_hopper_blackwell(const std::string& id) { return is_b200_class(id) || is_sm120_class(id); }
+// RE-RECORDED PINS (2026-12-08): nvidia/v100 (compute capability 7.0) went from no profile (the old table gave 7.0 the sequential sum) to {Volta, nothing
+// published}. Reason: a Tesla V100-SXM2-32GB was run on 2026-12-07 and 4,194,304 of 4,194,304 wmma f16 results are chunks of 4 cut at 2^(top - 24)
+// (nvidia/tests/data/card/v100/dump/fit-volta.txt). The class is `measured` (this model's card). No other pin moved.
+bool is_volta(const std::string& id) { return id == "nvidia/v100"; }
 SumModel expected_by_old_table(const std::string& id, int mode, int cc_major, int cc_minor) {
+  if (is_volta(id)) return mode == vgpu::exec::tc86::kModeOff ? SumModel::Sequential : SumModel::Volta;   // the deliberate departure of 7.0
   if (is_hopper_blackwell(id)) return mode == vgpu::exec::tc86::kModeOff ? SumModel::Sequential : SumModel::Hopper;   // the deliberate departures
   return legacy_sum_model(mode, cc_major, cc_minor);
 }
@@ -821,8 +826,9 @@ struct TensorSumPin {
   SumModel model;       // in force by default
   SumModel published;   // with VGPU_TC_EXACT=published, where the device has none of its own (Sequential: nothing published)
 };
-constexpr SumModel kSeq = SumModel::Sequential, kAmp = SumModel::Ampere, kHop = SumModel::Hopper;
+constexpr SumModel kSeq = SumModel::Sequential, kAmp = SumModel::Ampere, kHop = SumModel::Hopper, kVol = SumModel::Volta;
 constexpr TensorSumPin kTensorSumPins[] = {
+    {"nvidia/v100", kVol, kSeq},                                                                                              // 7.0: Volta since 2026-12-08, see below
     {"nvidia/t4", kAmp, kSeq},           {"nvidia/rtx2080ti", kAmp, kSeq},                                                    // 7.5
     {"nvidia/a100", kAmp, kSeq},         {"nvidia/a100-80gb-pcie", kAmp, kSeq}, {"nvidia/a100-sxm4-40gb", kAmp, kSeq},        // 8.0
     {"nvidia/a30", kAmp, kSeq},
@@ -910,17 +916,20 @@ VTEST(tc_exact_switch_changes_only_sm86_tensor_sums) {
     return words;
   };
   const auto run = [&](const char* gpu, bool exact, bool plain_only) { return run_mode(gpu, exact ? nullptr : "0", plain_only); };
-  const auto card = run("nvidia/rtx3060", true, false), sequential = run("nvidia/rtx3060", false, false), hopper = run("nvidia/h100", true, false);
+  const auto card = run("nvidia/rtx3060", true, false), sequential = run("nvidia/rtx3060", false, false), hopper = run("nvidia/h100", true, false),
+             volta = run("nvidia/v100", true, false);
   VCHECK(card != sequential);
   VCHECK(hopper != sequential);
   VCHECK(hopper != card);
+  VCHECK(volta != sequential);   // (this program's operands spread exponents widely, so chunks of 4 cut at 2^(top-24) differ from the three others)
+  VCHECK(volta != card);
   // Every NVIDIA profile, by its pin (kTensorSumPins: 7.5, 8.0, 8.6 and 8.9 Ampere; 9.0 Hopper; the rest sequential, 10.0 and 12.0 with a published model).
   for (const TensorSumPin& c : kTensorSumPins) {
     const auto on = run(c.gpu, true, false), off = run(c.gpu, false, false), forced = run_mode(c.gpu, "force", false);
     VCHECK(off == sequential);   // off, every profile prints the sequential sum
     // By default each profile sums as its cards do; forced, a profile without a measured model takes the RTX 3060's.
-    VCHECK(on == (c.model == SumModel::Ampere ? card : c.model == SumModel::Hopper ? hopper : sequential));
-    VCHECK(forced == (c.model == SumModel::Hopper ? hopper : card));
+    VCHECK(on == (c.model == SumModel::Ampere ? card : c.model == SumModel::Hopper ? hopper : c.model == SumModel::Volta ? volta : sequential));
+    VCHECK(forced == (c.model == SumModel::Hopper ? hopper : c.model == SumModel::Volta ? volta : card));
     // `published`: no profile has a published model left to opt in to (b200 and gb200 since 2026-11-16, the compute capability 12.0 profiles
     // since 2026-11-17: their Hopper rule is in force by default), so the mode moves nothing.
     VCHECK(c.published == SumModel::Sequential);
@@ -1040,7 +1049,7 @@ VTEST(tc_model_devices) {
     if (!pin) throw vtest::Failure(id + " has no pin in kTensorSumPins");
     if (device_sum_model(p) != pin->model) throw vtest::Failure(id + ": numerics.tensor_sum is not the pinned model");
     if (published_sum_model(p) != pin->published) throw vtest::Failure(id + ": numerics.tensor_sum_published is not the pinned model");
-    if (pin->model != (is_hopper_blackwell(id) ? SumModel::Hopper : legacy_device_sum_model(p.cc_major, p.cc_minor))) throw vtest::Failure(id + ": the pin is not what the compute-capability table gave");
+    if (pin->model != (is_volta(id) ? SumModel::Volta : is_hopper_blackwell(id) ? SumModel::Hopper : legacy_device_sum_model(p.cc_major, p.cc_minor))) throw vtest::Failure(id + ": the pin is not what the compute-capability table gave");
     if (pin->published != (pin->model == SumModel::Sequential ? legacy_published_sum_model(p.cc_major, p.cc_minor) : SumModel::Sequential))
       throw vtest::Failure(id + ": the published pin is not what the compute-capability table gave");
     // The numbers written in the profile are the model's.
@@ -1055,12 +1064,12 @@ VTEST(tc_model_devices) {
       if (sum_model(p) != want) throw vtest::Failure(id + ": sum_model differs from the compute-capability table with VGPU_TC_EXACT=" + (mode ? mode : "(unset)"));
       VCHECK(sum_rule(p) == rule_of(want));
       VCHECK(applies(p) == (want != SumModel::Sequential));
-      VCHECK_EQ(kernel_kind_bits(p), want == SumModel::Ampere ? 16u : want == SumModel::Hopper ? 32u : 0u);
+      VCHECK_EQ(kernel_kind_bits(p), want == SumModel::Ampere ? 16u : want == SumModel::Hopper ? 32u : want == SumModel::Volta ? 64u : 0u);
     }
     refresh_exact(nullptr);
   }
-  VCHECK_EQ(nvidia, 38);
-  VCHECK_EQ(static_cast<int>(std::size(kTensorSumPins)), 38);
+  VCHECK_EQ(nvidia, 39);
+  VCHECK_EQ(static_cast<int>(std::size(kTensorSumPins)), 39);
   // A profile with no numerics section (an Intel part on the PTX engine, a profile built in a test) has the sequential sum, as a
   // compute capability outside the table had; forced, the RTX 3060's, as before.
   {
@@ -1076,6 +1085,7 @@ VTEST(tc_model_devices) {
   VCHECK(rule_of(SumModel::Sequential) == nullptr);
   VCHECK(rule_of(SumModel::Ampere)->chunk == 8 && rule_of(SumModel::Ampere)->chunk_tf32 == 4 && rule_of(SumModel::Ampere)->grid == 25);
   VCHECK(rule_of(SumModel::Hopper)->chunk == 16 && rule_of(SumModel::Hopper)->chunk_tf32 == 8 && rule_of(SumModel::Hopper)->grid == 26);
+  VCHECK(rule_of(SumModel::Volta)->chunk == 4 && rule_of(SumModel::Volta)->chunk_tf32 == 4 && rule_of(SumModel::Volta)->grid == 24);
   VCHECK_EQ(parse_mode(nullptr), static_cast<int>(kModeDevice));
   VCHECK_EQ(parse_mode("1"), static_cast<int>(kModeDevice));
   VCHECK_EQ(parse_mode(""), static_cast<int>(kModeDevice));

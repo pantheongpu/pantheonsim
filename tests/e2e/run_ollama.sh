@@ -108,7 +108,9 @@ profiles="${VGPU_OLLAMA_PROFILES:-$("$build/vgpu" list-gpus 2>/dev/null | grep -
 # would be too until a build adds 10.7. It then runs on the CPU. Nothing here is
 # the simulator's: a test below fails the day Ollama finds the GPU, so the entry
 # gets removed. Recheck on every OLLAMA_VERSION bump.
-rejected="nvidia/vr200"
+# The same for a Volta (7.0, nvidia/v100, added 2026-12-08): 7.0 is not in that list either, and CUDA 13 cannot build sm_70. NOT run yet: if CI says Ollama
+# found the V100, take it out of $rejected.
+rejected="nvidia/vr200 nvidia/v100"
 for gpu in $profiles; do
   if [[ " $rejected " == *" $gpu "* ]]; then
     name=$(VGPU_GPU=$gpu "$build/vgpu" smi --query-gpu=name --format=csv,noheader 2>/dev/null)
