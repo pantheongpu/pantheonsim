@@ -2524,7 +2524,8 @@ add_test(NAME test_amd_cdna2_matrix_switched_on COMMAND test_amd_cdna2_matrix)
 set_tests_properties(test_amd_cdna2_matrix_switched_on PROPERTIES ENVIRONMENT "VGPU_MFMA_CDNA2=fttn")
 # The opt-in models of AMD's matrix cores by Khattak, Mikaitis and Graziani (arXiv 2609.14845; amd/src/mfma_models.hpp): the port against a
 # second writing of the MATLAB models (tools/mfma-models/model_ref.py) on pinned vectors, a few worked by hand, the 16x16x16 binary16 and
-# bfloat16 instructions of gfx90a and gfx942 on both paths with the switch on and off; and once more with VGPU_MFMA_MODEL=khattak set.
+# bfloat16 instructions of gfx90a and gfx942 on both paths with the switch on and off; the paper's own directed vectors
+# (amd/tests/data/mfma_models/paper_directed.txt) through the functions and the instructions; and once more with VGPU_MFMA_MODEL=khattak set.
 vgpu_unit_test(test_amd_mfma_models amd/tests/unit/test_mfma_models.cpp)
 target_compile_definitions(test_amd_mfma_models PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_include_directories(test_amd_mfma_models PRIVATE amd/src)
@@ -4654,6 +4655,9 @@ if(Python3_Interpreter_FOUND)
   # The profile counts in docs/status.md (and the digits restated in README, CONTRIBUTING, ARCHITECTURE) match the profile files.
   add_test(NAME lint_profile_counts
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_profile_counts.py ${CMAKE_SOURCE_DIR})
+  # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
+  add_test(NAME lint_mfma_vectors
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})
   # A profile's `measured` provenance needs a vectors file that backs it (selftest, then the tree).
   add_test(NAME lint_provenance_vectors_selftest
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_provenance_vectors.py --selftest)
@@ -5458,6 +5462,9 @@ add_test(NAME pantheon_workload_path
 # And the summary table, which names the machine whose job left no report.
 add_test(NAME pantheon_workload_matrix
          COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/workloads/workload_matrix_test.py)
+# The e4m3 / e5m2 FP8 sums against the 24-vector samples, by an independent exact Python port (tools/tcpapers/khattak_fp8_model.py); needs no GPU.
+add_test(NAME tcpapers_khattak_fp8_model
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/khattak_fp8_model.py --check ${CMAKE_SOURCE_DIR})
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES

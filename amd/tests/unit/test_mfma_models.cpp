@@ -6,7 +6,11 @@
 //     the vectors in amd/tests/data/mfma_models/vectors.txt (VGPU_MFMA_MODEL_VECTORS names another file, for a larger sweep);
 //  2. a few vectors worked out by hand from the models' parameters;
 //  3. the instructions: rocWMMA's 16x16x16 binary16 and bfloat16 forms (amd/tests/hipcc/mfma_numerics.cpp) on gfx90a and gfx942,
-//     on the tile path and on the reference path, with the switch on and off.
+//     on the tile path and on the reference path, with the switch on and off;
+//  4. the directed vectors of the paper's section 4 (amd/tests/data/mfma_models/paper_directed.txt: inputs its authors ran on cards and
+//     the d they report), through the functions and, where the file has an instruction of this repository's for the form (K = 16
+//     binary16 and bfloat16 on gfx90a and gfx942, the 16x16x8 xf32 form with a zero C), through the instruction too. A vector whose
+//     status is "known-diff" is one where the model differs from the paper; the test holds it to still differing.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -51,6 +55,7 @@ double decode(char t, uint32_t c) {
       return static_cast<double>(h);
     }
     case 'b': return from_bits(c << 16);
+    case 'f': return from_bits(c);   // a raw binary32 (the directed file's xf32 inputs before the instruction cuts them)
     case 'F': return from_bits((c >> 18 & 1) << 31 | (c >> 10 & 255) << 23 | (c & 1023) << 13);
     case 'e': {
       const double s = c & 0x80 ? -1 : 1;
@@ -103,6 +108,43 @@ std::vector<Vec> load() {
     v.ta = ta[0], v.tb = tb[0], v.a = hex_list(part[1]), v.b = hex_list(part[2]), v.c = hex_list(part[3])[0], v.d = hex_list(part[4])[0], v.line = n;
     if (v.a.size() != v.k || v.b.size() != v.k) throw vtest::Failure("a vector of the wrong length, line " + std::to_string(n));
     out.push_back(std::move(v));
+  }
+  return out;
+}
+
+struct Directed {
+  Vec v;
+  std::string id, status, what;
+};
+
+std::vector<Directed> load_directed() {
+  const std::string path = std::string(VGPU_SOURCE_DIR) + "/amd/tests/data/mfma_models/paper_directed.txt";
+  std::ifstream in(path);
+  if (!in) throw vtest::Failure("no vectors at " + path);
+  std::vector<Directed> out;
+  std::string line;
+  for (size_t n = 1; std::getline(in, line); ++n) {
+    if (line.empty() || line[0] == '#') continue;
+    std::vector<std::string> part;
+    std::istringstream ls(line);
+    std::string p;
+    while (std::getline(ls, p, '|')) part.push_back(p);
+    if (part.size() != 8) throw vtest::Failure("bad directed line " + std::to_string(n));
+    Directed d;
+    Vec& v = d.v;
+    std::istringstream head(part[1]);
+    std::string ta, tb;
+    head >> v.model >> ta >> tb >> v.k;
+    v.ta = ta[0], v.tb = tb[0], v.a = hex_list(part[2]), v.b = hex_list(part[3]), v.c = hex_list(part[4])[0], v.d = hex_list(part[5])[0], v.line = n;
+    if (v.a.size() != v.k || v.b.size() != v.k) throw vtest::Failure("a directed vector of the wrong length, line " + std::to_string(n));
+    const auto trim = [](std::string x) {
+      const size_t b = x.find_first_not_of(' '), e = x.find_last_not_of(' ');
+      return b == std::string::npos ? std::string() : x.substr(b, e - b + 1);
+    };
+    d.id = trim(part[0]);
+    d.status = trim(part[6]);
+    d.what = trim(part[7]);
+    out.push_back(std::move(d));
   }
   return out;
 }
@@ -193,6 +235,40 @@ void through_instruction(const char* arch, const char* model) {
   VCHECK(n >= 100);
 }
 
+// ---- the paper's directed vectors ------------------------------------------------------------------------------------------
+bool known_diff(const Directed& d) { return d.status.rfind("known-diff", 0) == 0; }
+
+// What the functions say for a directed vector: the bits the model gives. A raw binary32 operand ('f', xf32 before the cut) has no
+// function-path meaning: the cut belongs to the instruction.
+bool function_result(const Directed& d, uint32_t& got) {
+  if (d.v.ta == 'f' || d.v.tb == 'f') return false;
+  got = run_model(d.v);
+  return true;
+}
+
+// Element (0,0) of one v_mfma_f32_16x16x8_xf32 (K = 8, C = 0): A[(row + 16 * (k / 2)) * 2 + k % 2], B likewise by column.
+uint32_t xf32_d00(const amd::CodeObject& o, const Vec& v) {
+  MemoryManager mem(16ull << 20);
+  std::vector<float> a(128, 0.0f), b(128, 0.0f);
+  for (uint32_t k = 0; k < 8; ++k) {
+    const size_t i = 32 * (k / 2) + k % 2;
+    a[i] = static_cast<float>(decode(v.ta, v.a[k]));
+    b[i] = static_cast<float>(decode(v.tb, v.b[k]));
+  }
+  const uint64_t pa = upload(mem, a), pb = upload(mem, b), pout = mem.alloc(1280 * 4);
+  run(o, "xf32", mem, {pa, pb, pout});
+  uint32_t r;
+  mem.read(pout, &r, 4);
+  return r;
+}
+
+amd::CodeObject xf32_object() {
+  const std::string path = std::string(VGPU_SOURCE_DIR) + "/amd/tests/data/asm_xf32.gfx942.o";
+  std::ifstream in(path, std::ios::binary);
+  if (!in) throw vtest::Failure("no code object at " + path);
+  return amd::load_code_object(std::string((std::istreambuf_iterator<char>(in)), {}), path);
+}
+
 }  // namespace
 
 // 1.
@@ -280,6 +356,83 @@ VTEST(the_model_is_off_unless_the_environment_asks_for_it) {
   std::vector<uint32_t> ac(16, 0), bc(16, 0);
   ac[0] = 0x3f00, bc[0] = 0x0001, ac[1] = 0x3c00, bc[1] = 0x3c00;
   VCHECK_EQ(d00(object("gfx942"), 'h', ac, bc, 0), on ? bits(1.0f) : bits(1.0f + 0x1p-23f));
+}
+
+// 4. The paper's directed vectors. Every one whose status is "ok" gives the paper's d; every "known-diff" one still differs from it
+// (the expectation is the paper's, and is not adjusted to the model: when the model starts to agree this test fails, to be looked at).
+VTEST(the_papers_directed_vectors_through_the_functions) {
+  const std::vector<Directed> ds = load_directed();
+  VCHECK(ds.size() >= 150);
+  size_t ok = 0, diff = 0, raw = 0;
+  std::string first_bad;
+  for (const Directed& d : ds) {
+    uint32_t got;
+    if (!function_result(d, got)) {
+      ++raw;
+      continue;
+    }
+    const bool agrees = same(got, d.v.d);
+    if (known_diff(d)) {
+      ++diff;
+      std::printf("known difference, %s: the model says 0x%08x, the paper 0x%08x (%s)\n", d.id.c_str(), got, d.v.d, d.status.c_str());
+      if (agrees && first_bad.empty()) first_bad = "now agrees with the paper, change its status: " + d.id;
+    } else {
+      ++ok;
+      if (!agrees && first_bad.empty()) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, " (line %zu): 0x%08x, the paper 0x%08x", d.v.line, got, d.v.d);
+        first_bad = "directed vector " + d.id + buf;
+      }
+    }
+  }
+  std::printf("directed vectors: %zu agree with the paper, %zu are known to differ, %zu are instruction-only\n", ok, diff, raw);
+  if (!first_bad.empty()) throw vtest::Failure(first_bad);
+  VCHECK(ok >= 100);
+}
+
+// The instructions: a directed vector that is one of this repository's matrix instructions goes through it, on the tile path and on
+// the reference path, and gives what the functions give (the instruction is the model's sum, nothing else), hence the paper's d for
+// an "ok" vector.
+VTEST(the_papers_directed_vectors_through_the_instructions) {
+  const std::vector<Directed> ds = load_directed();
+  Guard g;
+  amd::set_khattak_matrix_model(1);
+  const amd::CodeObject o90a = object("gfx90a"), o942 = object("gfx942"), oxf = xf32_object();
+  size_t n16 = 0, nxf = 0;
+  std::string first_bad;
+  for (const bool fast : {true, false}) {
+    amd::set_matrix_fast_path(fast);
+    for (const Directed& d : ds) {
+      const Vec& v = d.v;
+      uint32_t got;
+      uint32_t want;
+      bool have_function = function_result(d, want);
+      const bool binary16_or_bfloat16 = v.k == 16 && v.ta == v.tb && (v.ta == 'h' || v.ta == 'b');
+      if (binary16_or_bfloat16 && (v.model == "cdna2" || v.model == "cdna3")) {
+        got = d00(v.model == "cdna2" ? o90a : o942, v.ta, v.a, v.b, v.c);
+        ++n16;
+      } else if (v.model == "cdna3" && v.k == 8 && v.c == 0 && (v.ta == 'F' || v.ta == 'f') && v.tb == v.ta) {
+        got = xf32_d00(oxf, v);
+        ++nxf;
+      } else {
+        continue;
+      }
+      // the instruction against the functions, then against the paper
+      char buf[256];
+      if (have_function && !same(got, want)) {
+        std::snprintf(buf, sizeof buf, "%s, %s path: the instruction gives 0x%08x, the function 0x%08x", d.id.c_str(), fast ? "tile" : "reference", got, want);
+        if (first_bad.empty()) first_bad = buf;
+      }
+      const bool agrees = same(got, v.d);
+      if (known_diff(d) == agrees) {
+        std::snprintf(buf, sizeof buf, "%s, %s path: the instruction gives 0x%08x, the paper 0x%08x, status \"%s\"", d.id.c_str(), fast ? "tile" : "reference", got, v.d, d.status.c_str());
+        if (first_bad.empty()) first_bad = buf;
+      }
+    }
+  }
+  if (!first_bad.empty()) throw vtest::Failure(first_bad);
+  VCHECK(n16 >= 100);
+  VCHECK(nxf >= 4);
 }
 
 VTEST_MAIN

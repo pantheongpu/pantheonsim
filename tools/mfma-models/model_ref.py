@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A second writing of the AMD matrix-core models of Khattak, Mikaitis and Graziani (arXiv 2609.14845; github.com/north-numerical-computing/
-MATLAB-tensor-core, BSD-2-Clause, read at commit 6fd05208), in exact rational arithmetic, and the vector generator that holds
+MATLAB-tensor-core, BSD-2-Clause, read at commit 6fd05208; CDNA3's second round-down, Algorithm 1 steps 12-13 of the paper, from the paper and
+b60e9f6 of 2026-12-06), in exact rational arithmetic, and the vector generator that holds
 amd/src/mfma_models.hpp to it. It is the author's reading of the MATLAB files, not their output: MATLAB and Octave are not at hand,
 so no number below was produced by the paper's own code.
 
@@ -166,7 +167,7 @@ def cdna3_block(ta, tb, a, b, c):
             total += -v if neg else v
         return (mx, total)
 
-    def two(p1, p2, eab1, eab2, check):   # (exp, signed sum) -> (exp, signed sum); neab may grow
+    def two(p1, p2, eab1, eab2, check, rd_norm=False):   # (exp, signed sum) -> (exp, signed sum); neab may grow
         nonlocal neab
         (e1, s1), (e2, s2) = p1, p2
         n1, n2 = s1 < 0, s2 < 0
@@ -181,6 +182,7 @@ def cdna3_block(ta, tb, a, b, c):
             m2 <<= eab1
             m1 = (m1 >> sh) + (1 if (m1 & ((1 << sh) - 1)) and n1 else 0)
         elif e2 < mx:
+            rd_norm = False   # (the MATLAB code clears its flag in this branch only)
             neab += eab2
             m1 <<= eab2
             m2 <<= eab2
@@ -188,7 +190,17 @@ def cdna3_block(ta, tb, a, b, c):
             if check and e2 < mx - 25:
                 adj = False
             m2 = (m2 >> sh) + (1 if adj else 0)
-        return (mx, (-m1 if n1 else m1) + (-m2 if n2 else m2))
+        total = (-m1 if n1 else m1) + (-m2 if n2 else m2)
+        if rd_norm and total != 0:
+            # Algorithm 1 steps 12-13 of the paper: Sacc normalised (its exponent stops at -126), rounded down (floor, signed) to 31
+            # fractional bits: a floor to a multiple of 2^g, g = max(exponent of the leading bit - 31, -157); the unit of `total` is 2^u.
+            u = mx - 23 - neab
+            lead = abs(total).bit_length() - 1 + u
+            g = max(lead - 31, -157)
+            if g > u:
+                total = total // (1 << (g - u))
+                neab -= g - u
+        return (mx, total)
 
     if fp8:
         pe = gsum(items[0::2])
@@ -202,7 +214,7 @@ def cdna3_block(ta, tb, a, b, c):
         ce = max(exp2floor(c), -126)
         cm = int(abs(F(c)) / F(2) ** ce * 2 ** (23 + neab))
         cp = (ce, -cm if c < 0 else cm)
-    e, total = two(prod, cp, 8, 0, fp8)
+    e, total = two(prod, cp, 8, 0, fp8, True)
     return f32_round(F(total) * F(2) ** (e - 23 - neab))
 
 
@@ -309,16 +321,17 @@ def rand_f32(r, cls, a, b):
 
 def make(r, model, ta, tb, K, cls):
     ac, bc = [], []
+    ccls = cls
     for _ in range(K):
         if cls == 6 and r.random() < 0.45:
             ac.append(0)
-            bc.append(rand_code(r, tb, cls))
+            bc.append(rand_code(r, tb, ccls))
         elif cls == 6 and r.random() < 0.3:
-            ac.append(rand_code(r, ta, cls))
+            ac.append(rand_code(r, ta, ccls))
             bc.append(0)
         else:
-            ac.append(rand_code(r, ta, cls))
-            bc.append(rand_code(r, tb, cls))
+            ac.append(rand_code(r, ta, ccls))
+            bc.append(rand_code(r, tb, ccls))
     a = [decode(ta, x) for x in ac]
     b = [decode(tb, x) for x in bc]
     c = rand_f32(r, cls, a, b)
@@ -333,14 +346,86 @@ def make(r, model, ta, tb, K, cls):
     return ac, bc, c, a, b
 
 
-def gen(path, n, seed):
+_POW2 = {}
+
+
+def pow2_codes(fmt):
+    """exponent -> code of +2^exponent in the format (normal numbers and, for the narrow formats, subnormal ones)."""
+    if fmt not in _POW2:
+        eb, mb = FIELDS[fmt]
+        t = {}
+        for ex in range(0, (1 << eb) - 1):
+            code = ex << mb
+            if mb and fmt in "eg" and ex == 0:
+                for m in (1 << k for k in range(mb)):   # a subnormal power of two: m / 2^mb x 2^(1 - bias)
+                    t[int(math.log2(m / (1 << mb))) + 1 - bias_of(fmt)] = m
+                continue
+            if ex == 0:
+                continue
+            t[ex - bias_of(fmt)] = code
+        _POW2[fmt] = t
+    return _POW2[fmt]
+
+
+def make_tie(r, model, ta, tb, K, sub):
+    """A vector built to reach CDNA3's second round-down: c has a random significand and exponent ce, the products are
+    s * 2^(ce - 24) (half an ulp of c: a tie) and s * 2^(ce - 32) (the last bit Sacc keeps before the round-down), so the bit that is
+    cut decides whether the sum is at the tie or over it. sub: c is zero or subnormal and the products 2^-150 and 2^-158."""
+    pa, pb = pow2_codes(ta), pow2_codes(tb)
+    lo, hi = min(pa) + min(pb), max(pa) + max(pb)
+    if sub:
+        ce, t1, t2 = -126, -150, -158
+    else:
+        ce = r.randint(max(-40, lo + 32), min(100, hi))
+        t1, t2 = ce - 24, ce - 32
+    if t2 < lo or t1 > hi:
+        return None
+    ac, bc = [0] * K, [0] * K
+    sign1 = r.getrandbits(1)
+    for idx, t in ((r.randrange(K), t1), (r.randrange(K), t2)):
+        while ac[idx]:
+            idx = (idx + 1) % K
+        ea = r.randint(max(min(pa), t - max(pb)), min(max(pa), t - min(pb)))
+        sg = sign1 if r.random() < 0.85 else 1 - sign1
+        ac[idx] = pa[ea] | (sg << (FIELDS[ta][0] + FIELDS[ta][1]))
+        bc[idx] = pb[t - ea]
+    if sub:
+        c = 0.0 if r.random() < 0.3 else f32val(r.getrandbits(23) | (sign1 << 31))
+    else:
+        c = f32_with_exp(r, ce)
+        if (c < 0) != bool(sign1) and r.random() < 0.85:
+            c = -c
+    a = [decode(ta, x) for x in ac]
+    b = [decode(tb, x) for x in bc]
+    return ac, bc, c, a, b
+
+
+def gen(path, n, seed, extra=40):
     r = random.Random(seed)
     with open(path, "w") as out:
         out.write("# model A-format B-format K | A codes | B codes | C bits | D bits (the answer of tools/mfma-models/model_ref.py); regenerate with\n")
         out.write("#   tools/mfma-models/model_ref.py gen <file> --n %d --seed %d\n" % (n, seed))
+        out.write("# after the %d vectors of each group, %d more for each CDNA3 group (c at a tie by half an ulp and one more bit below: make_tie), so that\n"
+                  "# CDNA3's second round-down (Algorithm 1 steps 12-13) is exercised; random vectors reach it once in about six thousand.\n" % (n, extra))
         for model, ta, tb, K in GROUPS:
             for i in range(n):
                 ac, bc, c, a, b = make(r, model, ta, tb, K, i % 12)
+                d = model_dot(model, ta, tb, a, b, c)
+                dbits = 0x7FC00000 if d != d else f32bits(d)
+                out.write("%s %s %s %d | %s | %s | %08x | %08x\n" % (
+                    model, ta, tb, K,
+                    " ".join("%0*x" % (WIDTH[ta], x) for x in ac),
+                    " ".join("%0*x" % (WIDTH[tb], x) for x in bc),
+                    f32bits(c) if c == c else 0x7FC00000, dbits))
+        r2 = random.Random(seed + 1000)   # (a second stream: the lines above do not change with `extra`)
+        for model, ta, tb, K in GROUPS:
+            if model != "cdna3":
+                continue
+            for i in range(extra):
+                v = make_tie(r2, model, ta, tb, K, i % 2 == 1 and ta in "bF")
+                while v is None:
+                    v = make_tie(r2, model, ta, tb, K, False)
+                ac, bc, c, a, b = v
                 d = model_dot(model, ta, tb, a, b, c)
                 dbits = 0x7FC00000 if d != d else f32bits(d)
                 out.write("%s %s %s %d | %s | %s | %08x | %08x\n" % (
@@ -356,5 +441,6 @@ if __name__ == "__main__":
     ap.add_argument("file")
     ap.add_argument("--n", type=int, default=60)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--extra", type=int, default=40)
     o = ap.parse_args()
-    gen(o.file, o.n, o.seed)
+    gen(o.file, o.n, o.seed, o.extra)

@@ -1,11 +1,23 @@
-vectors.txt: 600 test vectors (60 for each of ten model and format groups) written by tools/mfma-models/model_ref.py (`gen vectors.txt --n 60 --seed 1`).
-The inputs are random and the answers are that script's: its author's second reading of the AMD models in
+vectors.txt: 840 test vectors written by tools/mfma-models/model_ref.py (`gen vectors.txt --n 60 --seed 1`): 60 random ones for each of
+ten model and format groups, and 40 more for each of the six CDNA3 groups built to reach its second round-down (Algorithm 1 steps 12-13).
+The inputs are random or built, and the answers are that script's: its author's second reading of the AMD models in
 https://github.com/north-numerical-computing/MATLAB-tensor-core (models/MI100MC.m, MI210MC.m, MI300AMC.m and models/tools/Generic_BFMA_TC.m,
-GEMM.m; commit 6fd0520850164bdd1c37f901954e27ec63eada56), paper: Khattak, Mikaitis and Graziani, "Accurate Models of AMD Matrix Cores",
-arXiv 2609.14845. No file of that repository, and no data recorded on a card, is in this directory; MATLAB and Octave were not available, so
-none of these answers was produced by the paper's own code. amd/src/mfma_models.hpp is written from the same files, not copied.
+GEMM.m) and of the paper, Khattak, Mikaitis and Graziani, "Accurate Models of AMD Matrix Cores", arXiv 2609.14845. Upstream commits: the
+models were first read at 6fd0520850164bdd1c37f901954e27ec63eada56; the second round-down of CDNA3's sum (the field `rd_norm_aware` of
+AddTwoNonNormSums, live since upstream commit b60e9f6b0a8624471a0dfbeaf195881f17994900 of 2026-12-06, before it gated on a field,
+`rd_borrow_carry`, that nothing set) was read at b60e9f6, together with Algorithm 1 of the paper (version 2, 15 September 2026). No file of
+that repository, and no data recorded on a card by us, is in this directory; MATLAB and Octave were not available, so none of these
+answers was produced by the paper's own code. amd/src/mfma_models.hpp is written from the same files, not copied.
 
-Those files are under the licence below (their LICENCE file); it is kept here because the models' structure and parameters in
+paper_directed.txt: 279 vectors of section 4 of that paper (inputs the authors say they ran on MI100, MI210, MI250, MI300A and MI300X,
+and the d they report), written by tools/mfma-models/paper_directed.py with the values as exact fractions. The values (the inputs and
+the expected outputs) are taken from the paper, which is licensed CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/):
+(c) Faizan A. Khattak, Mantas Mikaitis and Carlo J. Graziani, arXiv:2609.14845. They are used here as test vectors; each line names its
+section of the paper. Nothing was changed in the values; where a vector needs an operand split the paper does not give, the split is ours
+and its products add up to the paper's sum exactly. Where the paper says "p1, ..., pK" without operands, or gives a rule and not a
+number (CDNA2 bf16 without _1k, group of 2), the line says so.
+
+The MATLAB files are under the licence below (their LICENCE file); it is kept here because the models' structure and parameters in
 amd/src/mfma_models.hpp and tools/mfma-models/model_ref.py come from them.
 
 BSD 2-Clause License

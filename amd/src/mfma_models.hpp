@@ -1,9 +1,10 @@
 // The matrix-core models of Khattak, Mikaitis and Graziani, "Accurate Models of AMD Matrix Cores", arXiv 2609.14845
-// (github.com/north-numerical-computing/MATLAB-tensor-core, BSD-2-Clause, read at commit 6fd05208): one sum for CDNA1 (MI100),
-// CDNA2 (MI210, MI250) and CDNA3 (MI300A, MI300X), written again here from the MATLAB files (models/MI100MC.m, MI210MC.m, MI300AMC.m
-// and the tools they call), not copied. Opt-in (VGPU_MFMA_MODEL=khattak); class "published": no card of ours has run it and the
-// repository has no AMD validation vectors, so nothing here is checked against hardware. docs/matrix-numerics.md says where the
-// three sources of an MI250X (this paper, FTTN, MMA-Sim) disagree.
+// (github.com/north-numerical-computing/MATLAB-tensor-core, BSD-2-Clause, read at commit 6fd05208, and for CDNA3's second round-down of
+// the sum, Algorithm 1 steps 12-13, at b60e9f6 of 2026-12-06 and in the paper): one sum for CDNA1 (MI100), CDNA2 (MI210, MI250) and CDNA3
+// (MI300A, MI300X), written again here from the MATLAB files (models/MI100MC.m, MI210MC.m, MI300AMC.m and the tools they call), not
+// copied. Opt-in (VGPU_MFMA_MODEL=khattak); class "published": no card of ours has run it. The paper's own section-4 vectors, which its
+// authors say they ran on cards, are in amd/tests/data/mfma_models/paper_directed.txt (a few differ: docs/matrix-numerics.md).
+// docs/matrix-numerics.md says where the three sources of an MI250X (this paper, FTTN, MMA-Sim) disagree.
 //
 // What a model is: the K products of an instruction are cut into blocks of `fma` (CDNA1: 4 for binary16, 2 for bfloat16; CDNA2: 4;
 // CDNA3: 8 for binary16 and bfloat16, 4 for xf32, 16 for fp8), and each block with the running sum c gives the next c:
@@ -12,8 +13,9 @@
 //          balanced binary tree of binary32 additions, then c is added; every sum below 2^-126 becomes zero.
 //   CDNA3  the products are aligned to the largest exponent of the block with one extra bit and the bits shifted out cut off (so
 //          the cut is toward zero for each product), summed as integers, then added to c: c is aligned to that, or the products to
-//          c (eight more bits kept), and what is shifted out of the smaller one is cut toward minus infinity; one rounding to
-//          nearest even. fp8 adds the even-numbered products and the odd-numbered ones as two such sums first.
+//          c (eight more bits kept), and what is shifted out of the smaller one is cut toward minus infinity; unless the products
+//          have the larger exponent the sum is then normalised and rounded down (floor of the signed value) to 31 fractional bits (32
+//          significant bits; below 2^-126, 31 fractional bits); one rounding to nearest even. fp8 adds the even-numbered products and the odd-numbered ones as two such sums first.
 // Parts of the MATLAB code that look unintended are followed as written and listed in docs/matrix-numerics.md.
 #pragma once
 #include <algorithm>
@@ -143,7 +145,7 @@ inline uint64_t shr(uint64_t x, int s) { return s >= 64 ? 0 : x >> s; }
 inline uint64_t shl(uint64_t x, int s) { return s >= 64 ? 0 : x << s; }
 
 // The model's AddTwoNonNormSums, round-down alignment. `neab` is in and out (the bits kept below the significand).
-inline Part add_two(const Part& p1, const Part& p2, int eab1, int eab2, int& neab, bool exp_check, int64_t* total_out) {
+inline Part add_two(const Part& p1, const Part& p2, int eab1, int eab2, int& neab, bool exp_check, int64_t* total_out, bool rd_norm = false) {
   const int mx = std::max(p1.exp, p2.exp);
   int shift = std::abs(p1.exp - p2.exp);
   if (shift > 512) shift = 0;
@@ -162,7 +164,22 @@ inline Part add_two(const Part& p1, const Part& p2, int eab1, int eab2, int& nea
     if (exp_check && p2.exp < mx - 25) adj = false;
     s2 = shr(s2, shift) + (adj ? 1 : 0);
   }
-  const int64_t total = (p1.neg ? -static_cast<int64_t>(s1) : static_cast<int64_t>(s1)) + (p2.neg ? -static_cast<int64_t>(s2) : static_cast<int64_t>(s2));
+  int64_t total = (p1.neg ? -static_cast<int64_t>(s1) : static_cast<int64_t>(s1)) + (p2.neg ? -static_cast<int64_t>(s2) : static_cast<int64_t>(s2));
+  // Algorithm 1 steps 12-13 of the paper: Sacc is normalised (the leading bit becomes the integer bit, but the exponent stops at -126)
+  // and rounded down (the floor of the signed value) to 31 fractional bits. In the integer `total`, whose unit is 2^u, that is a floor
+  // to a multiple of 2^g, g = max(the leading bit's exponent - 31, -157). The MATLAB code of b60e9f6 (AddTwoNonNormSums, flag
+  // rd_norm_aware) does the first half of it (32 significant bits: g = leading - 31); the second (a sum below 2^-126 keeps 31
+  // fractional bits, not 32) is in the paper's text and Algorithm 1, in its test vectors, and in MMA-Sim. Not applied when the products
+  // have the larger exponent: the MATLAB code clears its flag in just that branch (the `else if (p2.exp < mx)` above).
+  if (rd_norm && !(p1.exp >= mx && p2.exp < mx) && total != 0) {
+    const uint64_t m = static_cast<uint64_t>(total < 0 ? -total : total);
+    const int bits = 64 - __builtin_clzll(m);
+    const int sh = std::max({bits - 32, -157 - (mx - 23 - neab), 0});
+    if (sh > 0) {
+      total >>= sh;   // arithmetic shift: the floor of a signed value
+      neab -= sh;
+    }
+  }
   *total_out = total;
   return Part{mx, total < 0, static_cast<uint64_t>(total < 0 ? -total : total)};
 }
@@ -272,7 +289,7 @@ inline double block(Model m, char ta, char tb, const double* a, const double* b,
     prod = add_two(pe, po, 0, 0, neab, false, &total);
   }
   const Part cp = c_part(c, neab);
-  const Part r = add_two(prod, cp, 8, 0, neab, fp8, &total);
+  const Part r = add_two(prod, cp, 8, 0, neab, fp8, &total, true);
   return round32(total < 0, r.mag, r.exp - 23 - neab);
 }
 

@@ -234,26 +234,34 @@ there today), and a sum for its f16 and bf16 forms.
 ### The opt-in models of Khattak, Mikaitis and Graziani (2026-11-19)
 
 Khattak, Mikaitis and Graziani, "Accurate Models of AMD Matrix Cores", arXiv 2609.14845, give MATLAB models of MI100 (CDNA1), MI210
-and MI250 (CDNA2) and MI300A and MI300X (CDNA3), refined until they matched hardware bit for bit on random inputs (their claim; we have
-not read the full text, and the repository's `model_validation/` holds no AMD vectors). The models are in
-`north-numerical-computing/MATLAB-tensor-core` (BSD-2-Clause; read at commit 6fd05208). `VGPU_MFMA_MODEL=khattak` runs them
+and MI250 (CDNA2) and MI300A and MI300X (CDNA3), refined until they matched hardware bit for bit on random inputs (their claim; their repository's `model_validation/` holds no AMD
+vectors, but section 4 of the paper, read in full on 2026-12-07, gives the directed test vectors it names, with the d the authors
+report from the cards). The models are in `north-numerical-computing/MATLAB-tensor-core` (BSD-2-Clause; read at commit 6fd05208, and
+at b60e9f6 of 2026-12-06 for CDNA3's second round-down). `VGPU_MFMA_MODEL=khattak` runs them
 (`amd/src/mfma_models.hpp`, written from the MATLAB files, not copied; class **published**: no card of ours has run one):
 
 | Model | Form | One block of `fma` products and the running sum |
 |---|---|---|
 | CDNA1 (MI100) | f16 (`fma` 4), bf16 (2) | exact sum, rounded once to nearest even, subnormals kept. No gfx908 target here: the function is tested, not wired |
 | CDNA2 (gfx90a) | f16, bf16 (`fma` 4) | subnormal inputs read as zero, each product rounded to f32, the 4 added as a tree of f32 additions, then the running sum, every sum below 2^-126 flushed |
-| CDNA3 (gfx942) | f16, bf16 (8), xf32 (4), fp8 (16) | products aligned to the largest exponent with one extra bit, bits shifted out cut toward zero, summed as integers, then added to the running sum (eight more bits kept when the sum is the bigger; what is shifted out cut toward minus infinity), one rounding to nearest even. fp8: the even-numbered and the odd-numbered products are summed separately, then together |
+| CDNA3 (gfx942) | f16, bf16 (8), xf32 (4), fp8 (16) | products aligned to the largest exponent with one extra bit, bits shifted out cut toward zero, summed as integers, then added to the running sum (eight more bits kept when the sum is the bigger; what is shifted out cut toward minus infinity); when the running sum has the larger exponent the result is normalised and rounded down a second time, to 31 fractional bits (the paper's Algorithm 1, steps 12 and 13; 2026-12-07); one rounding to nearest even. fp8: the even-numbered and the odd-numbered products are summed separately, then together |
 
 The blocks of an instruction's K chain through the running sum. On gfx90a the model takes the place of `VGPU_MFMA_CDNA2=fttn`. It
 covers the tile path and the reference path; not the sparse, scaled, f32, f64 and integer forms, nor gfx950 (no model). Off by default.
 
-**How it was checked, and what that is not.** MATLAB and Octave were not at hand, so none of it is checked against the paper's own code.
+**How it was checked, and what that is not.** MATLAB and Octave were not at hand, so none of it is checked against the paper's own code,
+and no card of ours has run it.
 (1) `tools/mfma-models/model_ref.py` is a second writing of the MATLAB files in exact rational arithmetic; the C++ agrees with it on
-all 600 pinned vectors (`amd/tests/data/mfma_models/`, CTest `test_amd_mfma_models`) and on 30,000 more (3,000 for each of the ten groups, seed 7,
+all 840 pinned vectors (`amd/tests/data/mfma_models/`, CTest `test_amd_mfma_models`; 240 of them are built to reach the second round-down, which
+random vectors reach once in about six thousand) and on 200,000 more (20,000 for each of the ten groups, seed 7,
 `tools/mfma-models/mfma_models_check.cpp`): both are one reader's reading. (2) Three vectors worked out by hand are in the test. (3)
-rocWMMA's 16x16x16 f16 and bf16 instructions on gfx90a and gfx942 give the model's answers, on both paths. The xf32 and fp8 forms are wired
-the same way but only checked as functions, not through an instruction (no code object for them is built here).
+rocWMMA's 16x16x16 f16 and bf16 instructions on gfx90a and gfx942 give the model's answers, on both paths. (4) The paper's own directed
+vectors, `amd/tests/data/mfma_models/paper_directed.txt` (279 of its section 4, each tagged with its section, values CC BY 4.0, see
+`NOTICE`): 276 give the d the authors report, through the functions and, for K = 16 f16 and bf16 on gfx90a and gfx942 and for the xf32
+form with a zero C (including the cut of a binary32 to ten bits), through the instruction on both paths; the three that differ are
+marked `known-diff` with the paper's number kept, and the test fails if one of them ever starts to agree (below). fp8 is checked as
+functions only: no code object of it is built here. What the paper's vectors are: numbers its authors report from cards, read by us,
+not run by us. Where it says "p1 + ... + pK" without operands the split into products is ours (normal operands, the fewest products).
 
 **What the models say, against the other sources:**
 
@@ -269,14 +277,25 @@ match on random inputs while FTTN's GEMM goes through rocWMMA (which may not iss
 tell which; only an MI250X can. That is why neither is a default.
 
 Against MMA-Sim's transcription (40,000 vectors a form, two seeds: [mmasim-crosscheck.md](numerics/mmasim-crosscheck.md)), the models agree on
-the results that are finite: CDNA1 f16 0 mismatches, CDNA2 f16 and bf16 `_1k` 0, CDNA3 f16 3 to 10 of 40,000 (one unit in the last place), bf16 2 to 5, xf32 1 to
-11; CDNA2 bf16 without `_1k` about 600 (MMA-Sim sums in pairs there, the model in fours, see below). The other mismatches are at the
+the results that are finite: CDNA1 f16 0 mismatches, CDNA2 f16 and bf16 `_1k` 0, **CDNA3 f16, bf16 and xf32 0** (before the second round-down of 2026-12-07
+they had 3 to 10, 2 to 5 and 1 to 11 of 40,000, each one unit in the last place; the cause was that step, and for bf16 and xf32 its
+second half, 31 and not 32 fractional bits below 2^-126); CDNA2 bf16 without `_1k` about 600 (MMA-Sim sums in pairs there, the model in fours, see below). The other mismatches are at the
 overflow edge, with inputs near 2^64: about 2,100 to 3,400 of 40,000 for CDNA2 bf16 and CDNA3 bf16 and xf32, and 5 to 10 for CDNA1 bf16 and CDNA2 f16
 (a subnormal times an infinity, below).
 
 **What the MATLAB files do that looks unintended** (followed as written; each is a place a card could show the model wrong):
-- CDNA2 bf16 without `_1k`: the comment in `MI210MC.m` says `fma = 2` and MMA-Sim has pairs, the code sets 4 for every input format.
-- CDNA3 `rd_norm_aware = 1` in `MI300AMC.m` never reaches the arithmetic: `Generic_BFMA_TC.m` reads it only if the field `rd_borrow_carry` exists, and nothing sets that.
+- CDNA2 bf16 without `_1k`: **a known upstream discrepancy.** The paper (section 4.2.2, Figure 2b) says the group size is 2 for the
+  instructions without `_1k` (4 with it), the comment in `MI210MC.m` says `fma = 2` and MMA-Sim has pairs, but the code sets 4 for every
+  input format. The model follows the code (4). Two directed vectors built from the paper's rule (`g2-pair-j3`, `g2-pair-j4`; the paper
+  gives the group size, not a d) differ for this reason and are `known-diff` in the test.
+- CDNA3 `rd_norm_aware = 1` in `MI300AMC.m` never reached the arithmetic in the commit first read (`Generic_BFMA_TC.m` read it only if the
+  field `rd_borrow_carry` existed, and nothing set that). **Fixed upstream as of b60e9f6 (2026-12-06)**, which reads the field it names,
+  and the model has had the step since 2026-12-07. The code does half of the paper's step 12 and 13: it keeps 32 significant bits of the
+  sum; the paper (and MMA-Sim, and three of its own vectors, `expfloor+-i6`, `subc-j4`, `c0exp-i6`) keeps 31 fractional bits, so 32
+  significant ones only while the sum is 1 or more, and a sum below 2^-126 (a subnormal or zero accumulator) keeps one bit less. The model
+  follows the paper there, not the MATLAB code, which is the one place it does.
+- CDNA3, the product 2^-175 next to 2^-150 (`expfloor--i23`): the paper reports -2^-149 for every i from 0 to 23, the model (cutting each
+  product at 24 fractional bits, as the code does) gives +0 at i = 23. `known-diff`, not adjusted.
 - A product past 2^128: both signs give NaN, one sign gives infinity of the sign of `max(prd)`, which is the wrong one when a negative overflow meets a positive product (about half of the overflow mismatches against MMA-Sim).
 - Infinities and NaN are settled over the whole row before subnormal inputs are flushed, so a subnormal times infinity is infinity (MMA-Sim flushes first: NaN).
 - The sum of two overflowing partial sums is not an overflow check (MMA-Sim's f32 additions overflow and meet the opposite infinity).
