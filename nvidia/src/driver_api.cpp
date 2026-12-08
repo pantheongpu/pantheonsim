@@ -62,6 +62,7 @@
 #include "vgpu/profiling.hpp"
 #include "vgpu/registry.hpp"
 #include "vgpu/runtime/runtime.hpp"
+#include "vgpu/topology.hpp"
 
 namespace {
 
@@ -6555,7 +6556,8 @@ static CUresult cuDeviceGetByPCIBusId_impl(CUdevice* dev, const char* pciBusId) 
 // Whether `dev` can reach `peer`'s memory: two devices whose profiles both have a peer path
 // (CudaClass::peer_access). A pair of RTX 3060s has none (measured on a real pair: 0 for each other).
 static bool peer_path(ShimState& s, int dev, int peer) {
-  return dev != peer && s.rt->device(dev).profile().cuda.peer_access && s.rt->device(peer).profile().cuda.peer_access;
+  return dev != peer && s.rt->device(dev).profile().cuda.peer_access && s.rt->device(peer).profile().cuda.peer_access &&
+         !vgpu::topology::blocks_peer(static_cast<uint32_t>(dev), static_cast<uint32_t>(peer));   // VGPU_TOPOLOGY p2p=0
 }
 
 // cuDeviceCanAccessPeer answers like the runtime's cudaDeviceCanAccessPeer; a device is not its own peer

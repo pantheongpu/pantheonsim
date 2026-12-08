@@ -231,8 +231,8 @@ B200, B300 and GB200 profiles; classed `documented` for the first four SXM parts
 count is derived from the published bandwidth) print `NV<links>` in `nvidia-smi topo -m` (NV12 on an A100, NV18 on an H100) and
 answer `NVML_P2P_STATUS_OK` for the NVLink index of `nvmlDeviceGetP2PStatus`, as an HGX board with NVSwitch does. Any other pair
 (a PCIe profile, or two different profiles) stays `PHB` and NOT_SUPPORTED. `nvmlDeviceGetTopologyCommonAncestor` stays at the host
-bridge for every pair: NVML's topology levels have no NVLink level. The link counters stay zero; a per-pair topology is a later step
-(pantheonsim #787).
+bridge for every pair: NVML's topology levels have no NVLink level. The link counters stay zero. A per-pair topology comes from a
+`VGPU_TOPOLOGY` file (`docs/telemetry.md`, "Topology file"; pantheonsim #787).
 
 ## GPC layout
 

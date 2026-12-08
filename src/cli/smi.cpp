@@ -31,6 +31,7 @@
 #include "vgpu/driver_version.hpp"
 #include "vgpu/registry.hpp"
 #include "vgpu/telemetry.hpp"
+#include "vgpu/topology.hpp"
 
 namespace {
 
@@ -1028,10 +1029,27 @@ int numa_nodes() {
 // Two devices of one profile that names its NVLinks (the SXM parts: A100, H100, H200, B200, B300, GB200) are
 // shown as NV<links>, the way an HGX board with NVSwitch prints it: every GPU reaches every other of the
 // board by all of its links, so the count is the profile's (NV12 on an A100, NV18 on an H100). This is the
-// data sheet's count, not a measured topology: there is no per-pair graph yet, and the link counters stay
+// data sheet's count, not a measured topology, unless VGPU_TOPOLOGY says otherwise (below); the link counters stay
 // zero. Every other pair -- PCIe profiles, or two different profiles -- reaches the host bridge, PHB, as
 // before: peer copies and NCCL's transport go through host memory.
-void print_topology(const vgpu::telemetry::Shared& s) {
+//
+// VGPU_TOPOLOGY names a file (vgpu/topology.hpp) that gives the listed pairs their own type -- NV<n>, PIX, PXB,
+// PHB, NODE or SYS -- in place of the rule above; a pair it does not list keeps the rule. A file that cannot be
+// read or does not fit the machine is refused with exit status 2.
+int print_topology(const vgpu::telemetry::Shared& s) {
+  const auto& loaded = vgpu::topology::loaded();
+  if (loaded.set && loaded.error.empty()) {
+    uint32_t counts[vgpu::telemetry::kMaxDevices] = {};
+    for (uint32_t i = 0; i < s.device_count && i < vgpu::telemetry::kMaxDevices; ++i) counts[i] = s.devices[i].nvlink_count;
+    const std::string bad = vgpu::topology::validate(loaded.table, s.device_count, counts);
+    if (!bad.empty()) {
+      std::fprintf(stderr, "vgpu smi: VGPU_TOPOLOGY: %s\n", bad.c_str());
+      return 2;
+    }
+  } else if (loaded.set) {
+    std::fprintf(stderr, "vgpu smi: VGPU_TOPOLOGY: %s\n", loaded.error.c_str());
+    return 2;
+  }
   const std::string affinity = cpu_affinity();
   const std::string numa = numa_nodes() == 1 ? "0" : "N/A";
   std::printf("\t");
@@ -1040,8 +1058,11 @@ void print_topology(const vgpu::telemetry::Shared& s) {
   for (uint32_t i = 0; i < s.device_count; ++i) {
     std::printf("GPU%u\t", i);
     for (uint32_t j = 0; j < s.device_count; ++j) {
-      const uint32_t nv = i == j ? 0 : vgpu::telemetry::nvlink_pair_links(s.devices[i], s.devices[j]);
+      const vgpu::topology::Link* file = i == j ? nullptr : vgpu::topology::find(i, j);
+      const uint32_t nv = i == j || file ? 0 : vgpu::telemetry::nvlink_pair_links(s.devices[i], s.devices[j]);
       if (i == j) std::printf(" X \t");
+      else if (file && file->kind == vgpu::topology::Kind::Nv) std::printf("NV%u\t", file->nvlinks);
+      else if (file) std::printf("%s\t", vgpu::topology::kind_name(file->kind));
       else if (nv) std::printf("NV%u\t", nv);
       else std::printf("PHB\t");
     }
@@ -1055,6 +1076,7 @@ void print_topology(const vgpu::telemetry::Shared& s) {
               "  PXB  = Across more than one PCIe bridge, without the host bridge\n"
               "  PIX  = Across at most one PCIe bridge\n"
               "  NV#  = Across a bonded set of # NVLinks\n");
+  return 0;
 }
 
 std::string xml_escape(const char* v) {
@@ -2450,7 +2472,7 @@ int cmd_smi(const std::vector<std::string>& args) {
     // can be appended to a file and read back as one.
     const bool with_header = header && first;
     if (topo) {
-      print_topology(snap);
+      if (const int rc = print_topology(snap)) return rc;
     } else if (nvlink) {
       for (uint32_t i : sel)
         if (!nvlink_unmodelled.empty() && snap.devices[i].nvlink_count > 0) {

@@ -70,6 +70,36 @@ for pair in "nvidia/h100 NV18" "nvidia/a100 NV12" "nvidia/b200 NV18" "nvidia/h10
   expect "topo -m on two $1: peers are $2" "GPU0| X |$2 GPU1|$2| X " \
     "$(smi_gpu "$1" topo -m | sed -n 2,3p | awk -F'\t' '{printf "%s|%s|%s ", $1, $2, $3}' | sed 's/ $//')"
 done
+# VGPU_TOPOLOGY (pantheonsim #787 step 2): a file gives the pairs it lists their own type; a pair it leaves out keeps
+# the default. The matrix row of GPU0, columns 2.. joined with '|'.
+topo_file="$(mktemp)"; trap 'rm -f "$topo_file"' EXIT
+smi_topo() { local g=$1 n=$2; shift 2
+  VGPU_TOPOLOGY="$topo_file" VGPU_GPU=$g VGPU_DEVICE_COUNT=$n VGPU_TELEMETRY_PATH=/nonexistent-so-idle "$vgpu" smi "$@" 2>&1; }
+row0() { sed -n 2p | awk -F'\t' -v n="$1" '{s=""; for (i=2;i<=n+1;i++) s=s (i>2?"|":"") $i; print s}'; }
+printf '%s\n' '# four GPUs: a pair per PCIe switch, then across the host bridge, the NUMA node and the sockets' \
+  'link 0 1 PIX' 'link 0 2 NODE' 'link 0 3 SYS' 'link 1 2 PXB' > "$topo_file"
+expect "VGPU_TOPOLOGY: PCIe types on four T4s, GPU0's row" " X |PIX|NODE|SYS" "$(smi_topo nvidia/t4 4 topo -m | row0 4)"
+expect "VGPU_TOPOLOGY: symmetric, GPU1's row" "PIX| X |PXB|PHB" \
+  "$(smi_topo nvidia/t4 4 topo -m | sed -n 3p | awk -F'\t' '{print $2 "|" $3 "|" $4 "|" $5}')"
+printf '%s\n' 'fabric nvswitch' 'link 0 1 NV12' 'link 0 2 NV6' 'link 0 3 NV12 pcie=SYS' > "$topo_file"
+expect "VGPU_TOPOLOGY: NV counts per pair on four A100s" " X |NV12|NV6|NV12" "$(smi_topo nvidia/a100 4 topo -m | row0 4)"
+printf '%s\n' 'link 0 1 NV13' > "$topo_file"
+out=$(smi_topo nvidia/a100 2 topo -m); rc=$?
+expect "VGPU_TOPOLOGY: more links than the profile has is refused" "2 yes" \
+  "$rc $(grep -q 'NV13 needs that many NVLinks' <<< "$out" && echo yes || echo no)"
+printf '%s\n' 'link 0 1 NV2' > "$topo_file"
+out=$(smi_topo nvidia/t4 2 topo -m); rc=$?
+expect "VGPU_TOPOLOGY: NVLinks on a profile without any are refused" "2" "$rc"
+printf '%s\n' 'link 0 5 PIX' > "$topo_file"
+out=$(smi_topo nvidia/t4 2 topo -m); rc=$?
+expect "VGPU_TOPOLOGY: a device the machine does not have is refused" "2" "$rc"
+printf '%s\n' 'link 0 1 FAST' > "$topo_file"
+out=$(smi_topo nvidia/t4 2 topo -m); rc=$?
+expect "VGPU_TOPOLOGY: a syntax error is refused with its line" "2 yes" \
+  "$rc $(grep -q 'line 1: unknown link type' <<< "$out" && echo yes || echo no)"
+rm -f "$topo_file"
+expect "VGPU_TOPOLOGY naming a missing file is refused" "2" \
+  "$(VGPU_TOPOLOGY=/nonexistent-topology VGPU_GPU=nvidia/t4 VGPU_DEVICE_COUNT=2 VGPU_TELEMETRY_PATH=/nonexistent-so-idle "$vgpu" smi topo -m >/dev/null 2>&1; echo $?)"
 smi topo >/dev/null 2>&1; expect "bare topo prints its usage, as nvidia-smi does" "0" "$?"
 smi topo -p2p r >/dev/null 2>&1; expect "a topo form without link data is refused" "2" "$?"
 
