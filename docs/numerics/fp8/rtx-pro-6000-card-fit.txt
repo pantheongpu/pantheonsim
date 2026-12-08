@@ -1,0 +1,33 @@
+# RTX PRO 6000 Blackwell Server Edition (sm_120), AWS g7e.2xlarge Spot, us-east-1, driver 620.70.10, nvcc 13.5.37, 2026-12-08.
+# Recorded with tools/tcpapers/fp8-card-run.sh (inputs: tools/tcpapers/fp8_gen_inputs.py, 5,000 vectors a file, mma.sync m16n8k32), files nvidia/tests/data/tcpapers/fp8-card/.
+# 1. fit_fp8.py <file> <fmt> --n 5000 --L 32 (the best five (L, F, rounding) of the family; run with python3 -I). Files with an f16 accumulator: the fit skips vectors with an infinity, so 2,858 and 1,183 vectors.
+mma.e4m3.fp32.txt: 5000 finite vectors
+  L=32 F=25 rz23: 5000/5000
+  L=32 F=26 rz23: 4459/5000
+  L=32 F=27 rz23: 4260/5000
+  L=32 F=28 rz23: 4181/5000
+  L=32 F=24 rz23: 4009/5000
+mma.e4m3.fp16.txt: 2858 finite vectors
+  L=32 F=26 rne16: 2858/2858
+  L=32 F=25 rne16: 2858/2858
+  L=32 F=27 rne16: 2857/2858
+  L=32 F=28 rne16: 2854/2858
+  L=32 F=24 rne16: 2845/2858
+mma.e5m2.fp32.txt: 5000 finite vectors
+  L=32 F=25 rz23: 5000/5000
+  L=32 F=26 rz23: 4407/5000
+  L=32 F=24 rz23: 4197/5000
+  L=32 F=27 rz23: 4184/5000
+  L=32 F=28 rz23: 4059/5000
+mma.e5m2.fp16.txt: 1183 finite vectors
+  L=32 F=25 rne16: 1183/1183
+  L=32 F=26 rne16: 1121/1183
+  L=32 F=24 rne16: 1113/1183
+  L=32 F=27 rne16: 1098/1183
+  L=32 F=28 rne16: 1089/1183
+
+# 2. fp8_exact_sum.py: the exact sum of the products and C, cut toward zero to f32 (round to nearest even to f16): what exec::mma_narrow_sum does, rewritten
+mma.e4m3.fp32.txt: reproduced 3887 of 5000 vectors with a finite recorded result; per kind [962, 1079, 818, 1028] of [1250, 1250, 1250, 1250]
+mma.e4m3.fp16.txt: reproduced 2853 of 2858 vectors with a finite recorded result; per kind [793, 952, 921, 187] of [793, 953, 925, 187]
+mma.e5m2.fp32.txt: reproduced 3298 of 5000 vectors with a finite recorded result; per kind [964, 1035, 536, 763] of [1250, 1250, 1250, 1250]
+mma.e5m2.fp16.txt: reproduced 1061 of 1183 vectors with a finite recorded result; per kind [16, 723, 313, 9] of [16, 723, 429, 15]

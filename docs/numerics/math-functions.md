@@ -740,7 +740,7 @@ another architecture decides it in seconds. `VGPU_MUFU_EXACT=0` gives the earlie
 | Tesla T4 (sm_75), L4 (sm_89), A10G (sm_86) | `mathfn` and `mathfn_fast`: 329 + 329 lines of 131,072 results a class identical to the RTX 3060's, with the card's own build and the sm_75 build. The probe did not run on them | measured through the math library; the instruction-level run (`mufu-card-run.sh`) is still to make |
 | every other Turing, Ampere and Ada profile | the same architectures as the four | inferred from the four |
 | the other Hopper profiles (h100, h100-nvl, h200, h200-nvl, gh200) | the same architecture as the H100 PCIe | inferred from the H100 PCIe |
-| Blackwell sm_120 (RTX PRO 6000 Blackwell Server Edition) | `mathfn` (329 lines, both builds) and all ten operations over 2^32 inputs, 2026-11-17 | **measured** (see "Blackwell measured") |
+| Blackwell sm_120 (RTX PRO 6000 Blackwell Server Edition) | `mathfn` (329 lines, both builds) and all ten operations over 2^32 inputs, 2026-11-17; again with the true `.F16` (bit 72), `.BF16` and the bf16 PTX forms, 2026-12-08 | **measured** (see "Blackwell measured") |
 | Blackwell (sm_100, sm_103 profiles) | none: no card of these ran `mathfn` or the probe | **inferred (measured on Turing, Ampere, Ada, Hopper and sm_120)** |
 
 The model is not in the profiles: every device gets it. If a Blackwell card prints other hashes, the model
@@ -845,6 +845,13 @@ AWS g7e.2xlarge (us-east-2), driver 595.112.07, nvcc 13.0.88 and 13.2.51 (both p
   rows say "DIFFER" on this card, and that is the probe, not the card: it rewrites the opcode bits of an sm_86 encoding, and on sm_120 the same bits
   decode as `MUFU.<op>.BF16` (disassembled: `MUFU.EX2.BF16`), so what was hashed is the bf16 form. The probe needs an sm_120 encoding for the F16 rows before
   they say anything about this card. (nvdisasm was not on the image; it was installed with `apt-get install cuda-nvdisasm-13-0`.)
+- **Second run, 2026-12-08** (AWS g7e.2xlarge Spot, us-east-1, driver 620.70.10, nvcc 13.5.37; `mufu-card-run.sh` with the probe's new `--f16-bit72`, files
+  `tools/numerics/mufu/rtx-pro-6000-server.{hashes,f16.hashes,bf16.hashes}.txt`, class **measured**): all ten operations over 2^32 inputs are again the RTX 3060's
+  (64 hashes each); the **true** `MUFU.<op>.F16` (bit 72 of the instruction, which is what sm_90 and later use for `.F16`; the probe now sets it when the script sees compute
+  capability 90 or higher) gives the RTX 3060's eight half-precision hashes on all 65,536 patterns, so the F16 cut is the same on sm_120 as on Turing, Ampere and Ada;
+  the eight `MUFU.<op>.BF16` hashes (bit 73) and the four PTX bf16 forms (`ex2.approx.ftz.bf16`, `.bf16x2`, `tanh.approx.bf16`, `.bf16x2`) are the H100's, all twelve
+  (`mufu/h100.bf16.hashes.txt`); the four PTX f16 forms are the RTX 3060's. The model needs no change; the "DIFFER" rows of 2026-11-17 are explained by the old probe (they were
+  the bf16 hashes, and they equal the H100's `COS.BF16 6049fa64...`). Note the toolkit: the 2026-11-17 run was nvcc 13.0.88 and 13.2.51, this one 13.5.37; the hashes did not change.
 - `mathfn`, CUDA 13.0, `--n 4096`, own-architecture (sm_120) build and sm_75 build: the default build is 329 of 329 lines of the pinned file
   (`nvidia/tests/data/numerics_mathfn.txt`) in both; `-use_fast_math` is 329 of 329 from the sm_75 build (the driver compiles the PTX) and **326 of 329 from the
   sm_120 build**: `log`, `log2` and `log10` in double, class `edges`. The inputs are the negative subnormals (-5e-324, -1e-323): nvcc's sm_120
