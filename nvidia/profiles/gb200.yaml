@@ -4,8 +4,13 @@
 # This differs from nvidia/b200 where NVIDIA publishes a per-GPU figure that does:
 #   - memory: the GB200 NVL72 page gives the superchip (two Blackwell GPUs) "372 GB
 #     HBM3E" and 16 TB/s, so one GPU has 186 GB and 8 TB/s (derived, halving the
-#     superchip's figures). NVIDIA's "GB" for HBM is binary (a B200's 180 GB
-#     reports 183359 MiB), so vram_bytes is 190464 MiB; an upper bound.
+#     superchip's figures). The memory SIZE is a published measurement instead: Graddon,
+#     Jarmusch and Chandrasekaran (arXiv 2610.20354, table I, a GB200 with driver 580.178.04 and
+#     CUDA 13.2.78) list "CUDA-visible GPU memory 189,471 MiB/GPU" (the GH200 column of the same
+#     table, 97,871 MiB, is the framebuffer our GH200 profile carries, so the figure is
+#     nvidia-smi's total). framebuffer_mb is that, and vram_bytes is the same count of MiB
+#     (an upper bound: totalGlobalMem is smaller by the driver's reserve; not read by us).
+#     It replaces the earlier 190464 MiB (186 x 1024), which was 993 MiB too large.
 #   - PCI device 0x2941, "NVIDIA GB200", from the name table in NVIDIA's open GPU
 #     kernel modules (g_nv_name_released.h); the B200 is 0x2901.
 #   - NVLink: 3.6 TB/s for the superchip's two GPUs, 1.8 TB/s each, which is
@@ -23,7 +28,7 @@ model: "NVIDIA GB200"
 architecture: blackwell
 compute_capability: "10.0"
 warp_size: 32
-vram_bytes: 199715979264         # 190464 MiB; an upper bound, as for the B200
+vram_bytes: 198674743296         # 189471 MiB (arXiv 2610.20354 table I); an upper bound, as for the B200
 verified: false
 limits:
   max_threads_per_block: 1024
@@ -48,7 +53,7 @@ features:
 # Presentation-only values for monitoring tools (nvidia-smi / vgpu smi).
 # NOT used by the execution engine -- VirtualGPU does not model performance.
 telemetry:
-  framebuffer_mb: 190464         # 186 GB in MiB; not measured on a card
+  framebuffer_mb: 189471         # published, arXiv 2610.20354 table I (a GB200, CUDA-visible per GPU); not measured by us
   power_limit_w: 1000            # the B200's; unpublished per GPU
   sm_clock_max_mhz: 1965         # the B200's until measured
   mem_clock_max_mhz: 4000        # the B200's until measured

@@ -1486,6 +1486,8 @@ vgpu_unit_test(test_ptx_approx_forms)
 # executor on the card probe's own kernel, the PTX interpreter on every approximate form, and VGPU_MUFU_EXACT=0.
 vgpu_unit_test(test_mufu_model)
 target_compile_definitions(test_mufu_model PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+vgpu_unit_test(test_mufu_sfu_sim)   # no framework: the A100 rows of SFU-Sim (arXiv:2611.13879) and the paper's special-value rules
+target_compile_definitions(test_mufu_sfu_sim PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # Hopper (sm_90a): the warpgroup MMA, against the ISA's own layout examples.
 vgpu_unit_test(test_hopper)
 # Blackwell (sm_100a): Tensor Memory and tcgen05, against the ISA's figures.
@@ -4657,6 +4659,10 @@ if(Python3_Interpreter_FOUND)
   # The profile counts in docs/status.md (and the digits restated in README, CONTRIBUTING, ARCHITECTURE) match the profile files.
   add_test(NAME lint_profile_counts
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_profile_counts.py ${CMAKE_SOURCE_DIR})
+  # Architecture facts of five microbenchmark papers (arXiv 2507.10789, 2501.12084, 2605.04178, 2508.12743, 2610.20354) against the profiles
+  # (docs/numerics/architecture-microbenchmark-papers.md; seconds, no build, no GPU).
+  add_test(NAME lint_paper_arch_facts
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_paper_arch_facts.py ${CMAKE_SOURCE_DIR})
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})

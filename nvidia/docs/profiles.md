@@ -32,7 +32,7 @@ before trusting a number.
 | `nvidia/h200` | Hopper | 9.0 | 132 | 141 GiB HBM3e | inherits the H100 |
 | `nvidia/b200` | Blackwell | 10.0 | 148 | 179 GiB (measured total) HBM3e | SM count |
 | `nvidia/b300` | Blackwell Ultra | 10.3 | 148 | 268 GiB HBM3e | SM count |
-| `nvidia/gb200` | Blackwell | 10.0 | 148 | 186 GiB HBM3e | SM count and clocks are the B200's; the memory is half of NVIDIA's per-superchip figure |
+| `nvidia/gb200` | Blackwell | 10.0 | 148 | 185 GiB HBM3e | SM count and clocks are the B200's; the memory (189,471 MiB) is a published CUDA-visible figure for one GPU of a GB200 (arXiv 2610.20354) |
 | `nvidia/rtx5090` | Blackwell | 12.0 | 170 | 31.8 GiB GDDR7 (measured framebuffer, an upper bound) | |
 | `nvidia/rtx-pro-6000` | Blackwell | 12.0 | 188 | 96 GiB GDDR7 | none: NVIDIA's whitepaper gives the SM count |
 | `nvidia/vr200` (Rubin) | Rubin | 10.7 | 224 | 288 GiB HBM4 | **placeholder PCI id 0x7F10**; shared memory per SM from the CUDA programming guide's 10.7 column; threads, blocks, power, clocks copied from the B300/B200; Ollama 0.21.0's ggml-cuda has no build for exactly 10.7, so Ollama itself rejects the GPU |

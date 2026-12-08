@@ -374,6 +374,8 @@ range of a card that differs. This is the run to make on an H100 and on a Blackw
 
 ## The card's unit: `MUFU` as an RTX 3060 computes it
 
+A second source, 2026-12-08: [sfu-sim-paper.md](sfu-sim-paper.md) (Xie and Su, arXiv:2611.13879) reads the same structure off an A100, an RTX 4060 Laptop and an RTX PRO 5000; its A100 rows agree with this model (documented).
+
 **Result.** For each of the ten sub-operations the model gives the RTX 3060's result on 4,294,967,296 of 4,294,967,296
 operands (`mufu_probe --check`, the final header, 2026-11-15):
 
