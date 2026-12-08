@@ -239,6 +239,33 @@ grid in order.
 `VGPU_EXACT_LOG` has a line per PTX trial, starting with `ptx`; `exec::ptx_exact_counts()` gives the process's totals to a test.
 Tests: `tests/unit/test_ptx_exact.cpp` (also run with `VGPU_EXACT_PAGES=0`).
 
+Measured with Ollama v0.21.0 (CUDA 13 backend, PTX engine, `nvidia/a10g`, greedy, 8 vCPUs of a Xeon Platinum 8488C; a warm-up, a prefill
+request of 120 words and a decode request of 8 tokens; 5 runs of each variant in rotation, the server pinned to the 8 vCPUs; "control" is a
+second copy of "on"):
+
+| Model | | prefill tok/s, median (range) | decode tok/s | different decode results in 5 runs |
+| --- | --- | ---: | ---: | ---: |
+| granite3.1-moe:1b | before | 5.34 (4.73-5.38) | 0.249 (0.206-0.250) | 5 |
+| | on | 4.49 (4.25-4.89) | 0.202 (0.186-0.228) | 1 |
+| | on, control | 4.76 (4.34-4.91) | 0.220 (0.191-0.228) | 1 (the same as "on") |
+| | `VGPU_PTX_EXACT=0` | 5.35 (4.63-5.42) | 0.251 (0.200-0.251) | 5 |
+| smollm2:latest | before | 2.67 (2.53-2.70) | 0.079 (0.068-0.080) | 1 |
+| | on | 2.38 (2.37-2.45) | 0.066 (0.065-0.071) | 1 |
+| | on, control | 2.45 (2.34-2.47) | 0.071 (0.062-0.072) | 1 |
+| | `VGPU_PTX_EXACT=0` | 2.56 (2.35-2.69) | 0.069 (0.053-0.080) | 1 |
+| smollm2:135m | before | 23.1 (23.1-23.2) | 0.385 (0.384-0.386) | 1 |
+| | on | 21.5 (19.9-21.7) | 0.381 (0.379-0.382) | 1 |
+| | on, control | 21.1 (20.5-21.3) | 0.381 (0.380-0.384) | 1 |
+| | `VGPU_PTX_EXACT=0` | 23.1 (21.5-23.2) | 0.387 (0.386-0.388) | 1 |
+
+"Different decode results" counts distinct lists of per-token log-probabilities. granite's mixture-of-experts router (`topk_moe`) gave a
+different list in each of the 5 runs before (and with the trial off); with it, all 10 runs gave one list, the list of the same requests at `VGPU_THREADS=1` (before and after alike). The two smollm2 models gave the one-thread list in every run of every variant. In a granite run with
+`VGPU_EXACT_LOG`, 5,721 of 5,816 launches committed their trial; only `topk_moe` stopped (11 trials stopped, 69 launches run in order while
+it waited). The cost is the note on every access: prefill 7% to 16% and decode 1% to 19% slower in these runs (the noise is of that order too:
+with the trial off, smollm2:latest's decode median was 12% below "before"). smollm2:135m ran with
+`GGML_CUDA_DISABLE_FUSION=1`: with fusion on, llama.cpp launches that model's fused gate/up product (`mul_mat_vec_f` with GLU) with its
+output on its input, which any block order may legally break, and the simulator's order does (the model then stops after one token).
+
 ## What is not the same
 
 * **How memory is held, not what it holds.** A stopped trial may leave a 64 KiB chunk materialized that the run in order would have
