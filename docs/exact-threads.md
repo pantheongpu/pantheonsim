@@ -8,7 +8,8 @@ one of several answers.
 
 `VGPU_EXACT_THREADS=N`, set beside `VGPU_THREADS=1`, keeps the promise of the first and takes the speed of the second where it can
 prove the two are the same. It is opt-in and off by default; without it nothing changes. It applies to the SASS engine (the default
-for NVIDIA kernels). Launches of the PTX interpreter and of the AMD engine run in order as before.
+for NVIDIA kernels). The PTX interpreter uses the same trial on its own, by default and at any `VGPU_THREADS`, for kernels without
+atomics ("The PTX engine" below). Launches of the AMD engine run as before.
 
 ## What is promised
 
@@ -206,6 +207,37 @@ launches are tried moves time only.
 
 The width rule of ordinary launches (`LaunchWidth`, `src/exec/worker_pool.cpp`) applies too: a launch too small to pay for a
 hand-off to the pool stays on one thread and is not tried.
+
+## The PTX engine
+
+A launch on the PTX engine (`VGPU_SASS=0`, or a binary without SASS for the device) of a kernel with no atomics gives the
+bits of its blocks run in order on one host thread at every `VGPU_THREADS`, not only at 1. `VGPU_PTX_EXACT=0` turns this off.
+
+Why: CUDA leaves the order of a grid's blocks open, and a kernel whose blocks race through device memory has an answer that depends
+on it. llama.cpp's fused top-k kernel for mixture-of-experts models is one, launched with its output inside its input (shifted:
+block `b` loads what block `b - 1` stores). One host thread gave one answer every time; several gave whichever their timing gave,
+a different one from run to run and from the one-thread run, and with it different tokens from the same prompt.
+
+How: with more than one host thread, a launch of such a kernel runs on trial under the shadow described above
+(`launch_grid` in `src/exec/interpreter.cpp`). A trial in which no block touched what another wrote is kept (the argument of "Why a
+kept trial is the run in order" holds unchanged: the interpreter's blocks touch device memory through the same `MemoryManager`
+methods); any other is undone and the launch runs in order on one thread. The page grain, its retry by word, and the waits after a
+stop ("A kernel that keeps being stopped") are the SASS engine's, kept per kernel name.
+
+Not tried, and run as before (several threads, any block order): kernels with an atomic, a texture or surface access, a bulk or
+tensor copy, a tensor-core instruction of the asynchronous kinds, `clusterlaunchcontrol`, an indirect call or a call of a builtin
+of the interpreter's (printf, malloc, assert, the device runtime); clusters, cooperative and lockstep launches, launches with
+`VGPU_RACE` or `VGPU_TRACE`; and memory the shadow cannot see: host-mapped files, memory shared with another process, a peer
+device, a fault plan, a trace of memory, the result cache while it records. A virtual-memory mapping (`cuMemMap`, the pool of
+llama.cpp) is noted by address like an allocation while its handle is mapped at one address; a handle mapped at two, or exported
+to a file descriptor, is not tried. A block that reads `%smid` on a grid larger than the device stops the trial (the number is the
+host thread's).
+
+A kernel with atomics may still give an answer that depends on the order of its blocks, as on a card; `VGPU_THREADS=1` runs every
+grid in order.
+
+`VGPU_EXACT_LOG` has a line per PTX trial, starting with `ptx`; `exec::ptx_exact_counts()` gives the process's totals to a test.
+Tests: `tests/unit/test_ptx_exact.cpp` (also run with `VGPU_EXACT_PAGES=0`).
 
 ## What is not the same
 

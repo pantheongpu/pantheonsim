@@ -69,6 +69,7 @@ LaunchEnv read_launch_env() {
         take(e.mufu_exact, is(s, "MUFU_EXACT"));
         break;
       case 'L': take(e.lockstep, is(s, "LOCKSTEP")); break;
+      case 'P': take(e.ptx_exact, is(s, "PTX_EXACT")); break;
       default: break;
     }
   }
@@ -85,6 +86,7 @@ LaunchEnv read_launch_env() {
   e.exact_pages = std::getenv("VGPU_EXACT_PAGES");
   e.exact_stats = std::getenv("VGPU_EXACT_STATS");
   e.lockstep = std::getenv("VGPU_LOCKSTEP");
+  e.ptx_exact = std::getenv("VGPU_PTX_EXACT");
   e.trace = std::getenv("VGPU_TRACE");
   e.strict = std::getenv("VGPU_STRICT");
   e.race = std::getenv("VGPU_RACE");

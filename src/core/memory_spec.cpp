@@ -381,10 +381,18 @@ thread_local MemoryManager::Spec::Worker* t_spec_worker = nullptr;
 }  // namespace
 
 bool MemoryManager::spec_possible() const {
-  if (memo_sink_ || memo_untrackable() || memo_faults_armed() || memo_trace_active()) return false;
+  if (memo_faults_armed() || memo_trace_active() || peer_linked()) return false;
+  // The result cache hears of every host-side change; a trial's undo is one. It is let be only where the cache refuses every launch
+  // anyway (memo_untrackable: the virtual-memory pools of llama.cpp and PyTorch), so nothing it records can come from a trial.
+  if (memo_sink_ && !memo_untrackable()) return false;
   SharedGuard table_guard(table_lock_.get());
   for (const auto& [base, a] : live_)
     if (a.external) return false;   // bytes that live in a file another process may map
+  if (!shared_.empty()) return false;   // memory another process maps (IPC): the same bytes at other addresses, and writers out of sight
+  // Virtual-memory mappings are noted by address like any allocation, which is exact while each handle's bytes are at one address
+  // only: a handle mapped twice (two addresses for one byte), or one exported or imported through a file, is not tried.
+  for (const auto& [id, h] : handles_)
+    if (h.mapped > 1 || h.fd >= 0) return false;
   return high_water_va_ > va_base_;
 }
 
@@ -466,11 +474,14 @@ MemoryManager::SpecOutcome MemoryManager::spec_end() {
     out.coarse = true;
     SharedGuard table_guard(table_lock_.get());
     for (const uint64_t addr : s.coarse_at) {
+      std::pair<uint64_t, uint64_t> range{0, 0};
       auto up = live_.upper_bound(addr);
-      if (up == live_.begin()) continue;
-      const auto it = std::prev(up);
-      const std::pair<uint64_t, uint64_t> range{it->first, it->first + it->second.size};
-      if (addr < range.second && std::find(out.by_word.begin(), out.by_word.end(), range) == out.by_word.end()) out.by_word.push_back(range);
+      if (up != live_.begin() && addr < std::prev(up)->first + std::prev(up)->second.size)
+        range = {std::prev(up)->first, std::prev(up)->first + std::prev(up)->second.size};
+      auto mu = maps_.upper_bound(addr);   // (or the virtual-memory mapping it was in)
+      if (range.second == 0 && mu != maps_.begin() && addr - std::prev(mu)->first < std::prev(mu)->second.size)
+        range = {std::prev(mu)->first, std::prev(mu)->first + std::prev(mu)->second.size};
+      if (range.second && std::find(out.by_word.begin(), out.by_word.end(), range) == out.by_word.end()) out.by_word.push_back(range);
     }
   }
   // The shadow goes back to nothing: every page state is cleared, every installed page is zeroed and pooled, its slot cleared.
@@ -520,9 +531,30 @@ void MemoryManager::spec_keep(uint64_t addr, uint64_t len) const {
   while (addr < end) {
     auto up = live_.upper_bound(addr);
     if (up == live_.begin() || addr >= std::prev(up)->first + std::prev(up)->second.size) {
-      // No allocation holds this byte (padding after one, a freed range): nothing a store can change. On to the next allocation.
-      if (up == live_.end() || up->first >= end) return;
-      addr = up->first;
+      // A virtual-memory mapping: its handle's chunks, at the mapping's offset (cuMemMap's offset is 0).
+      auto mu = maps_.upper_bound(addr);
+      if (mu != maps_.begin() && addr - std::prev(mu)->first < std::prev(mu)->second.size) {
+        const auto m = std::prev(mu);
+        const auto h = handles_.find(m->second.handle);
+        if (h != handles_.end()) {
+          w.keep_base = m->first - m->second.offset;
+          w.keep_end = m->first + m->second.size;
+          w.keep_alloc = &h->second.mem;
+          const uint64_t n = std::min(end, w.keep_end) - addr;
+          const size_t at = w.kept.size();
+          w.kept.resize(at + n);
+          read_chunks(h->second.mem, addr - w.keep_base, w.kept.data() + at, n);
+          w.kept_at.emplace_back(addr, n);
+          addr += n;
+          continue;
+        }
+      }
+      // No allocation or mapping holds this byte (padding after one, a freed range): nothing a store can change. On to the next.
+      uint64_t next = end;
+      if (up != live_.end()) next = std::min(next, up->first);
+      if (mu != maps_.end()) next = std::min(next, mu->first);
+      if (next >= end) return;
+      addr = next;
       continue;
     }
     const auto it = std::prev(up);

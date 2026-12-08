@@ -1584,6 +1584,9 @@ vgpu_unit_test(test_sass_bar_regs)
 # same (docs/exact-threads.md): same bits and counters as the run in order for independent, conflicting, faulting and SM-reading kernels; every
 # MemoryManager method noted by the shadow; a stopped trial undone to the byte.
 vgpu_unit_test(test_exact_threads)
+vgpu_unit_test(test_ptx_exact)   # VGPU_PTX_EXACT: racing PTX blocks give the one-thread bits at any thread count
+add_test(NAME test_ptx_exact_pages0 COMMAND test_ptx_exact)
+set_tests_properties(test_ptx_exact_pages0 PROPERTIES ENVIRONMENT "VGPU_EXACT_PAGES=0")
 # The same with the interpreter's fast path alone (VGPU_TIER=0) and with every fast path off: the accesses then go by other methods of the memory manager.
 add_test(NAME test_exact_threads_tier0 COMMAND test_exact_threads)
 set_tests_properties(test_exact_threads_tier0 PROPERTIES ENVIRONMENT "VGPU_TIER=0")
