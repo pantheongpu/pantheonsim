@@ -64,8 +64,10 @@ numerics:
   tensor_sum_sparse: ampere         # sequential | ampere: mma.sp / HMMA.SP with f16, bf16, tf32 operands
 provenance:
   inferred: [numerics.tensor_sum_m8n8k4, numerics.tensor_sum_sparse]
-  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, cuda.peer_access, cuda.concurrent_managed_access]
 evidence:
   numerics: "card: NVIDIA GeForce RTX 3060 (this model), local machine; driver: not recorded; toolkit: CUDA 13.0; date: before 2026-10 and 2026-11-15. 106,496 element-by-element results of mma.sync and wmma in f16, bf16 and tf32 fixed the rule, all reproduced; both probes (nvidia/tests/data/simd_lane_forms.rtx3060.txt, float_half_forms.rtx3060.txt); FTTN; the corner inputs S1 and S2. docs/matrix-numerics.md"
   numerics.tensor_sum_m8n8k4: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_m8n8k4 of nvidia/profiles/a10g.yaml): ptxas emulates mma.m8n8k4 as f32 products added in order with C last on sm_80 and later; no card of this model was run, and the emulation is the cubin's (nvcc 13.0.88), not the hardware's. An f32 accumulator only. docs/numerics/m8n8k4-and-sparse.md"
   numerics.tensor_sum_sparse: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_sparse of nvidia/profiles/a10g.yaml): the Ampere rule over the stored products; no card of this model was run. docs/numerics/m8n8k4-and-sparse.md"
+  cuda.peer_access: "card: this pair of NVIDIA GeForce RTX 3060s, local machine; driver: 13.0 (WSL2); toolkit: CUDA 13.0; date: before 2026-10. cudaDeviceCanAccessPeer is 0 in both directions and cudaDeviceGetP2PAttribute / peer enabling refuse, read by nvidia/tests/e2e/p2p_managed.cu; nvidia/tests/data/p2p_managed.rtx3060.expected"
+  cuda.concurrent_managed_access: "card: this RTX 3060, local machine; driver: 13.0 (WSL2); toolkit: CUDA 13.0; date: before 2026-10. cudaDevAttrConcurrentManagedAccess is 0 (WSL does not page managed memory on demand), read by nvidia/tests/e2e/p2p_managed.cu; nvidia/tests/data/p2p_managed.rtx3060.expected"

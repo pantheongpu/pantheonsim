@@ -178,6 +178,22 @@ VTEST(memory_retirement_and_nvlink_follow_the_profile) {
   }
 }
 
+// `nvidia-smi topo -m` and NVML's NVLink peer status join two devices by NVLink only when both are of one
+// profile that names its links: the profile's count (an HGX board), else none.
+VTEST(nvlink_pair_links_need_one_profile_with_links) {
+  const telemetry::Shared h = telemetry::idle_snapshot(load_gpu("nvidia/h100"), 2);
+  const telemetry::Shared a = telemetry::idle_snapshot(load_gpu("nvidia/a100"), 2);
+  const telemetry::Shared t = telemetry::idle_snapshot(load_gpu("nvidia/t4"), 2);
+  const telemetry::Shared hp = telemetry::idle_snapshot(load_gpu("nvidia/h100-pcie"), 2);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], h.devices[1]), 18u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(a.devices[0], a.devices[1]), 12u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(t.devices[0], t.devices[1]), 0u);    // no NVLinks on the profile
+  VCHECK_EQ(telemetry::nvlink_pair_links(hp.devices[0], hp.devices[1]), 0u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], a.devices[0]), 0u);    // two profiles
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], t.devices[0]), 0u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], hp.devices[0]), 0u);
+}
+
 VTEST(no_publisher_means_no_snapshot) {
   telemetry::Shared snap{};
   VCHECK(!telemetry::read_snapshot(&snap, "/tmp/vgpu-telemetry-does-not-exist.d"));

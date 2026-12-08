@@ -55,6 +55,7 @@ telemetry:
 cuda:
   memory_bus_width_bits: 256
   persisting_l2_bytes: 50331648
+  peer_access: true   # the default, NOT a claim: see provenance (unknown)
 
 # How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
 # (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
@@ -82,6 +83,7 @@ numerics:
 provenance:
   documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
   inferred: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_fp8, numerics.tensor_sum_fp8_chunk, numerics.tensor_sum_fp8_grid, numerics.tensor_sum_fp8_out_bits, numerics.tensor_sum_m8n8k4, numerics.tensor_sum_sparse]
+  unknown: [cuda.peer_access]
 evidence:
   layout: "NVIDIA Ada GPU Architecture whitepaper, Table 3 (GeForce RTX 4080 16 GB): GPCs 7, TPCs 38, SMs 76. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
   numerics: "not run on this model. Inferred from the same compute capability (8.9) as the cards that were run on 2026-11-15: an L4 and an L40S (nvidia/profiles/l4.yaml, l40s.yaml). docs/matrix-numerics.md"
@@ -91,3 +93,4 @@ evidence:
   numerics.tensor_sum_fp8_out_bits: "see numerics.tensor_sum_fp8"
   numerics.tensor_sum_m8n8k4: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_m8n8k4 of nvidia/profiles/a10g.yaml): ptxas emulates mma.m8n8k4 as f32 products added in order with C last on sm_80 and later; no card of this model was run, and the emulation is the cubin's (nvcc 13.0.88), not the hardware's. An f32 accumulator only. docs/numerics/m8n8k4-and-sparse.md"
   numerics.tensor_sum_sparse: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_sparse of nvidia/profiles/a10g.yaml): the Ampere rule over the stored products; no card of this model was run. docs/numerics/m8n8k4-and-sparse.md"
+  cuda.peer_access: "Kept at the default (true). NVIDIA staff said on the NVIDIA developer forums that peer-to-peer is not supported on GeForce RTX 40-series (the RTX 4090 thread 'Standard nVidia CUDA tests fail with dual RTX 4090 Linux box') and on the RTX 5090 ('P2P issue using two RTX 5090 GPUs'), and a forum moderator said NVIDIA has no formal per-product P2P documentation. No NVIDIA specification, driver release note or documentation page was found that says so, and this project has not run a pair of these cards, so the value is not flipped. The two RTX 3060s that were run say false (nvidia/rtx3060, measured)."
