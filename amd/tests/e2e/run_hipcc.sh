@@ -534,7 +534,7 @@ expect "the interprocess events program runs to the end" "0" "$status"
 expect "every one of its interprocess checks holds" "0 failed" "$(grep -o '[0-9]* failed$' <<< "$out")"
 
 # Every error code's name and text, from both the runtime's and the driver's
-# forms, as ROCm 7.1's own library gives them, line for line.
+# forms, as ROCm 7.2.0's own library gives them, line for line.
 out=$(VGPU_QUIET=1 VGPU_GPU=amd/mi300x LD_LIBRARY_PATH="$shim" "$(dirname "$exe")/errors.gfx942" 2>&1)
 expect "every error's name and text are ROCm's" "same" \
   "$(diff -q <(echo "$out") "$(dirname "$exe")/rocm/errors.expected" >/dev/null && echo same ||
