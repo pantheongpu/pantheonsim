@@ -143,6 +143,60 @@ survey of 4,320 products (`nvidia/tests/data/cublas_splitk_sm120/survey.txt`; `s
 1,050 of those are cut; the epilogue classification of the 349 cut products with m n k <= 2^25 (`classify.txt`) matched the sum form for 25 FP16-into-FP16 rows
 and no row with an FP32 output, so no split-K table is carried for this card (#734 stays open: the FP32-output epilogue is another form that needs the card
 again). Other sm_120 profiles (rtx5090, 170 multiprocessors; rtx-pro-6000 and max-q, 188) take the same chain, `inferred` from the server edition.
+
+**How fast the Hopper-rule chain is (sm_90 and sm_120).** When the chain above came in, the Hopper rule (chunks of 16, cut at 2^(top - 26)) had only the
+scalar general form of `include/vgpu/exec/tc_ampere.hpp` (`mma_wide`), and every FP16 and BF16 `GemmEx` of those profiles went through it: simple-mode
+PyTorch prefill on `nvidia/rtx5090` was 10x slower than on `nvidia/b200` (sm_100, which keeps the host's sum) with the same build on the mini-Ergo
+config A below (4.61 against 46.79 tokens/s), and about 24x on configs B' and larger (one b200 run each, not a set) (`perf` on a config A run:
+`mma_wide` 64% of all samples). The bits were right; only the speed was lost. Two things made it slow:
+* the rule had no vector code (the Ampere rule's kernels, `mma_avx2_chunked_f` and `mma_avx512_chunked_f`, were written for chunks of 8 and the cut at
+  2^(top - 25));
+* `product()` (`nvidia/src/gemm_tensor_sum.hpp`) cut the output into 16 x 8 tiles and sent an edge tile narrower than 8 columns, or a K block shorter than
+  16, to the scalar form. A prefill's MoE experts get a few tokens each, so half the calls of the 64-token mini-Ergo prefill have an `n` that is not a
+  multiple of 8, and most of the larger config's are 2 to 8 columns wide (`m512 n5 k4096`, `m4096 n3 k512`, ...): with the Hopper rule those went whole
+  to the scalar code. (Decode is not affected: its products are one column, which `GemmEx` computes with the host's own loops on every profile.)
+
+Now the two float-product kernels take the cut as a template argument and do chunks of 16 with an FP32 accumulator. Sixteen terms (each below 2^27) and
+the accumulator (below 2^26) can pass 2^31 (`a_hopper_chunk_needs_more_than_32_bits` in `test_tc_ampere`), so the first eight terms with the accumulator
+and the last eight are summed apart and added once; a lane whose 32-bit total wrapped is finished by the scalar rule, as are the lanes the vector form
+cannot say (an infinity or a NaN, a scale 2^-g past the float range, a sum below the normal range). `tc86::mma` with the Hopper rule sends f16 and bf16
+K = 16 tiles with an FP32 accumulator to them (also an H100's HMMA in the SASS engine); everything else is still `mma_wide`. `product()` uses 32 x 32 tiles
+and pads the operands with zeros to K a multiple of 16 and N a multiple of 8; an output's chain is its own, so neither the tiles nor the padding move a
+bit (the comment in `product_tiles()` says why the zeros cannot). A product with a few columns and many rows (`m512 n5 k4096`) is made the other way
+round, P^T = op(B)^T x op(A)^T, so that its rows are the lanes and little is padding: the rule is symmetric in a product's two factors, so that is the
+same bits too. Its row bands take their threads from `host_parallel.hpp` (`VGPU_THREADS` and the CPUs the process may use), not from the machine's core
+count.
+
+The check is `tests/unit/test_tc_hopper_fast.cpp` (in CI with the unit tests, and again with `VGPU_SIMD=avx2` and `avx512`): both kernels, the dispatcher
+and `product()` for both rules against the scalar rule, bit for bit, over random and adversarial operands (zeros, subnormals, infinities and NaNs, the
+largest values, sums past 2^31, bf16 operands low enough that whole chunks go to the scalar rule), every transpose, padded leading dimensions, edge
+shapes (some made the other way round) and cuBLAS's slices. Each of these changes to the code makes it fail: dropping either wrap check, the Ampere cut
+in the kernels or in their scalar fallback, non-zero padding, a wrong transpose flag or store in the turned-round product, a lost accumulator between K
+blocks.
+
+Measured on an AWS c7i.4xlarge (Xeon Platinum 8488C, 8 cores, 2 threads each, AVX-512), 2026-12-08: a mini-Ergo model (a small MoE
+transformer with random weights in PyTorch 2.14.1, simple mode, run under `vgpu run --preload`; configs A: hidden 512, 8 layers, FP16, prompt 64;
+B': hidden 1024, 12 layers, FP16, prompt 128; larger: hidden 4096, 4 layers, 64 experts, BF16, prompt 32), before (`ed70b4e5`) and after, 5 alternating
+pairs each, one host thread on vCPU 2 or eight on vCPUs 0-7, tokens/s medians (range):
+
+| profile, config | threads | prefill before | prefill after | | decode before | decode after | output hash, before and after |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| rtx5090, A | 1 | 4.61 (4.50 to 4.62) | 36.56 (29.81 to 36.80) | 7.9x | 6.67 | 6.69 | `557a24b0922aee34` both |
+| rtx5090, A | 8 | 14.09 (12.96 to 14.14) | 50.73 (38.97 to 51.65) | 3.6x | 8.64 | 8.63 | `557a24b0922aee34` both |
+| rtx5090, B' | 1 | 0.88 (0.87 to 0.88) | 13.20 (12.69 to 13.48) | 15.0x | 1.79 | 1.79 | `3aff6268de604b46` both |
+| rtx5090, B' | 8 | 5.22 (5.16 to 5.24) | 28.18 (25.87 to 28.35) | 5.4x | 2.48 | 2.48 | `3aff6268de604b46` both |
+| rtx5090, larger | 1 | 0.42 (0.42 to 0.42) | 5.17 (4.87 to 5.26) | 12.3x | 1.53 | 1.51 | `befcc1d6fc421c38` both |
+| rtx5090, larger | 8 | 1.79 (1.75 to 1.84) | 6.61 (6.11 to 6.69) | 3.7x | 2.01 | 2.03 | `befcc1d6fc421c38` both |
+| h100 (cc 9.0), larger | 1 | 0.42 (0.42 to 0.42) | 5.64 (5.30 to 5.71) | 13.4x | 1.65 | 1.70 | `befcc1d6fc421c38` both |
+| rtx3060 (Ampere rule), A | 1 | 24.22 (21.76 to 24.75) | 46.94 (37.16 to 47.44) | 1.9x | 11.72 | 11.85 | `a61f84e385dcaa98` both |
+| b200 (host sum), A | 1 | 46.79 (33.78 to 48.01) | 46.71 (33.36 to 47.08) | 1.0x | 7.90 | 7.87 | `39b2056f7e636513` both |
+
+The hash is of the generated token ids and the final logits; every run of a set gave the same one. An A/A control (the new build against itself, config
+A) read 0.99x to 1.01x in both phases at both thread counts. Decode does not change (its products are one column). The chain is still dearer than the
+host's FP32 sum: after the change the rtx5090's prefill is 0.78x the b200's on config A at one thread, and about 0.6x and 0.5x on B' and larger (from
+the single b200 runs above). The first pair of each set starts with empty caches, hence the low ends of the prefill ranges. The `ctest` set around these files (the tensor-core, cuBLAS, cuBLASLt, CUTLASS sm_90/sm_120 and
+`e2e_cublas_tc_gemm` tests, 40 of them) passes before and after the kernels; after the last change to `product()` its cuBLAS part (15 tests,
+`e2e_cublas_tc_gemm` among them) was run again and passes.
 The FP32 `Sgemm` without a tensor core is the host's
 sequential sum on every profile, and no two architectures' cuBLAS kernels associate it alike (a T4 and an RTX 3060 differ in 999 of 1280
 elements of a 32x48x40 product), so it agrees with a card to FP32 rounding, not bit for bit.
