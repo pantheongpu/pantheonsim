@@ -1,6 +1,17 @@
 cmake_minimum_required(VERSION 3.20)
 project(pantheonsim VERSION 0.2.1 LANGUAGES C CXX)
 
+# The simulator's AMD code uses the compiler's _Float16 (binary16) type. GCC has it on x86-64 from version 12 (GCC 11 stops with
+# "'_Float16' was not declared in this scope"), clang from version 15 on x86 (clang 14: "_Float16 is not supported on this target").
+# scripts/deps.sh and docs/install.md name g++ 12 and clang++ 17 as the minimum; stop here with that said, not in a source file.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
+  message(FATAL_ERROR "pantheonsim needs g++ 12 or newer (found ${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_VERSION}). "
+                      "On Ubuntu 22.04: sudo apt-get install g++-12, then configure with CXX=g++-12 (see docs/install.md).")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+  message(FATAL_ERROR "pantheonsim needs clang++ 17 or newer (found ${CMAKE_CXX_COMPILER} ${CMAKE_CXX_COMPILER_VERSION}). "
+                      "See docs/install.md.")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 11)

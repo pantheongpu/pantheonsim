@@ -185,12 +185,21 @@ contains "doctor: reports memory" "memory:" "$out"
 bash -n scripts/deps.sh && ok "deps.sh parses" || bad "deps.sh parses"
 depsenv() {  # depsenv <bin-dir> <os-release> [VAR=value ...]; stdin is /dev/null unless the caller redirects
   local bin=$1 osr=$2; shift 2
-  env -i PATH="$bin" DEPS_OS_RELEASE="$osr" FAKE_BIN="$bin" FAKE_LOG="$tmp/apt.log" "$@" /bin/bash "$root/scripts/deps.sh" 2>&1
+  env -i PATH="$bin" DEPS_OS_RELEASE="$osr" FAKE_BIN="$bin" FAKE_LOG="$tmp/apt.log" FAKE_HAVE="$(cat "$bin/have-packages" 2>/dev/null)" "$@" /bin/bash "$root/scripts/deps.sh" 2>&1
 }
 depsbin() {  # depsbin <name> [have-packages]: a PATH dir with the basics and fake apt tools
   local d="$tmp/deps-$1"; mkdir -p "$d"
+  echo "${2:-cmake g++-13}" > "$d/have-packages"
   for t in awk sed cat chmod; do ln -sf "$(command -v $t)" "$d/$t"; done
-  printf '#!/bin/sh\necho "apt-cache $*" >> "$FAKE_LOG"\nfor p in %s; do [ "$2" = "$p" ] && { echo "  Candidate: 9.9"; exit 0; }; done\necho "  Candidate: (none)"\n' "${2:-cmake g++-13}" > "$d/apt-cache"
+  # Like the real apt-cache: a stanza headed by the package's name for a package it has; nothing for one it has not, except
+  # that a name with a "+" in it is read as a pattern and answered with another package (as on Ubuntu 22.04, g++-14 gives clang-14-doc).
+  cat > "$d/apt-cache" <<'AC'
+#!/bin/sh
+echo "apt-cache $*" >> "$FAKE_LOG"
+for p in $FAKE_HAVE; do [ "$2" = "$p" ] && { printf '%s:\n  Installed: (none)\n  Candidate: 9.9\n  Version table:\n' "$p"; exit 0; }; done
+case $2 in *+*) printf 'clang-14-doc:\n  Installed: (none)\n  Candidate: 1:14.0.0-1ubuntu1.1\n' ;; esac
+exit 0
+AC
   cat > "$d/apt-get" <<'APT'
 #!/bin/sh
 echo "apt-get $*" >> "$FAKE_LOG"
@@ -251,6 +260,7 @@ p=$(depsbin jammy12 "cmake g++-12"); : > "$tmp/apt.log"
 out=$(depsenv "$p" "$ubuntu22" YES=1 </dev/null); rc=$?
 expect "deps: 22.04 installs g++-12 from the archive" "0" "$rc"
 contains "deps: g++-12 was installed" "apt-get install -y cmake g++-12" "$(cat "$tmp/apt.log")"
+lacks "deps: a g++ name apt-cache has no package for is not taken from another package's answer" "g++-14" "$(grep "^apt-get install" "$tmp/apt.log")"
 lacks "deps: no PPA on 22.04" "add-apt-repository" "$(cat "$tmp/apt.log")"
 
 # Ubuntu 20.04 and older: no g++ 12 in the archive, so a PPA is needed, which only YES=1 PPA=1 adds
