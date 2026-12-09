@@ -23,6 +23,7 @@ One line per document. Start with the repository [README](../README.md); the des
 * [cooperative.md](cooperative.md): cooperative launch and the grid barrier.
 * [matrix-numerics.md](matrix-numerics.md): which sum each profile's tensor core or matrix core makes, and whether that is measured on a card, published, or unmeasured.
 * [numerics/tcpapers.md](numerics/tcpapers.md): three more papers on matrix-unit numerics (Fasi et al., Khattak and Mikaitis, FPRev) run on an RTX 3060 and the simulator: what matched, the recorded A100 / H100 / B200 test vectors, the one cuBLAS mismatch.
+* [numerics/hawkeye-taming.md](numerics/hawkeye-taming.md): Hawkeye (MLSys 2026) test vectors and constants against the simulator (all agree), "Taming Bitwise Behavior" (cuBLAS order, no constants), what the v4 Khattak and Mikaitis paper still has that we lack (`tcgen05` FP8), and the conflicts.
 * [numerics/architecture-papers.md](numerics/architecture-papers.md): Valpey et al. (truncation, products and order) against an RTX 3060 and the simulator, the MATLAB models of the RTX PRO 6000, A30 and B200 variants, and `atomicAdd` with subnormals (flushed in global memory only).
 * [numerics/per-profile.md](numerics/per-profile.md): for every profile, which matrix numerics are measured on a card, inferred or unknown (generated from `vgpu info`).
 * [numerics/fttn-simulators.md](numerics/fttn-simulators.md): FTTN on the simulator, every NVIDIA profile with a tensor core, both engines, against the paper's Table IV and the cards of ours.

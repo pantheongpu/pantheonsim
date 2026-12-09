@@ -114,6 +114,7 @@ set(VGPU_PROFILES
   nvidia/rtx-pro-6000-server
   nvidia/rtx-pro-6000-max-q
   nvidia/rtx-pro-4500
+  nvidia/v100
   nvidia/rtx6000-ada
   nvidia/rtx-a6000
   nvidia/rtx-a5000
@@ -1486,6 +1487,8 @@ vgpu_unit_test(test_ptx_approx_forms)
 # executor on the card probe's own kernel, the PTX interpreter on every approximate form, and VGPU_MUFU_EXACT=0.
 vgpu_unit_test(test_mufu_model)
 target_compile_definitions(test_mufu_model PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+vgpu_unit_test(test_mufu_sfu_sim)   # no framework: the A100 rows of SFU-Sim (arXiv:2611.13879) and the paper's special-value rules
+target_compile_definitions(test_mufu_sfu_sim PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # Hopper (sm_90a): the warpgroup MMA, against the ISA's own layout examples.
 vgpu_unit_test(test_hopper)
 # Blackwell (sm_100a): Tensor Memory and tcgen05, against the ISA's figures.
@@ -1683,6 +1686,8 @@ vgpu_unit_test(test_simd)
 vgpu_unit_test(test_tc_ampere)
 # Mikaitis's monotonicity result for the block adder (arXiv 2304.01407): a decrease exists for every block width and grid, and none at a fixed alignment.
 vgpu_unit_test(test_tc_monotonicity)
+# Hawkeye's published tensor-core test vectors (arXiv 2603.20421, MLSys 2026): Ampere's two-stage and Hopper's single-stage sum, truncation, floors, overflow.
+vgpu_unit_test(test_tc_hawkeye)
 # The vector kernels of that sum against its scalar form, bit for bit, over random and adversarial operands (on the tiles the dispatcher gives them).
 vgpu_unit_test(test_tc_ampere_fast)
 # The Hopper rule's vector kernels (chunks of 16, cut at 2^(top - 26)) and the tiles of the host product for cuBLAS's FP16/BF16 GemmEx (gemm_tensor_sum.hpp)
@@ -1691,6 +1696,10 @@ vgpu_unit_test(test_tc_hopper_fast)
 target_include_directories(test_tc_hopper_fast PRIVATE nvidia/src)
 # The e4m3 / e5m2 tensor-core sums (include/vgpu/exec/tc_fp8.hpp): recorded Ada vectors, an independent form, special values, what each profile names.
 vgpu_unit_test(test_tc_fp8)
+# The plain e4m3 / e5m2 mma.sync sum of sm_120 (tc_fp8.hpp, Fp8Sum::Sm120): the 20,000 vectors recorded on an RTX PRO 6000 Blackwell Server Edition (read with gzip -dc),
+# the neighbouring rules that miss them, and which profiles carry the rule.
+vgpu_unit_test(test_tc_fp8_sm120)
+target_compile_definitions(test_tc_fp8_sm120 PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # IMMA.16816 / 16832 (8-bit operands) straight from the registers (include/vgpu/exec/imma_frag.hpp) against the definition, every sign combination.
 vgpu_unit_test(test_imma_frag)
 # LDSM's data movement (include/vgpu/exec/ldsm.hpp) against the element-at-a-time form it replaced, rows anywhere in the array and at a page's end.
@@ -4686,6 +4695,10 @@ if(Python3_Interpreter_FOUND)
   # The profile counts in docs/status.md (and the digits restated in README, CONTRIBUTING, ARCHITECTURE) match the profile files.
   add_test(NAME lint_profile_counts
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_profile_counts.py ${CMAKE_SOURCE_DIR})
+  # Architecture facts of five microbenchmark papers (arXiv 2507.10789, 2501.12084, 2605.04178, 2508.12743, 2610.20354) against the profiles
+  # (docs/numerics/architecture-microbenchmark-papers.md; seconds, no build, no GPU).
+  add_test(NAME lint_paper_arch_facts
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_paper_arch_facts.py ${CMAKE_SOURCE_DIR})
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})

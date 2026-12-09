@@ -72,14 +72,17 @@ done
 ref16="$here/mufu/rtx3060.f16.hashes.txt"
 : > "$out/hashes16.txt"
 if [[ -z "${MUFU_NO_F16:-}" ]]; then
+  # From sm_90 the instruction's .F16 is bit 72 and bit 73 is .BF16: --f16-bit72 sets the first, and hashes16.txt then also holds the
+  # BF16 forms ("<OP>.BF16 all <hash>", the probe's --bf16) and mufu_bf16_forms (the PTX forms), to compare with mufu/h100.bf16.hashes.txt.
+  f16flag=(--f16); (( cap >= 90 )) && f16flag=(--f16 --f16-bit72)
   for op in COS SIN EX2 LG2 RCP RSQ SQRT TANH; do
-    "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" --f16 --cubin-out "$out/rewritten.cubin" > /dev/null || { echo "$op.F16: not rewritten" | tee -a "$out/compare.txt"; status=1; continue; }
+    "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" "${f16flag[@]}" --cubin-out "$out/rewritten.cubin" > /dev/null || { echo "$op.F16: not rewritten" | tee -a "$out/compare.txt"; status=1; continue; }
     if command -v nvdisasm > /dev/null || [[ -x "$cuda_root/bin/nvdisasm" ]]; then
       dis="$(command -v nvdisasm || echo "$cuda_root/bin/nvdisasm")"
       { echo "== $op.F16"; "$dis" "$out/rewritten.cubin" | grep -E '^\.text\.|MUFU' | sed 's/^ *//'; } >> "$out/sass.txt"
     fi
     rm -f "$out/rewritten.cubin"
-    if ! "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" --f16 --hash16 >> "$out/hashes16.txt" 2> "$out/$op.err"; then
+    if ! "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" "${f16flag[@]}" --hash16 >> "$out/hashes16.txt" 2> "$out/$op.err"; then
       echo "$op.F16: did not run ($(head -1 "$out/$op.err"))" | tee -a "$out/compare.txt"; status=1
     fi
     rm -f "$out/$op.err"
@@ -87,6 +90,14 @@ if [[ -z "${MUFU_NO_F16:-}" ]]; then
       for fl in "" "--h1"; do "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" --f16 $fl --check >> "$out/check.txt" 2>&1; tail -1 "$out/check.txt"; done
     fi
   done
+  if (( cap >= 90 )); then
+    : > "$out/hashesbf16.txt"
+    for op in COS SIN EX2 LG2 RCP RSQ SQRT TANH; do "$out/mufu_probe" "$out/mufu_kernel.cubin" "$op" --bf16 --hash16 >> "$out/hashesbf16.txt" 2>/dev/null || echo "$op.BF16: did not run" | tee -a "$out/compare.txt"; done
+    if "$nvcc_bin" -std=c++17 -arch="sm_$cap" -Wno-deprecated-gpu-targets "$here/mufu_bf16_forms.cu" -o "$out/mufu_bf16_forms" 2> "$out/bf16forms.build.err"; then "$out/mufu_bf16_forms" >> "$out/hashesbf16.txt"; else echo "mufu_bf16_forms does not build here" | tee -a "$out/compare.txt"; fi
+    if [[ -f "$here/mufu/h100.bf16.hashes.txt" ]]; then
+      if diff <(sort "$here/mufu/h100.bf16.hashes.txt") <(sort "$out/hashesbf16.txt") > /dev/null; then echo "bfloat16 forms: the same as the H100's" | tee -a "$out/compare.txt"; else echo "bfloat16 forms: DIFFER from the H100's" | tee -a "$out/compare.txt"; fi
+    fi
+  fi
   # The PTX forms: nvcc's own code for ex2.approx.f16, .f16x2 and tanh.approx.f16, .f16x2 (cubin disassembly to sass.txt).
   if "$nvcc_bin" -std=c++17 -arch="sm_$cap" -Wno-deprecated-gpu-targets "$here/mufu_f16_forms.cu" -o "$out/mufu_f16_forms" 2> "$out/f16forms.build.err"; then
     "$out/mufu_f16_forms" >> "$out/hashes16.txt" || { echo "mufu_f16_forms did not run" | tee -a "$out/compare.txt"; status=1; }

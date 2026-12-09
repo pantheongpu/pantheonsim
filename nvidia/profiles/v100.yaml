@@ -1,0 +1,78 @@
+# VirtualGPU device profile: NVIDIA Tesla V100-SXM2-32GB (Volta, GV100, sm_70).
+# Public values, except the tensor-core sum; verified: false -- the card's limits, memory and clocks were NOT read from it.
+# A Tesla V100-SXM2-32GB (AWS p3dn.24xlarge, driver 570.211.01, nvcc 12.3.107) was run on 2026-12-07, and what that run measured is the
+# `numerics:` section below (nvidia/tests/data/card/v100/). Everything else here is a public figure:
+#   - compute capability 7.0: NVIDIA's CUDA GPUs table (developer.nvidia.com/cuda-gpus); the card's own nvidia-smi said 7.0
+#     (nvidia/tests/data/card/v100/gpu.txt).
+#   - SMs 80, 5120 CUDA cores, 640 Tensor Cores, 32 GB HBM2 on a 4096-bit interface, 6 MB L2, 300 W, 1530 MHz boost, NVLink 2.0
+#     with 6 links: NVIDIA's Tesla V100 data sheet (SXM2) and the Volta GV100 whitepaper (WP-08608-001). 877 MHz is the HBM2 memory clock the public
+#     listings give for the part; NVIDIA's "GB" for HBM2 is binary, so vram_bytes is 32768 MiB, an upper bound (a real card reports a little less).
+#   - Per-SM limits are compute capability 7.0's from the CUDA C++ Programming Guide (64K registers, 2048 threads, 32 blocks, 96 KB shared memory
+#     an SM and for an opted-in block, 48 KB by default, 255 registers a thread). Volta keeps no 1 KiB of shared memory aside for the driver (that starts at 8.0).
+#   - PCI device 0x1DB5 "GV100GL [Tesla V100 SXM2 32GB]": the public PCI id list; not read from the card.
+#   - No layout: NVIDIA's GV100 whitepaper gives the full die's GPCs, TPCs and SMs, not those of the 80-SM part, so none is written (Volta has no clusters).
+#   - No async_engine_count: not read from the card (a T4's 3 is read from a T4, and nothing here says the V100's).
+id: nvidia/v100
+vendor: nvidia
+model: "Tesla V100-SXM2-32GB"
+architecture: volta
+compute_capability: "7.0"
+warp_size: 32
+vram_bytes: 34359738368          # 32768 MiB (data sheet); an upper bound, a real card reports less
+verified: false
+limits:
+  max_threads_per_block: 1024
+  max_block_dim: [1024, 1024, 64]
+  max_grid_dim: [2147483647, 65535, 65535]
+  shared_mem_per_block_bytes: 49152
+  shared_mem_per_block_optin_bytes: 98304
+  registers_per_block: 65536
+  multiprocessors: 80
+  registers_per_sm: 65536
+  max_threads_per_sm: 2048
+  max_blocks_per_sm: 32
+  max_registers_per_thread: 255
+  shared_mem_per_sm: 98304
+  l2_cache_bytes: 6291456        # GV100 whitepaper: 6 MB
+features:
+  fp16: true
+  bf16: false                    # no bf16 arithmetic before compute capability 8.0
+  fp64: true
+  tensor_cores: true
+
+# Presentation-only values for monitoring tools (nvidia-smi / vgpu smi).
+# NOT used by the execution engine -- VirtualGPU does not model performance.
+telemetry:
+  framebuffer_mb: 32768          # data sheet; not measured on a card
+  power_limit_w: 300             # Tesla V100 SXM2 data sheet
+  sm_clock_max_mhz: 1530         # boost clock (data sheet)
+  mem_clock_max_mhz: 877         # HBM2 memory clock as publicly listed; not read from the card
+  pci_vendor_id: 4318            # 0x10DE NVIDIA
+  pci_device_id: 7605            # 0x1DB5 [Tesla V100 SXM2 32GB]
+  ecc: true                      # HBM2 with ECC on by default (data sheet)
+  memory: hbm                    # (Volta still retires pages on failure: telemetry.cpp)
+  pcie_link: "Gen3 x16"          # the part's PCIe Gen3 x16 host link (data sheet)
+  nvlink: "NVLink2 x6"           # data sheet: SXM2, NVLink 2.0, 6 links
+
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# 4096-bit HBM2 interface: data sheet. No access policy window before compute capability 8.0, so no persisting L2.
+cuda:
+  memory_bus_width_bits: 4096
+  persisting_l2_bytes: 0
+
+# Numerics: the sum this device's tensor core makes of f16 products (wmma, HMMA). The engines read it from here. `provenance` gives each value
+# one class (measured | documented | inferred | unknown) and `evidence` what the class rests on. Schema: nvidia/docs/profiles.md.
+# The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: volta                # sequential | ampere | hopper | volta
+  tensor_sum_chunk: 4              # products to a chunk (one HMMA.884 step), f16
+  tensor_sum_chunk_tf32: 4         # ... tf32 (a Volta tensor core has none: the rule's number, written so that the rule is complete)
+  tensor_sum_grid: 24              # a chunk's terms are cut at 2^(top - 24): no extra alignment bit
+  tensor_sum_m8n8k4: volta         # sequential | volta | chain_c_last: mma.m8n8k4 with f16 operands (PTX engine)
+provenance:
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_grid]
+  inferred: [numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_m8n8k4]
+evidence:
+  numerics: "card: Tesla V100-SXM2-32GB (this model), AWS p3dn.24xlarge (us-east-1); driver: 570.211.01; toolkit: CUDA 12.3.107 (nvcc, an sm_70 build: CUDA 13 cannot build sm_70); date: 2026-12-07. 4,194,304 of 4,194,304 wmma f16 results (f32 and f16 accumulators, random and special values) are reproduced by chunk 4, grid 24, terms truncated, result rounded toward zero (nvidia/tests/data/card/v100/dump/fit-volta.txt); the Ampere rule (chunk 8, grid 25) reproduces 4,193,628 of them and the Hopper rule 4,193,134 (fit-ampere.txt, fit-hopper.txt). The two f16 corners print 0x0000 and 0x0000 (nvidia/tests/data/card/v100/corners.txt); simd_lane_forms prints 3 lines that differ from the Tesla T4's, all wmma f16 (nvidia/tests/data/card/v100/probe/simd_lane_forms.sm_70.txt). FTTN's own block-width cell prints 1 on this card where the paper prints 4 for the V100 (nvidia/tests/data/card/v100/fttn/sm_70-fp16in.txt): the dump, not that cell, is what the rule rests on. Not run on this card: bf16 and tf32 (no such forms on Volta), mma.sync (an sm_75 form), any other model of compute capability 7.0 (the PCIe V100, the Titan V), and the card's limits, memory and clocks. docs/matrix-numerics.md"
+  numerics.tensor_sum_chunk_tf32: "not measurable on this card: a Volta tensor core has no tf32 form. The number is the rule's, written so that the rule is complete (as the T4's is). docs/matrix-numerics.md"
+  numerics.tensor_sum_m8n8k4: "inferred, NOT run by us on this card: mma.m8n8k4 is Volta's own HMMA.884 step, 4 products and the accumulator, terms cut at 2^(top - 24) (Valpey et al., arXiv 2502.15999; Xie et al., arXiv 2511.10909, MMA-Sim), and the vectors Khattak and Mikaitis recorded on a V100 (arXiv 2512.07004) are reproduced by it: the 24 + 24 the repository holds, and the 5,000 + 5,000 in the T4 profile's run (0 mismatches; nvidia/profiles/t4.yaml), where our own 800 + 800 T4 vectors also agree. The simulator's reproduction, not a run of ours on a V100 (nvidia/tests/data/card/v100/tcpapers/m8n8k4-on-v100.txt). The wmma chunk of 4 this card measured is the same step. docs/numerics/m8n8k4-and-sparse.md"

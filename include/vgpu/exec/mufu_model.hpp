@@ -3,7 +3,9 @@
 //
 // Measured on an RTX 3060 (sm_86) over all 2^32 inputs of each instruction (tools/numerics/mufu_probe.cu); a Tesla T4
 // (sm_75), an L4 (sm_89) and an A10G (sm_86) print the same math-library results as the RTX 3060 on every line of
-// tools/numerics/mathfn. Hopper and Blackwell cards were not measured: the simulator gives them the same model, inferred.
+// tools/numerics/mathfn. Hopper and Blackwell cards were not measured: the simulator gives them the same model, inferred. An A100 (sm_80)
+// and a Blackwell sm_120 card are reported to give the same bits by Xie and Su, arXiv:2611.13879: the A100's recorded rows are held to this model
+// (tests/unit/test_mufu_sfu_sim.cpp; docs/numerics/sfu-sim-paper.md); the sm_120 statement is the paper's alone.
 //
 // The unit is a table of second-degree polynomials: the leading bits of the argument select an interval, and the result is
 //   Y = c0 + c1 * x + c2 * sq19(x)

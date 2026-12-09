@@ -96,10 +96,10 @@ bad=""; n=0
 for gpu in $("$vgpu" list-gpus | grep '^nvidia/'); do
   n=$((n + 1))
   l=$("$vgpu" info --gpu "$gpu" 2>&1 | line 'tensor_sum:')
-  [[ "$l" =~ ^tensor_sum:\ (sequential|ampere|hopper)\ \[(measured|documented|inferred|unknown)\]$ ]] || bad+=" $gpu"
+  [[ "$l" =~ ^tensor_sum:\ (sequential|ampere|hopper|volta)\ \[(measured|documented|inferred|unknown)\]$ ]] || bad+=" $gpu"
   [[ "$l" == "tensor_sum: sequential [unknown]" || "$l" != *sequential* ]] || bad+=" $gpu(sequential-not-unknown)"
 done
-expect "38 NVIDIA profiles" "38" "$n"
+expect "39 NVIDIA profiles" "39" "$n"
 expect "each prints its tensor sum and a class" "" "$bad"
 
 # ---- --json -----------------------------------------------------------------

@@ -26,7 +26,7 @@ VTEST(registry_lists_all_gpus) {
       "nvidia/rtx2080ti", "nvidia/rtx3090", "nvidia/a40", "nvidia/a30", "nvidia/rtx4090", "nvidia/l40",
       "nvidia/rtx-pro-6000", "nvidia/gb10", "nvidia/gb200",
       "nvidia/vr200", "nvidia/thor",
-      "nvidia/rtx-pro-6000-server", "nvidia/rtx-pro-6000-max-q", "nvidia/rtx-pro-4500", "nvidia/rtx6000-ada", "nvidia/rtx-a6000", "nvidia/rtx-a5000", "nvidia/a100-80gb-pcie", "nvidia/h100-nvl", "nvidia/h200-nvl", "nvidia/rtx4080", "nvidia/rtx3070",
+      "nvidia/rtx-pro-6000-server", "nvidia/rtx-pro-6000-max-q", "nvidia/rtx-pro-4500", "nvidia/v100", "nvidia/rtx6000-ada", "nvidia/rtx-a6000", "nvidia/rtx-a5000", "nvidia/a100-80gb-pcie", "nvidia/h100-nvl", "nvidia/h200-nvl", "nvidia/rtx4080", "nvidia/rtx3070",
       "amd/mi250x", "amd/mi300x", "amd/mi325x", "amd/mi350x", "amd/mi455x", "amd/rx7900xtx", "amd/rx9070xt",
       "amd/rx6900xt", "amd/rx6800", "amd/rx6700xt"};
   VCHECK_EQ(ids.size(), expected.size());
@@ -535,7 +535,11 @@ VTEST(a_provenance_claim_names_a_real_key_and_its_evidence) {
 
 VTEST(numerics_the_engines_do_not_implement_are_refused) {
   const std::string tail = std::string("provenance:\n  measured: ") + kAllFour + "\nevidence:\n  numerics: \"a card\"\n";
-  refused("numerics:\n  tensor_sum: volta\n  tensor_sum_chunk: 4\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 24\n" + tail, "must be sequential, ampere or hopper");
+  // (volta was refused here until 2026-12-08, when the Tesla V100's chunks of 4 became a rule: tc86's general form already ran them.)
+  refused("numerics:\n  tensor_sum: volta\n  tensor_sum_chunk: 8\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 25\n" + tail, "the engines have no such sum");
+  refused("numerics:\n  tensor_sum: volta\n  tensor_sum_chunk: 4\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 25\n" + tail, "the engines have no such sum");
+  refused("numerics:\n  tensor_sum: turing\n  tensor_sum_chunk: 4\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 24\n" + tail, "must be sequential, ampere, hopper or volta");
+  VCHECK(with_sections("numerics:\n  tensor_sum: volta\n  tensor_sum_chunk: 4\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 24\n" + tail).numerics.tensor_sum == TensorSum::Volta);
   // Numbers that are not the named model's: each of the three.
   refused("numerics:\n  tensor_sum: ampere\n  tensor_sum_chunk: 16\n  tensor_sum_chunk_tf32: 4\n  tensor_sum_grid: 25\n" + tail, "the engines have no such sum");
   refused("numerics:\n  tensor_sum: ampere\n  tensor_sum_chunk: 8\n  tensor_sum_chunk_tf32: 8\n  tensor_sum_grid: 25\n" + tail, "the engines have no such sum");
@@ -546,6 +550,8 @@ VTEST(numerics_the_engines_do_not_implement_are_refused) {
           "numerics.tensor_sum_chunk has no meaning with tensor_sum: sequential");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_published: hopper\n" + tail, "needs tensor_sum: sequential");
   refused("numerics:\n  tensor_sum: sequential\n  tensor_sum_published: sequential\nprovenance:\n  unknown: [numerics.tensor_sum, numerics.tensor_sum_published]\n",
+          "tensor_sum_published must be ampere or hopper");
+  refused("numerics:\n  tensor_sum: sequential\n  tensor_sum_published: volta\nprovenance:\n  unknown: [numerics.tensor_sum, numerics.tensor_sum_published]\n",
           "tensor_sum_published must be ampere or hopper");
   // A key the schema does not have, and a section that is not a map.
   refused(std::string(kAmpereNumerics) + "  tensor_sum_rounding: nearest\n" + tail, "numerics: unknown key 'tensor_sum_rounding'");
@@ -610,6 +616,7 @@ VTEST(every_builtin_profile_tags_its_numerics) {
   // rule, which the 20,000 vectors Khattak and Mikaitis recorded on a B200 reproduce (docs/numerics/tcpapers.md): data of others, not a card run by us.
   const Row rows[] = {
       {"nvidia/rtx3060", M}, {"nvidia/a10g", M}, {"nvidia/t4", M}, {"nvidia/l4", M}, {"nvidia/l40s", M}, {"nvidia/a100-sxm4-40gb", M}, {"nvidia/h100-pcie", M},
+      {"nvidia/v100", M},                                                                                                         // 7.0 (a Tesla V100-SXM2-32GB, 2026-12-08)
       {"nvidia/rtx2080ti", I},                                                                                                    // 7.5
       {"nvidia/a100", I}, {"nvidia/a100-80gb-pcie", I}, {"nvidia/a30", I},                                                        // 8.0
       {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", I}, {"nvidia/rtx3070", I}, {"nvidia/rtx3080ti", M}, {"nvidia/rtx3090", I},   // 8.6
@@ -655,13 +662,14 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "date: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "driver: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "toolkit: ");
-      VCHECK(p.verified);
+      // (verified: true means the card's limits were read too. The Tesla V100 was run for its tensor-core sum only: nvidia/profiles/v100.yaml.)
+      VCHECK(p.verified || id == "nvidia/v100");
     }
     measured += *sum == Provenance::Measured, inferred += *sum == Provenance::Inferred, unknown += *sum == Provenance::Unknown;
   }
-  VCHECK_EQ(nvidia, 38);
-  VCHECK_EQ(static_cast<int>(std::size(rows)), 38);
-  VCHECK_EQ(measured, 9);
+  VCHECK_EQ(nvidia, 39);
+  VCHECK_EQ(static_cast<int>(std::size(rows)), 39);
+  VCHECK_EQ(measured, 10);
   VCHECK_EQ(inferred, 25);
   VCHECK_EQ(unknown, 4);
   // A Turing card has no tf32 form, so the T4's tf32 chunk is the model's number and not its own measurement.
@@ -719,7 +727,16 @@ VTEST(the_fp8_sum_is_named_with_its_numbers_and_only_the_implemented_ones_are_ac
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 15\n  tensor_sum_fp8_out_bits: 13\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 8\n  tensor_sum_fp8_grid: 14\n  tensor_sum_fp8_out_bits: 13\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: ada\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 14\n" + tail(true), "missing required key: tensor_sum_fp8_out_bits");
-  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: hopper\n" + tail(false), "must be sequential, ada or via_f16");
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: hopper\n" + tail(false), "must be sequential, ada, via_f16 or sm120");
+  // sm120: one chunk of 32, grid 26, 23 result bits (an RTX PRO 6000's plain FP8 mma.sync)
+  const std::string sm120 = "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 32\n  tensor_sum_fp8_grid: 26\n  tensor_sum_fp8_out_bits: 23\n";
+  const DeviceProfile s = with_sections(std::string(kAmpereNumerics) + sm120 + tail(true));
+  VCHECK(s.numerics.tensor_sum_fp8 == vgpu::Fp8Sum::Sm120);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_chunk, 32u);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_grid, 26);
+  VCHECK_EQ(s.numerics.tensor_sum_fp8_out_bits, 23);
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 32\n  tensor_sum_fp8_grid: 14\n  tensor_sum_fp8_out_bits: 23\n" + tail(true), "the engines have no such sum");
+  refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8: sm120\n  tensor_sum_fp8_chunk: 16\n  tensor_sum_fp8_grid: 26\n  tensor_sum_fp8_out_bits: 23\n" + tail(true), "the engines have no such sum");
   refused(std::string(kAmpereNumerics) + "  tensor_sum_fp8_chunk: 16\n" + tail(true), "need numerics.tensor_sum_fp8");
   refused(std::string(kAmpereNumerics) + ada + tail(false), "numerics.tensor_sum_fp8_chunk has no provenance class");
 }

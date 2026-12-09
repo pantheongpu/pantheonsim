@@ -195,7 +195,10 @@ struct XeClass {
 //               tensor core has not been measured gets.
 //   Ampere      chunks of 8 products (tf32: 4), a chunk's terms cut at 2^(top - 25).
 //   Hopper      the same rule with other numbers: chunks of 16 (tf32: 8), cut at 2^(top - 26).
-enum class TensorSum : uint8_t { Sequential, Ampere, Hopper };
+//   Volta       the same rule with other numbers: chunks of 4 (one HMMA.884 step; a Volta tensor core has no tf32 form, the number is
+//               written so the rule is complete), cut at 2^(top - 24), no extra alignment bit. Measured on a Tesla V100-SXM2-32GB (wmma f16).
+// (Volta is last so that the numbers the enum hashes to, in the memo key, of the other models do not move.)
+enum class TensorSum : uint8_t { Sequential, Ampere, Hopper, Volta };
 struct TensorSumRule {
   const char* name;
   unsigned chunk;        // products to a chunk, f16 and bf16
@@ -204,14 +207,15 @@ struct TensorSumRule {
 };
 inline constexpr TensorSumRule kAmpereSumRule{"ampere: chunks of 8 (tf32 4), cut at 2^(top-25)", 8, 4, 25};
 inline constexpr TensorSumRule kHopperSumRule{"hopper: chunks of 16 (tf32 8), cut at 2^(top-26)", 16, 8, 26};
-// The rule of a model, or null for the sequential sum. These two are the rules the engines implement (scalar code for both, vector
+inline constexpr TensorSumRule kVoltaSumRule{"volta: chunks of 4, cut at 2^(top-24)", 4, 4, 24};
+// The rule of a model, or null for the sequential sum. These are the rules the engines implement (scalar code for all, vector
 // kernels for the first), so a profile may name no other numbers: the loader refuses them.
 inline constexpr const TensorSumRule* tensor_sum_rule(TensorSum m) {
-  return m == TensorSum::Ampere ? &kAmpereSumRule : m == TensorSum::Hopper ? &kHopperSumRule : nullptr;
+  return m == TensorSum::Ampere ? &kAmpereSumRule : m == TensorSum::Hopper ? &kHopperSumRule : m == TensorSum::Volta ? &kVoltaSumRule : nullptr;
 }
 // The model's name as a profile writes it.
 inline constexpr const char* tensor_sum_name(TensorSum m) {
-  return m == TensorSum::Ampere ? "ampere" : m == TensorSum::Hopper ? "hopper" : "sequential";
+  return m == TensorSum::Ampere ? "ampere" : m == TensorSum::Hopper ? "hopper" : m == TensorSum::Volta ? "volta" : "sequential";
 }
 
 // The sum of the 8-bit float forms (e4m3 and e5m2 operands, mma.sync). A tensor core adds them as the f16 rule does -- chunks of products and
@@ -223,7 +227,11 @@ inline constexpr const char* tensor_sum_name(TensorSum m) {
 //   ViaF16      the f16 rule of numerics.tensor_sum: ptxas turns an FP8 mma.sync on these devices into a conversion to f16 and HMMA, so the
 //               tensor core sums the products as it does f16 ones (chunks of 16 for Hopper). The SASS engine runs that code as it stands;
 //               the PTX engine does the same sum.
-enum class Fp8Sum : uint8_t { Sequential, Ada, ViaF16 };
+//   Sm120       one chunk of 32 products and C, each term cut toward zero at 2^(top - 25), an f32 result cut toward zero (all 23 fraction bits
+//               kept) or an f16 result rounded to nearest even. Recorded on an RTX PRO 6000 Blackwell Server Edition (sm_120), 5,000 vectors
+//               of each of e4m3 and e5m2, f32 and f16 accumulator (docs/numerics/fp8-vectors.md). Plain e4m3 / e5m2 only: the FP4, FP6 and
+//               block-scaled forms of sm_120 keep exec::mma_narrow_sum.
+enum class Fp8Sum : uint8_t { Sequential, Ada, ViaF16, Sm120 };
 struct Fp8SumRule {
   const char* name;
   unsigned chunk;      // products to a chunk
@@ -231,8 +239,13 @@ struct Fp8SumRule {
   int out_bits;        // fraction bits an f32 result keeps (23: all of them)
 };
 inline constexpr Fp8SumRule kAdaFp8Rule{"ada: chunks of 16, cut at 2^(top-14), f32 results cut to 13 fraction bits", 16, 14, 13};
-inline constexpr const Fp8SumRule* fp8_sum_rule(Fp8Sum m) { return m == Fp8Sum::Ada ? &kAdaFp8Rule : nullptr; }   // ViaF16 has no numbers of its own
-inline constexpr const char* fp8_sum_name(Fp8Sum m) { return m == Fp8Sum::Ada ? "ada" : m == Fp8Sum::ViaF16 ? "via_f16" : "sequential"; }
+inline constexpr Fp8SumRule kSm120Fp8Rule{"sm120: one chunk of 32, cut at 2^(top-25), f32 results cut toward zero (23 fraction bits)", 32, 26, 23};
+inline constexpr const Fp8SumRule* fp8_sum_rule(Fp8Sum m) {   // ViaF16 has no numbers of its own
+  return m == Fp8Sum::Ada ? &kAdaFp8Rule : m == Fp8Sum::Sm120 ? &kSm120Fp8Rule : nullptr;
+}
+inline constexpr const char* fp8_sum_name(Fp8Sum m) {
+  return m == Fp8Sum::Ada ? "ada" : m == Fp8Sum::ViaF16 ? "via_f16" : m == Fp8Sum::Sm120 ? "sm120" : "sequential";
+}
 
 // The sum of the e4m3 and e5m2 forms of wgmma (Hopper's warpgroup MMA, HGMMA/QGMMA in SASS), which is not the sum of the same operands in
 // mma.sync. Same arithmetic as Fp8Sum::Ada (vgpu/exec/tc_fp8.hpp) with other numbers; dense forms only.
@@ -260,7 +273,6 @@ inline constexpr const char* wgmma_fp8_sum_name(WgmmaFp8Sum m) { return m == Wgm
 //   Ampere      the Ampere rule over the stored products: chunks of 8 (tf32: 4), cut at 2^(top - 25). A stored product's partner in B is the one the
 //               metadata selects; the places A does not store take no part (an infinity or a NaN there does not reach the sum).
 enum class FormSum : uint8_t { Sequential, Hopper, Volta, ChainCLast, Ampere };
-inline constexpr TensorSumRule kVoltaSumRule{"volta: chunks of 4, cut at 2^(top-24)", 4, 4, 24};
 inline constexpr const TensorSumRule* form_sum_rule(FormSum m) {
   return m == FormSum::Hopper ? &kHopperSumRule : m == FormSum::Volta ? &kVoltaSumRule : m == FormSum::Ampere ? &kAmpereSumRule : nullptr;
 }

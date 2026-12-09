@@ -153,6 +153,8 @@ Two things the method taught us, on the way:
 - An H100 or B200 card of ours has not run any of these programs: every Hopper and Blackwell line is the simulator's, checked against
   the published vectors and trees.
 
+- **Hawkeye (2026), "Taming Bitwise Behavior" (2026), and `tcgen05` FP8 on a B200:** [hawkeye-taming.md](hawkeye-taming.md).
+
 ## Mutation evidence
 
 `mutants.txt` here: one constant of the two rules in `include/vgpu/profile.hpp` changed at a time, the simulator rebuilt on server3,

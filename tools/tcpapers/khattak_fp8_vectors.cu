@@ -3,12 +3,14 @@
 // or the simulator) and reports how many results are bit-equal to the recorded ones. Our own program, as khattak_vectors.cu is for
 // the wmma forms; khattak_convert.py writes the files.
 //
-//   khattak_fp8_vectors <e4m3|e5m2> <fp32|fp16> <file> [--show N] [--zero-c]
+//   khattak_fp8_vectors <e4m3|e5m2> <fp32|fp16> <file> [--show N] [--zero-c] [--record]
 //
 // A line of <file>:   a_0 .. a_31  b_0 .. b_31  c  d     (8 hex digits a token: the bits of the float32 holding the value; the a and b
 //                     values are exactly representable in the format). The vector is row 0 of A and column 0 of B of a m16n8k32, zero
 //                     elsewhere, c in element (0, 0) of C. --zero-c puts 0 there instead (the paper's H100 and H200 sets were recorded
 //                     through wgmma with a zero accumulator, so their c column is not an input).
+// --record prints every vector again, one line each, with d replaced by what this device gives (a recording of a card from inputs of
+// fp8_gen_inputs.py; the d column of the input is ignored), and no summary.
 // Prints  <fmt> out=<out> vectors=<n> mismatches=<m>  and the first mismatches.
 // Build: nvcc -std=c++17 -arch=sm_<NN> -cudart shared khattak_fp8_vectors.cu -o khattak_fp8_vectors      (sm_89 or newer)
 #include <cstdio>
@@ -71,8 +73,8 @@ static uint32_t f2bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 int main(int argc, char** argv) {
   if (argc < 4) { fprintf(stderr, "usage: %s e4m3|e5m2 fp32|fp16 file [--show N] [--zero-c]\n", argv[0]); return 2; }
   std::string fmt = argv[1], out = argv[2];
-  int show = 3; bool zero_c = false;
-  for (int i = 4; i < argc; ++i) { if (!strcmp(argv[i], "--show") && i + 1 < argc) show = atoi(argv[++i]); else if (!strcmp(argv[i], "--zero-c")) zero_c = true; }
+  int show = 3; bool zero_c = false, record = false;
+  for (int i = 4; i < argc; ++i) { if (!strcmp(argv[i], "--show") && i + 1 < argc) show = atoi(argv[++i]); else if (!strcmp(argv[i], "--zero-c")) zero_c = true; else if (!strcmp(argv[i], "--record")) record = true; }
   if ((fmt != "e4m3" && fmt != "e5m2") || (out != "fp32" && out != "fp16")) { fprintf(stderr, "bad format\n"); return 2; }
   FILE* f = fopen(argv[3], "r"); if (!f) { perror(argv[3]); return 2; }
   std::vector<float> a, b, c, d; char tok[64]; std::vector<uint32_t> row;
@@ -97,6 +99,14 @@ int main(int argc, char** argv) {
   else kfp8<true, true><<<N, 32>>>(da, db, dc, dd, N);
   CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
   std::vector<float> r(N); CK(cudaMemcpy(r.data(), dd, N * 4, cudaMemcpyDeviceToHost));
+  if (record) {
+    for (int i = 0; i < N; ++i) {
+      for (int k = 0; k < 32; ++k) printf("%08x ", f2bits(a[i * 32 + k]));
+      for (int k = 0; k < 32; ++k) printf("%08x ", f2bits(b[i * 32 + k]));
+      printf("%08x %08x\n", f2bits(c[i]), f2bits(r[i]));
+    }
+    return 0;
+  }
   int bad = 0;
   for (int i = 0; i < N; ++i) {
     if (f2bits(r[i]) == f2bits(d[i])) continue;

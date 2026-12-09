@@ -268,6 +268,21 @@ void check_frag(int round, const Shape& sh, int fmt, int mode, const std::vector
     if (bad && ++tot.mismatches <= 5)
       std::fprintf(stderr, "round %d fragment form K %u fmt %d mode %d with_c %d: differs from the frozen form (or taken/declined differently from the row-major kernel)\n", round, K, fmt,
                    mode, with_c);
+    // A V100's rule (kind bit 64: chunks of 4, cut at 2^(top - 24)) through the same fragment layout: the general form of the rule, bit for bit. f16 only (a Volta
+    // tensor core has no bf16 or tf32 form); the engines never reach it for another format, but the kernel does not look.
+    if (fmt == 0) {
+      std::vector<float> Dv(C.size());
+      now::mma(now::kVoltaRule, false, 16, 8, K, emin, false, fr.A.data(), K, fr.B.data(), 8, with_c ? C.data() : Cz.data(), 8, Dv.data(), 8);
+      std::vector<uint32_t> want_v(4 * 32, 0);
+      for (unsigned row = 0; row < 16; ++row)
+        for (unsigned col = 0; col < 8; ++col)
+          want_v[size_t{2 * (row / 8) + (col & 1)} * 32 + 4 * (row % 8) + col / 2] = std::isnan(Dv[row * 8 + col]) ? 0x7fffffffu : bits(Dv[row * 8 + col]);
+      std::vector<uint32_t> got_v(4 * 32, 0xdeadbeefu);
+      vgpu::simd::kernels().hmma(static_cast<unsigned>(fmt) | now::kKindVolta, K, false, fr.a.data(), fr.b.data(), with_c ? fr.c.data() : nullptr, got_v.data());
+      ++tot.frag;
+      if (got_v != want_v && ++tot.mismatches <= 5)
+        std::fprintf(stderr, "round %d fragment form K %u fmt %d mode %d with_c %d: the Volta kind differs from tc86::mma(kVoltaRule)\n", round, K, fmt, mode, with_c);
+    }
   }
 }
 

@@ -116,7 +116,9 @@ void hmma_k(unsigned kind, unsigned K, bool acc_f16, const uint32_t* a, const ui
             uint32_t* out) {
   // Bit 4 of `kind` asks for an RTX 3060's tensor-core sum (vgpu/exec/tc_ampere.hpp) in place of the sequential f32 one.
   // Bit 5 asks for an H100's (the same rule in chunks of 16, tf32 8, cut one bit lower: tc86::kHopperRule), which has the general form only.
-  const bool ampere = (kind & vgpu::exec::tc86::kKindAmpere) != 0, hopper = (kind & vgpu::exec::tc86::kKindHopper) != 0;
+  // Bit 6 asks for a V100's (chunks of 4, cut at 2^(top - 24): tc86::kVoltaRule), also the general form only.
+  const bool ampere = (kind & vgpu::exec::tc86::kKindAmpere) != 0, hopper = (kind & vgpu::exec::tc86::kKindHopper) != 0,
+             volta = (kind & vgpu::exec::tc86::kKindVolta) != 0;
   kind &= 3;
 #if VGPU_SIMD_AVX2 && defined(VGPU_TC86_AVX2)
   // f16 and bf16 operands, f32 accumulator, at the AVX-512 level: the 512-bit float-product kernel straight from the registers (no row-major copies of
@@ -172,6 +174,9 @@ void hmma_k(unsigned kind, unsigned K, bool acc_f16, const uint32_t* a, const ui
                           Dm, 8);
   } else if (hopper) {
     vgpu::exec::tc86::mma(vgpu::exec::tc86::kHopperRule, kind == 2, 16, 8, K, kind == 0 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide, acc_f16,
+                          A, K, Bm, 8, Cm, 8, Dm, 8);
+  } else if (volta) {
+    vgpu::exec::tc86::mma(vgpu::exec::tc86::kVoltaRule, kind == 2, 16, 8, K, kind == 0 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide, acc_f16,
                           A, K, Bm, 8, Cm, 8, Dm, 8);
   } else
   for (unsigned i0 = 0; i0 < 16; i0 += 4) {

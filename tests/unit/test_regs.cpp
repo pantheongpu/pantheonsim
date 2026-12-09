@@ -470,7 +470,8 @@ VTEST(every_nvidia_card_reports_its_architecture_in_bar0) {
     const char* gpu;
     uint32_t architecture;   // NV_PMC_BOOT_0_ARCHITECTURE_*
   };
-  for (const Want& w : {Want{"nvidia/t4", 0x16},            // TU100: Turing
+  for (const Want& w : {Want{"nvidia/v100", 0x14},          // GV100: Volta (the id from the chip id 0x140; no V100's BAR0 was read)
+                        Want{"nvidia/t4", 0x16},            // TU100: Turing
                         Want{"nvidia/a100", 0x17},          // GA100: Ampere
                         Want{"nvidia/rtx3080ti", 0x17},
                         Want{"nvidia/rtx3090", 0x17},       // GA102

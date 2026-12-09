@@ -5236,7 +5236,7 @@ void Runner::exec_mma(Block&, Warp& w, const Instr& ins, Mask ex) {
         ok = false;   // the chunked sum of an RTX 3060
       if (is_sparse && ins.op == Op::HMMA && sum86(at) && bt == at && vgpu::exec::tc86::sparse_rule(profile_)) ok = false;   // the sparse forms' own sum (tc_forms.hpp)
       if (m_.sm / 10 == 12 && narrow(at) && narrow(bt) && acc == AccF32) ok = false;   // sm_120's narrow-float sum
-      if (ins.op == Op::QMMA && narrow(at) && narrow(bt) && m_.sm / 10 != 12 && vgpu::exec::tc86::fp8_rule(profile_)) ok = false;   // Ada's FP8 sum (tc_fp8.hpp)
+      if (ins.op == Op::QMMA && narrow(at) && narrow(bt) && vgpu::exec::tc86::fp8_rule(profile_)) ok = false;   // Ada's and sm_120's FP8 sum (tc_fp8.hpp)
     }
     const unsigned a_n = is_sparse ? a_regs / 2 : a_regs, c_n = acc == AccF16 ? c_elems / 2 : c_elems;
     const auto in_file = [&](unsigned base, unsigned n) { return base == kRZ || base + n * rw <= w.nregs; };
@@ -5428,10 +5428,11 @@ void Runner::exec_mma(Block&, Warp& w, const Instr& ins, Mask ex) {
                           acc == AccF16, Af, K, Bf, kN, Cf, kN, Dtc, kN);
   }
   // The e4m3 and e5m2 forms on a device with its own FP8 sum (vgpu/exec/tc_fp8.hpp). Hopper and datacenter Blackwell cubins hold HMMA for
-  // these, which the f16 rule above already sums; sm_120's narrow-float core is the branch below.
+  // these, which the f16 rule above already sums; sm_120 takes its own FP8 sum when its profile names one (Fp8Sum::Sm120), else the
+  // narrow-float core's branch below.
   const auto fp8_op = [](MmaT t) { return t == MmaT::E4M3 || t == MmaT::E5M2; };
   const vgpu::Fp8SumRule* const fp8_rule = ins.op == Op::QMMA && !block_scaled && !sparse && fp8_op(at) && fp8_op(bt) && acc != AccS32 &&
-                                           acc != AccF64 && m_.sm / 10 != 12 ? vgpu::exec::tc86::fp8_rule(profile_) : nullptr;
+                                           acc != AccF64 ? vgpu::exec::tc86::fp8_rule(profile_) : nullptr;
   const auto narrow_elem = [](MmaT t) {
     return t == MmaT::E4M3 || t == MmaT::E5M2 || t == MmaT::E3M2 || t == MmaT::E2M3 || t == MmaT::E2M1 || t == MmaT::E2M1P;
   };

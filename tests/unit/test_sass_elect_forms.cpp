@@ -134,7 +134,54 @@ void expect_lowest_lane_of_each_warp(const std::vector<Insn>& code, const char* 
   }
 }
 
+// A partial membermask (`elect.sync _|%p, 0xffff0000` inside `if (lane >= 16)`, and the mirror image): ptxas puts a WARPSYNC with the mask before the ELECT, the
+// threads outside the mask are not there, and the leader is the lowest thread OF THE MASK, not of the warp. Here the threads outside the mask leave the kernel
+// (EXIT) before it, so the warp reaches WARPSYNC and ELECT partially populated. The words are the corpus's (nvidia/tests/data/sass/sm_90.txt: WARPSYNC with an
+// immediate mask, @P0 and @!P0 EXIT, ISETP.GT.U32.AND) with the compared register and the immediates changed by hand: this is NOT a compiler's output for such a
+// kernel (no nvcc is available to this test), and the texts below are checked against what our decoder prints for them, not against nvdisasm.
+std::vector<Insn> partial_kernel(const Insn& elect, const Insn& warpsync, const Insn& exit_outside) {
+  return {
+      make(0x000fe20000000800ull, 0x00000a00ff017b82ull, "LDC R1, c[0x0][0x28]"),
+      make(0x000e2e0000002100ull, 0x0000000000057919ull, "S2R R5, SR_TID.X"),
+      make(0x000e220000000a00ull, 0x00008400ff027b82ull, "LDC.64 R2, c[0x0][0x210]"),
+      make(0x000fe20003f04070ull, 0x0000000f0500780cull, "ISETP.GT.U32.AND P0, PT, R5, 0xf, PT"),   // P0: the thread is in the upper half
+      exit_outside,
+      warpsync,
+      elect,
+      make(0x000fe20000000a00ull, 0x0000820000047ab9ull, "ULDC.64 UR4, c[0x0][0x208]"),
+      make(0x001fc400078e0002ull, 0x0000000405027825ull, "IMAD.WIDE.U32 R2, R5, 0x4, R2"),
+      make(0x000fca0004000000ull, 0x00000001ff057807ull, "SEL R5, RZ, 0x1, !P0"),
+      make(0x000fe2000c101904ull, 0x0000000502007986ull, "STG.E desc[UR4][R2.64], R5"),
+      make(0x000fea0003800000ull, 0x000000000000794dull, "EXIT"),
+  };
+}
+const Insn kExitLower = make(0x000fea0003800000ull, 0x000000000000894dull, "@!P0 EXIT");   // corpus word (sm_90.txt 0x4d20): the lower half leaves
+const Insn kExitUpper = make(0x000fea0003800000ull, 0x000000000000094dull, "@P0 EXIT");    // corpus word (sm_90.txt 0x4d00): the upper half leaves
+const Insn kSyncUpper = make(0x000fd80003800000ull, 0xffff000000007948ull, "WARPSYNC 0xffff0000");   // the corpus's 0xffffffff word with the mask changed
+const Insn kSyncLower = make(0x000fd80003800000ull, 0x0000ffff00007948ull, "WARPSYNC 0xffff");
+
+// Thread t stores 1 if elected, 0 if it ran the ELECT and was not, and keeps 7 if it left before: `leader` is the one that must be elected, `members` the lanes
+// that ran it.
+void expect_leader_of_members(const std::vector<Insn>& code, const char* what, uint32_t leader, uint32_t first_member, uint32_t last_member) {
+  const std::vector<uint32_t> v = run(code, 32);
+  for (uint32_t t = 0; t < 32; ++t) {
+    const uint32_t want = t < first_member || t > last_member ? 7u : t == leader ? 1u : 0u;
+    if (v[t] != want)
+      throw vtest::Failure(std::string(what) + ": thread " + std::to_string(t) + " stored " + std::to_string(v[t]) + ", expected " + std::to_string(want) +
+                           " (the lowest thread of the mask, " + std::to_string(leader) + ", is the one elected)");
+  }
+}
+
 }  // namespace
+
+VTEST(a_partial_membermask_elects_the_lowest_thread_of_the_mask_not_of_the_warp) {
+  // 0xffff0000: threads 16..31 are the members, thread 16 leads (a warp-wide lowest would be thread 0, which is not there).
+  expect_leader_of_members(partial_kernel(kPredForm, kSyncUpper, kExitLower), "WARPSYNC 0xffff0000; ELECT P0, URZ, PT", 16, 16, 31);
+  expect_leader_of_members(partial_kernel(kMaskForm, kSyncUpper, kExitLower), "WARPSYNC 0xffff0000; ELECT P0, URZ, ~URZ", 16, 16, 31);
+  // 0x0000ffff: threads 0..15 are the members, thread 0 leads.
+  expect_leader_of_members(partial_kernel(kPredForm, kSyncLower, kExitUpper), "WARPSYNC 0xffff; ELECT P0, URZ, PT", 0, 0, 15);
+  expect_leader_of_members(partial_kernel(kMaskForm, kSyncLower, kExitUpper), "WARPSYNC 0xffff; ELECT P0, URZ, ~URZ", 0, 0, 15);
+}
 
 VTEST(the_predicate_form_elects_the_lowest_thread_of_each_warp) { expect_lowest_lane_of_each_warp(kernel(kPredForm), "ELECT P0, URZ, PT"); }
 

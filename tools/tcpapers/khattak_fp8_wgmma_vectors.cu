@@ -3,11 +3,12 @@
 // m64n8k32 on whatever device the CUDA runtime gives it (a card, or the simulator), and reports how many results are bit-equal to the
 // recorded ones. Our own program, as khattak_fp8_vectors.cu is for mma.sync; khattak_convert.py writes the files.
 //
-//   khattak_fp8_wgmma_vectors <e4m3|e5m2> <file> [--show N]
+//   khattak_fp8_wgmma_vectors <e4m3|e5m2> <file> [--show N] [--record]
 //
 // A line of <file>:   a_0 .. a_31  b_0 .. b_31  c  d     (8 hex digits a token: the bits of the float32 holding the value). The vector is
 //                     row 0 of A and column 0 of B of a m64n8k32, zero elsewhere. C is zero: the paper's H100 and H200 sets were recorded
 //                     through wgmma with a zero accumulator, so the c column is not an input.
+// --record prints every vector again with d replaced by what this device gives (c is written as zero), and no summary.
 // Prints  <fmt> vectors=<n> mismatches=<m>  and the first mismatches.
 // Build: nvcc -std=c++17 -arch=sm_90a -cudart shared khattak_fp8_wgmma_vectors.cu -o khattak_fp8_wgmma_vectors      (CUDA 12.0 or later)
 #include <cstdio>
@@ -65,8 +66,8 @@ static uint32_t f2bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 int main(int argc, char** argv) {
   if (argc < 3) { fprintf(stderr, "usage: %s e4m3|e5m2 file [--show N]\n", argv[0]); return 2; }
   std::string fmt = argv[1];
-  int show = 3;
-  for (int i = 3; i < argc; ++i) if (!strcmp(argv[i], "--show") && i + 1 < argc) show = atoi(argv[++i]);
+  int show = 3; bool record = false;
+  for (int i = 3; i < argc; ++i) if (!strcmp(argv[i], "--show") && i + 1 < argc) show = atoi(argv[++i]); else if (!strcmp(argv[i], "--record")) record = true;
   if (fmt != "e4m3" && fmt != "e5m2") { fprintf(stderr, "bad format\n"); return 2; }
   FILE* f = fopen(argv[2], "r"); if (!f) { perror(argv[2]); return 2; }
   std::vector<float> a, b, d; char tok[64]; std::vector<uint32_t> row;
@@ -87,6 +88,14 @@ int main(int argc, char** argv) {
   if (fmt == "e5m2") kfp8<true><<<N, 128>>>(da, db, dd, N); else kfp8<false><<<N, 128>>>(da, db, dd, N);
   CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
   std::vector<float> r(N); CK(cudaMemcpy(r.data(), dd, N * 4, cudaMemcpyDeviceToHost));
+  if (record) {
+    for (int i = 0; i < N; ++i) {
+      for (int k = 0; k < 32; ++k) printf("%08x ", f2bits(a[i * 32 + k]));
+      for (int k = 0; k < 32; ++k) printf("%08x ", f2bits(b[i * 32 + k]));
+      printf("%08x %08x\n", 0u, f2bits(r[i]));
+    }
+    return 0;
+  }
   int bad = 0;
   for (int i = 0; i < N; ++i) {
     if (f2bits(r[i]) == f2bits(d[i])) continue;

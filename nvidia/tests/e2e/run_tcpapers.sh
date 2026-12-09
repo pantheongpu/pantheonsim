@@ -18,6 +18,8 @@
 #   nvidia/tests/data/tcpapers/fp8/<card>.<fmt>.<out>.txt   24 recorded e4m3 / e5m2 mma.sync m16n8k32 vectors each (f32 and f16 accumulators) of an RTX 1000 Ada, a B200 and (f16
 #                                                       accumulator) an H100, same source and notice. The simulator must reproduce them with the profile of the card on both engines
 #                                                       (l40s for Ada, b200, h100), and the sequential sum (VGPU_TC_EXACT=0) must not. FP8 sums: include/vgpu/exec/tc_fp8.hpp.
+#   nvidia/tests/data/tcpapers/fp8/RTXPRO6000.<fmt>.<out>.txt   24 vectors each from the 5,000 recorded on an RTX PRO 6000 Blackwell Server Edition (2026-12-08, ours; the full files are
+#                                                       in fp8-card/ and tests/unit/test_tc_fp8_sm120.cpp holds all of them to the rule): the rtx-pro-6000-server profile on both engines.
 #   VGPU_KHATTAK_VECTORS=<dir>   the full sets (tools/tcpapers/khattak-fetch.sh <x> then <x>/vectors): 5,000 vectors a file, 28 files.
 #   VGPU_TCPAPERS_BIN=<dir>      programs already built: <dir>/sm<NN>/{fprev_probe,tc_features,khattak_vectors,valpey_probe} (skips nvcc).
 # The sum is the device's, not the cubin's architecture, so each profile runs the program built for its own architecture.
@@ -55,7 +57,7 @@ if [[ -z "${VGPU_TCPAPERS_BIN:-}" ]]; then
 fi
 # The FP8 program (mma.sync e4m3 / e5m2 needs sm_89 or newer).
 if [[ -z "${VGPU_TCPAPERS_BIN:-}" ]]; then
-  for a in 89 90 100; do
+  for a in 89 90 100 120; do
     mkdir -p "$bin/sm$a"
     nvcc -std=c++17 -O1 -arch=sm_$a -cudart shared -w $(shim_sanitizer_nvcc_flags "$shim") "$tool/khattak_fp8_vectors.cu" -o "$bin/sm$a/khattak_fp8_vectors" 2> "$out/b8.txt" \
       || { echo "SKIP fp8 sm_$a: this toolkit does not build it ($(head -1 "$out/b8.txt"))"; rm -f "$bin/sm$a/khattak_fp8_vectors"; }
@@ -162,6 +164,11 @@ fp8check() {   # <sm> <profile> <file glob> <what> <engines the sequential sum m
 fp8check 89 l40s "$data/fp8/Ada.*.txt" "Ada's own sum: chunks of 16, cut 13 bits down, result cut to 13 bits" "sass ptx"
 fp8check 90 h100 "$data/fp8/H100.*.txt" "ptxas lowers it to f16 and HMMA: the device's f16 rule" "ptx"
 fp8check 100 b200 "$data/fp8/B200.*.txt" "ptxas lowers it to f16 and HMMA: the device's f16 rule" "ptx"
+# An RTX PRO 6000 (sm_120): one chunk of 32 products and C cut 25 bits down, an f32 result cut toward zero, an f16 one rounded to nearest even (numerics.tensor_sum_fp8: sm120).
+# 24 vectors a file, chosen from the 5,000 recorded on the card where the exact sum (the narrow-float rule, what VGPU_TC_EXACT=0 gives) is not its result; the f16 sample
+# has too few of those (e4m3: 5) to promise the sequential sum fails it, so only the f32 files carry that negative check.
+fp8check 120 rtx-pro-6000-server "$data/fp8/RTXPRO6000.*.fp32.txt" "sm_120: one chunk of 32, cut 25 bits down, result cut toward zero" "sass ptx"
+fp8check 120 rtx-pro-6000-server "$data/fp8/RTXPRO6000.*.fp16.txt" "sm_120: one chunk of 32, cut 25 bits down, result rounded to nearest even" ""
 # 3c. mma.m8n8k4 (Volta's f16 form) and the sparse forms (mma.sp): results of a Tesla T4 and an A10G (docs/numerics/m8n8k4-and-sparse.md). m8n8k4_vectors and
 # sparse_vectors read inputs and the card's results; the simulator must give the same bits. The V100 files are the vectors Khattak and Mikaitis recorded on a V100.
 #   m8n8k4.t4.fp32.txt, m8n8k4.t4.fp16.txt   800 inputs of ours each, a T4's results: a Turing m8n8k4 is one step of 4 products and C (Volta's rule), PTX engine on the t4 profile

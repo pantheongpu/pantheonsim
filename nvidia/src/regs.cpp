@@ -47,6 +47,7 @@ bool has_bar0(const telemetry::DeviceSample& d) { return std::strcmp(d.vendor, "
 // architecture rather than the wrong one.
 uint32_t boot_architecture(const telemetry::DeviceSample& d) {
   const std::string arch = d.architecture;
+  if (arch == "volta") return 0x14;        // _GV100 (chip id 0x140; not measured by us, no V100 BAR0 was read)
   if (arch == "turing") return 0x16;       // NV_PMC_BOOT_0_ARCHITECTURE_TU100
   if (arch == "ampere") return 0x17;       // _GA100
   if (arch == "hopper") return 0x18;       // _GH100

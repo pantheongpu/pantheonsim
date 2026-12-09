@@ -41,10 +41,11 @@ def fp8_cell(d):
             return (f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{c}** (f16 accumulator: vectors recorded by others on an H100 and an H200, "
                     f"reproduced bit for bit; f32 accumulator: **{c}, sm_100 data only**, B200 vectors and nvcc 13.0.88's SASS)")
         return f"`via_f16`: ptxas's f16 `HMMA` chain, `FADD` of C after; **{c}** (vectors recorded by others, reproduced bit for bit)"
-    if cc.startswith("12.0"):
-        who = "measured" if d["id"].endswith("rtx-pro-6000-server") else "inferred"
-        return (f"exact sum of the products and C cut toward zero (`mma_narrow_sum`); **{who}**"
-                + (" (18 of 27 forms bit for bit on the card, 9 wide ones differ)" if who == "measured" else " (from the server edition)"))
+    if sm == "sm120":
+        c = cls(d, "numerics.tensor_sum_fp8")
+        return (f"`sm120`: one chunk of {n['tensor_sum_fp8_chunk']}, grid {n['tensor_sum_fp8_grid']}, f32 result cut toward zero ({n['tensor_sum_fp8_out_bits']} bits), f16 result rounded to nearest even; **{c}** "
+                + ("(20,000 of 20,000 vectors recorded on the card)" if c == "measured" else "(from the server edition)")
+                + "; the other narrow forms: exact sum cut toward zero (`mma_narrow_sum`)")
     return "sequential f32 sum, **unknown**"
 
 def form_cell(d, key, label, what):
@@ -58,7 +59,7 @@ def other_cell(d):
     v = ccv(d)
     n = d["numerics"]
     parts = []
-    if v == (7, 5):
+    if v in ((7, 0), (7, 5)):
         parts.append(form_cell(d, "tensor_sum_m8n8k4", "`m8n8k4`", "one HMMA.884 step: 4 products and C, grid 24"))
     elif v[0] == 8 and v != (8, 7):
         parts.append(form_cell(d, "tensor_sum_m8n8k4", "`m8n8k4` f32 accumulator", "ptxas's emulation: products added in order, C last") + "; f16 accumulator: sequential f32 sum, **unknown**")

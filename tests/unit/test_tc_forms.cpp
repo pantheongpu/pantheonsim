@@ -442,7 +442,7 @@ VTEST(profiles_name_their_form_sums) {
     const FormSum want_wg = nv && p.cc_major == 9 && p.cc_minor == 0 ? FormSum::Hopper : FormSum::Sequential;
     const FormSum want_tc = nv && p.cc_major == 10 && p.cc_minor == 0 ? FormSum::Hopper : FormSum::Sequential;
     const bool cc8 = nv && p.cc_major == 8 && (p.cc_minor == 0 || p.cc_minor == 6 || p.cc_minor == 9);
-    const FormSum want_m8 = nv && p.cc_major == 7 && p.cc_minor == 5 ? FormSum::Volta : cc8 ? FormSum::ChainCLast : FormSum::Sequential;
+    const FormSum want_m8 = nv && p.cc_major == 7 && (p.cc_minor == 5 || p.cc_minor == 0) ? FormSum::Volta : cc8 ? FormSum::ChainCLast : FormSum::Sequential;
     const FormSum want_sp = cc8 ? FormSum::Ampere : FormSum::Sequential;
     if (p.numerics.tensor_sum_wgmma != want_wg) throw vtest::Failure(id + ": numerics.tensor_sum_wgmma is not what its compute capability's evidence gives");
     if (p.numerics.tensor_sum_tcgen05 != want_tc) throw vtest::Failure(id + ": numerics.tensor_sum_tcgen05 is not what its compute capability's evidence gives");
@@ -474,7 +474,7 @@ VTEST(profiles_name_their_form_sums) {
   }
   VCHECK_EQ(wg, 6);   // h100 h100-pcie h100-nvl h200 h200-nvl gh200-480gb
   VCHECK_EQ(tc, 2);   // b200 gb200
-  VCHECK_EQ(m8, 21);   // t4 rtx2080ti, and the 19 profiles of compute capability 8.0, 8.6 and 8.9
+  VCHECK_EQ(m8, 22);   // v100 (inferred: Volta's own form), t4 rtx2080ti, and the 19 profiles of compute capability 8.0, 8.6 and 8.9
   VCHECK_EQ(sp, 19);
   const DeviceProfile h = load_gpu("nvidia/h100"), l = load_gpu("nvidia/l40s");
   VCHECK(wgmma_rule(h) != nullptr && wgmma_rule(l) == nullptr);
