@@ -121,7 +121,10 @@ if [[ $mode == check ]]; then exit 1; fi
 # apt_cand <package>: the version apt would install, or nothing.
 apt_cand() {
   have apt-cache || return 0
-  apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ && $2 != "(none)" {print $2}'
+  # Only the package of exactly this name: apt-cache reads a name with a "+" in it (g++-14) as a pattern and
+  # answers for other packages (clang-14-doc on Ubuntu 22.04), which made this pick a g++ that does not exist.
+  apt-cache policy "$1" 2>/dev/null |
+    awk -v name="$1:" '$1 == name {hit = 1; next} /^[^ ]/ {hit = 0} hit && /Candidate:/ && $2 != "(none)" {print $2}'
 }
 
 case $family in

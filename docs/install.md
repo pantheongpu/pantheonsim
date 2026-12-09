@@ -61,6 +61,10 @@ hipcc --version
 Run these in a checkout of the repository. `make deps` installs CMake and a C++20 compiler when they are missing
 (`YES=1` answers its question), `make doctor` says whether you are ready, and `make build` takes a few minutes.
 
+The compiler must be **g++ 12 or newer, or clang++ 17 or newer**: the AMD code uses the compiler's `_Float16` type, which
+g++ 11 (the default on Ubuntu 22.04) does not have on x86-64, and the build stops with `'_Float16' was not declared in this scope`.
+On Ubuntu 22.04 `make deps` installs `g++-12` and `make build` uses it; if you run CMake yourself, set `CXX=g++-12`.
+
 <!-- install-step: build -->
 ```bash
 make deps YES=1
