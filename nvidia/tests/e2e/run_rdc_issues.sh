@@ -46,14 +46,21 @@ check() {
 # copy, and the library's own link stub (which registers once it has had both calls) is called once. That is nvcc's
 # code, bound before the runtime is called, so it is not the simulator's to repair; what the simulator does is name
 # the cause when the launch fails. Whether a toolkit's output still collides is the toolkit's: this build is not
-# asserted to fail or to pass, only that a failure says why.
+# asserted to fail on 12.x, only that a failure says why; on nvcc 13.0, whose device link of the executable
+# no longer includes libcudadevrt (NUM_PRELINKED_OBJECTS 0, no stub symbol of its own to collide with), it passes
+# and is asserted to.
 nvcc -rdc=true "${gen[@]}" -Xcompiler -fPIC -shared "$src/rdc_shared_lib/k.cu" -o "$tmp/libk.so"
 nvcc "${gen[@]}" "$src/rdc_shared_lib/main.cu" -L"$tmp" -lk -Xlinker -rpath,"$tmp" -o "$tmp/app785"
 if require_shim_libs "$shim" "$tmp/app785"; then
   out="$(VGPU_GPU=nvidia/h100 LD_LIBRARY_PATH="$shim:$tmp" "$tmp/app785" 2>&1)" || true
   echo "#785 -rdc shared library, as reported: $(printf '%s' "$out" | tail -1)"
+  nvcc_major="$(nvcc --version | sed -n 's/.*release \([0-9][0-9]*\)\..*/\1/p' | head -1)"
   if [[ "$out" != *PASS* ]]; then
-    if [[ "$out" == *"-Xlinker -Bsymbolic"* ]]; then
+    if [[ "${nvcc_major:-0}" -ge 13 ]]; then
+      # nvcc 13.0 does not put libcudadevrt into the executable's device link, so nothing collides and the
+      # reported build registers its kernel; a failure here is the simulator's.
+      printf '%s\n' "$out"; echo "FAIL: the reported build must pass with nvcc $nvcc_major"; failures=$((failures + 1))
+    elif [[ "$out" == *"-Xlinker -Bsymbolic"* ]]; then
       echo "  the failure names the cause (-Bsymbolic)"
     else
       printf '%s\n' "$out"; echo "FAIL: the launch failed without saying why"; failures=$((failures + 1))
