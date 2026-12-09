@@ -1,4 +1,4 @@
-// v_rcp_f32, v_rsq_f32, v_sqrt_f32 and (rdna2_exp.cpp) v_exp_f32 as an RX 6800 and an RX 6700 XT (gfx1030, gfx1031) compute them, bit for bit over all 2^32 operands
+// v_rcp_f32, v_rsq_f32, v_sqrt_f32, (rdna2_exp.cpp) v_exp_f32, (rdna2_log.cpp) v_log_f32 and the sine of a tiny angle as an RX 6800 and an RX 6700 XT (gfx1030, gfx1031) compute them, bit for bit over all 2^32 operands
 // (docs/numerics/math-functions.md, "AMD"; issues #729 and #741). The card's results are not the correctly rounded ones (10.7, 11.0 and
 // 15.4 percent of the operands differ by one unit in the last place); no closed form is known, so each function is a cubic per 2^18
 // mantissas, the card's squarer operand with its low bits cleared, plus the list of the mantissas where the card is one unit away from the
@@ -16,5 +16,10 @@ float rsq(float x);
 float sqrt(float x);
 // v_exp_f32 (2^x): rdna2_exp.cpp, 14 tables of the 29-bit fraction G that the card computes the mantissa from (tools/numerics/amd_exp_table_fit.py).
 float exp2(float x);
+// v_log_f32 (log2 x): rdna2_log.cpp, one function of the mantissa (a cubic per 2^16 and corrections) and two tables for the results near zero (tools/numerics/amd_log_table_fit.py).
+float log2(float x);
+// v_sin_f32 (the angle in turns): the card's bits for |x| < 3 * 2^-13 (the float product x * 6.2831826, 0x40c90fd5; 230 binades and two half binades, measured, tests/unit/test_rdna2_trans_binades.cpp), the host's
+// turns_trig above (the card's sine of a larger angle is a function of the operand truncated to 2^-31, not modelled: docs/numerics/math-functions.md).
+float sin_turns(float x);
 
 }  // namespace vgpu::amd::rdna2

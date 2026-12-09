@@ -110,6 +110,15 @@ inline float make(uint32_t sign, int64_t exp_and_mant) {
 
 }  // namespace
 
+float sin_turns(float x) {
+  const uint32_t b = std::bit_cast<uint32_t>(x);
+  if ((b & 0x7fffffffu) < 0x39c00000u) {   // |x| < 3 * 2^-13 (exponent field below 115, or 115 and the first half of the mantissas), zeros and denormals included
+    constexpr float c = std::bit_cast<float>(0x40c90fd5u);   // (not 2 pi: 6.2831855 is 0x40c90fdb)
+    return x * c;
+  }
+  return trans::turns_trig(static_cast<double>(x), true);
+}
+
 float rcp(float x) {
   const uint32_t b = std::bit_cast<uint32_t>(x);
   if (!normal(b)) return trans::rcp(x);
