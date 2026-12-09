@@ -17,7 +17,7 @@ on:
         options: [testpypi, pypi]
         default: testpypi
       publish:
-        description: Upload the wheels (off: build and check only)
+        description: Upload the wheels (when off, only build and check)
         type: boolean
         default: false
 
