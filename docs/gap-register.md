@@ -168,14 +168,15 @@ health-surface refusals, which are far more numerous than the ones named here.
 - **Runtime**: exporting a virtual-memory-management handle to another process
   (device memory here is this process's own sparse backing; cuMemAddressReserve,
   cuMemCreate, cuMemMap, cuMemSetAccess and the rest are done, with the faults
-  named for unmapped, no-access and read-only mappings). **Known gap, `cuMemSetAccess` is not per device**
-  (found by `test_driver_peer_kernel`, pantheonsim #787): CUDA's documentation grants access "for each location specified in desc"
-  (`CUmemAccessDesc.location`), and `cuMemGetAccess` asks per location, but a mapping here keeps one read/write flag pair for
-  every device (the union of the descriptors, `MemoryManager::set_access`), the device id is only range-checked, and a peer
-  kernel's access is decided by `cuCtxEnablePeerAccess`, not by the grant. So revoking the owner's access, or granting a peer
-  without enabling peer access, behaves as the mapping's single flags say. Fixing it needs the accessing device passed into
-  `resolve_mapped`, which is on the hot path of every access; it is not done, and no test pins the wrong behaviour as right (the
-  two `vmm` groups of `test_driver_peer_kernel` print what happens). `cudaLaunchCooperativeKernelMultiDevice`
+  named for unmapped, no-access and read-only mappings). `cuMemSetAccess` is per device (pantheonsim #787): each descriptor sets the flags for its
+  `CUmemAccessDesc.location` (a device not named keeps what it had), `cuMemGetAccess` answers per location, a kernel on another
+  device that was not granted a mapping (or was granted read only and stores) faults with the illegal-address error, and a grant to
+  a device makes the mapping reachable from it without `cuCtxEnablePeerAccess` (and reaches nothing else of the owner's memory).
+  Provenance: the CUDA driver API documentation for cuMemSetAccess/cuMemGetAccess and the programming guide's virtual memory
+  management section; not measured on a card. Hot path: one branch on a per-mapping flag (`Mapping::restricted`, false while every
+  device was treated alike), only on the mapped-memory path, which the per-thread lookup cache never covered. Not done: the owner's
+  own access (and host-side copies) is still decided by the mapping's union flags, so revoking the owner by name does not fault the
+  owner's kernels. `cudaLaunchCooperativeKernelMultiDevice`
   and grids too large to be resident are refused (docs/cooperative.md). The
   async copy that this item used to name is done: `cp.async`, `cp.async.bulk`,
   `cp.reduce.async.bulk`, stream-ordered allocation, and AMD's queued
