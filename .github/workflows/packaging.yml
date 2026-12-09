@@ -186,14 +186,14 @@ jobs:
           conda-remove-defaults: true
 
       - name: conda-build and conda-forge's pinning
-        run: conda install -y -q conda-build conda-forge-pinning
+        run: conda install -n base -y -q conda-build conda-forge-pinning
 
       - name: Build the recipe, and run its tests
         env:
           VARIANT: ${{ matrix.variant }}
         run: |
           conda build "$RUNNER_TEMP/recipe" -c conda-forge --override-channels \
-            -m "$CONDA_PREFIX/conda_build_config.yaml" -m "packaging/conda/ci/$VARIANT.yaml" \
+            -m "$(conda info --base)/conda_build_config.yaml" -m "packaging/conda/ci/$VARIANT.yaml" \
             --output-folder "$RUNNER_TEMP/pkgs"
           ls -l "$RUNNER_TEMP"/pkgs/linux-64
 
