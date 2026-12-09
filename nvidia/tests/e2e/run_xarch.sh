@@ -20,7 +20,7 @@
 #   VGPU_XARCH_SHARD=k/n     runs every nth item, from k (0 <= k < n). An item is one program at one virtual architecture in ptx mode (program@NN, the
 #                            unit that is built once and run on every profile that can; sorted by program, then in the order of the passes) and one
 #                            program in native mode. The n shards together are the whole run, once each; CMakeLists.txt registers e2e_xarch_ptx
-#                            as four of them. A program keeps its comparisons: what is split is which passes of it a shard builds and runs.
+#                            as five of them. A program keeps its comparisons: what is split is which passes of it a shard builds and runs.
 #   VGPU_XARCH_LIST=1        prints the items this run would take, one a line, and builds and runs nothing (tests/lint/check_shard_partition.sh)
 #   VGPU_XARCH_KEEP=<dir>    copies the binaries, outputs and digests there (for looking at a failure)
 set -uo pipefail
