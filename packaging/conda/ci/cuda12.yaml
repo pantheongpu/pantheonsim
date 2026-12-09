@@ -3,3 +3,5 @@
 cuda_compiler: [cuda-nvcc]
 cuda_compiler_version: ["12.9"]
 cuda_compiler_version_min: ["12.9"]
+# The recipe asks for the glibc 2.28 sysroot (recipe/conda_build_config.yaml); a -m file outranks it.
+c_stdlib_version: ["2.28"]

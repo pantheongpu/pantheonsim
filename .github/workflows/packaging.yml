@@ -107,7 +107,7 @@ jobs:
           for w in dist/*.whl; do
             auditwheel show "$w" | tee "$RUNNER_TEMP/audit.txt"
             tag=$(basename "$w" .whl | sed 's/.*-py3-none-//')
-            grep -q "is consistent with the following platform tag: \"$tag\"" "$RUNNER_TEMP/audit.txt" \
+            tr '\n' ' ' < "$RUNNER_TEMP/audit.txt" | tr -s ' ' | grep -q "is consistent with the following platform tag: \"$tag\"" \
               || { echo "::error::auditwheel does not agree that $w is $tag"; exit 1; }
           done
 
