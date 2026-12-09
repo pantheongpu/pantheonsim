@@ -146,7 +146,8 @@ jobs:
           docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/pip/test_wheel.sh:/test_wheel.sh:ro" "$IMAGE" \
             bash -c 'exec /test_wheel.sh /dist/pantheonsim*.whl /dist/vector_add_driver'
 
-  # The recipe as conda-forge would build it: conda-forge's compilers, C library and pinning, the tests the recipe holds.
+  # The recipe as conda-forge would build it (the sysroot is set here because a variant given on the command line outranks the
+  # recipe's own conda_build_config.yaml; a feedstock takes the recipe's): conda-forge's compilers, C library and pinning, the tests the recipe holds.
   # The source is this commit (a git archive) instead of the release tarball, which a pull request has none of.
   conda:
     name: conda-build, ${{ matrix.variant }}
@@ -160,8 +161,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { variant: nocuda, experimental: false }
-          - { variant: cuda12, experimental: true }
+          - { variant: nocuda, experimental: false, variants: "{'cuda_compiler_version': ['None'], 'c_stdlib_version': ['2.28']}" }
+          - { variant: cuda12, experimental: true, variants: "{'cuda_compiler': ['cuda-nvcc'], 'cuda_compiler_version': ['12.9'], 'c_stdlib_version': ['2.28']}" }
     defaults:
       run:
         shell: bash -el {0}
@@ -190,10 +191,10 @@ jobs:
 
       - name: Build the recipe, and run its tests
         env:
-          VARIANT: ${{ matrix.variant }}
+          VARIANTS: ${{ matrix.variants }}
         run: |
           conda build "$RUNNER_TEMP/recipe" -c conda-forge --override-channels \
-            -m "$(conda info --base)/conda_build_config.yaml" -m "packaging/conda/ci/$VARIANT.yaml" \
+            -m "$(conda info --base)/conda_build_config.yaml" --variants "$VARIANTS" \
             --output-folder "$RUNNER_TEMP/pkgs"
           ls -l "$RUNNER_TEMP"/pkgs/linux-64
 

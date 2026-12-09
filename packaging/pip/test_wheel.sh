@@ -46,7 +46,7 @@ vgpu demo vectoradd --gpu amd/mi300x | tee /dev/stderr | grep -q '^PASS'
 if [ -n "$prog" ]; then
   cp "$prog" /tmp/vector_add_driver
   chmod +x /tmp/vector_add_driver
-  vgpu run --gpu nvidia/t4 /tmp/vector_add_driver | tee /dev/stderr | grep -q '^PASS'
+  vgpu run --gpu nvidia/h100 /tmp/vector_add_driver | tee /dev/stderr | grep -q '^PASS'
 fi
 
 # The package has the drop-ins under their own names, and a bare nvidia-smi is not in the environment's bin/.

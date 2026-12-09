@@ -1,7 +1,0 @@
-# A CUDA 12 variant for the experimental conda-build leg of .github/workflows/packaging.yml (a feedstock gets its
-# variants from conda-forge's pinning and its own .ci_support files).
-cuda_compiler: [cuda-nvcc]
-cuda_compiler_version: ["12.9"]
-cuda_compiler_version_min: ["12.9"]
-# The recipe asks for the glibc 2.28 sysroot (recipe/conda_build_config.yaml); a -m file outranks it.
-c_stdlib_version: ["2.28"]
