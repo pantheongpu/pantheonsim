@@ -1489,6 +1489,8 @@ vgpu_unit_test(test_ptx_bitwise_not)
 vgpu_unit_test(test_ptx_issue_batch_2026_11_06)
 # PTX forms JIT compilers emit: negated predicate sources, .reg .func parameters, var[imm] addresses, ldu.
 vgpu_unit_test(test_ptx_forms)
+# A kernel that calls through a function pointer is charged for the functions whose address is taken, not for every module .shared (#791).
+vgpu_unit_test(test_ptx_indirect_shared)
 # 16-bit signed integer forms on registers with zero upper bits (abs.s16 and its siblings).
 vgpu_unit_test(test_ptx_int16)
 # The approximate math instructions as ptxas expands them (sin/cos scaling, ex2 and lg2 without .ftz, the double-precision
@@ -3770,6 +3772,16 @@ if(TARGET vgpucublas)
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 300)
+
+  # pantheonsim #785 (a kernel in a -rdc shared library is never registered) and #791 (an indirect caller charged for
+  # every other kernel's static shared memory), built as reported.
+  add_test(NAME e2e_rdc_issues
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_rdc_issues.sh)
+  set_tests_properties(e2e_rdc_issues PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
 
   add_test(NAME e2e_bsync_across_calls
            COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_bsync_across_calls.sh)
