@@ -141,8 +141,8 @@ e2e_wgmma_cute device_allocs=20,device_bytes=498  # found by the sweep after #71
 e2e_wgmma_fp8_vectors device_allocs=3,device_bytes=6240  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_wmma_gemm device_allocs=8,device_bytes=5120  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_xarch_native device_allocs=31,device_bytes=1574384  # the programs of the short list do not free what they allocate (atomics_threads, simd_lane_forms ...)
-e2e_xarch_ptx_shard_0of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
+e2e_xarch_ptx_shard_0of5 device_allocs=14,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
 e2e_xarch_ptx_shard_1of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
 e2e_xarch_ptx_shard_2of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
-e2e_xarch_ptx_shard_3of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
-e2e_xarch_ptx_shard_4of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
+e2e_xarch_ptx_shard_3of5 device_allocs=14,device_bytes=1574384  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
+e2e_xarch_ptx_shard_4of5 device_allocs=28,device_bytes=983040  # the same programs, on the PTX engine (every shard builds some pass of each program, so each lists what the whole did)
