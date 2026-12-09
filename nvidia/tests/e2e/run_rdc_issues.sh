@@ -2,7 +2,8 @@
 # Two separately compiled (-rdc=true) programs that failed (pantheonsim #785 and #791), built as reported.
 #
 # #785: a kernel in a shared library built with -rdc=true was never registered, and its launch failed with
-#       "invalid device function". Built as the report builds it (PTX only, compute_90, -cudart shared).
+#       "invalid device function". Built as the report builds it (PTX only, compute_90, -cudart shared). The cause is
+#       nvcc's link stubs colliding at load time, not the runtime; the working link line is asserted (see below).
 # #791: a kernel with no static shared memory failed to launch ("limited by shared memory") because it makes an
 #       indirect call (nvstd::function) and so was charged for the static __shared__ of every other kernel in the
 #       program, 240000 bytes from five kernels that are never launched. Real hardware runs it.
@@ -24,35 +25,47 @@ tmp="${TMPDIR:-/tmp}/vgpu_rdc_issues_$$"
 mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 failures=0
-# #785 is not fixed yet: its block runs and prints its trace but does not fail the test. Set to 1 (or run with
-# VGPU_RDC_785_HARD=1) once it is fixed, and it asserts like the rest.
-RDC_785_HARD="${VGPU_RDC_785_HARD:-0}"
 gen=(-gencode arch=compute_90,code=compute_90 -cudart shared -Wno-deprecated-gpu-targets)
 
 # Runs a program under the simulator; on failure prints its output and a trace of it.
 check() {
-  local what="$1" exe="$2" want="$3" hard="${4:-1}" result
+  local what="$1" exe="$2" want="$3" result
   result="$(VGPU_QUIET=1 VGPU_GPU=nvidia/h100 LD_LIBRARY_PATH="$shim:$tmp" "$exe" 2>&1)" || true
   echo "$what: $(printf '%s' "$result" | tail -1)"
   if [[ "$result" != *"$want"* ]]; then
     printf '%s\n' "$result"
     echo "--- trace ---"
     VGPU_TRACE=1 VGPU_GPU=nvidia/h100 LD_LIBRARY_PATH="$shim:$tmp" "$exe" 2>&1 | grep -E "Register|launch|unregistered" | head -40 || true
-    if [[ "$hard" == 1 ]]; then
-      failures=$((failures + 1))
-    else
-      echo "KNOWN-OPEN #785: $what does not pass yet; not counted as a failure (RDC_785_HARD=1 makes it one)"
-    fi
+    failures=$((failures + 1))
   fi
 }
 
-# #785: the library is a shared object built -rdc=true; the program is not.
+# #785: the library is a shared object built -rdc=true; the program is not. The build is the reported one, and on
+# nvcc 12.0 its kernel is never registered: every -rdc library and every executable that links one defines
+# __cudaRegisterLinkedBinary_<libcudadevrt's module id>, the loader binds the library's call to the executable's
+# copy, and the library's own link stub (which registers once it has had both calls) is called once. That is nvcc's
+# code, bound before the runtime is called, so it is not the simulator's to repair; what the simulator does is name
+# the cause when the launch fails. Whether a toolkit's output still collides is the toolkit's: this build is not
+# asserted to fail or to pass, only that a failure says why.
 nvcc -rdc=true "${gen[@]}" -Xcompiler -fPIC -shared "$src/rdc_shared_lib/k.cu" -o "$tmp/libk.so"
 nvcc "${gen[@]}" "$src/rdc_shared_lib/main.cu" -L"$tmp" -lk -Xlinker -rpath,"$tmp" -o "$tmp/app785"
 if require_shim_libs "$shim" "$tmp/app785"; then
-  check "#785 -rdc shared library" "$tmp/app785" PASS "$RDC_785_HARD"
+  out="$(VGPU_GPU=nvidia/h100 LD_LIBRARY_PATH="$shim:$tmp" "$tmp/app785" 2>&1)" || true
+  echo "#785 -rdc shared library, as reported: $(printf '%s' "$out" | tail -1)"
+  if [[ "$out" != *PASS* ]]; then
+    if [[ "$out" == *"-Xlinker -Bsymbolic"* ]]; then
+      echo "  the failure names the cause (-Bsymbolic)"
+    else
+      printf '%s\n' "$out"; echo "FAIL: the launch failed without saying why"; failures=$((failures + 1))
+    fi
+  fi
 fi
-# The same library built without -rdc, and as a static library: the variants that always passed.
+# The build that works: the library binds its own link-stub symbols (-Bsymbolic).
+nvcc -rdc=true "${gen[@]}" -Xcompiler -fPIC -shared -Xlinker -Bsymbolic "$src/rdc_shared_lib/k.cu" -o "$tmp/libk.so"
+if require_shim_libs "$shim" "$tmp/app785"; then
+  check "#785 -rdc shared library linked -Bsymbolic" "$tmp/app785" PASS
+fi
+# The same library built without -rdc: the variant that always passed.
 nvcc "${gen[@]}" -Xcompiler -fPIC -shared "$src/rdc_shared_lib/k.cu" -o "$tmp/libk.so"
 if require_shim_libs "$shim" "$tmp/app785"; then
   check "#785 shared library without -rdc" "$tmp/app785" PASS
