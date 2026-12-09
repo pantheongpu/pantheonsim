@@ -3158,7 +3158,7 @@ if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
   add_executable(test_driver_peer_kernel nvidia/tests/unit/test_driver_peer_kernel.cpp)
   target_link_libraries(test_driver_peer_kernel PRIVATE vgpucuda)
   target_include_directories(test_driver_peer_kernel PRIVATE tests/framework ${CUDA_ABI_INCLUDE})
-  set(_peer_groups ok without disabled vmm_enabled vmm_noenable)
+  set(_peer_groups ok without disabled vmm_enabled vmm_noenable vmm_ungranted_enabled vmm_ungranted_noenable vmm_readonly_read vmm_readonly_store vmm_all vmm_getaccess)
   foreach(_group ${_peer_groups})
     add_test(NAME test_driver_peer_kernel_${_group} COMMAND test_driver_peer_kernel group_${_group}_)
     set_tests_properties(test_driver_peer_kernel_${_group} PROPERTIES

@@ -133,6 +133,9 @@ class MemoryManager {
   // each enable the same pair; the link goes when both have disabled it. Only the miss path of resolve() looks: nothing else changes.
   void set_peer(MemoryManager& peer, bool enabled);
   // Whether any peer link is enabled from or to this device (the launch cache cannot see such accesses: memo_untrackable).
+  // cuMemSetAccess granted this device access to a mapping of `owner`'s: a kernel here may now reach that owner's mapped memory (and
+  // nothing else of it) whether or not peer access is enabled, as on a card. Idempotent.
+  void link_vmm_owner(MemoryManager& owner);
   bool peer_linked() const { return peers_->links.load(std::memory_order_relaxed) != 0; }
 
   // Allocates `size` bytes of virtual device memory. size == 0 is invalid.
@@ -523,6 +526,15 @@ class MemoryManager {
   void set_access(uint64_t va, uint64_t size, bool readable, bool writable);
   // The access flags at `va`; false when nothing is mapped there.
   bool access_at(uint64_t va, bool* readable, bool* writable) const;
+  // What cuMemSetAccess's descriptors name: device `dev` gets read-write, read-only or no access (the others keep what they had).
+  struct DeviceAccess {
+    int dev = 0;
+    bool readable = false, writable = false;
+  };
+  // Applies descriptors to every mapping in [va, va + size) (checked as set_access checks) on a node of `device_count` devices.
+  void set_access_for(uint64_t va, uint64_t size, const DeviceAccess* d, size_t count, int device_count);
+  // The access device `dev` has at `va`: per device where the mapping has per-device access, the mapping's own flags otherwise.
+  bool access_for(uint64_t va, int dev, bool* readable, bool* writable) const;
   // Reservations, mappings and handles that exist now, for tests and `vgpu`.
   size_t reservations() const { return reserved_.size(); }
   size_t mappings() const { return maps_.size(); }
@@ -850,7 +862,7 @@ class MemoryManager {
   // `page_slack` lets a read run on into the rest of the allocation's last
   // page (set_page_size).
   const Allocation& resolve(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
-                            bool writing = false, bool page_slack = false) const;
+                            bool writing = false, bool page_slack = false, const MemoryManager* accessor = nullptr) const;
   // resolve() for a kernel's scalar access, where the lookup is nearly all the
   // access costs. A thread remembers the last few ordinary allocations it
   // resolved, with the table lock's epoch (vgpu/brlock.hpp) it found them
@@ -888,8 +900,10 @@ class MemoryManager {
   const Allocation& resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out, bool writing) const;
   // The mapped-memory half of resolve: a hit returns the handle's allocation,
   // a miss returns null so the caller can carry on with its own diagnostics.
+  // `accessor` is the device manager whose kernel reached this one's window (null: this device itself, or a host-side call): a
+  // mapping with per-device access (Mapping::restricted) is checked against it.
   const Allocation* resolve_mapped(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
-                                   bool writing) const;
+                                   bool writing, const MemoryManager* accessor = nullptr) const;
   // Copies `len` bytes at offset `off` in allocation `a` out to `d`.
   void read_chunks(const Allocation& a, uint64_t off, uint8_t* d, uint64_t len) const;
   // How many leading bytes of [addr, addr + len) lie in the one cuMemMap mapping that holds `addr`, when the range runs on past it into a
@@ -945,6 +959,13 @@ class MemoryManager {
     uint64_t handle = 0;
     bool readable = false;  // until cuMemSetAccess, a mapping is unusable
     bool writable = false;
+    // Per-device access (cuMemSetAccess names a device per descriptor): bit d of each mask is device d. `readable` / `writable` stay
+    // "some device may", which is all a mapping that every device was treated alike on needs. `restricted` is true only while the
+    // masks are not uniform (some devices granted and others not, or read for some and read-write for others): the one branch the
+    // mapped-memory path pays, and only for an access from another device.
+    uint32_t read_mask = 0;
+    uint32_t write_mask = 0;
+    bool restricted = false;
   };
   std::map<uint64_t, Reservation> reserved_;   // by address
   std::map<uint64_t, Mapping> maps_;           // by address
@@ -1039,6 +1060,9 @@ class MemoryManager {
     std::mutex mu;
     std::atomic<const MemoryManager*> by_window[kDeviceVaWindows] = {};
     unsigned enabled[kDeviceVaWindows] = {};
+    // link_vmm_owner: the device whose cuMemSetAccess granted this one access to a mapping, per window. Looked at only for mapped memory
+    // (the grant itself makes it reachable, without cuCtxEnablePeerAccess), and never for the owner's ordinary allocations.
+    std::atomic<const MemoryManager*> vmm_owner[kDeviceVaWindows] = {};
     std::atomic<int> links{0};
   };
   std::unique_ptr<Peers> peers_ = std::make_unique<Peers>();
