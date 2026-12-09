@@ -4536,16 +4536,24 @@ endif()
 # One program on every NVIDIA profile (nvidia/tests/e2e/run_xarch.sh): built once as PTX and run on t4, a100, a10g, l4, h100, h200, b200 and rtx5090
 # (ptx), or built for each generation and run on the SASS engine (native). Profiles must agree except where nvidia/tests/e2e/xarch_expect.sh says
 # why not. A short list on pull requests; VGPU_NIGHTLY=1 (differential.yml) runs every standalone program of nvidia/tests/e2e.
+# ptx is five shards (VGPU_XARCH_SHARD=k/n): the script's items are one program at one virtual architecture (132 of them), every fifth each, built and
+# run by the shard that has it. One process took 1411 s under ASan + UBSan on a quiet 16-vCPU host (59 s in Release), about 900 s of it the 24 runs of
+# group_ballot_barrier (about 37 s each), and hit the 1800 s limit twice on busy shared runners (PR #792). The passes of one program go to different shards, so
+# its runs are spread too; about 10 min is the longest estimated for a shard. e2e_xarch_ptx_shards_partition proves the shards are the whole run, once each.
+# native takes 3 min under ASan and stays one test.
 if(TARGET vgpucudart)
-  foreach(_m ptx native)
-    add_test(NAME e2e_xarch_${_m} COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_xarch.sh)
-    set_tests_properties(e2e_xarch_${_m} PROPERTIES
-      DEPENDS vgpucudart
-      ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_XARCH_MODE=${_m}"
-      SKIP_REGULAR_EXPRESSION "^SKIP:"
-      RESOURCE_LOCK nvcc_memory
-      TIMEOUT 1800)   # 11 min (ptx) and 3 min (native) under ASan on a quiet host; a hang fails in 30 min, not 6 h
-  endforeach()
+  vgpu_shard_tests(e2e_xarch_ptx ENV_VAR VGPU_XARCH_SHARD LIST_ENV VGPU_XARCH_LIST SPECS 0/5 1/5 2/5 3/5 4/5
+    COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_xarch.sh
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" "VGPU_XARCH_MODE=ptx"
+    PROPERTIES DEPENDS vgpucudart SKIP_REGULAR_EXPRESSION "^SKIP:" RESOURCE_LOCK nvcc_memory
+               TIMEOUT 1800)   # a hang fails in 30 min, not 6 h
+  add_test(NAME e2e_xarch_native COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_xarch.sh)
+  set_tests_properties(e2e_xarch_native PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_XARCH_MODE=native"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    RESOURCE_LOCK nvcc_memory
+    TIMEOUT 1800)   # 3 min under ASan on a quiet host; a hang fails in 30 min, not 6 h
 endif()
 
 # Differential execution and determinism in exact mode (nvidia/tests/e2e/run_differential.sh). diff: the SASS engine against the PTX interpreter, one
