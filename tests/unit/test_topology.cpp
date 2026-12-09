@@ -89,3 +89,5 @@ VTEST(each_type_maps_to_its_nvml_level) {
   VCHECK_EQ(topology::nvml_level(parse_ok("link 0 1 NV4\n").links.at({0, 1})), 30);
   VCHECK_EQ(topology::nvml_level(parse_ok("link 0 1 NV4 pcie=NODE\n").links.at({0, 1})), 40);
 }
+
+VTEST_MAIN
