@@ -162,7 +162,7 @@ jobs:
       matrix:
         include:
           - { variant: nocuda, experimental: false, variants: "{'cuda_compiler_version': ['None'], 'c_stdlib_version': ['2.28']}" }
-          - { variant: cuda12, experimental: true, variants: "{'cuda_compiler': ['cuda-nvcc'], 'cuda_compiler_version': ['12.9'], 'c_stdlib_version': ['2.28']}" }
+          - { variant: cuda12, experimental: true, variants: "{'cuda_compiler': ['cuda-nvcc'], 'cuda_compiler_version': ['12.9'], 'c_compiler_version': ['14'], 'cxx_compiler_version': ['14'], 'c_stdlib_version': ['2.28']}" }
     defaults:
       run:
         shell: bash -el {0}
