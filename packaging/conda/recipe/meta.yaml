@@ -1,0 +1,80 @@
+{% set version = "0.2.1" %}
+{% set cuda_enabled = (cuda_compiler_version | default("None")) != "None" %}
+{% set cuda_major = (cuda_compiler_version | default("None")).split(".")[0] if cuda_enabled else "" %}
+
+package:
+  name: pantheonsim
+  version: {{ version }}
+
+source:
+  url: https://github.com/pantheongpu/pantheonsim/archive/refs/tags/v{{ version }}.tar.gz
+  sha256: b756521b368773eb965faa9263ce930449e5256f4bd18ac729015173aed1c896
+
+build:
+  number: 0
+  skip: true  # [not linux64]
+  string: cuda{{ cuda_major }}_h{{ PKG_HASH }}_{{ PKG_BUILDNUM }}  # [cuda_compiler_version != "None"]
+  string: nocuda_h{{ PKG_HASH }}_{{ PKG_BUILDNUM }}               # [cuda_compiler_version == "None"]
+  # The shim libraries need one another (libcublas.so.13 needs libcudart.so.13) and are found beside each
+  # other, in $PREFIX/lib/pantheonsim; they are not on any search path. They carry the sonames of NVIDIA's
+  # libraries on purpose, and a conda environment that has the real ones must not see these in $PREFIX/lib.
+  missing_dso_whitelist:
+    - '*/libcuda.so.1'
+    - '*/libcudart.so.*'
+    - '*/libnvidia-ml.so.1'
+
+requirements:
+  build:
+    - {{ compiler('c') }}
+    - {{ compiler('cxx') }}
+    - {{ stdlib("c") }}
+    - {{ compiler('cuda') }}  # [cuda_compiler_version != "None"]
+    - cmake >=3.20
+    - ninja
+    - patchelf
+    - python
+  host:
+    - cuda-version =={{ cuda_compiler_version }}  # [cuda_compiler_version != "None"]
+    # The headers of every CUDA library the simulator stands in for: each simulated library is compiled against
+    # its original's header (the list of .github/ci-image/Dockerfile, as conda-forge names the packages).
+    - cuda-cudart-dev      # [cuda_compiler_version != "None"]
+    - cuda-nvml-dev        # [cuda_compiler_version != "None"]
+    - cuda-cupti-dev       # [cuda_compiler_version != "None"]
+    - cuda-nvrtc-dev       # [cuda_compiler_version != "None"]
+    - cuda-profiler-api    # [cuda_compiler_version != "None"]
+    - libcublas-dev        # [cuda_compiler_version != "None"]
+    - libcufft-dev         # [cuda_compiler_version != "None"]
+    - libcurand-dev        # [cuda_compiler_version != "None"]
+    - libcusparse-dev      # [cuda_compiler_version != "None"]
+    - libcusolver-dev      # [cuda_compiler_version != "None"]
+    - libnpp-dev           # [cuda_compiler_version != "None"]
+    - libnvjpeg-dev        # [cuda_compiler_version != "None"]
+  run:
+    - cuda-version >={{ cuda_major }},<{{ cuda_major | int + 1 }}  # [cuda_compiler_version != "None"]
+
+test:
+  commands:
+    - vgpu list-gpus
+    - vgpu --version
+  # run_test.sh: the programs the package ships, on a simulated NVIDIA and a simulated AMD GPU.
+
+about:
+  home: https://github.com/pantheongpu/pantheonsim
+  dev_url: https://github.com/pantheongpu/pantheonsim
+  doc_url: https://github.com/pantheongpu/pantheonsim/blob/main/docs/install.md
+  summary: Simulated NVIDIA and AMD GPUs on a CPU, so CUDA and HIP programs run unmodified with no GPU
+  description: |
+    PantheonSim supplies the driver, runtime and library files and a profile for each GPU model, so a
+    program built with the real nvcc or hipcc runs against it on a machine with no GPU. It checks what a
+    program computes and does not model how fast a GPU would run it. The command is `vgpu`; the simulated
+    libraries are in $PREFIX/lib/pantheonsim/shim and are put on the library path by `vgpu run` only.
+  license: Apache-2.0
+  license_family: APACHE
+  license_file:
+    - LICENSE
+    - THIRD_PARTY_NOTICES.md
+
+extra:
+  recipe-maintainers:
+    - saqibkh
+    - maheenkhalid96

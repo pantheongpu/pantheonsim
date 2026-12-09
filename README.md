@@ -15,6 +15,18 @@ PantheonSim runs CUDA and HIP programs on a CPU, with no GPU. It supplies fake d
 
 See [status and limits](docs/status.md).
 
+## Install
+
+| Route | Command | For | Status |
+| --- | --- | --- | --- |
+| Docker | `docker run --rm ghcr.io/pantheongpu/pantheonsim:latest vgpu list-gpus` | CI, any Linux host, no Python needed | published ([docs/docker.md](docs/docker.md)) |
+| pip | `pip install pantheonsim` (`pantheonsim-cu12` for CUDA 12) | Python environments, Linux x86-64, glibc 2.35+ | wheel built and tested in CI, not on PyPI yet ([docs/packaging.md](docs/packaging.md)) |
+| conda | `conda install -c conda-forge pantheonsim` | conda environments | recipe ready, not on conda-forge yet ([docs/packaging.md](docs/packaging.md)) |
+| Release tarball | one per Ubuntu and CUDA version on the [releases page](https://github.com/pantheongpu/pantheonsim/releases) | unpack and run, no build | published |
+| Source | `make` | developers, any CUDA or ROCm version | [docs/install.md](docs/install.md) |
+
+None of them carries `nvcc` or `hipcc`: a program arrives built, or is built with your own toolkit ([docs/toolchains.md](docs/toolchains.md)).
+
 ## Quickstart
 
 With Docker (no GPU or driver needed):

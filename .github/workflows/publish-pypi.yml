@@ -1,0 +1,75 @@
+name: Publish to PyPI
+
+# By hand only. Builds the wheels of a release tag (packaging.yml, the same jobs a pull request runs), and uploads them when
+# `publish` is on, with PyPI's trusted publishing: no token is stored anywhere; PyPI accepts the upload because this workflow
+# file and the environment below are registered on the project there (docs/packaging.md, "Releasing").
+#
+# It never runs on a pull request or a tag push. Default repository is TestPyPI, so a first try is harmless.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to build, such as v0.2.2 (it must be the version in CMakeLists.txt at that tag)
+        required: true
+      repository:
+        description: Where to publish
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+      publish:
+        description: Upload the wheels (off: build and check only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: The tag is a release tag and the version in CMakeLists.txt
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is not a release tag (vX.Y.Z)"; exit 1; }
+          version=$(sed -n 's/^project(pantheonsim VERSION \([0-9][0-9.]*\).*/\1/p' CMakeLists.txt)
+          [[ "$TAG" == "v$version" ]] || { echo "::error::tag $TAG is not v$version, the version in CMakeLists.txt at that tag"; exit 1; }
+          test -f pyproject.toml || { echo "::error::$TAG has no pyproject.toml: it is older than the pip packaging"; exit 1; }
+
+  build:
+    needs: check
+    permissions: { contents: read, actions: write, pull-requests: read }
+    uses: ./.github/workflows/packaging.yml
+    with:
+      ref: ${{ inputs.tag }}
+
+  publish:
+    needs: build
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: ${{ inputs.repository }}
+      url: ${{ inputs.repository == 'pypi' && 'https://pypi.org/project/pantheonsim/' || 'https://test.pypi.org/project/pantheonsim/' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-cu*
+          path: dist
+          merge-multiple: true
+      - name: Only the wheels go up
+        run: |
+          rm -f dist/vector_add_driver
+          ls -l dist
+          test -n "$(ls dist/*.whl)"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          repository-url: ${{ inputs.repository == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
