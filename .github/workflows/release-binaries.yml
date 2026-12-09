@@ -10,6 +10,10 @@ name: Release binaries
 # pushing it; otherwise re-run the "attach" job). Run by hand with a tag, it does the same for an
 # existing release; with no tag, or on a pull request, it builds the current ref and keeps the
 # tarballs as workflow artifacts only.
+#
+# The attach job also records a GitHub build provenance attestation for every tarball (a Sigstore-signed
+# statement of which repository, workflow and commit produced the file; see docs/verify.md). The .sha256
+# files are not attested: they only guard a download, and the tarball's attestation covers its digest.
 on:
   push:
     tags: ['v*.*.*']
@@ -186,15 +190,18 @@ jobs:
     if: (github.event_name == 'workflow_dispatch' && inputs.tag != '') || startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # id-token and attestations are for the attestation step only, and only this job has them.
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: pantheonsim-*
           path: assets
           merge-multiple: true
-      - name: Attach the tarballs and their checksums
+      - name: Check the release exists
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -202,4 +209,26 @@ jobs:
           (cd assets && sha256sum -c *.sha256)
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null \
             || { echo "::error::there is no release for $TAG yet: create it (gh release create $TAG), then re-run this job"; exit 1; }
-          gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"
+
+      # Signed by a short-lived Sigstore certificate that names this repository, workflow and ref, and
+      # stored in GitHub's attestation store. It says where the file was built; it is not a signature
+      # by a maintainer's key. Fails the job (and so attaches nothing) if it cannot be made.
+      - name: Attest the tarballs (build provenance)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: assets/*.tar.gz
+
+      - name: Check the attestations verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s failglob
+          for f in assets/*.tar.gz; do
+            gh attestation verify "$f" --repo "$GITHUB_REPOSITORY"
+          done
+
+      - name: Attach the tarballs and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" assets/* --clobber -R "$GITHUB_REPOSITORY"

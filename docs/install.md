@@ -145,6 +145,8 @@ The image carries the simulator and no compiler:
 docker run --rm ghcr.io/pantheongpu/pantheonsim:latest vgpu list-gpus
 ```
 
+To check where an image or a release tarball was built, see [verify.md](verify.md).
+
 ## In GitHub Actions
 
 The setup action does the toolkit steps above for you: see [github-action.md](github-action.md).

@@ -12,7 +12,8 @@ name: Docker images
 #
 # A pull request that changes the image builds it and runs it, and pushes
 # nothing. An image is pushed for a version tag (v*), or by hand with `push` on,
-# and never otherwise: publishing one is part of a release.
+# and never otherwise: publishing one is part of a release. A pushed image gets a
+# GitHub build provenance attestation, stored in the registry beside it (docs/verify.md).
 on:
   pull_request:
     paths:
@@ -46,7 +47,8 @@ jobs:
       fail-fast: false
       matrix:
         cuda: ['13.0', '12.8']
-    permissions: { contents: read, packages: write, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    # id-token and attestations are for the attestation step, which runs only when an image is pushed.
+    permissions: { contents: read, packages: write, id-token: write, attestations: write, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard
@@ -143,9 +145,27 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push
+        id: push
         if: steps.tags.outputs.push == 'true'
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
         run: |
           IFS=, read -ra t <<< "$TAGS"
           for x in "${t[@]}"; do docker push "$x"; done
+          # Every tag of this leg is the same image, so one digest.
+          ref=$(docker image inspect "${t[0]}" --format '{{range .RepoDigests}}{{println .}}{{end}}' | grep "^$IMAGE@sha256:" | head -1)
+          [[ -n "$ref" ]] || { echo "::error::no registry digest for ${t[0]} after the push"; exit 1; }
+          echo "digest=${ref#*@}" >> "$GITHUB_OUTPUT"
+          echo "Pushed $IMAGE@${ref#*@}"
+
+      # Build provenance for the image, signed with a short-lived Sigstore certificate and pushed to
+      # the registry next to it. This records where the image was built; it is not a maintainer's
+      # signature. Verify with: gh attestation verify oci://<image>:<tag> --repo pantheongpu/pantheonsim
+      - name: Attest the image (build provenance)
+        if: steps.tags.outputs.push == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false

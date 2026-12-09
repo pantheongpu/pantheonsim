@@ -20,6 +20,8 @@ Pick the tag whose CUDA major matches the toolkit your program was built with: a
 program built with CUDA 12 needs `libcudart.so.12`, and the CUDA 13 image does not
 carry it. Every image has the AMD side too (HIP, ROCm 6.4 and 7.x sonames).
 
+Images of v0.2.2 and later have a build provenance attestation: `gh attestation verify oci://ghcr.io/pantheongpu/pantheonsim:<version> --repo pantheongpu/pantheonsim` (see [verify.md](verify.md)).
+
 ## What is in it, and what is not
 
 It holds the simulator (`vgpu`), the simulated libraries under their real sonames

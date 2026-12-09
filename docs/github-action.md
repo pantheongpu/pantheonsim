@@ -134,7 +134,8 @@ of building the simulator. Anything else -- `@main`, a
 toolkit or runner with no tarball, a container job (the tarball is built for
 the hosted runner's directory), a failed download or a checksum that does not
 match -- falls back to the cache and the source build, with a notice saying
-why. `prebuilt: false` skips the tarball.
+why. `prebuilt: false` skips the tarball. Tarballs of v0.2.2 and later also have a
+build provenance attestation, which you can check by hand ([verify.md](verify.md)).
 
 ## Things to know
 
