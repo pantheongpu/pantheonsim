@@ -6615,7 +6615,7 @@ struct Machine {
           write_float(w, in, lane, static_cast<float>(op == "v_sin_f32_e32"_op ? std::sin(static_cast<double>(x)) : std::cos(static_cast<double>(x))));
           return;
         }
-        write_float(w, in, lane, std::isnan(x) ? x : trans::turns_trig(static_cast<double>(x), op == "v_sin_f32_e32"_op));
+        write_float(w, in, lane, std::isnan(x) ? x : in.arch == gcn::Target::Gfx1030 && op == "v_sin_f32_e32"_op ? rdna2::sin_turns(x) : trans::turns_trig(static_cast<double>(x), op == "v_sin_f32_e32"_op));
       });
     }
     break;
@@ -7676,7 +7676,11 @@ struct Machine {
     if (!(op == "v_log_f32_e32"_op)) goto L_ladder_9;
     {
       each([&](uint32_t lane) {
-        write_float(w, in, lane, trans::log2(lane_float(w, in.src[0], lane)));
+        {
+          // gfx1030 (an RX 6800 and an RX 6700 XT) gives the card's bits (rdna2_log.cpp).
+          const float x = lane_float(w, in.src[0], lane);
+          write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::log2(x) : trans::log2(x));
+        }
       });
     }
     break;
