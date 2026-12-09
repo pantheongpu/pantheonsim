@@ -85,8 +85,13 @@ void finalize_module(Module& m) {
   // refused real programs: a separately compiled build hoists each device
   // function's static __shared__ to module scope, and NanoVDB's 37.9 KB of
   // those plus the device-runtime library's 32.9 KB is more than a T4 holds,
-  // so no kernel could be placed. A kernel that makes an indirect call could
-  // reach any function, so it keeps them all.
+  // so no kernel could be placed. A kernel that makes an indirect call can
+  // reach only the device functions whose address something holds (see
+  // `taken` below), so those, and what they reach, are what it is charged
+  // for: charging it for every function and every module .shared refused a
+  // kernel that called a std::function-style object through a pointer
+  // (nvstd::function) in a program whose other, never launched, kernels
+  // declared more static __shared__ than one block may have.
   std::set<std::string> interesting;
   for (const auto& md : m.module_shared) interesting.insert(md.name);
   std::unordered_map<std::string, const EntryFn*> funcs_by_name;
@@ -107,21 +112,52 @@ void finalize_module(Module& m) {
       if (const auto* c = std::get_if<OpCall>(&ins.op); c && c->indirect) return true;
     return false;
   };
-  // The names a kernel can reach, or nothing when it could reach anything.
-  // `called` collects the device functions on the way.
-  auto reachable = [&](const EntryFn& e, std::vector<const EntryFn*>& called)
-      -> std::optional<std::set<std::string>> {
-    if (calls_indirectly(e)) return std::nullopt;
+  // The device functions an indirect call can land on: those whose address is
+  // taken somewhere in the module, by a body naming the function other than
+  // as the target of a direct call (`mov.u64 %rd, fn;`), or by the
+  // initialiser of a global (a table of function pointers). A function
+  // pointer has no other source.
+  std::set<const EntryFn*> taken_set;
+  auto note_taken = [&](const EntryFn& f) {
+    std::set<std::string> callees;
+    for (const Instr& ins : f.body)
+      if (const auto* c = std::get_if<OpCall>(&ins.op); c && !c->callee.empty()) callees.insert(c->callee);
+    auto take = [&](const std::string& w) {
+      if (w == f.name) return;
+      if (auto it = funcs_by_name.find(w); it != funcs_by_name.end()) taken_set.insert(it->second);
+    };
+    for (const auto& w : f.words_seen)
+      if (!callees.count(w)) take(w);
+    for (const Instr& ins : f.body)
+      if (const auto* mv = std::get_if<OpMov>(&ins.op))
+        if (const auto* sy = std::get_if<SymbolOperand>(&mv->src)) take(sy->name);
+  };
+  for (const auto& f : m.funcs) note_taken(*f);
+  for (const auto& e : m.entries) note_taken(e);
+  for (const auto& g : m.globals)
+    for (const auto& si : g.init_symbols)
+      if (auto it = funcs_by_name.find(si.name); it != funcs_by_name.end()) taken_set.insert(it->second);
+  const std::vector<const EntryFn*> taken(taken_set.begin(), taken_set.end());
+  // The names a kernel can reach. `called` collects the device functions on
+  // the way.
+  auto reachable = [&](const EntryFn& e, std::vector<const EntryFn*>& called) -> std::set<std::string> {
     std::set<std::string> names = e.words_seen;
     std::vector<const EntryFn*> todo;
     std::set<const EntryFn*> done;
+    bool indirect_in_reach = false;
+    auto note_indirect = [&](const EntryFn& f) {
+      if (indirect_in_reach || !calls_indirectly(f)) return;
+      indirect_in_reach = true;
+      todo.insert(todo.end(), taken.begin(), taken.end());
+    };
     for (const auto& w : e.words_seen)
       if (auto it = funcs_by_name.find(w); it != funcs_by_name.end()) todo.push_back(it->second);
+    note_indirect(e);
     while (!todo.empty()) {
       const EntryFn* f = todo.back();
       todo.pop_back();
       if (!done.insert(f).second) continue;
-      if (calls_indirectly(*f)) return std::nullopt;
+      note_indirect(*f);
       called.push_back(f);
       for (const auto& w : f->words_seen) {
         names.insert(w);
@@ -137,11 +173,8 @@ void finalize_module(Module& m) {
     // separately compiled build emits a function's static __shared__) is
     // resolved in the running kernel's frame, so the kernel needs a slot for
     // it. It used to have none: the callee's first access was "unknown
-    // symbol". With an indirect call in reach, every function counts.
-    if (!reach) {
-      called.clear();
-      for (const auto& f : m.funcs) called.push_back(f.get());
-    }
+    // symbol". With an indirect call in reach, every function whose address is
+    // taken counts.
     for (const EntryFn* f : called) {
       for (const auto& [name, fd] : f->shared) {
         if (fn.shared.count(name)) continue;
@@ -162,7 +195,7 @@ void finalize_module(Module& m) {
       // Only static .shared costs a kernel anything. A dynamic array
       // (.extern, no size) is the launch's dynamic allocation under another
       // name, so every kernel has it, whether or not it names it.
-      if (reach && !reach->count(md.name) && !md.dynamic) continue;
+      if (!reach.count(md.name) && !md.dynamic) continue;
       SharedDecl d = md;
       if (d.dynamic) {
         fn.uses_dynamic_shared = true;
