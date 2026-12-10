@@ -719,9 +719,18 @@ VTEST(a_device_with_memory_the_shadow_cannot_see_is_not_tried) {
   VCHECK(plain.spec_possible());
   MemoryManager vmm{1 << 26};
   vmm.alloc(64);
-  const uint64_t va = vmm.reserve(MemoryManager::kVmmGranularity, MemoryManager::kVmmGranularity);
-  VCHECK(!vmm.spec_possible());   // a reservation: the same bytes may be mapped at two addresses
-  vmm.address_free(va, MemoryManager::kVmmGranularity);
+  const uint64_t g = MemoryManager::kVmmGranularity;
+  const uint64_t va = vmm.reserve(2 * g, g);
+  VCHECK(vmm.spec_possible());   // a reservation, and a handle mapped once: every byte has one address
+  const uint64_t h = vmm.create_handle(g);
+  vmm.map(va, g, 0, h);
+  VCHECK(vmm.spec_possible());
+  vmm.map(va + g, g, 0, h);
+  VCHECK(!vmm.spec_possible());   // the same bytes at two addresses: the shadow would see two
+  vmm.unmap(va + g, g);
+  VCHECK(vmm.spec_possible());
+  vmm.unmap(va, g);
+  vmm.address_free(va, 2 * g);
   VCHECK(vmm.spec_possible());
 }
 

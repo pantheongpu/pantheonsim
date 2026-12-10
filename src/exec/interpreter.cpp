@@ -2929,6 +2929,8 @@ class Interpreter {
   void set_worker(unsigned t) { worker_ = t; }
   void set_device_launches(DeviceLaunches* dl) { dl_ = dl; }
   void set_grid_id(uint64_t v) { grid_id_ = v; }
+  // A trial of VGPU_PTX_EXACT (launch_grid): each block says which it is to the memory's shadow before it runs.
+  void set_spec_trial(bool v) { spec_trial_ = v; }
 
   void run_grid() {
     const uint64_t total = uint64_t{cfg_.grid[0]} * cfg_.grid[1] * cfg_.grid[2];
@@ -3150,6 +3152,7 @@ class Interpreter {
       ctx.nctaid = cfg_.grid;
       ctx.cluster = cluster_shape();
       ctx.explicit_cluster = has_explicit_cluster();
+      if (spec_trial_) [[unlikely]] mem_.spec_block(i);
       run_block(ctx, *sched);
       ++stats_.blocks;
     }
@@ -3168,6 +3171,7 @@ class Interpreter {
   uint64_t clc_next_ = 0, clc_last_ = 0;
   bool clc_clusters_ = false;
   bool lockstep_ = false;   // this interpreter holds several resident blocks of a lockstep launch
+  bool spec_trial_ = false;   // its blocks run on trial (VGPU_PTX_EXACT, launch_grid)
 
   std::optional<std::array<uint32_t, 3>> clc_take() {
     if (clc_next_ >= clc_last_) return std::nullopt;
@@ -5203,6 +5207,10 @@ class Interpreter {
         const auto c = cluster_shape();
         const uint64_t size = uint64_t{c[0]} * c[1] * c[2];
         const uint64_t rank = ctx.explicit_cluster ? cluster_rank_of(ctx) : 0;
+        if (spec_trial_) {   // (the number is the host thread's: in order it would be another)
+          mem_.spec_stop("%smid on a grid larger than the device");
+          throw MemoryManager::SpecStop{};
+        }
         memo::g_smid_by_worker.store(true, std::memory_order_relaxed);
         return static_cast<uint32_t>((uint64_t{worker_} * size + rank) % sms);
       }
@@ -17686,6 +17694,77 @@ uint64_t effective_max_steps(uint64_t configured, const char* e) {
 
 namespace {
 
+// ---- VGPU_PTX_EXACT: the blocks of a launch on several host threads, with the bits of running them in order ----
+//
+// CUDA leaves the order of a grid's blocks open, and a program whose blocks race through device memory -- a block that loads what
+// another stores, or two that store to one byte -- gets an answer that depends on it. One host thread runs the blocks in order and
+// so gives one answer every time; several used to give whichever their timing gave, a different one from run to run and from the
+// one-thread run (docs/exact-threads.md, "The PTX engine": llama.cpp's fused top-k kernel, launched with its output inside its
+// input). Now a launch of a kernel with no atomics runs on the host threads on trial, under the shadow of device memory that
+// VGPU_EXACT_THREADS uses for the SASS engine (MemoryManager::spec_*): a trial in which no block touched what another wrote is the
+// run in order (the argument is in that page), and any other is undone and the launch runs in order on one thread. Either way the
+// result is the one-thread result, at any VGPU_THREADS.
+//
+// Not tried, and run as before: kernels with atomics (blocks that meet on an atomic would stop every trial; their answer may depend
+// on the order of blocks, as on a card), calls the interpreter makes itself (printf, malloc, assert, the device runtime),
+// textures, surfaces, bulk and tensor copies, clusterlaunchcontrol; clusters, cooperative launches, lockstep launches, a
+// non-default scheduler; the race detector and traces; memory the shadow cannot see (VGPU_EXACT_THREADS's list, less
+// virtual-memory mappings, which are noted like allocations while each handle is mapped once). VGPU_PTX_EXACT=0 turns it off.
+bool plain_for_trial(const ptx::EntryFn& fn, std::set<const ptx::EntryFn*>& seen) {
+  if (!seen.insert(&fn).second) return true;
+  for (const ptx::Instr& ins : fn.body) {
+    const ptx::Op& op = ins.op;
+    if (std::holds_alternative<ptx::OpAtom>(op) || std::holds_alternative<ptx::OpTex>(op) || std::holds_alternative<ptx::OpTxq>(op) ||
+        std::holds_alternative<ptx::OpSuld>(op) || std::holds_alternative<ptx::OpSust>(op) || std::holds_alternative<ptx::OpClc>(op) ||
+        std::holds_alternative<ptx::OpBulkCopy>(op) || std::holds_alternative<ptx::OpStAsync>(op) ||
+        std::holds_alternative<ptx::OpTensormapReplace>(op) || std::holds_alternative<ptx::OpTensormapCopy>(op) ||
+        std::holds_alternative<ptx::OpTcgen05>(op) || std::holds_alternative<ptx::OpWgmma>(op) || std::holds_alternative<ptx::OpCoopMma>(op))
+      return false;
+    if (const auto* c = std::get_if<ptx::OpCall>(&op)) {
+      if (c->indirect) return false;
+      if (c->target) {
+        if (!plain_for_trial(*c->target, seen)) return false;
+      } else if (c->callee.rfind("__nv_", 0) != 0) {
+        return false;   // a builtin of the interpreter's own (printf, malloc, assert, the device runtime, ...)
+      }
+    }
+  }
+  return true;
+}
+
+// By kernel name, as the SASS engine's (a module loaded again keeps what was learned; what it holds changes time only).
+struct PtxExactState {
+  std::mutex mu;
+  // A kernel whose trial was stopped runs in order for its next `first` launches; `second` is the next wait (doubling to 4096).
+  std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> hold;
+  std::unordered_map<std::string, MemoryManager::SpecPlan> plan;   // allocations learned to need the note by word
+};
+PtxExactState& ptx_exact_state() {
+  static PtxExactState* s = new PtxExactState;   // (never destroyed: launches may run while the process exits)
+  return *s;
+}
+std::atomic<uint64_t> g_ptx_exact_trials{0}, g_ptx_exact_committed{0}, g_ptx_exact_stopped{0}, g_ptx_exact_again{0}, g_ptx_exact_in_order{0};
+
+void ptx_exact_log(const char* path, const ptx::EntryFn& fn, uint64_t blocks, unsigned threads, const char* what, const char* why,
+                   uint64_t kept, uint64_t pages) {
+  static std::mutex mu;
+  std::lock_guard<std::mutex> g(mu);
+  if (FILE* f = std::fopen(path, "a")) {
+    std::fprintf(f, "ptx %s blocks=%llu threads=%u %s%s%s kept=%llu pages=%llu\n", fn.name.c_str(), static_cast<unsigned long long>(blocks),
+                 threads, what, *why ? ": " : "", why, static_cast<unsigned long long>(kept), static_cast<unsigned long long>(pages));
+    std::fclose(f);
+  }
+}
+
+}  // namespace
+
+PtxExactCounts ptx_exact_counts() {
+  return {g_ptx_exact_trials.load(), g_ptx_exact_committed.load(), g_ptx_exact_stopped.load(), g_ptx_exact_again.load(),
+          g_ptx_exact_in_order.load()};
+}
+
+namespace {
+
 // One grid, without the child grids it launches: those are left in `dl`.
 LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
                         const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
@@ -17827,6 +17906,106 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
     interp.set_device_launches(dl);
     interp.run_grid();
     return stats;
+  }
+
+  // VGPU_PTX_EXACT (above): the blocks on the host threads on trial, or in order on this one; the one-thread bits either way.
+  if (!(env.ptx_exact && env.ptx_exact[0] == '0' && !env.ptx_exact[1]) && no_clusters) {
+    const auto set = [](const char* v) { return v && *v && !(v[0] == '0' && !v[1]); };
+    PtxExactState& xs = ptx_exact_state();
+    if (fn.exact_trial.get() == 0) {
+      std::set<const ptx::EntryFn*> seen;
+      fn.exact_trial.set(plain_for_trial(fn, seen) ? 1 : 2);
+    }
+    const bool plain = fn.exact_trial.get() == 1;
+    if (plain && !set(env.race) && !set(env.trace) && blocks < 0x7FFFFFF0ull && mem.spec_possible()) {
+      const char* log = env.exact_log && *env.exact_log ? env.exact_log : nullptr;
+      const auto in_order = [&](const char* why) {
+        g_ptx_exact_in_order.fetch_add(1, std::memory_order_relaxed);
+        if (log) ptx_exact_log(log, fn, blocks, width_threads, "in order", why, 0, 0);
+        LaunchStats stats;
+        Interpreter interp(fn, eff, pb, mem, profile, symbols, stats, progress);
+        interp.set_grid_id(grid_id);
+        interp.set_device_launches(dl);
+        interp.run_grid();
+        return stats;
+      };
+      {
+        std::lock_guard<std::mutex> g(xs.mu);
+        auto& hold = xs.hold[fn.name];
+        if (hold.second == 0) hold.second = 1;
+        if (hold.first > 0) {
+          hold.first -= 1;
+          return in_order("an earlier trial of this kernel was stopped");
+        }
+      }
+      MemoryManager::SpecOutcome out;
+      std::vector<LaunchStats> sums;
+      const bool pages_off = env.exact_pages && env.exact_pages[0] == '0' && !env.exact_pages[1];
+      for (unsigned attempt = 0;; ++attempt) {
+        MemoryManager::SpecPlan plan;
+        {
+          std::lock_guard<std::mutex> g(xs.mu);
+          plan = xs.plan[fn.name];
+        }
+        if (pages_off || blocks < 8) plan.pages = false;   // (a few blocks: a coarse stop would throw most of the launch away)
+        sums.assign(width_threads, LaunchStats{});
+        std::atomic<uint64_t> next{0};
+        const uint64_t chunk = std::max<uint64_t>(1, blocks / (uint64_t{width_threads} * 8));
+        mem.spec_begin(width_threads, &plan);
+        run_parallel(width_threads, [&](unsigned t) {
+          mem.spec_enter(t);
+          try {
+            Interpreter interp(fn, eff, pb, mem, profile, symbols, sums[t], t == 0 ? progress : ProgressFn{});
+            interp.set_concurrent(true);
+            interp.set_worker(t);
+            interp.set_grid_id(grid_id);
+            interp.set_device_launches(dl);
+            interp.set_spec_trial(true);
+            for (;;) {
+              const uint64_t begin = next.fetch_add(chunk, std::memory_order_relaxed);
+              if (begin >= blocks || mem.spec_stopped()) break;
+              interp.run_units(begin, std::min(blocks, begin + chunk));
+            }
+          } catch (...) {
+            // A stop, or a fault, limit or trap of the kernel's: the run in order meets it again if it is real.
+            mem.spec_stop("a block failed or was stopped");
+          }
+          mem.spec_leave();
+        });
+        out = mem.spec_end();
+        if (out.committed || !out.coarse || !plan.pages) break;
+        {
+          std::lock_guard<std::mutex> g(xs.mu);
+          MemoryManager::SpecPlan& kept = xs.plan[fn.name];
+          size_t added = 0;
+          for (const auto& range : out.by_word)
+            if (std::find(kept.by_word.begin(), kept.by_word.end(), range) == kept.by_word.end()) {
+              kept.by_word.push_back(range);
+              ++added;
+            }
+          if (added == 0 || attempt >= 2 || kept.by_word.size() > 32) kept.pages = false;
+        }
+        g_ptx_exact_again.fetch_add(1, std::memory_order_relaxed);
+        if (log) ptx_exact_log(log, fn, blocks, width_threads, "again", out.why, out.kept_bytes, out.shadow_pages);
+      }
+      g_ptx_exact_trials.fetch_add(1, std::memory_order_relaxed);
+      (out.committed ? g_ptx_exact_committed : g_ptx_exact_stopped).fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> g(xs.mu);
+        auto& hold = xs.hold[fn.name];
+        if (out.committed) {
+          hold = {0, 1};
+        } else {
+          hold.first = hold.second;
+          hold.second = std::min<uint32_t>(hold.second * 2, 4096);
+        }
+      }
+      if (log) ptx_exact_log(log, fn, blocks, width_threads, out.committed ? "committed" : "stopped", out.why, out.kept_bytes, out.shadow_pages);
+      if (!out.committed) return in_order(out.why);
+      LaunchStats total;
+      for (const auto& st : sums) total.add(st);   // (integer sums: the order of adding changes nothing)
+      return total;
+    }
   }
 
   // Each worker gets its own interpreter and its own statistics; the only thing

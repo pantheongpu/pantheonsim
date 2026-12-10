@@ -320,16 +320,25 @@ using SymbolTable = std::map<std::string, uint64_t>;
 //
 // The grid is split across host threads -- CUDA blocks are independent, which
 // is the programming model's central promise -- so a race-free kernel gives the
-// same result every time, exactly as it does on hardware. A kernel that races
-// no longer has one blessed answer, which is also true on hardware; set
-// VGPU_THREADS=1 to get back a single strictly ordered block sequence, which
-// makes even a racy kernel reproducible.
+// same result every time, exactly as it does on hardware. A kernel with no
+// atomics whose blocks race through device memory gives the answer of its
+// blocks run in order, at any VGPU_THREADS: it runs on the threads on trial and
+// in order when the trial finds the race (VGPU_PTX_EXACT, docs/exact-threads.md).
+// A kernel with atomics may give an answer that depends on the order of its
+// blocks, as on hardware; VGPU_THREADS=1 runs every grid's blocks in order.
 //
 // Warp scheduling inside a block stays deterministic regardless.
 LaunchStats launch(const ptx::EntryFn& fn, const LaunchConfig& cfg,
                    const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
                    const DeviceProfile& profile, const SymbolTable* symbols = nullptr,
                    const ProgressFn& progress = nullptr);
+
+// VGPU_PTX_EXACT: launches of this process tried on several threads, and how they ended (for tests and the log); `in_order`
+// counts launches run in order without a trial because an earlier trial of the kernel was stopped, or after a stop.
+struct PtxExactCounts {
+  uint64_t trials = 0, committed = 0, stopped = 0, again = 0, in_order = 0;
+};
+PtxExactCounts ptx_exact_counts();
 
 // The checks a launch makes before anything runs -- grid, block, cluster
 // and launch-bound limits, registers, shared memory -- throwing

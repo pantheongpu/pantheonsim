@@ -1610,6 +1610,9 @@ struct EntryFn {
       return *this;
     }
   } polls, polls_reach;   // the body's own loops; and with the functions it calls
+  // Whether a launch of it may run on trial under VGPU_PTX_EXACT (src/exec/interpreter.cpp, plain_for_trial): 0 not yet looked at,
+  // 1 yes, 2 no (atomics, the interpreter's own calls, textures, ...).
+  LazyByte exact_trial;
 };
 // Growing a vector of these moves them (a copy of each would be a copy of a whole function's tables).
 static_assert(std::is_nothrow_move_constructible_v<Instr>, "an Instr must move without throwing");

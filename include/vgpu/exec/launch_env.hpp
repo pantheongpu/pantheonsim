@@ -18,6 +18,7 @@ struct LaunchEnv {
   const char* exact_log = nullptr;    // VGPU_EXACT_LOG
   const char* exact_pages = nullptr;  // VGPU_EXACT_PAGES
   const char* exact_stats = nullptr;  // VGPU_EXACT_STATS
+  const char* ptx_exact = nullptr;    // VGPU_PTX_EXACT
   const char* lockstep = nullptr;     // VGPU_LOCKSTEP
   const char* trace = nullptr;        // VGPU_TRACE
   const char* strict = nullptr;       // VGPU_STRICT
