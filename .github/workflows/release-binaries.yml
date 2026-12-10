@@ -165,11 +165,13 @@ jobs:
       - name: It used the tarball, or refused the bad one
         env:
           PREBUILT: ${{ steps.sim.outputs.prebuilt }}
+          VERIFIED: ${{ steps.sim.outputs.prebuilt-verified }}
           CORRUPT: ${{ matrix.corrupt }}
         run: |
-          echo "prebuilt: $PREBUILT"
+          echo "prebuilt: $PREBUILT, checks passed: '$VERIFIED'"
           cat "$RUNNER_TEMP/http.log"
-          if [[ "$CORRUPT" == true ]]; then test "$PREBUILT" = false; else test "$PREBUILT" = true; fi
+          # From a local mirror the attestation is not checked (verify-attestation: auto), so the sha256 alone.
+          if [[ "$CORRUPT" == true ]]; then test "$PREBUILT" = false; else test "$PREBUILT" = true && test "$VERIFIED" = sha256; fi
 
       - name: Compile and run a program on the simulated GPU
         env:

@@ -46,6 +46,17 @@ inputs:
       its sha256 checks out, and builds from source otherwise. `false` always
       builds from source.
     default: 'true'
+  verify-attestation:
+    description: >
+      Whether a prebuilt simulator must also carry a build provenance attestation from this
+      repository's release-binaries workflow (checked with `gh attestation verify`, after the
+      sha256). `true` requires it: no gh, no token, no attestation or a failed check means the
+      tarball is refused and the simulator is built from source. `false` checks the sha256 only.
+      `auto` checks it when gh and a token are available and the assets are not from
+      PANTHEONSIM_PREBUILT_URL; a release older than 0.2.2 (which has no attestations) that has
+      none is used on its sha256 alone; any other failed check refuses the tarball. See
+      docs/verify.md.
+    default: auto
   huge-pages:
     description: >
       `true`, on a GitHub-hosted runner whose transparent huge pages are
@@ -83,6 +94,11 @@ outputs:
   prebuilt:
     description: "`true` when the simulator came from a release's prebuilt tarball, `false` when it was restored from the cache or built."
     value: ${{ steps.prebuilt.outputs.used == 'true' }}
+  prebuilt-verified:
+    description: >
+      Which checks the prebuilt tarball passed: `sha256` or `sha256+attestation`; empty when no
+      prebuilt simulator was used.
+    value: ${{ steps.prebuilt.outputs.verified }}
   prebuilt-asset:
     description: >
       The name of the release asset that holds this simulator prebuilt for this runner and toolkit
@@ -262,9 +278,15 @@ runs:
         ASSET: ${{ steps.paths.outputs.asset }}
         REPO: ${{ github.action_repository || 'pantheongpu/pantheonsim' }}
         PREBUILT_INPUT: ${{ inputs.prebuilt }}
+        VERIFY: ${{ inputs.verify-attestation }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         [[ "$PREBUILT_INPUT" == true ]] || { echo "::error::prebuilt must be true or false, not '$PREBUILT_INPUT'"; exit 1; }
+        [[ "$VERIFY" =~ ^(auto|true|false)$ ]] || { echo "::error::verify-attestation must be auto, true or false, not '$VERIFY'"; exit 1; }
+        # PANTHEONSIM_REPO names another repository whose releases and attestations to use (a fork, or a test).
+        REPO="${PANTHEONSIM_REPO:-$REPO}"
         fallback() { echo "::notice::No prebuilt simulator: $1. Building it from source instead."; rm -rf "$BUILD" "$tmp"; exit 0; }
+        refuse() { echo "::warning::Not using the prebuilt simulator: $1. Building it from source instead."; rm -rf "$BUILD" "$tmp"; exit 0; }
         tmp="$RUNNER_TEMP/pantheonsim-prebuilt"
         [[ -n "$ASSET" ]] || fallback "none is published for $RUNNER_OS on $RUNNER_ARCH"
         # PANTHEONSIM_PREBUILT_URL points at another copy of the release's assets (a mirror, or a test).
@@ -283,6 +305,41 @@ runs:
         start=$SECONDS
         fetch 900 "$base/$ASSET" "$tmp/$ASSET" || fallback "the download of $ASSET failed"
         echo "$sum  $tmp/$ASSET" | sha256sum -c --status || fallback "$ASSET does not match its sha256"
+        # The sha256 came from the same place as the tarball, so it only catches a damaged download. The
+        # attestation says which repository's release workflow built these exact bytes (docs/verify.md).
+        # From 0.2.2 on every release has one; an older release has none, and `auto` accepts that: only a
+        # 404 from the attestation API (no attestation for this digest) counts as "none", and only for a
+        # version before 0.2.2. Every other failure refuses the tarball in every mode.
+        verified=sha256
+        if [[ "$VERIFY" != false ]]; then
+          skip=
+          if [[ "$VERIFY" == auto ]]; then
+            if [[ -n "${PANTHEONSIM_PREBUILT_URL:-}" ]]; then skip="the assets come from PANTHEONSIM_PREBUILT_URL, not from $REPO"
+            elif ! command -v gh > /dev/null; then skip="gh is not installed"
+            elif [[ -z "${GH_TOKEN:-}" ]]; then skip="there is no token for gh"
+            elif ! gh attestation verify --help > /dev/null 2>&1; then skip="this gh has no attestation command (2.49 or newer has)"
+            fi
+          else
+            command -v gh > /dev/null || refuse "verify-attestation is true and gh is not installed"
+            [[ -n "${GH_TOKEN:-}" ]] || refuse "verify-attestation is true and there is no token for gh"
+            gh attestation verify --help > /dev/null 2>&1 || refuse "verify-attestation is true and this gh has no attestation command (2.49 or newer has)"
+          fi
+          if [[ -n "$skip" ]]; then
+            echo "::notice::Attestation of $ASSET not checked: $skip. It is used on its sha256 alone."
+          elif out=$(gh attestation verify "$tmp/$ASSET" --repo "$REPO" \
+                       --signer-workflow "$REPO/.github/workflows/release-binaries.yml" 2>&1); then
+            verified=sha256+attestation
+          else
+            echo "$out" | head -n 15
+            expected=false
+            [[ "$(printf '%s\n%s\n' 0.2.2 "$VERSION" | sort -V | head -n 1)" == 0.2.2 ]] && expected=true
+            if [[ "$VERIFY" == auto && "$expected" == false ]] && grep -q 'HTTP 404' <<< "$out"; then
+              echo "::notice::Release v$VERSION is unattested (releases before 0.2.2 have no attestations). $ASSET is used on its sha256 alone."
+            else
+              refuse "$ASSET has no valid attestation from $REPO's release-binaries workflow (verify-attestation: $VERIFY)"
+            fi
+          fi
+        fi
         rm -rf "$BUILD"; mkdir -p "$BUILD"
         tar -xzf "$tmp/$ASSET" -C "$BUILD" || fallback "$ASSET did not unpack"
         # Its libraries find each other by the absolute path they were built at (RUNPATH), so it is
@@ -291,8 +348,9 @@ runs:
         [[ "$built_at" == "$BUILD" ]] || fallback "$ASSET was built in ${built_at:-an unknown directory}, not $BUILD"
         "$BUILD/vgpu" list-gpus > /dev/null || fallback "the prebuilt vgpu does not run on this runner"
         rm -rf "$tmp"
-        echo "Using the prebuilt simulator $ASSET from $base ($((SECONDS - start)) s to fetch and unpack)."
+        echo "Using the prebuilt simulator $ASSET from $base ($((SECONDS - start)) s to fetch and unpack); checks passed: $verified."
         echo "used=true" >> "$GITHUB_OUTPUT"
+        echo "verified=$verified" >> "$GITHUB_OUTPUT"
 
     - name: Restore a previous build
       id: cache

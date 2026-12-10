@@ -83,6 +83,7 @@ and 4 when the program did not run at all (`vgpu test --help`).
 | `rocm` | `7.1` for AMD, `none` for NVIDIA | The ROCm version whose `hipcc` to install -- `6.4`, `7.0`, `7.1` and `7.2` are the releases whose programs are checked on the simulator; `none` uses one the job already installed |
 | `library-path` | `true` | Puts the simulator's libraries on `LD_LIBRARY_PATH`, so programs run directly (ctest, scripts) as well as under `vgpu run`. Set `false` when the build links the toolkit's own vendor libraries (see below) |
 | `prebuilt` | `true` | Uses the release's prebuilt simulator when there is one for this runner and toolkit and its sha256 matches; `false` always builds from source |
+| `verify-attestation` | `auto` | Whether a prebuilt simulator must also have a build provenance attestation from this repository's release-binaries workflow, checked with `gh attestation verify` after the sha256. `true` requires it (no `gh`, no token, no attestation or a failed check builds from source). `false` checks the sha256 only. `auto` checks it when `gh` and a token are available and the assets are not from `PANTHEONSIM_PREBUILT_URL`, uses a release before 0.2.2 that has none on its sha256 alone, and refuses the tarball on any other failure. Exact rules in [verify.md](verify.md#in-the-github-action) |
 | `huge-pages` | `true` | On a GitHub-hosted runner whose transparent huge pages are `madvise` (as they ship), sets them to `always` for the job when sudo works, so the simulated program's own memory gets 2 MiB pages too; the step says what it did and never fails on it. Self-hosted runners are left alone; `false` leaves the setting as it is |
 | `build-tests` | `true` | `false` builds the simulator without the repository's own test programs (several hundred executables, most of the compile time of a source build); the libraries, `vgpu` and the shims are built either way. Matters only when the simulator is built from source, not for a prebuilt one. The build cache key ends in `-notests` when this is `false`, so a build with the test programs never satisfies a request without them (and the other way round): each is built once and cached under its own key |
 
@@ -93,6 +94,7 @@ and 4 when the program did not run at all (`vgpu test --help`).
 | `build-dir` | Where the simulator was built |
 | `shim-dir` | Its CUDA libraries, for `LD_LIBRARY_PATH` when not using `vgpu run` |
 | `prebuilt` | `true` when the simulator came from the release's prebuilt tarball, `false` when it was restored from the cache or built |
+| `prebuilt-verified` | For a prebuilt simulator that was used, `sha256` or `sha256+attestation`: the checks it passed. Empty otherwise |
 | `prebuilt-asset` | The release asset name it looked for (empty off x86-64) |
 
 ## Setup time
@@ -135,7 +137,9 @@ toolkit or runner with no tarball, a container job (the tarball is built for
 the hosted runner's directory), a failed download or a checksum that does not
 match -- falls back to the cache and the source build, with a notice saying
 why. `prebuilt: false` skips the tarball. Tarballs of v0.2.2 and later also have a
-build provenance attestation, which you can check by hand ([verify.md](verify.md)).
+build provenance attestation, which the action checks by default when `gh` and
+a token are available (`verify-attestation`, [verify.md](verify.md#in-the-github-action)),
+and which you can check by hand.
 
 ## Things to know
 
