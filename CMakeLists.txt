@@ -500,6 +500,10 @@ add_custom_command(TARGET vgpuamdsmi POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shim"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so.26"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so"
+  # ROCm 10 (and 7.14's successors) ship the library as libamd_smi.so.27; a program built there asks for that
+  # name, and the loader goes by the file name. The functions it binds that this does not define fail at the
+  # call (docs/rocm-newer-releases.md lists them), not at load.
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so.27"
   COMMENT "Creating AMD SMI shim symlinks (build/shim/libamd_smi.so)")
 # ---------------------------------------------------------------------------
 # libvgpucudart: the CUDA *runtime* API shim. Lets unmodified nvcc-compiled

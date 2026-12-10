@@ -8212,3 +8212,74 @@ hipError_t vgpu_own_hipMemImportFromShareableHandle(void** handle, void* os_hand
 hipError_t vgpu_own_hipMemRetainAllocationHandle(void** handle, void* addr) __attribute__((alias("hipMemRetainAllocationHandle"), visibility("hidden")));
 hipError_t vgpu_own_hipMemGetAllocationPropertiesFromHandle(vgpu::amd::abi::MemAllocationProp* prop, void* handle) __attribute__((alias("hipMemGetAllocationPropertiesFromHandle"), visibility("hidden")));
 }
+
+// ---- Calls of ROCm releases newer than the ones this models ----------------
+//
+// ROCm 7.2.1 and later, the new stream (7.14, TheRock) and ROCm 10 add HIP
+// calls: green contexts and device resources (hip_7.14), kernel and library
+// handles, memory-pool getters, batched prefetch and discard, cluster
+// occupancy. A program that binds one fails to load without the name, and
+// one that only links against the new header's library without calling it
+// fails without the version node (amd/src/libamdhip64.map declares both).
+// None of these is modelled: each answers hipErrorNotSupported, and a call
+// takes no arguments here because the x86-64 ABI lets a callee ignore them.
+// docs/rocm-newer-releases.md lists them, and the symbol test
+// (amd/tests/e2e/run_hip_new_symbols.sh) keeps the list and the library the
+// same.
+extern "C" {
+#define VGPU_HIP_NOT_YET(name) \
+  hipError_t name() { return refused(#name, "ROCm releases newer than 7.2.0 added it, and it is not modelled"); }
+VGPU_HIP_NOT_YET(hipDevResourceGenerateDesc)
+VGPU_HIP_NOT_YET(hipDevSmResourceSplit)
+VGPU_HIP_NOT_YET(hipDevSmResourceSplitByCount)
+VGPU_HIP_NOT_YET(hipDeviceFlushGPUDirectRDMAWrites)
+VGPU_HIP_NOT_YET(hipDeviceGetDevResource)
+VGPU_HIP_NOT_YET(hipDeviceGetExecutionCtx)
+VGPU_HIP_NOT_YET(hipDeviceGetLuid)
+VGPU_HIP_NOT_YET(hipDrvMemDiscardAndPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipDrvMemDiscardBatchAsync)
+VGPU_HIP_NOT_YET(hipExecutionCtxDestroy)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetDevResource)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetDevice)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetId)
+VGPU_HIP_NOT_YET(hipExecutionCtxRecordEvent)
+VGPU_HIP_NOT_YET(hipExecutionCtxStreamCreate)
+VGPU_HIP_NOT_YET(hipExecutionCtxSynchronize)
+VGPU_HIP_NOT_YET(hipExecutionCtxWaitEvent)
+VGPU_HIP_NOT_YET(hipExtDisableLogging)
+VGPU_HIP_NOT_YET(hipExtEnableLogging)
+VGPU_HIP_NOT_YET(hipExtSetLoggingParams)
+VGPU_HIP_NOT_YET(hipExternalMemoryGetMappedMipmappedArray)
+VGPU_HIP_NOT_YET(hipGetProcAddress_spt)
+VGPU_HIP_NOT_YET(hipGreenCtxCreate)
+VGPU_HIP_NOT_YET(hipInitDevice)
+VGPU_HIP_NOT_YET(hipKernelGetAttribute)
+VGPU_HIP_NOT_YET(hipKernelGetFunction)
+VGPU_HIP_NOT_YET(hipKernelGetLibrary)
+VGPU_HIP_NOT_YET(hipKernelGetName)
+VGPU_HIP_NOT_YET(hipKernelGetParamInfo)
+VGPU_HIP_NOT_YET(hipKernelSetAttribute)
+VGPU_HIP_NOT_YET(hipKernelSetAttributeForDevice)
+VGPU_HIP_NOT_YET(hipLibraryEnumerateKernels)
+VGPU_HIP_NOT_YET(hipLibraryGetGlobal)
+VGPU_HIP_NOT_YET(hipLibraryGetManaged)
+VGPU_HIP_NOT_YET(hipLibraryGetModule)
+VGPU_HIP_NOT_YET(hipMemDiscardAndPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipMemDiscardBatchAsync)
+VGPU_HIP_NOT_YET(hipMemGetDefaultMemPool)
+VGPU_HIP_NOT_YET(hipMemGetMemPool)
+VGPU_HIP_NOT_YET(hipMemPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipMemSetMemPool)
+VGPU_HIP_NOT_YET(hipMipmappedArrayGetMemoryRequirements)
+VGPU_HIP_NOT_YET(hipModuleEnumerateFunctions)
+VGPU_HIP_NOT_YET(hipOccupancyAvailableDynamicSMemPerBlock)
+VGPU_HIP_NOT_YET(hipOccupancyMaxActiveClusters)
+VGPU_HIP_NOT_YET(hipOccupancyMaxPotentialClusterSize)
+VGPU_HIP_NOT_YET(hipProfilerDisableExt)
+VGPU_HIP_NOT_YET(hipProfilerEnableExt)
+VGPU_HIP_NOT_YET(hipProfilerGetRecordsExt)
+VGPU_HIP_NOT_YET(hipProfilerRegisterChunkCallbackExt)
+VGPU_HIP_NOT_YET(hipStreamCopyAttributes)
+VGPU_HIP_NOT_YET(hipStreamGetDevResource)
+#undef VGPU_HIP_NOT_YET
+}
