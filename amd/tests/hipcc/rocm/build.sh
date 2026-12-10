@@ -8,7 +8,8 @@
 # The releases are the last of ROCm 6, every ROCm 7.0-7.2 and, from the new
 # stream (TheRock, which unpacks to one directory with bin/, lib/ and amdgcn/
 # at its top), 7.14 and 10.x. Name the new stream's roots in ROCM_ROOTS, e.g.
-#   ROCM_ROOTS="7.14=$HOME/r/7.14.1 10.2=$HOME/r/10.2.0" build.sh
+#   ROCM_ROOTS="7.14.0=$HOME/r/7.14.0 7.14=$HOME/r/7.14.1 10.0=$HOME/r/10.0.0 10.1=$HOME/r/10.1.0 10.2=$HOME/r/10.2.0" build.sh
+# (the directory 7.14 holds 7.14.1's programs, 7.14.0 has its own; both name HIP 7.14.60850)
 set -uo pipefail
 cd "$(dirname "$0")"
 declare -A root
