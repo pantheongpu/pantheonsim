@@ -56,7 +56,11 @@
 // which ptxas writes for `bar.sync a, b` with run-time numbers; they were "unknown opcode" before). Verified by dumping both passes
 // (VGPU_DECODE_DUMP) from a build with the old dec_bar table and one with the new and diffing them: 60 dump lines differ in "flipped" and 140 in
 // "random" (47 distinct words), every one a word whose low twelve bits are 0x31d, 0x51d or 0x91d, decoded as BAR; the corpora digest is UNCHANGED
-// (no word of the real-code corpora differs). ***#include <chrono>
+// (no word of the real-code corpora differs). ***
+// VHMNMX (Hopper and datacenter Blackwell): the before/after dumps differ only for the new 0x247, 0x847, 0xa47 and 0xc47
+// forms (171 flipped, 15 random); the real-code corpus digest is unchanged.
+
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
@@ -205,7 +209,7 @@ VTEST(words_with_flipped_bits_decode_to_the_same_bits) {
     words.push_back({w, 16 * (rng.next() % 4096)});
   }
   const std::vector<int> archs = {75, 86, 90, 100, 120};
-  check("flipped", run_pass("flipped", words, archs), "b7a32ef6f4e567c9a17975038062ec29");
+  check("flipped", run_pass("flipped", words, archs), "accd3141539a5d629722d28f85b4ffde");
 }
 
 VTEST(random_opcodes_decode_to_the_same_bits) {
@@ -218,7 +222,7 @@ VTEST(random_opcodes_decode_to_the_same_bits) {
     words.push_back({w, 16 * (rng.next() % 4096)});
   }
   const std::vector<int> archs = {80, 89, 103, 120};
-  check("random", run_pass("random", words, archs), "8e3041307dac3fc7759d48093307a0bb");
+  check("random", run_pass("random", words, archs), "2846439a0957f45329ecb38fb74cf24e");
 }
 
 VTEST(bench_decode) {

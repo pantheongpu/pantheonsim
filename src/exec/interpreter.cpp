@@ -7706,14 +7706,20 @@ class Interpreter {
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane)) {
           uint64_t prod;
-          if (op->is_signed)
-            prod = static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[lane])} *
-                                         int64_t{static_cast<int32_t>(b[lane])});
-          else
+          if (op->src_bits == 16) {
+            if (op->is_signed)
+              prod = static_cast<uint64_t>(int32_t{static_cast<int16_t>(a[lane])} * int32_t{static_cast<int16_t>(b[lane])});
+            else
+              prod = uint32_t{static_cast<uint16_t>(a[lane])} * uint32_t{static_cast<uint16_t>(b[lane])};
+          } else if (op->is_signed) {
+            prod = static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[lane])} * int64_t{static_cast<int32_t>(b[lane])});
+          } else {
             prod = uint64_t{static_cast<uint32_t>(a[lane])} * uint64_t{static_cast<uint32_t>(b[lane])};
+          }
+          // Add in unsigned arithmetic, then truncate to the doubled source width for either signedness.
           r[lane] = prod + c[lane];
         }
-      write_reg(w, op->dst, m, r, 64);
+      write_reg(w, op->dst, m, r, op->src_bits * 2);
       return;
     }
     if (const auto* op = std::get_if<OpCvt>(&ins.op)) {

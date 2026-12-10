@@ -169,3 +169,5 @@ VGPU_SASS_OP(UGETNEXTWORKID)
 VGPU_SASS_OP(FFMA2)
 VGPU_SASS_OP(FMUL2)
 VGPU_SASS_OP(FADD2)
+// Three-input packed half min/max (Hopper and datacenter Blackwell).
+VGPU_SASS_OP(VHMNMX)

@@ -4785,7 +4785,12 @@ class Parser {
       Operand c = parse_operand();
       if ((carry_in || carry_out) && !lo && !hi)
         return unsupported("the carry bit is only defined for mad.lo and mad.hi");
-      if (ty.is_float()) {
+      if (wide) {
+        if (op0 != "mad" || (ty.kind != Type::Kind::S && ty.kind != Type::Kind::U) || (ty.bits != 16 && ty.bits != 32))
+          return unsupported("mad.wide requires .s16, .u16, .s32 or .u32");
+        if (hi || lo || sat) return unsupported("mad.wide cannot combine with .hi, .lo or .sat");
+        ins.op = OpMadWide{ty.bits, ty.is_signed(), dst, a, b, c};
+      } else if (ty.is_float()) {
         if (carry_in || carry_out) return unsupported("the carry bit is integer-only");
         if (ty.bits != 32 && ty.bits != 64) return unsupported("only f32/f64 fma implemented");
         if (sat && ty.bits != 32) return unsupported("fma/mad .sat is for .f32");
@@ -4796,9 +4801,6 @@ class Parser {
         ins.op = f;
       } else if (sat && !(hi && ty.is_signed() && ty.bits == 32)) {
         return unsupported("integer mad .sat is for mad.hi.sat.s32");
-      } else if (wide) {
-        if (ty.bits != 32) return unsupported("only mad.wide.{s32,u32} implemented");
-        ins.op = OpMadWide{ty.is_signed(), dst, a, b, c};
       } else if (hi) {
         if (sat && (carry_in || carry_out)) return unsupported("mad.hi.sat with the carry bit");
         ins.op = OpMadHi{ty, dst, a, b, c, carry_in, carry_out, sat};

@@ -82,6 +82,7 @@ bool executes(const Instr& ins) {
     case Op::DADD: case Op::DFMA: case Op::DMUL: case Op::DSETP: case Op::F2F: case Op::F2I:
     case Op::FADD: case Op::FCHK: case Op::FFMA: case Op::FMNMX: case Op::FMUL: case Op::FRND: case Op::FSEL: case Op::FSWZADD:
     case Op::FSET: case Op::FSETP: case Op::HADD2: case Op::HFMA2: case Op::HMUL2: case Op::HSET2: case Op::HSETP2: case Op::HMNMX2:
+    case Op::VHMNMX:
     case Op::I2F: case Op::I2FP: case Op::I2I: case Op::I2IP: case Op::MUFU:
     case Op::ATOM: case Op::ATOMG: case Op::ATOMS: case Op::LD: case Op::LDC: case Op::LDG: case Op::LDGDEPBAR:
     case Op::LDGSTS: case Op::LDL: case Op::LDS: case Op::RED: case Op::ST: case Op::STG:
@@ -109,7 +110,7 @@ exec::InstClass inst_class(Op op) {
     case Op::FCHK: case Op::MUFU: case Op::FSWZADD: case Op::FFMA2: case Op::FMUL2: case Op::FADD2:   // (the PTX engine's f32x2 is Fp32 too)
       return C::Fp32;
     case Op::DADD: case Op::DMUL: case Op::DFMA: case Op::DSETP: return C::Fp64;
-    case Op::HADD2: case Op::HMUL2: case Op::HFMA2: case Op::HSETP2: case Op::HMNMX2: return C::Fp16;
+    case Op::HADD2: case Op::HMUL2: case Op::HFMA2: case Op::HSETP2: case Op::HMNMX2: case Op::VHMNMX: return C::Fp16;
     case Op::I2F: case Op::I2FP: case Op::F2I: case Op::F2IP: case Op::F2F: case Op::F2FP: case Op::FRND:
     case Op::I2I: case Op::I2IP: case Op::PRMT: case Op::UPRMT:
       return C::BitConvert;
@@ -199,6 +200,7 @@ void Runner::execute(Block& blk, Warp& w, const Instr& ins, Mask group, bool adv
       case Op::FADD: case Op::FMUL: case Op::FFMA: case Op::FMNMX: case Op::FSETP: case Op::FSET:
       case Op::FSEL: case Op::FCHK: case Op::FSWZADD: case Op::MUFU: case Op::DADD: case Op::DMUL: case Op::DFMA:
       case Op::DSETP: case Op::HADD2: case Op::HMUL2: case Op::HFMA2: case Op::HSETP2: case Op::HMNMX2:
+      case Op::VHMNMX:
       case Op::I2F: case Op::I2FP: case Op::F2I: case Op::F2IP: case Op::F2F: case Op::F2FP:
       case Op::FRND: case Op::I2I: case Op::I2IP: case Op::HSET2: case Op::FMNMX3: case Op::FFMA2: case Op::FMUL2: case Op::FADD2:
         exec_float(blk, w, ins, ex);
@@ -2993,16 +2995,15 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
       });
       return;
     }
-    case Op::HMNMX2: {
-      // The min (p) or max of two f16 (or bf16) lanes at once, as the PTX engine's min/max.{f16,f16x2,bf16,bf16x2} computes each
-      // lane (and as an RTX 3060 does, tests e2e minmax_forms): in double, a NaN operand losing unless .NAN, min(+0, -0) = -0,
-      // .FTZ flushing subnormal f16 inputs and the result, .XORSIGN giving the magnitude the XOR of the inputs' signs (taken before
-      // the operands' |.|). A NaN result is the canonical 0x7fff.
+    case Op::HMNMX2: case Op::VHMNMX: {
+      // Reduce each half independently, as a chain of PTX min/max ops: skip NaNs unless .NAN, prefer -0 for min and +0 for max,
+      // and flush subnormals to signed zeros with .FTZ. HMNMX2.XORSIGN applies the XOR of the original input signs to the magnitude.
       const bool bf = ins.f[0], fz = ins.f[1], nanp = ins.f[2], xs = ins.f[3];
-      const bool imm_pair = ins.src.size() > 3 && ins.src[1].kind == Kind::FImm && ins.src[2].kind == Kind::FImm;
+      const bool three = ins.op == Op::VHMNMX;
+      const bool imm_pair = ins.src[1].kind == Kind::FImm;
       const size_t next = imm_pair ? 3 : 2;
       each_lane(ex, [&](unsigned l) {
-        const bool mn = pred(w, ins.src[next], l);
+        const bool mn = pred(w, ins.src.back(), l);
         // A source's two halves, after its swizzle: the raw bits, and with |.| and - applied.
         const auto halves = [&](const Operand& o, uint16_t raw[2], uint16_t val[2]) {
           const uint32_t v = read32(w, o, l);
@@ -3016,7 +3017,7 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
             if (o.neg) val[i] ^= 0x8000u;
           }
         };
-        uint16_t ar[2], av[2], br[2], bv[2];
+        uint16_t ar[2], av[2], br[2], bv[2], cr[2], cv[2];
         halves(ins.src[0], ar, av);
         if (imm_pair) {
           br[1] = bv[1] = static_cast<uint16_t>(ins.src[1].fbits);   // the high half prints first
@@ -3024,15 +3025,28 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
         } else {
           halves(ins.src[1], br, bv);
         }
+        if (three) halves(ins.src[next], cr, cv);
         uint32_t out = 0;
         for (int i = 0; i < 2; ++i) {
-          const uint16_t xa = fz_half(av[i], bf, fz), xb = fz_half(bv[i], bf, fz);
-          const double x = bf ? static_cast<double>(bf16_to_f32(xa)) : static_cast<double>(half_to_f32(xa));
-          const double y = bf ? static_cast<double>(bf16_to_f32(xb)) : static_cast<double>(half_to_f32(xb));
-          double v;
-          if (x == 0 && y == 0) v = mn ? (std::signbit(x) || std::signbit(y) ? -0.0 : 0.0) : (std::signbit(x) && std::signbit(y) ? -0.0 : 0.0);
-          else v = mn ? std::fmin(x, y) : std::fmax(x, y);
-          const bool any_nan = x != x || y != y;
+          const auto value = [&](uint16_t bits) -> double {
+            const uint16_t h = fz_half(bits, bf, fz);
+            return bf ? bf16_to_f32(h) : half_to_f32(h);
+          };
+          const auto reduce = [&](double x, double y) {
+            if (x == 0 && y == 0) {
+              const bool sx = std::signbit(x), sy = std::signbit(y);
+              return (mn ? sx || sy : sx && sy) ? -0.0 : 0.0;
+            }
+            return mn ? std::fmin(x, y) : std::fmax(x, y);
+          };
+          const double x = value(av[i]), y = value(bv[i]);
+          double v = reduce(x, y);
+          bool any_nan = x != x || y != y;
+          if (three) {
+            const double z = value(cv[i]);
+            any_nan = any_nan || z != z;
+            v = reduce(v, z);
+          }
           if (nanp && any_nan) v = std::numeric_limits<double>::quiet_NaN();
           uint16_t h = v != v ? uint16_t{0x7fff} : bf ? f64_to_bf16(v) : f64_to_half(v);
           const bool h_nan = bf ? (h & 0x7fffu) > 0x7f80u : (h & 0x7fffu) > 0x7c00u;

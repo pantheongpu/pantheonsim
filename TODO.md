@@ -50,6 +50,7 @@ current sources.)
 
 - PTX and SASS forms refused by name: TMA `im2col::w`, interleaved tensor maps, `tcgen05` `.ashift` and some `.ws` shapes, `multimem`,
   `tex.grad` on cube textures, `cvt.rs` to x4 types; each with its reason in [gap-register.md](docs/gap-register.md), "PTX and SASS execution".
+- SASS `VHMNMX.XORSIGN`: refused by name until its three-input sign behaviour is verified. See [NVIDIA instruction coverage](nvidia/docs/sass.md#coverage).
 - Vendor libraries: the per-library list of unsupported modes (cuBLASLt FP8 aux scales, cuDNN graph corners, cuFFT callbacks, NCCL symmetric
   memory, nvCOMP Cascaded/Bitcomp/ANS, NVENC beyond H.264/HEVC, ...) is in [gap-register.md](docs/gap-register.md), "NVIDIA vendor libraries".
 - Runtime and driver: external memory and semaphore import, cluster occupancy on parts without published GPC counts

@@ -113,4 +113,51 @@ VTEST(abs_s32_s64_f16_and_bf16) {
   VCHECK_EQ(uint64_t{run("  abs.bf16 %h2, %h0;\n  cvt.u32.u16 %r9, %h2;\n", 0xbf80, 0)}, uint64_t{0x3f80});  // -1.0 -> 1.0
 }
 
+VTEST(mad_wide_uses_the_full_addend_and_wraps_at_twice_the_source_width) {
+  const char* ptx = R"(
+.version 8.3
+.target sm_90
+.address_size 64
+.visible .entry k(.param .u64 po) {
+  .reg .b16 %h<2>;
+  .reg .b32 %r<2>;
+  .reg .b64 %rd<2>;
+  ld.param.u64 %rd0, [po];
+  cvta.to.global.u64 %rd0, %rd0;
+  mov.b16 %h0, 0xffff;
+  mov.b32 %r0, 0x12345678;
+  mad.wide.u16 %r1, %h0, 128, %r0;
+  st.global.u32 [%rd0], %r1;
+  mad.wide.u16 %r1, %h0, %h0, 0x20000;
+  st.global.u32 [%rd0+4], %r1;
+  mov.b16 %h1, 0x8000;
+  mad.wide.s16 %r1, %h1, 128, %r0;
+  st.global.u32 [%rd0+8], %r1;
+  mad.wide.s16 %r1, %h1, %h1, 0x7fffffff;
+  st.global.u32 [%rd0+12], %r1;
+  mov.b32 %r0, 0xffffffff;
+  mad.wide.u32 %rd1, %r0, %r0, 0x100000000;
+  st.global.u64 [%rd0+16], %rd1;
+  mov.b32 %r0, 0x80000000;
+  mad.wide.s32 %rd1, %r0, 2, 0x200000005;
+  st.global.u64 [%rd0+24], %rd1;
+  ret;
+}
+)";
+  runtime::Runtime rt(load_gpu("nvidia/h100"));
+  auto& dev = rt.device(0);
+  const uint64_t mod = dev.load_module(ptx);
+  const ptx::EntryFn* fn = dev.get_function(mod, "k");
+  const uint64_t out = dev.memory().alloc(32);
+  LaunchConfig cfg;
+  cfg.block = {1, 1, 1};
+  dev.launch(*fn, cfg, {arg_u64(out)}, dev.symbols(mod));
+  VCHECK_EQ(dev.memory().load_scalar(out, 4), uint64_t{0x12b455f8});       // 65535 * 128 + addend
+  VCHECK_EQ(dev.memory().load_scalar(out + 4, 4), uint64_t{1});            // unsigned 32-bit wrap
+  VCHECK_EQ(dev.memory().load_scalar(out + 8, 4), uint64_t{0x11f45678});  // -32768 * 128 + addend
+  VCHECK_EQ(dev.memory().load_scalar(out + 12, 4), uint64_t{0xbfffffff});  // signed 32-bit overflow
+  VCHECK_EQ(dev.memory().load_scalar(out + 16, 8), uint64_t{0xffffffff00000001});
+  VCHECK_EQ(dev.memory().load_scalar(out + 24, 8), uint64_t{0x100000005});
+}
+
 VTEST_MAIN

@@ -1041,8 +1041,8 @@ void one_src(Instr& ins, const Word& w, ImmStyle imm, bool uniform);
 // Packed-half ops read each source as two halves; a register source can be
 // swizzled (.H0_H0 takes the low half for both, .H1_H1 the high, .F32 reads a
 // 32-bit float). Swizzle fields: src0 74-75, the second slot 60-61, the third
-// 81-82; the third slot's abs/neg move to 83/84 for these ops. An immediate
-// holds two halves, printed as two operands, high half first.
+// 81-82 (76-77 for VHMNMX). The third slot's abs/neg move to 83/84 for these
+// ops. An immediate holds two halves, printed as two operands, high half first.
 
 // A half as nvdisasm prints it: its exact value to twenty significant digits.
 std::string half_text(uint16_t h) {
@@ -1060,7 +1060,7 @@ std::string half_text(uint16_t h) {
 
 const char* const kSwz[] = {"", "F32", "H0_H0", "H1_H1"};
 
-void half_src_mods(Instr& ins, const Word& w) {
+void half_src_mods(Instr& ins, const Word& w, unsigned third_swizzle = 81) {
   for (Operand& o : ins.src) {
     switch (static_cast<Slot>(o.slot)) {
       case Slot::R24:
@@ -1078,7 +1078,7 @@ void half_src_mods(Instr& ins, const Word& w) {
       case Slot::R64:
         o.abs = w.bit(83);
         o.neg = w.bit(84);
-        if (w.field(81, 2)) o.suffix = std::string(".") + kSwz[w.field(81, 2)];
+        if (w.field(third_swizzle, 2)) o.suffix = std::string(".") + kSwz[w.field(third_swizzle, 2)];
         break;
       case Slot::Imm32: break;
     }
@@ -1178,6 +1178,24 @@ void dec_hmnmx2(Instr& ins, const Word& w) {
   alu2(ins, w, kUnsigned);
   half_src_mods(ins, w);
   split_half_imm(ins, w.bit(85));
+  ins.src.push_back(pred_src(w, 87, 90));
+}
+
+// Hopper's three-input packed min/max, emitted for two consecutive min or max operations.
+void dec_vhmnmx(Instr& ins, const Word& w) {
+  const unsigned form = static_cast<unsigned>(w.field(9, 3));
+  if (w.bit(82)) throw Error(Err::UnsupportedPtx, "SASS: VHMNMX.XORSIGN");  // Not emitted for a PTX min/max chain.
+  if (w.bit(78) || w.field(74, 2) == 1 || w.field(76, 2) == 1 || (form != 4 && w.field(60, 2) == 1))
+    throw Error(Err::UnsupportedPtx, "SASS: invalid VHMNMX swizzle or destination mode");
+  ins.op = Op::VHMNMX;
+  ins.mnemonic = "VHMNMX";
+  if ((ins.f[0] = w.bit(85))) ins.mods.push_back("BF16_V2");
+  if ((ins.f[1] = w.bit(80))) ins.mods.push_back("FTZ");
+  if ((ins.f[2] = w.bit(81))) ins.mods.push_back("NAN");
+  ins.dst.push_back(dst_reg(w, false, ins.sm));
+  alu3(ins, w, kUnsigned);
+  half_src_mods(ins, w, 76);
+  split_half_imm(ins, ins.f[0]);
   ins.src.push_back(pred_src(w, 87, 90));
 }
 
@@ -4037,6 +4055,16 @@ Instr decode(const Word& w, uint64_t pc, int sm) {
     return ins;
   }
   const unsigned low9 = opc & 0x1ff;
+  // VHMNMX has a register, immediate or uniform second source; Hopper also accepts a constant bank there.
+  if (low9 == 0x47 && (sm == 90 || sm == 100 || sm == 103)) {
+    const unsigned form = opc >> 9;
+    // Bit 91 selects the uniform path; for constant banks it selects bindless addressing instead.
+    const bool uniform_path = w.bit(91);
+    if (((form == 1 || form == 4) && !uniform_path) || (form == 6 && uniform_path) || (form == 5 && sm == 90)) {
+      dec_vhmnmx(ins, w);
+      return ins;
+    }
+  }
   // sm_100's packed fp32 ops (sm_120 lowers the same PTX to scalar ones, and has sm_120's UVIMNMX at 0x4a).
   if (sm >= 100 && sm < 120 && w.field(9, 3) != 0 && (low9 == 0x49 || low9 == 0x4a || low9 == 0x4b)) {
     dec_f32x2(ins, w);

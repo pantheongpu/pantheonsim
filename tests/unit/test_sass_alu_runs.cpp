@@ -106,10 +106,14 @@ void put(std::string& s, T v) {
   s.append(reinterpret_cast<const char*>(&v), sizeof v);
 }
 
-// A cubin for sm_86 with one kernel taking one 8-byte pointer.
-std::string make_cubin(const std::vector<Insn>& code) {
+// A cubin for the given SM with one kernel taking one 8-byte pointer.
+std::string make_cubin(const std::vector<Insn>& code, int sm) {
   const std::string names("\0.shstrtab\0.text.k\0.nv.info.k\0", 31);
-  std::string info;   // KPARAM_INFO: index, ordinal | offset << 16, size << 18
+  std::string info;
+  // PARAM_CBANK: bank 0 section index, then its parameter offset and size.
+  put<uint8_t>(info, 4), put<uint8_t>(info, 0x0a), put<uint16_t>(info, 8);
+  put<uint32_t>(info, 0), put<uint32_t>(info, (8u << 16) | (sm == 90 ? 0x210u : 0x160u));
+  // KPARAM_INFO: index, ordinal | offset << 16, size << 18
   put<uint8_t>(info, 4), put<uint8_t>(info, 0x17), put<uint16_t>(info, 12);
   put<uint32_t>(info, 0), put<uint32_t>(info, 0), put<uint32_t>(info, 8u << 18);
   std::string out(64, '\0');
@@ -133,7 +137,7 @@ std::string make_cubin(const std::vector<Insn>& code) {
   shdr(19, 0x70000000, info_off, info.size());
   out[0] = 0x7f, out[1] = 'E', out[2] = 'L', out[3] = 'F', out[4] = 2, out[5] = 1, out[6] = 1, out[7] = 0x41, out[8] = 8;
   const uint16_t type = 2, machine = 190, shentsize = 64, shnum = 4, shstrndx = 1;
-  const uint32_t flags = 0x06000002u | (86u << 8);
+  const uint32_t flags = 0x06000002u | (static_cast<uint32_t>(sm) << 8);
   std::memcpy(&out[16], &type, 2), std::memcpy(&out[18], &machine, 2);
   std::memcpy(&out[0x28], &shoff, 8), std::memcpy(&out[0x30], &flags, 4);
   std::memcpy(&out[0x3a], &shentsize, 2), std::memcpy(&out[0x3c], &shnum, 2), std::memcpy(&out[0x3e], &shstrndx, 2);
@@ -210,14 +214,16 @@ struct Result {
 
 struct Env {
   MemoryManager mem{1 << 24};
-  DeviceProfile prof = load_gpu("nvidia/a10");   // sm_86
+  int sm;
+  DeviceProfile prof;
+  explicit Env(int arch = 86) : sm(arch), prof(load_gpu(sm == 90 ? "nvidia/h100" : "nvidia/a10")) {}
   std::shared_ptr<sass::Module> load(const std::vector<Insn>& code) {
     for (size_t i = 0; i < code.size(); ++i) {
-      const sass::Instr ins = sass::decode(code[i].w, 16 * i, 86);
+      const sass::Instr ins = sass::decode(code[i].w, 16 * i, sm);
       if (!code[i].text.empty() && sass::to_text(ins) != code[i].text)
         throw vtest::Failure("word " + std::to_string(i) + " is \"" + sass::to_text(ins) + "\", not \"" + code[i].text + "\"");
     }
-    const std::string c = make_cubin(code);
+    const std::string c = make_cubin(code, sm);
     return sass::load(reinterpret_cast<const uint8_t*>(c.data()), c.size(), mem, prof);
   }
   Result run(sass::Module& m, uint32_t blocks, uint32_t threads) {
@@ -497,6 +503,41 @@ std::vector<Insn> imad_hi_kernel(unsigned body, uint64_t seed) {
 
 VTEST(imad_hi_gives_the_interpreters_registers_and_counters_signed_unsigned_and_negated) {
   for (uint64_t seed = 1; seed <= 12; ++seed) compare(imad_hi_kernel(60, seed), {32, 33, 100}, "IMAD.HI, seed " + std::to_string(seed));
+}
+
+VTEST(hopper_vhmnmx_reduces_three_inputs_in_each_half) {
+  // CUDA 13.5 ptxas -arch=sm_90 fuses two consecutive min or max instructions into these VHMNMX forms.
+  // The final predicate selects min (PT) or max (!PT), independently of the instruction's guard.
+  const std::vector<Insn> code = {
+      make(0x000eb00000000a00ull, 0x00008400ff027b82ull, "LDC.64 R2, c[0x0][0x210]"),
+      movi(4, 0x42003c00), movi(5, 0x40004000), movi(0, 0x3c004200),  // (3, 1), (2, 2), (1, 3)
+      make(0x001fca0003800000ull, 0x0000000504067247ull, "VHMNMX R6, R4, R5, R0, PT"),
+      make(0x001fca0007800000ull, 0x0000000504077247ull, "VHMNMX R7, R4, R5, R0, !PT"),
+      make(0x000fe200000e0000ull, 0x00000000050472caull, "R2UR UR4, R5"),
+      make(0x001fe2000f803000ull, 0x20000004040b7c47ull, "VHMNMX R11, R4, UR4.H0_H0, R0.H1_H1, !PT"),
+      movi(4, 0x80017e00), movi(5, 0x00003c00), movi(0, 0x00004000),  // (-subnormal, NaN), (+0, 1), (+0, 2)
+      make(0x001fca0003830000ull, 0x0000000504087247ull, "VHMNMX.FTZ.NAN R8, R4, R5, R0, PT"),
+      make(0x001fca0003800000ull, 0x0000000504097247ull, "VHMNMX R9, R4, R5, R0, PT"),
+      movi(4, 0x3f803f80), movi(0, 0x40404040),  // bf16: (1, 1), (3, 3)
+      make(0x001fca0007a00000ull, 0x40004000040a7847ull, "VHMNMX.BF16_V2 R10, R4, 2, 2, R0, !PT"),
+      make(0x000fe2000c101904ull, 0x0000000602007986ull, "STG.E desc[UR4][R2.64], R6"),
+      make(0x000fe2000c101904ull, 0x0000040702007986ull, "STG.E desc[UR4][R2.64+0x4], R7"),
+      make(0x000fe2000c101904ull, 0x0000080802007986ull, "STG.E desc[UR4][R2.64+0x8], R8"),
+      make(0x000fe2000c101904ull, 0x00000c0902007986ull, "STG.E desc[UR4][R2.64+0xc], R9"),
+      make(0x000fe2000c101904ull, 0x0000100a02007986ull, "STG.E desc[UR4][R2.64+0x10], R10"),
+      make(0x000fe2000c101904ull, 0x0000140b02007986ull, "STG.E desc[UR4][R2.64+0x14], R11"), exit_(),
+  };
+  const std::string cubin = make_cubin(code, 90);
+  VCHECK_EQ(sass::unsupported(reinterpret_cast<const uint8_t*>(cubin.data()), cubin.size()), std::string{});
+  Env e(90);
+  const auto m = e.load(code);
+  const Result r = e.run(*m, 1, 1);
+  VCHECK_EQ(r.out[0], 0x3c003c00u);
+  VCHECK_EQ(r.out[1], 0x42004200u);
+  VCHECK_EQ(r.out[2], 0x80007fffu);   // signed zero after flushing; propagate NaN
+  VCHECK_EQ(r.out[3], 0x80013c00u);   // keep the subnormal; ignore a single NaN
+  VCHECK_EQ(r.out[4], 0x40404040u);
+  VCHECK_EQ(r.out[5], 0x42004000u);   // third operand's high half is broadcast
 }
 
 VTEST_MAIN

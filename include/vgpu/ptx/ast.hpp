@@ -757,7 +757,8 @@ struct OpMadLo {
   bool carry_out = false;
 };
 struct OpMulWide { uint32_t src_bits = 32; bool is_signed = false; Reg dst; Operand a, b; };  // 32x32 -> 64
-struct OpMadWide { bool is_signed = false; Reg dst; Operand a, b, c; };  // 32x32+64 -> 64
+// .wide doubles the type of both the addend and the result, not the multiplicands.
+struct OpMadWide { uint32_t src_bits = 32; bool is_signed = false; Reg dst; Operand a, b, c; };
 // High half of a same-width multiply. Compilers emit these to turn integer
 // division by a constant into a multiply, so they show up in ordinary code.
 struct OpMulHi { Type ty; Reg dst; Operand a, b; };

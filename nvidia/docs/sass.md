@@ -122,6 +122,15 @@ no decoder produces the first two) takes the kernel to its PTX, and the "not
 implemented yet" faults at the foot of the instruction groups are unreachable for
 the ones it lists.
 
+The PTX interpreter runs all four [`mad.wide` types](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#integer-arithmetic-instructions-mad):
+`.s16`, `.u16`, `.s32` and `.u32`. The addend and destination are twice as wide as the multiplicands: 32 bits for the 16-bit forms,
+64 bits for the 32-bit forms. The sum wraps at the destination width.
+
+On sm_90, sm_100 and sm_103, SASS `VHMNMX` takes the minimum or maximum of three inputs independently in each packed FP16 or BF16 half.
+The final predicate selects minimum when true and maximum when false. The supported forms include `.FTZ` and `.NAN`. CUDA 13.5 `ptxas`
+and `nvdisasm` identified the encoding; the arithmetic was checked in simulation, not on a card. `VHMNMX.XORSIGN` is refused by name
+because its three-input sign behaviour has not been verified. A binary with PTX can fall back to that path.
+
 Blackwell's packed fp32 (`FFMA2`, `FMUL2`, `FADD2`, sm_100 and sm_103: what ptxas emits for `fma/mul/add.{rn,rz,rm,rp}{,.ftz}.f32x2`;
 sm_120 lowers the same PTX to scalar instructions) runs on SASS, with the register-pair, one-register-for-both-lanes (`.F32`), immediate and
 uniform-register operand forms, the swizzles (`.F32x2.LO_HI`), `|x|`, `-x` and `.NP` (the second lane's sign opposite to the first's). Each
