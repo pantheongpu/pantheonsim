@@ -2198,7 +2198,7 @@ void MemoryManager::store_quad(uint64_t addr, const uint64_t in[2]) {
   }
   uint64_t base = 0;
   auto& a = const_cast<Allocation&>(
-      resolve_scalar(addr, 16, "device memory write", &base, /*writing=*/false, /*page_slack=*/false));
+      resolve_scalar(addr, 16, "device memory write", &base, /*writing=*/true, /*page_slack=*/false));
   const uint64_t off = addr - base;
   const uint64_t chunk_idx = off / kChunkSize;
   uint8_t* chunk = a.chunks[chunk_idx].load(std::memory_order_acquire);
@@ -2276,7 +2276,7 @@ MemoryManager::ScalarAt MemoryManager::scalar_location(uint64_t addr, uint32_t s
   }
   uint64_t base = 0;
   auto& a = const_cast<Allocation&>(resolve_scalar(addr, size, create ? "device memory write" : "device memory read",
-                                                   &base, /*writing=*/false, /*page_slack=*/!create));
+                                                   &base, /*writing=*/create, /*page_slack=*/!create));
   const uint64_t off = addr - base;
   const uint64_t chunk_idx = off / kChunkSize;
   uint8_t* chunk = a.chunks[chunk_idx].load(std::memory_order_acquire);

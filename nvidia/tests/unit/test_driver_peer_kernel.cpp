@@ -317,6 +317,7 @@ VTEST(group_vmm_all_granted_both_devices_read_and_write) {
   VCHECK_EQ(read_word(p.d1, res1), kSum);
   void* params[] = {&va, &res0};
   cuCtxSetCurrent(p.d0.ctx);
+  VCHECK_EQ(cuMemsetD32(res0, 0, 1), CUDA_SUCCESS);   // the sum run left kSum in it
   VCHECK_EQ(cuLaunchKernel(p.d0.wr, 1, 1, 1, kThreads, 1, 1, 0, nullptr, params, nullptr), CUDA_SUCCESS);
   VCHECK_EQ(cuCtxSynchronize(), CUDA_SUCCESS);
   VCHECK_EQ(read_word(p.d0, res0), kThreads);   // the counter: every thread added one
