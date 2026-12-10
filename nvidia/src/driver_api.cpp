@@ -1862,10 +1862,13 @@ static void announce_module_loaded(uintptr_t handle, int device, const uint8_t* 
 }
 
 // What the driver tells apart before it hands PTX text to its compiler (measured on an RTX 3060,
-// driver 596, PTX ISA 9.3): text whose first token, after white space and comments, is not
-// ".version" is "not recognized" (CUDA_ERROR_INVALID_IMAGE), and a .version past 9.3 is
-// CUDA_ERROR_UNSUPPORTED_PTX_VERSION whatever follows it. Everything else is the compiler's
+// driver 596, PTX ISA 9.3, and on a T4, driver 620.70, CUDA 13.5, PTX ISA 9.5): text whose first
+// token, after white space and comments, is not ".version" is "not recognized"
+// (CUDA_ERROR_INVALID_IMAGE), and a .version past the driver's PTX ISA is
+// CUDA_ERROR_UNSUPPORTED_PTX_VERSION whatever follows it. This driver's is 9.5, the CUDA 13.5
+// driver's; nvidia/tools/vgpu-ptxas caps the release it reports to match. Everything else is the compiler's
 // to judge (CUDA_ERROR_INVALID_PTX). `len` is the text's length, or (size_t)-1 for a C string.
+static constexpr int kPtxMajor = 9, kPtxMinor = 5;
 static void check_ptx_image(const char* text, size_t len) {
   if (len == static_cast<size_t>(-1)) len = std::strlen(text);
   size_t i = 0, line = 1;
@@ -1887,9 +1890,9 @@ static void check_ptx_image(const char* text, size_t len) {
     throw vgpu::Error::make(vgpu::Err::InvalidImage, "Can't load this binary kind, as it's not recognized");
   const std::string rest(text + i + n, std::min<size_t>(len - i - n, 32));
   int major = 0, minor = 0;
-  if (std::sscanf(rest.c_str(), " %d.%d", &major, &minor) == 2 && (major > 9 || (major == 9 && minor > 3)))
+  if (std::sscanf(rest.c_str(), " %d.%d", &major, &minor) == 2 && (major > kPtxMajor || (major == kPtxMajor && minor > kPtxMinor)))
     throw vgpu::Error::make(vgpu::Err::PtxVersion, "line ", line, "; fatal   : Unsupported .version ", major, ".", minor,
-                            "; current version is '9.3'");
+                            "; current version is '", kPtxMajor, ".", kPtxMinor, "'");
 }
 
 static CUresult cuModuleLoadData_impl(CUmodule* module, const void* image) {

@@ -1,13 +1,14 @@
 /*
  * ptx_driver_jit.c -- PTX the driver accepts or refuses, from a plain C program, checked against an
- * RTX 3060 (driver 596, CUDA 13.0, PTX ISA 9.3).
+ * T4 (driver 620.70, CUDA 13.5, PTX ISA 9.5); the first version of these checks ran on an RTX 3060
+ * (driver 596, PTX ISA 9.3), which refused 9.4 the same way it now refuses 9.6.
  *
  *  - ld.weak / st.weak are PTX's explicit spelling of the default memory semantics (GiMMiK's kernels
  *    write every load and store that way) and run like the plain forms.
  *  - A .reg range may declare far more than 65,536 registers: ptxas counts what the kernel uses
  *    (nvcc's unrolled BN254 field arithmetic declares 125,511).
  *  - cuModuleLoadDataEx fills CU_JIT_ERROR_LOG_BUFFER (and the size slot) when a load fails. Malformed
- *    PTX is CUDA_ERROR_INVALID_PTX (218), a .version past 9.3 is CUDA_ERROR_UNSUPPORTED_PTX_VERSION
+ *    PTX is CUDA_ERROR_INVALID_PTX (218), a .version past 9.5 is CUDA_ERROR_UNSUPPORTED_PTX_VERSION
  *    (222), and text that does not begin with .version is not recognised at all (200).
  *  - cuLinkAddData compiles its input as it is added, so the same three failures show there, with the
  *    log, and cuLinkComplete is never reached.
@@ -129,12 +130,14 @@ int main(int argc, char** argv) {
   r = load_ex(kHdr, log, sizeof log, &w);
   expect(r == CUDA_SUCCESS && log[0] == 0 && w == 0, "a good load leaves the log empty");
   r = load_ex(".version 99.9\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
-  expect(r == 222, "a .version past 9.3 is CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222)");
-  expect(strstr(log, "Unsupported .version 99.9") != NULL, "the log says which version");
+  expect(r == 222, "a .version past 9.5 is CUDA_ERROR_UNSUPPORTED_PTX_VERSION (222)");
+  expect(strstr(log, "Unsupported .version 99.9; current version is '9.5'") != NULL, "the log says which version, and the driver's");
+  r = load_ex(".version 9.6\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
+  expect(r == 222, ".version 9.6 is refused");
+  r = load_ex(".version 9.5\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
+  expect(r == CUDA_SUCCESS, ".version 9.5 is accepted");
   r = load_ex(".version 9.4\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
-  expect(r == 222, ".version 9.4 is refused");
-  r = load_ex(".version 9.3\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
-  expect(r == CUDA_SUCCESS, ".version 9.3 is accepted");
+  expect(r == CUDA_SUCCESS, ".version 9.4 is accepted");
   r = load_ex("garbage", log, sizeof log, &w);
   expect(r == 200, "text that is not PTX is CUDA_ERROR_INVALID_IMAGE (200)");
   r = load_ex("// a comment\n  .version 8.0\n.target sm_80\n.address_size 64\n", log, sizeof log, &w);
