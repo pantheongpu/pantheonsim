@@ -2691,6 +2691,10 @@ set_tests_properties(amd_rocm_versions PROPERTIES DEPENDS vgpuhip
 add_test(NAME amd_hip_new_symbols COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hip_new_symbols.sh)
 set_tests_properties(amd_hip_new_symbols PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi"
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
+# The HSA and AMD SMI functions those releases added, and librocm_smi64 under both names (no ROCm needed).
+add_test(NAME amd_hsa_smi_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hsa_smi_new.sh)
+set_tests_properties(amd_hsa_smi_new PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi;vgpursmi"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
 # AMD's rocBLAS, unmodified, where ROCm with rocBLAS is installed.
 add_test(NAME amd_rocblas COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas.sh)
 set_tests_properties(amd_rocblas PROPERTIES DEPENDS vgpuhip

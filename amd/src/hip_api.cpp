@@ -4095,14 +4095,28 @@ hipError_t hipMemcpyFromSymbolAsync(void* dst, const void* symbol, size_t bytes,
 }
 
 namespace {
-// Whether anything loaded in the process asks for libamdhip64.so.6 and nothing for .so.7. A program
-// built by ROCm 6.4 does, and one built by 7.0 or later asks for .so.7; a program that loads the
-// library by a name of its own (ctypes) asks for neither.
-bool asks_for_hip_six_only() {
-  struct Seen { bool six = false, seven = false; } seen;
+// What the loaded program says about the ROCm release it was built for.
+struct BuiltFor {
+  bool six = false, seven = false;     // DT_NEEDED names libamdhip64.so.6 / .so.7
+  std::vector<std::string> run_paths;  // DT_RUNPATH / DT_RPATH of every loaded object, the program's first, $ORIGIN expanded
+};
+
+BuiltFor scan_loaded_objects() {
+  BuiltFor seen;
+  std::string exe_dir;
+  {
+    char buf[PATH_MAX];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+      buf[n] = 0;
+      exe_dir = buf;
+      exe_dir.resize(exe_dir.find_last_of('/') == std::string::npos ? 0 : exe_dir.find_last_of('/'));
+    }
+  }
+  std::pair<BuiltFor*, const std::string*> args(&seen, &exe_dir);
   dl_iterate_phdr(
       [](dl_phdr_info* info, size_t, void* data) {
-        auto* seen = static_cast<Seen*>(data);
+        auto* seen = static_cast<std::pair<BuiltFor*, const std::string*>*>(data);
         for (int i = 0; i < info->dlpi_phnum; ++i) {
           if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
           const auto* dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
@@ -4114,17 +4128,73 @@ bool asks_for_hip_six_only() {
               strings = reinterpret_cast<const char*>(at);
             }
           if (!strings) continue;
+          // The object's own directory, for its $ORIGIN (the program's is its executable's).
+          std::string origin = seen->second ? *seen->second : std::string();
+          if (info->dlpi_name && *info->dlpi_name) {
+            origin = info->dlpi_name;
+            origin.resize(origin.find_last_of('/') == std::string::npos ? 0 : origin.find_last_of('/'));
+          }
           for (const ElfW(Dyn)* e = dyn; e->d_tag != DT_NULL; ++e) {
-            if (e->d_tag != DT_NEEDED) continue;
-            const std::string_view name = strings + e->d_un.d_val;
-            if (name == "libamdhip64.so.6") seen->six = true;
-            if (name == "libamdhip64.so.7") seen->seven = true;
+            if (e->d_tag == DT_NEEDED) {
+              const std::string_view name = strings + e->d_un.d_val;
+              if (name == "libamdhip64.so.6") seen->first->six = true;
+              if (name == "libamdhip64.so.7") seen->first->seven = true;
+            } else if (e->d_tag == DT_RUNPATH || e->d_tag == DT_RPATH) {
+              std::string list = strings + e->d_un.d_val;
+              size_t from = 0;
+              while (from <= list.size()) {
+                size_t to = list.find(':', from);
+                if (to == std::string::npos) to = list.size();
+                std::string dir = list.substr(from, to - from);
+                from = to + 1;
+                for (const char* tag : {"${ORIGIN}", "$ORIGIN"})
+                  if (const size_t at = dir.find(tag); at != std::string::npos) dir.replace(at, std::strlen(tag), origin);
+                if (!dir.empty() && dir.find('$') == std::string::npos) seen->first->run_paths.push_back(dir);
+              }
+            }
           }
         }
         return 0;
       },
-      &seen);
-  return seen.six && !seen.seven;
+      &args);
+  return seen;
+}
+
+// HIP_VERSION of an install, from the include/hip/hip_version.h next to a library directory (a ROCm tree has its libraries
+// in <root>/lib and the header in <root>/include/hip): MAJOR * 10000000 + MINOR * 100000 + PATCH, or 0.
+int hip_version_of_install(const std::string& lib_dir) {
+  for (const char* rel : {"/../include/hip/hip_version.h", "/include/hip/hip_version.h"}) {
+    std::ifstream in(lib_dir + rel);
+    if (!in) continue;
+    long major = -1, minor = -1, patch = -1;
+    for (std::string line; std::getline(in, line);) {
+      std::istringstream words(line);
+      std::string define, name;
+      long value = 0;
+      if (!(words >> define >> name >> value) || define != "#define") continue;
+      if (name == "HIP_VERSION_MAJOR") major = value;
+      if (name == "HIP_VERSION_MINOR") minor = value;
+      if (name == "HIP_VERSION_PATCH") patch = value;
+    }
+    if (major >= 5 && major < 100 && minor >= 0 && minor < 100 && patch >= 0 && patch < 100000)
+      return static_cast<int>(major * 10000000 + minor * 100000 + patch);
+  }
+  return 0;
+}
+
+// The release the program was built for. Its libamdhip64 name says 6.4 (so.6) or the newest 7.x the shim models; where a
+// directory in the run path of the program (or of a library it loads) is a ROCm install, that install's own HIP_VERSION
+// is the answer, so a program built by ROCm 10.2 (HIP 7.17.26434) learns 7.17.26434 and one built by 7.14 learns 7.14.60850.
+// A program that has no run path into an install (a wheel, ctypes, a binary moved to another machine) gets the default.
+int built_for_hip_version() {
+  const BuiltFor seen = scan_loaded_objects();
+  const bool six_only = seen.six && !seen.seven;
+  for (const std::string& dir : seen.run_paths) {
+    const int v = hip_version_of_install(dir);
+    if (v == 0) continue;
+    if (six_only ? v / 10000000 == 6 : v / 10000000 == 7) return v;
+  }
+  return six_only ? 60443483 : 70253211;
 }
 }  // namespace
 
@@ -4135,7 +4205,7 @@ bool asks_for_hip_six_only() {
 hipError_t hipRuntimeGetVersion(int* version) {
   const ApiCall api("hipRuntimeGetVersion", version);
   if (!version) return hipErrorInvalidValue;
-  static const int reported = asks_for_hip_six_only() ? 60443483 : 70253211;
+  static const int reported = built_for_hip_version();
   *version = reported;
   return hipSuccess;
 }

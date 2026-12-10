@@ -654,6 +654,7 @@ hip_profiler_ext {
 ROCR_1 {
   global:
     hsa_*;
+    _amdgpu_r_debug;
 };
 VGPU_PRIVATE {
   global:

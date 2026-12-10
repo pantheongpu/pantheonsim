@@ -276,6 +276,8 @@ struct LoadedCode {
 };
 struct Executable {
   bool frozen = false;
+  int profile = 0;    // hsa_profile_t it was created with
+  int rounding = 0;   // hsa_default_float_rounding_mode_t it was created with
   std::vector<const shared::Loaded*> loaded;
   std::deque<LoadedCode> code;   // an entry's address is its hsa_loaded_code_object_t
   std::deque<Symbol> symbols;    // a symbol's address is its handle
@@ -1535,11 +1537,13 @@ hsa_status_t hsa_code_object_reader_destroy(hsa_code_object_reader_t reader) {
   return HSA_STATUS_SUCCESS;
 }
 
-hsa_status_t hsa_executable_create_alt(hsa_profile_t, hsa_default_float_rounding_mode_t, const char*,
+hsa_status_t hsa_executable_create_alt(hsa_profile_t profile, hsa_default_float_rounding_mode_t rounding, const char*,
                                        hsa_executable_t* executable) {
   if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
   if (!executable) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
   auto* e = new Executable;
+  e->profile = static_cast<int>(profile);
+  e->rounding = static_cast<int>(rounding);
   std::lock_guard<std::mutex> lock(g_mutex);
   g_executables.insert(e);
   executable->handle = reinterpret_cast<uint64_t>(e);
@@ -2468,5 +2472,322 @@ VGPU_HSA_REFUSED(hsa_ven_amd_aqlprofile_read, "there are no PM4 counter packets"
 VGPU_HSA_REFUSED(hsa_ven_amd_aqlprofile_legacy_get_pm4, "there are no PM4 counter packets")
 VGPU_HSA_REFUSED(hsa_ven_amd_aqlprofile_get_info, "there are no PM4 counter packets")
 VGPU_HSA_REFUSED(hsa_ven_amd_aqlprofile_iterate_data, "there are no PM4 counter packets")
+
+// ---- What ROCm 10.2's runtime added (docs/rocm-newer-releases.md) --------------------------------------------------------
+//
+// The functions libhsa-runtime64 of ROCm 7.14 to 10.2 export and this lacked. Where the simulator knows the answer they
+// answer it; where it has no such thing (fabric handles, external semaphores, a program counter sampler, mip-mapped images)
+// they answer HSA_STATUS_ERROR_NOT_SUPPORTED, as ROCm's own runtime does on a GPU without the feature (its header says so for
+// the external semaphores on Linux). A runtime that failed to start answers every one of them HSA_STATUS_ERROR_NOT_INITIALIZED,
+// which is what the real library did with no GPU in the machine (measured on 10.2.0's libhsa-runtime64.so.1).
+hsa_status_t hsa_agent_get_exception_policies(hsa_agent_t agent, hsa_profile_t profile, uint16_t* mask) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!valid_agent(agent)) return HSA_STATUS_ERROR_INVALID_AGENT;
+  if (!mask || (profile != HSA_PROFILE_BASE && profile != HSA_PROFILE_FULL)) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  *mask = 0;   // no floating-point exception is trapped: none of the HSA_EXCEPTION_POLICY bits is supported
+  return HSA_STATUS_SUCCESS;
+}
+hsa_status_t hsa_isa_get_exception_policies(hsa_isa_t isa, hsa_profile_t profile, uint16_t* mask) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (gpu_of({isa.handle}) < 0) return HSA_STATUS_ERROR_INVALID_ISA;
+  if (!mask || (profile != HSA_PROFILE_BASE && profile != HSA_PROFILE_FULL)) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  *mask = 0;
+  return HSA_STATUS_SUCCESS;
+}
+// (hsa_fp_type_t and hsa_flush_mode_t are 4-byte enums: a plain int takes their place.)
+hsa_status_t hsa_isa_get_round_method(hsa_isa_t isa, int fp_type, int flush_mode, int* round_method) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (gpu_of({isa.handle}) < 0) return HSA_STATUS_ERROR_INVALID_ISA;
+  if (!round_method || fp_type < 0 || fp_type > 2 || flush_mode < 0 || flush_mode > 1) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  *round_method = 1;   // HSA_ROUND_METHOD_SINGLE: one rounding mode serves every operation of the type
+  return HSA_STATUS_SUCCESS;
+}
+// The deprecated per-index form: an ISA has one of everything, so only index 0 exists.
+hsa_status_t hsa_isa_get_info(hsa_isa_t isa, hsa_isa_info_t attribute, uint32_t index, void* value) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (gpu_of({isa.handle}) < 0) return HSA_STATUS_ERROR_INVALID_ISA;
+  if (index != 0) return HSA_STATUS_ERROR_INVALID_INDEX;
+  return hsa_isa_get_info_alt(isa, attribute, value);
+}
+hsa_status_t hsa_extension_get_name(uint16_t extension, const char** name) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!name) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  switch (extension) {
+    case 0: *name = "HSA_EXTENSION_FINALIZER"; break;
+    case 1: *name = "HSA_EXTENSION_IMAGES"; break;
+    case 2: *name = "HSA_EXTENSION_PERFORMANCE_COUNTERS"; break;
+    case 3: *name = "HSA_EXTENSION_PROFILING_EVENTS"; break;
+    case 0x200: *name = "HSA_EXTENSION_AMD_PROFILER"; break;
+    case 0x201: *name = "HSA_EXTENSION_AMD_LOADER"; break;
+    case 0x202: *name = "HSA_EXTENSION_AMD_AQLPROFILE"; break;
+    default: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+hsa_status_t hsa_executable_get_info(hsa_executable_t executable, int attribute, void* value) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  Executable* e = executable_of(executable);
+  if (!e) return HSA_STATUS_ERROR_INVALID_EXECUTABLE;
+  if (!value) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  switch (attribute) {
+    case 1: put<int32_t>(value, e->profile); break;                       // HSA_EXECUTABLE_INFO_PROFILE
+    case 2: put<int32_t>(value, e->frozen ? 1 : 0); break;                // HSA_EXECUTABLE_INFO_STATE
+    case 3: put<int32_t>(value, e->rounding); break;                      // HSA_EXECUTABLE_INFO_DEFAULT_FLOAT_ROUNDING_MODE
+    default: return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+hsa_status_t hsa_executable_validate_alt(hsa_executable_t executable, const char*, uint32_t* result) {
+  return hsa_executable_validate(executable, result);
+}
+// Memory here belongs to every agent that may reach it (hsa_amd_agents_allow_access sets who may), so assigning one agent
+// changes nothing; the arguments are checked as the runtime checks them.
+hsa_status_t hsa_memory_assign_agent(void* ptr, hsa_agent_t agent, int access) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!valid_agent(agent)) return HSA_STATUS_ERROR_INVALID_AGENT;
+  if (!ptr || access < 0 || access > 3) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  return HSA_STATUS_SUCCESS;
+}
+// An inactive queue's packet processor stops: nothing written to the ring after this is run, and the queue is still
+// destroyed with hsa_queue_destroy.
+hsa_status_t hsa_queue_inactivate(hsa_queue_t* queue) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!queue) return HSA_STATUS_ERROR_INVALID_QUEUE;
+  Queue* q = queue_of(queue);
+  {
+    std::lock_guard<std::mutex> lock(q->doorbell->mu);
+    q->stop = true;
+  }
+  q->doorbell->cv.notify_all();
+  return HSA_STATUS_SUCCESS;
+}
+// Every signal is satisfied: the wait is over, with the value each one had. 0 where they all are, -1 on timeout.
+uint32_t hsa_amd_signal_wait_all(uint32_t count, hsa_signal_t* signals, hsa_signal_condition_t* conditions,
+                                 hsa_signal_value_t* values, uint64_t timeout, hsa_wait_state_t,
+                                 hsa_signal_value_t* satisfying) {
+  if (!started() || !signals || !conditions || !values) return UINT32_MAX;
+  const bool forever = timeout == UINT64_MAX || timeout > (uint64_t{1} << 62);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(forever ? 0 : timeout);
+  for (auto nap = std::chrono::microseconds(20);; nap = std::min(nap * 2, std::chrono::microseconds(1000))) {
+    bool all = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const int64_t v = signal_of(signals[i])->amd.value.load();
+      if (satisfied(v, conditions[i], values[i])) {
+        if (satisfying) satisfying[i] = v;
+      } else {
+        all = false;
+      }
+    }
+    if (all) return 0;
+    if (!forever && std::chrono::steady_clock::now() >= deadline) return UINT32_MAX;
+    std::this_thread::sleep_for(nap);
+  }
+}
+// The agent's attributes the runtime lets a program set are none of the simulator's.
+hsa_status_t hsa_amd_agent_preload(hsa_agent_t agent, uint64_t flags) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!valid_agent(agent)) return HSA_STATUS_ERROR_INVALID_AGENT;
+  if (flags != 0) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  return HSA_STATUS_SUCCESS;   // code is resident from the moment it is loaded
+}
+hsa_status_t hsa_amd_image_get_info_max_dim(hsa_agent_t agent, hsa_agent_info_t attribute, void* value) {
+  return hsa_agent_get_info(agent, attribute, value);
+}
+// A counted queue is a queue the runtime shares among callers and counts; here each acquire makes a queue of its own and
+// each release destroys it.
+hsa_status_t hsa_amd_counted_queue_acquire(hsa_agent_t agent, hsa_queue_type32_t type, int priority,
+                                           void (*callback)(hsa_status_t, hsa_queue_t*, void*), void* data, uint64_t flags,
+                                           hsa_queue_t** queue) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (flags != 0 || priority < 0 || priority > 2) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  const hsa_status_t st = hsa_queue_create(agent, 4096, type, callback, data, UINT32_MAX, UINT32_MAX, queue);
+  if (st != HSA_STATUS_SUCCESS) return st;
+  return hsa_amd_queue_set_priority(*queue, priority);
+}
+hsa_status_t hsa_amd_counted_queue_release(hsa_queue_t* queue) { return hsa_queue_destroy(queue); }
+
+// hsa_amd_queue_create_desc_t (version 1; 96 bytes) as ROCm 10.2's header lays it out.
+namespace {
+struct QueueDesc {
+  uint16_t version;
+  uint16_t flags;
+  uint8_t engine_type;
+  uint8_t reserved_header[3];
+  uint32_t queue_size_bytes;
+  int32_t priority;
+  void (*callback)(hsa_status_t, hsa_queue_t*, void*);
+  void* callback_data;
+  hsa_queue_t* queue;
+  struct {
+    const uint32_t* cu_mask;
+    uint32_t type;
+    uint32_t private_segment_size;
+    uint32_t cu_mask_count;
+    uint32_t reserved[3];
+  } compute;
+  uint32_t traffic_class;
+  uint8_t reserved[20];
+};
+static_assert(sizeof(QueueDesc) == 96 && offsetof(QueueDesc, queue) == 32 && offsetof(QueueDesc, compute) == 40,
+              "hsa_amd_queue_create_desc_t");
+}  // namespace
+// One compute queue per descriptor, written back to the descriptor's queue field. The copy engines have no queue here (a
+// copy is one thread's work, hsa_amd_memory_async_copy), so an SDMA or AIE descriptor is the creation error ROCm gives
+// when the driver cannot make one.
+hsa_status_t hsa_amd_queue_create(hsa_agent_t agent, void* descs_raw, uint32_t num_descs) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!valid_agent(agent)) return HSA_STATUS_ERROR_INVALID_AGENT;
+  auto* descs = static_cast<QueueDesc*>(descs_raw);
+  if (!descs || num_descs == 0) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  for (uint32_t i = 0; i < num_descs; ++i)
+    if (descs[i].version != 1) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  for (uint32_t i = 0; i < num_descs; ++i)
+    if (descs[i].engine_type != 0)
+      return fail(HSA_STATUS_ERROR_INVALID_QUEUE_CREATION, "hsa_amd_queue_create: only compute queues exist, there is no SDMA or AIE queue");
+  for (uint32_t i = 0; i < num_descs; ++i) {
+    QueueDesc& d = descs[i];
+    const hsa_status_t st = hsa_queue_create(agent, d.queue_size_bytes / 64, d.compute.type, d.callback, d.callback_data,
+                                             UINT32_MAX, UINT32_MAX, &d.queue);
+    if (st != HSA_STATUS_SUCCESS) {
+      for (uint32_t j = 0; j < i; ++j) hsa_queue_destroy(descs[j].queue);
+      return st;
+    }
+    hsa_amd_queue_set_priority(d.queue, d.priority);
+  }
+  return HSA_STATUS_SUCCESS;
+}
+hsa_status_t hsa_amd_queue_get_info(hsa_queue_t* queue, int attribute, void* value) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!queue) return HSA_STATUS_ERROR_INVALID_QUEUE;
+  if (!value) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  Queue* q = queue_of(queue);
+  switch (attribute) {
+    case 13: put<int32_t>(value, 0); break;                         // HSA_AMD_QUEUE_INFO_ENGINE_TYPE: compute
+    case 15: put<uint64_t>(value, q->read_index.load()); break;     // HSA_AMD_QUEUE_INFO_READ_POINTER
+    case 16: put<uint64_t>(value, q->write_index.load()); break;    // HSA_AMD_QUEUE_INFO_WRITE_POINTER
+    default: return fail(HSA_STATUS_ERROR_NOT_SUPPORTED, "hsa_amd_queue_get_info: that attribute is not modelled (no hardware queue ids, VM faults or prefetch ring)");
+  }
+  return HSA_STATUS_SUCCESS;
+}
+// The memory a discard drops has no state here to drop (nothing is migrated): the call waits for what it depends on and
+// signals that it is done, as a prefetch does.
+static hsa_status_t svm_batch_noop(uint32_t count, void** ptrs, size_t* sizes, uint32_t num_deps, const hsa_signal_t* deps,
+                                   hsa_signal_t completion) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (count && (!ptrs || !sizes)) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  if (num_deps && !deps) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  for (uint32_t i = 0; i < count; ++i)
+    if (!ptrs[i] || !sizes[i]) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  for (uint32_t i = 0; i < num_deps; ++i)
+    hsa_signal_wait_scacquire(deps[i], HSA_SIGNAL_CONDITION_LT, 1, UINT64_MAX, HSA_WAIT_STATE_BLOCKED);
+  if (completion.handle) hsa_signal_subtract_screlease(completion, 1);
+  return HSA_STATUS_SUCCESS;
+}
+hsa_status_t hsa_amd_svm_discard_batch_async(void** ptrs, size_t* sizes, uint32_t count, uint32_t num_deps,
+                                             const hsa_signal_t* deps, hsa_signal_t completion) {
+  return svm_batch_noop(count, ptrs, sizes, num_deps, deps, completion);
+}
+hsa_status_t hsa_amd_svm_discard_and_prefetch_batch_async(void** ptrs, size_t* sizes, uint32_t count,
+                                                          const hsa_agent_t* dst_agents, uint32_t num_dst_agents,
+                                                          uint32_t num_deps, const hsa_signal_t* deps,
+                                                          hsa_signal_t completion) {
+  if (num_dst_agents && !dst_agents) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  for (uint32_t i = 0; i < num_dst_agents; ++i)
+    if (!valid_agent(dst_agents[i])) return HSA_STATUS_ERROR_INVALID_AGENT;
+  return svm_batch_noop(count, ptrs, sizes, num_deps, deps, completion);
+}
+// hsa_amd_memory_copy_op_t (128 bytes): the scalar linear form, one copy that waits for nothing of its own, is
+// hsa_amd_memory_async_copy once per operation, each with its own completion signal. The other forms (broadcast, swap,
+// indirect, lists, wait-before and signal-after) are refused, whole call, before anything is copied.
+hsa_status_t hsa_amd_memory_async_batch_copy(const void* ops_raw, uint32_t count, uint32_t num_deps, const hsa_signal_t* deps) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!ops_raw || count == 0 || (num_deps && !deps)) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  struct Op {
+    uint16_t version, type, num_entries, traffic_class;
+    hsa_signal_t completion;
+    const void* src;
+    hsa_agent_t src_agent, dst_agent;
+    void* dst;
+    size_t size, unused_size;
+    struct { uint16_t function, scope; uint32_t reserved; void* addr; uint64_t value, mask; } wait;
+    struct { uint16_t operation, scope; uint32_t reserved; void* addr; uint64_t data; } signal;
+    uint64_t reserved1;
+  };
+  static_assert(sizeof(Op) == 128, "hsa_amd_memory_copy_op_t");
+  const auto* ops = static_cast<const Op*>(ops_raw);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (ops[i].type != 0 || ops[i].num_entries != 0 || ops[i].wait.addr || ops[i].signal.addr)
+      return fail(HSA_STATUS_ERROR_NOT_SUPPORTED,
+                  "hsa_amd_memory_async_batch_copy: only the scalar linear copy is modelled (no broadcast, swap, indirect, list, wait-before or signal-after)");
+    if (!valid_agent(ops[i].src_agent) || !valid_agent(ops[i].dst_agent)) return HSA_STATUS_ERROR_INVALID_AGENT;
+    if (!ops[i].src || !ops[i].dst) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  }
+  for (uint32_t i = 0; i < count; ++i) {
+    const hsa_status_t st = hsa_amd_memory_async_copy(ops[i].dst, ops[i].dst_agent, ops[i].src, ops[i].src_agent, ops[i].size,
+                                                      num_deps, deps, ops[i].completion);
+    if (st != HSA_STATUS_SUCCESS) return st;
+  }
+  return HSA_STATUS_SUCCESS;
+}
+// Direct storage: a file handle (an fd) and a device address. The device memory is host memory here, so the transfer is a
+// pread or pwrite into it. *status gets 0, or the errno of a failed transfer as a negative number.
+static hsa_status_t ais_transfer(bool read, int fd, void* device, uint64_t size, int64_t offset, uint64_t* copied, int32_t* status) {
+  if (!started()) return HSA_STATUS_ERROR_NOT_INITIALIZED;
+  if (!device || !copied || !status || fd < 0) return HSA_STATUS_ERROR_INVALID_ARGUMENT;
+  uint64_t done = 0;
+  *status = 0;
+  while (done < size) {
+    const ssize_t n = read ? pread(fd, static_cast<char*>(device) + done, size - done, offset + static_cast<int64_t>(done))
+                           : pwrite(fd, static_cast<const char*>(device) + done, size - done, offset + static_cast<int64_t>(done));
+    if (n < 0) { *status = -errno; break; }
+    if (n == 0) break;   // the end of the file
+    done += static_cast<uint64_t>(n);
+  }
+  *copied = done;
+  return HSA_STATUS_SUCCESS;
+}
+// (hsa_amd_ais_file_handle_t is an 8-byte union holding the fd, passed by value: one integer register.)
+hsa_status_t hsa_amd_ais_file_read(uint64_t handle, void* device, uint64_t size, int64_t offset, uint64_t* copied, int32_t* status) {
+  return ais_transfer(true, static_cast<int>(handle & 0xFFFFFFFFu), device, size, offset, copied, status);
+}
+hsa_status_t hsa_amd_ais_file_write(uint64_t handle, void* device, uint64_t size, int64_t offset, uint64_t* copied, int32_t* status) {
+  return ais_transfer(false, static_cast<int>(handle & 0xFFFFFFFFu), device, size, offset, copied, status);
+}
+
+// The debugger's list of loaded code objects (r_debug, as the dynamic linker's, which ROCm's debugger reads through the
+// symbol): the simulator has no debugger attached to it that reads this, so it stays the empty list of a process whose
+// code objects are not announced (version 0, nothing mapped).
+struct AmdgpuRDebug {   // the layout of the dynamic linker's struct r_debug
+  int r_version;
+  void* r_map;
+  uintptr_t r_brk;
+  int r_state;
+  uintptr_t r_ldbase;
+};
+__attribute__((visibility("default"))) AmdgpuRDebug _amdgpu_r_debug;
+// What there is no simulated counterpart of.
+VGPU_HSA_REFUSED(hsa_soft_queue_create, "a software queue needs a user-space packet processor; the queues here are the simulator's own")
+VGPU_HSA_REFUSED(hsa_amd_agent_set_attribute, "no agent attribute is settable")
+VGPU_HSA_REFUSED(hsa_amd_signal_get_event_id, "signals here are not backed by kernel events")
+VGPU_HSA_REFUSED(hsa_amd_external_semaphore_handle_open, "external semaphores are a stub in ROCm's own runtime on Linux")
+VGPU_HSA_REFUSED(hsa_amd_external_semaphore_handle_close, "external semaphores are a stub in ROCm's own runtime on Linux")
+VGPU_HSA_REFUSED(hsa_amd_queue_signal_external_semaphore, "external semaphores are a stub in ROCm's own runtime on Linux")
+VGPU_HSA_REFUSED(hsa_amd_queue_wait_external_semaphore, "external semaphores are a stub in ROCm's own runtime on Linux")
+VGPU_HSA_REFUSED(hsa_amd_interop_map_buffer_with_size, "there is no graphics driver to share with")
+VGPU_HSA_REFUSED(hsa_amd_vmem_export_fabric_handle, "there is no fabric to export a handle to")
+VGPU_HSA_REFUSED(hsa_amd_vmem_import_fabric_handle, "there is no fabric to import a handle from")
+VGPU_HSA_REFUSED(hsa_amd_vmem_get_vmem_info, "the size of a virtual memory handle is not kept apart from its allocation")
+VGPU_HSA_REFUSED(hsa_amd_image_create_v2, "images over another API's layout, and mip-mapped images, are not modelled")
+VGPU_HSA_REFUSED(hsa_ext_image_create_v2, "mip-mapped images are not modelled")
+VGPU_HSA_REFUSED(hsa_ext_image_data_get_info_v2, "mip-mapped images are not modelled")
+VGPU_HSA_REFUSED(hsa_ext_image_destroy_v2, "mip-mapped images are not modelled")
+VGPU_HSA_REFUSED(hsa_ext_image_mipmap_array_get_level, "mip-mapped images are not modelled")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_create, "there is no hardware program counter sampler; rocprofiler's sampling is the executor's")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_create_from_id, "there is no hardware program counter sampler; rocprofiler's sampling is the executor's")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_destroy, "there is no hardware program counter sampler")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_flush, "there is no hardware program counter sampler")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_iterate_configuration, "there is no hardware program counter sampler")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_start, "there is no hardware program counter sampler")
+VGPU_HSA_REFUSED(hsa_ven_amd_pcs_stop, "there is no hardware program counter sampler")
 
 }  // extern "C"
