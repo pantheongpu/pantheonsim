@@ -2687,6 +2687,10 @@ set_tests_properties(amd_rocblas_disasm PROPERTIES DEPENDS test_amd_gcn
 add_test(NAME amd_rocm_versions COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_versions.sh)
 set_tests_properties(amd_rocm_versions PROPERTIES DEPENDS vgpuhip
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 600)
+# The calls ROCm 7.14, TheRock and 10.x added, under their version nodes (no ROCm needed).
+add_test(NAME amd_hip_new_symbols COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hip_new_symbols.sh)
+set_tests_properties(amd_hip_new_symbols PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
 # AMD's rocBLAS, unmodified, where ROCm with rocBLAS is installed.
 add_test(NAME amd_rocblas COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas.sh)
 set_tests_properties(amd_rocblas PROPERTIES DEPENDS vgpuhip

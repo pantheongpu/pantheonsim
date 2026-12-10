@@ -91,3 +91,46 @@ jobs:
           hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
           vgpu run ./hip_check | tee out.txt
           grep -qx PASS out.txt
+
+  # ROCm after the 7.2.0 the rows above end at: the newest 7.2 point release from the same apt repository, and the
+  # new release stream (TheRock: 7.14 and ROCm 10.x), which AMD ships as one directory with bin/, lib/ and amdgcn/
+  # at its top, from a tarball. The tarball is the gfx942 one (3 to 4 GB). docs/rocm-newer-releases.md has the table.
+  # Not in tests/lint/check_version_matrix.py's range: that lint is the promise docs/install.md makes.
+  rocm-newer:
+    name: ROCm ${{ matrix.release }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: '7.2.4', tarball: '' }
+          - { release: '7.14.1', tarball: 'https://repo.amd.com/rocm/tarball-multi-arch/therock-dist-linux-gfx94X-dcgpu-7.14.1.tar.gz' }
+          - { release: '10.2.0', tarball: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: PantheonSim with ROCm ${{ matrix.release }}
+        uses: ./
+        with:
+          gpu: amd/mi300x
+          rocm: ${{ matrix.tarball == '' && matrix.release || 'none' }}
+
+      - name: Unpack the release stream's tarball
+        if: matrix.tarball != ''
+        env:
+          URL: ${{ matrix.tarball }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/therock"
+          curl -fsSL --retry 5 "$URL" | tar -xz -C "$RUNNER_TEMP/therock"
+          echo "$RUNNER_TEMP/therock/bin" >> "$GITHUB_PATH"
+          echo "ROCM_PATH=$RUNNER_TEMP/therock" >> "$GITHUB_ENV"
+
+      - name: Build and run the check
+        run: |
+          hipcc --version | head -3
+          hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
+          vgpu run ./hip_check | tee out.txt
+          grep -qx PASS out.txt

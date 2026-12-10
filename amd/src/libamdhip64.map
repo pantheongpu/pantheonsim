@@ -282,6 +282,7 @@ hip_4.3 {
     hipDestroyExternalSemaphore;
     hipDrvMemcpy2DUnaligned;
     hipExternalMemoryGetMappedBuffer;
+    hipExternalMemoryGetMappedMipmappedArray;
     hipGLGetDevices;
     hipGraphAddKernelNode;
     hipGraphAddMemcpyNode;
@@ -550,6 +551,8 @@ hip_6.5 {
     hipDrvLaunchKernelEx;
     hipLaunchKernelExC;
     hipMemGetHandleForAddressRange;
+    hipOccupancyMaxActiveClusters;
+    hipOccupancyMaxPotentialClusterSize;
 } hip_6.4;
 hip_7.1 {
   global:
@@ -575,12 +578,79 @@ hip_7.1 {
 } hip_6.5;
 hip_7.2 {
   global:
+    hipDrvMemDiscardAndPrefetchBatchAsync;
+    hipDrvMemDiscardBatchAsync;
+    hipExtDisableLogging;
+    hipExtEnableLogging;
+    hipExtSetLoggingParams;
+    hipGetProcAddress_spt;
+    hipKernelGetAttribute;
+    hipKernelGetFunction;
+    hipKernelGetLibrary;
+    hipKernelGetName;
+    hipKernelGetParamInfo;
+    hipKernelSetAttribute;
+    hipLibraryEnumerateKernels;
+    hipLibraryGetGlobal;
     hipLibraryGetKernel;
     hipLibraryGetKernelCount;
+    hipLibraryGetManaged;
+    hipLibraryGetModule;
     hipLibraryLoadData;
     hipLibraryLoadFromFile;
     hipLibraryUnload;
+    hipMemDiscardAndPrefetchBatchAsync;
+    hipMemDiscardBatchAsync;
+    hipMemGetMemPool;
+    hipMemPrefetchBatchAsync;
+    hipMemSetMemPool;
+    hipMipmappedArrayGetMemoryRequirements;
+    hipOccupancyAvailableDynamicSMemPerBlock;
+    hipStreamCopyAttributes;
 } hip_7.1;
+hip_7.14 {
+  global:
+    hipDevResourceGenerateDesc;
+    hipDevSmResourceSplit;
+    hipDevSmResourceSplitByCount;
+    hipDeviceGetDevResource;
+    hipDeviceGetExecutionCtx;
+    hipExecutionCtxDestroy;
+    hipExecutionCtxGetDevResource;
+    hipExecutionCtxGetDevice;
+    hipExecutionCtxGetId;
+    hipExecutionCtxRecordEvent;
+    hipExecutionCtxStreamCreate;
+    hipExecutionCtxSynchronize;
+    hipExecutionCtxWaitEvent;
+    hipGreenCtxCreate;
+    hipStreamGetDevResource;
+} hip_7.2;
+hip_7.15 {
+  global:
+    hipMemGetDefaultMemPool;
+} hip_7.14;
+hip_7.16 {
+  global:
+    hipDeviceGetLuid;
+    hipInitDevice;
+    hipKernelSetAttributeForDevice;
+} hip_7.15;
+hip_7.17 {
+  global:
+    hipModuleEnumerateFunctions;
+} hip_7.16;
+hip_7.18 {
+  global:
+    hipDeviceFlushGPUDirectRDMAWrites;
+} hip_7.17;
+hip_profiler_ext {
+  global:
+    hipProfilerDisableExt;
+    hipProfilerEnableExt;
+    hipProfilerGetRecordsExt;
+    hipProfilerRegisterChunkCallbackExt;
+} hip_7.18;
 ROCR_1 {
   global:
     hsa_*;
