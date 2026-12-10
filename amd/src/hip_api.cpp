@@ -4099,6 +4099,8 @@ namespace {
 struct BuiltFor {
   bool six = false, seven = false;     // DT_NEEDED names libamdhip64.so.6 / .so.7
   std::vector<std::string> run_paths;  // DT_RUNPATH / DT_RPATH of every loaded object, the program's first, $ORIGIN expanded
+  size_t program_paths = 0;            // how many of run_paths are the program's own
+  bool program_seen = false;
 };
 
 BuiltFor scan_loaded_objects() {
@@ -4154,6 +4156,11 @@ BuiltFor scan_loaded_objects() {
             }
           }
         }
+        // The first object the loader lists is the program.
+        if (!seen->first->program_seen) {
+          seen->first->program_paths = seen->first->run_paths.size();
+          seen->first->program_seen = true;
+        }
         return 0;
       },
       &args);
@@ -4182,14 +4189,27 @@ int hip_version_of_install(const std::string& lib_dir) {
   return 0;
 }
 
-// The release the program was built for. Its libamdhip64 name says 6.4 (so.6) or the newest 7.x the shim models; where a
-// directory in the run path of the program (or of a library it loads) is a ROCm install, that install's own HIP_VERSION
-// is the answer, so a program built by ROCm 10.2 (HIP 7.17.26434) learns 7.17.26434 and one built by 7.14 learns 7.14.60850.
-// A program that has no run path into an install (a wheel, ctypes, a binary moved to another machine) gets the default.
+// The release of the HIP runtime the program would have loaded without the simulator: the one the dynamic loader finds
+// first. Its libamdhip64 name says 6.4 (so.6) or the newest 7.x the shim models (the whole of AMD's new stream names it
+// .so.7); where a directory the loader would search (the program's run path, then LD_LIBRARY_PATH, then the run paths of
+// the libraries it loads) is a ROCm install, that install's own HIP_VERSION is the answer, so a program built by ROCm 10.2
+// (HIP 7.17.26434) learns 7.17.26434 and one built by 7.14 and run with that install on LD_LIBRARY_PATH learns 7.14.60850.
+// A program the loader would find no ROCm install for (a wheel, ctypes, a binary moved to another machine) gets the default.
 int built_for_hip_version() {
   const BuiltFor seen = scan_loaded_objects();
   const bool six_only = seen.six && !seen.seven;
-  for (const std::string& dir : seen.run_paths) {
+  std::vector<std::string> dirs(seen.run_paths.begin(), seen.run_paths.begin() + static_cast<long>(seen.program_paths));
+  if (const char* ld = std::getenv("LD_LIBRARY_PATH")) {
+    std::string list = ld;
+    for (size_t from = 0; from <= list.size();) {
+      size_t to = list.find(':', from);
+      if (to == std::string::npos) to = list.size();
+      if (to > from) dirs.push_back(list.substr(from, to - from));
+      from = to + 1;
+    }
+  }
+  dirs.insert(dirs.end(), seen.run_paths.begin() + static_cast<long>(seen.program_paths), seen.run_paths.end());
+  for (const std::string& dir : dirs) {
     const int v = hip_version_of_install(dir);
     if (v == 0) continue;
     if (six_only ? v / 10000000 == 6 : v / 10000000 == 7) return v;

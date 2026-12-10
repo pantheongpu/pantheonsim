@@ -403,15 +403,22 @@ int cmd_run(const std::vector<std::string>& args) {
     return 1;
   }
 
+  // The AMD libraries the program needs and the shim carries (an AMD run's CUDA list is empty): the RPATH check below and
+  // --preload treat them as they treat the CUDA ones. A program built by the apt packages of ROCm 10 carries a DT_RPATH to
+  // /opt/rocm/core-10.2/lib, where the real libamdhip64.so.7 is.
+  std::vector<std::string> gpu_needs = cuda_needs;
+  for (const auto& n : dyn.needed)
+    if (amd_soname_target(n) && is_file(shim + "/" + n)) gpu_needs.push_back(n);
+
   // Only DT_RPATH outranks LD_LIBRARY_PATH; DT_RUNPATH is searched after it and
   // changes nothing here. And even an RPATH only matters if the directory it
   // names actually holds one of the libraries the program needs -- pointing at
   // an empty or unrelated directory is common and harmless, so the check is for
   // a real conflicting file rather than for the tag.
-  if (dyn.runpath_is_rpath && !cuda_needs.empty()) {
+  if (dyn.runpath_is_rpath && !gpu_needs.empty()) {
     std::string shadowed;
     for (const auto& dir : split_paths(expand_origin(dyn.runpath, program))) {
-      for (const auto& n : cuda_needs)
+      for (const auto& n : gpu_needs)
         if (is_file(dir + "/" + n)) { shadowed = dir + "/" + n; break; }
       if (!shadowed.empty()) break;
     }
@@ -473,7 +480,7 @@ int cmd_run(const std::vector<std::string>& args) {
     // The libraries the program asked for, when it names any: preloading the
     // whole shim would pull cuDNN and NCCL into every child process.
     std::string pre;
-    for (const auto& n : cuda_needs)
+    for (const auto& n : gpu_needs)
       if (is_file(shim + "/" + n)) pre += (pre.empty() ? "" : " ") + shim + "/" + n;
     // Nothing named: an interpreter whose extension modules load CUDA later --
     // PyTorch, whose libraries carry an RPATH to NVIDIA's -- or a program that
@@ -498,7 +505,7 @@ int cmd_run(const std::vector<std::string>& args) {
       return runtime_preloaded && (found.rfind("libcuda.so.", 0) == 0 || found.rfind("libnvidia-", 0) == 0 || found.rfind("libnvcuvid.", 0) == 0 ||
                                    found.rfind("libnvrtc.so.", 0) == 0);
     };
-    if (pre.empty()) {
+    if (pre.empty() && !amd) {
       static const char* kCuda[] = {"libcuda.so.1", "libcudart.so", "libcublasLt.so", "libcublas.so",
                                     "libcudnn.so", "libcufft.so", "libcurand.so", "libcusparse.so",
                                     "libcusolver.so", "libnccl.so", "libnvrtc.so", "libcupti.so",

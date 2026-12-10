@@ -73,6 +73,13 @@ linked gcc -o "$tmp/v7six" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-neede
 fake_install "$tmp/origin" 7 15 26333
 linked gcc -o "$tmp/origin/bin/prog" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,'$ORIGIN/../lib' \
   && expect "a run path of \$ORIGIN/../lib finds the install around the program (ROCm 10.0, HIP 7.15.26333)" "runtime 71526333 driver 71526333" "$(run "$tmp/origin/bin/prog")"
+# No run path (hipcc of ROCm 7.14 and 10.0 sets none): the install is on LD_LIBRARY_PATH, as the real loader would need it, behind the
+# shim's directory. ROCM_PATH and HIP_PATH are not what the loader goes by and change nothing.
+linked gcc -o "$tmp/plain" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" \
+  && expect "an install on LD_LIBRARY_PATH (7.14, HIP 7.14.60850) is the one the program is told" "runtime 71460850 driver 71460850" \
+       "$(LD_PRELOAD="$preload" VGPU_QUIET=1 VGPU_GPU=amd/mi300x LD_LIBRARY_PATH="$shim:$tmp/r7_14/lib" "$tmp/plain")" \
+  && expect "ROCM_PATH and HIP_PATH naming an install change nothing (default 7.2)" "runtime 70253211 driver 70253211" \
+       "$(ROCM_PATH="$tmp/r10_2" HIP_PATH="$tmp/r10_2" run "$tmp/plain")"
 # And one that loads the library by name at run time, as Python's ctypes does, needing neither.
 cat > "$tmp/loads.c" <<'C'
 #include <dlfcn.h>
