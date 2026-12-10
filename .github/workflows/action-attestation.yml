@@ -22,6 +22,7 @@ permissions:
 jobs:
   check:
     name: ${{ matrix.name }}
+    permissions: { contents: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -44,6 +45,7 @@ jobs:
               repo: '${{ github.repository }}', tag: v0.2.2, verify: auto, mirror: true, used: 'true', verified: sha256 }
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
 
       - name: The release's source tree
         uses: actions/checkout@v4
