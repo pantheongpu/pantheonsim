@@ -106,6 +106,14 @@ Two scheduled workflows check what a user meets, not what the tests build:
 Both also run on a pull request that changes their own files, and by hand (`gh workflow run`). They use
 `scripts/apt-retry.sh` for apt when the repository has it.
 
+## Packaging (pip and conda)
+
+`.github/workflows/packaging.yml` runs on a pull request that touches `pyproject.toml`, `packaging/` or `scripts/package-build.sh`: it builds the wheels
+(CUDA 13 and CUDA 12, Ubuntu 22.04, about an hour each, most of it the simulator's own build), checks them with `auditwheel`, installs each in a
+clean venv in bare Ubuntu 22.04, Ubuntu 24.04 and Debian 12 containers and runs the simulator, and builds the conda recipe with conda-build (the
+CUDA 12 leg is experimental). It publishes nothing: `publish-pypi.yml` does, by hand, with trusted publishing. `lint_packaging`
+(`tests/lint/check_packaging.py`) is the seconds-long check that runs with the rest of the lints. What each job decides is in [packaging.md](packaging.md).
+
 ## Shards and the compile cache
 
 A survey of run 41545325796 on main found about 26,500 runner-seconds per run. Three tests were 35% of the unit job's CPU, and

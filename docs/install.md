@@ -1,6 +1,6 @@
 # Install on a clean machine
 
-Every command on this page is run, as written, by the [clean-install check](ci.md#clean-install-and-version-matrix)
+Every command in a marked step on this page is run, as written, by the [clean-install check](ci.md#clean-install-and-version-matrix)
 (`tests/install/run_doc_steps.sh`) on a bare `ubuntu:24.04` container, so a missing package or a wrong
 command here fails CI. The blocks are for Ubuntu 22.04 and 24.04 on x86-64, with no GPU and no GPU driver. On a
 machine that already has `make`, `git` and a C++ compiler, start at the toolkits.
@@ -135,6 +135,23 @@ Build it for the GPU you simulate (`gfx942` is the MI300X) and run it:
 hipcc --offload-arch=gfx942 hello.hip -o hello_hip
 make run APP=./hello_hip GPU=amd/mi300x
 ```
+
+## pip or conda instead
+
+If the simulator is only to run programs that are already built, there is nothing to build. The
+[README](../README.md#install) lists every route; the status of each is in [packaging.md](packaging.md). Neither of these two is
+published yet, so they are not steps CI runs from here (the wheel and the conda recipe are built and tested by their own
+[workflow](../.github/workflows/packaging.yml)):
+
+```bash
+pip install pantheonsim        # CUDA 13 programs; pantheonsim-cu12 for CUDA 12. Linux x86-64, glibc 2.35 or newer
+conda install -c conda-forge pantheonsim
+vgpu list-gpus
+vgpu run ./my_program          # built with nvcc -cudart shared, or hipcc
+```
+
+`vgpu` is the command in both. The `nvidia-smi`, `rocm-smi` and `amd-smi` drop-ins are installed as `vgpu-nvidia-smi` and so on, so they
+never hide a real driver's tools; `python -m pantheonsim --bin-dir` (pip) prints a directory that has them under their own names.
 
 ## Docker instead
 

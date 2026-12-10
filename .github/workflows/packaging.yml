@@ -1,0 +1,206 @@
+name: Packaging
+
+# pip and conda (docs/packaging.md). A pull request that touches the packaging builds the wheel, checks it with auditwheel,
+# installs it in a clean venv on bare Ubuntu, Debian and CUDA-less containers and runs the simulator from it, and builds the conda
+# recipe (conda-build runs the recipe's tests). Nothing is published from here: publish-pypi.yml, by hand, calls this workflow
+# for the wheels and uploads them.
+on:
+  pull_request:
+    paths:
+      - pyproject.toml
+      - packaging/**
+      - scripts/package-build.sh
+      - tests/lint/check_packaging.py
+      - .github/workflows/packaging.yml
+      - .github/workflows/publish-pypi.yml
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: The ref to build (a tag, for a release)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packaging-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The simulator is built on Ubuntu 22.04, so the wheel needs glibc 2.35 or newer (the tag is read from the files, and
+  # auditwheel checks it), against the CUDA toolkit of the distribution: 13 for `pantheonsim`, 12 for `pantheonsim-cu12`.
+  wheel:
+    name: wheel, CUDA ${{ matrix.cuda }}
+    permissions: { contents: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cuda: '13.0', major: 13 }
+          - { cuda: '12.6', major: 12 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: ./.github/actions/pr-guard
+
+      - name: Packaging checks (no build)
+        run: python3 tests/lint/check_packaging.py
+
+      - name: Make room
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/.ghcup /usr/share/swift
+          df -h / | tail -1
+
+      # The compiler for the simulator is g++ 12 (Ubuntu 22.04's default 11 has no _Float16); the toolkit is only the headers
+      # and libraries the CUDA shims are built against (the package list of .github/ci-image/Dockerfile), not a driver.
+      - name: Toolchain and CUDA ${{ matrix.cuda }}
+        env:
+          CUDA: ${{ matrix.cuda }}
+        run: |
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends g++-12 ninja-build cmake python3-venv wget ca-certificates
+          wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i /tmp/keyring.deb
+          scripts/apt-retry.sh update -qq
+          v=${CUDA//./-}
+          pkgs="cuda-nvcc-$v cuda-cudart-dev-$v cuda-nvml-dev-$v cuda-cupti-dev-$v cuda-nvrtc-dev-$v \
+                libcublas-dev-$v libcufft-dev-$v libcurand-dev-$v libcusparse-dev-$v libnvjpeg-dev-$v \
+                libcusolver-dev-$v libnpp-dev-$v cuda-profiler-api-$v"
+          if apt-cache show "cuda-crt-$v" > /dev/null 2>&1; then pkgs="$pkgs cuda-crt-$v"; fi
+          scripts/apt-retry.sh install -y -qq --no-install-recommends $pkgs
+          echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
+          "/usr/local/cuda-$CUDA/bin/nvcc" --version | tail -2
+
+      - name: Build the simulator
+        env:
+          CXX: g++-12
+          CC: gcc-12
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_BUILD_TESTS=OFF 2>&1 | tee "$RUNNER_TEMP/configure.log"
+          grep -q "building libvgpucudart" "$RUNNER_TEMP/configure.log" \
+            || { echo "::error::no CUDA runtime shim was built: the toolkit's headers were not found"; exit 1; }
+          cmake --build build -j"$(ci/jobs.sh -p release)"
+          # One program that arrives built: the driver-API vector add of the tests, linked to the driver shim only.
+          cmake --build build --target vector_add_driver
+          ls build/shim | grep -E 'libcudart|libcuda[.]'
+
+      - name: Stage it, and make the wheel
+        run: |
+          scripts/package-build.sh build stage
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install -q build auditwheel patchelf
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+          PANTHEONSIM_STAGE="$PWD/stage" python -m pip wheel --no-deps -w dist .
+          ls -l dist
+          cp build/vector_add_driver dist/
+
+      # The platform tag the backend wrote is the one auditwheel computes from the files: it reads every bundled ELF file's
+      # symbol versions and library dependencies, and a wheel that needed more than it claims would say so here.
+      - name: auditwheel
+        run: |
+          export PATH="$RUNNER_TEMP/tools/bin:$PATH"
+          for w in dist/*.whl; do
+            auditwheel show "$w" | tee "$RUNNER_TEMP/audit.txt"
+            tag=$(basename "$w" .whl | sed 's/.*-py3-none-//')
+            tr '\n' ' ' < "$RUNNER_TEMP/audit.txt" | tr -s ' ' | grep -q "is consistent with the following platform tag: \"$tag\"" \
+              || { echo "::error::auditwheel does not agree that $w is $tag"; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-cu${{ matrix.major }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+          compression-level: 0
+
+  # What a user does, on bare machines: no compiler, no CUDA, no ROCm, no driver, no LD_LIBRARY_PATH.
+  install:
+    name: clean venv, ${{ matrix.image }}, CUDA ${{ matrix.major }} wheel
+    needs: wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:22.04', 'ubuntu:24.04', 'debian:12']
+        major: [13, 12]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-cu${{ matrix.major }}
+          path: dist
+      - name: Install the wheel in a bare container and run the simulator
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          ls -l dist
+          docker run --rm -v "$PWD/dist:/dist:ro" -v "$PWD/packaging/pip/test_wheel.sh:/test_wheel.sh:ro" "$IMAGE" \
+            bash -c 'exec /test_wheel.sh /dist/pantheonsim*.whl /dist/vector_add_driver'
+
+  # The recipe as conda-forge would build it (the sysroot is set here because a variant given on the command line outranks the
+  # recipe's own conda_build_config.yaml; a feedstock takes the recipe's): conda-forge's compilers, C library and pinning, the tests the recipe holds.
+  # The source is this commit (a git archive) instead of the release tarball, which a pull request has none of.
+  conda:
+    name: conda-build, ${{ matrix.variant }}
+    permissions: { contents: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    # CUDA variants need nvcc and the conda-forge CUDA packages to lay out as build.sh expects; the recipe has not been through
+    # conda-forge's CI yet, so that leg is reported but does not fail the check.
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: nocuda, experimental: false, variants: "{'cuda_compiler_version': ['None'], 'c_stdlib_version': ['2.28']}" }
+          - { variant: cuda12, experimental: true, variants: "{'cuda_compiler': ['cuda-nvcc'], 'cuda_compiler_version': ['12.9'], 'c_compiler_version': ['14'], 'cxx_compiler_version': ['14'], 'c_stdlib_version': ['2.28']}" }
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: ./.github/actions/pr-guard
+
+      - name: The source, as a release tarball would have it
+        run: |
+          mkdir -p "$RUNNER_TEMP/src"
+          git archive --format=tar HEAD | tar -x -C "$RUNNER_TEMP/src"
+          python3 packaging/conda/ci_recipe.py "$RUNNER_TEMP/src" "$RUNNER_TEMP/recipe"
+          head -20 "$RUNNER_TEMP/recipe/meta.yaml"
+
+      - uses: conda-incubator/setup-miniconda@v3
+        with:
+          miniforge-version: latest
+          channels: conda-forge
+          channel-priority: strict
+          conda-remove-defaults: true
+
+      - name: conda-build and conda-forge's pinning
+        run: conda install -n base -y -q conda-build conda-forge-pinning
+
+      - name: Build the recipe, and run its tests
+        env:
+          VARIANTS: ${{ matrix.variants }}
+        run: |
+          conda build "$RUNNER_TEMP/recipe" -c conda-forge --override-channels \
+            -m "$(conda info --base)/conda_build_config.yaml" --variants "$VARIANTS" \
+            --output-folder "$RUNNER_TEMP/pkgs"
+          ls -l "$RUNNER_TEMP"/pkgs/linux-64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conda-${{ matrix.variant }}
+          path: ${{ runner.temp }}/pkgs/linux-64/pantheonsim-*.conda
+          retention-days: 7
+          if-no-files-found: warn

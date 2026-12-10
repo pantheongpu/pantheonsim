@@ -4709,6 +4709,11 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME lint_capture_coverage
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_capture_coverage.py)
+  # The pip wheel's backend and launcher on a fake stage, the conda recipe's facts, and that only a manual workflow can publish
+  # (docs/packaging.md; seconds, no build).
+  add_test(NAME lint_packaging
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_packaging.py)
+  set_tests_properties(lint_packaging PROPERTIES TIMEOUT 120)
   # A curl that downloads a file retries on any error (a dropped HTTP/2 stream is not retried by --retry alone).
   add_test(NAME lint_curl_retries
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_curl_retries.py)

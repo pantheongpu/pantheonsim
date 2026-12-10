@@ -1,0 +1,22 @@
+# The pip packaging of PantheonSim: a platform wheel (linux x86_64) that carries the built simulator.
+# There is nothing to compile here: the build backend in packaging/pip/ assembles the wheel from a
+# simulator that scripts/package-build.sh has already staged (docs/packaging.md).
+#
+#   scripts/package-build.sh build /tmp/stage
+#   PANTHEONSIM_STAGE=/tmp/stage python -m pip wheel --no-deps -w dist .
+#
+# The version is the one in CMakeLists.txt (project(pantheonsim VERSION ...)), and the distribution is
+# "pantheonsim" for a simulator built against CUDA 13 and "pantheonsim-cu12" for CUDA 12: the backend
+# reads which one the stage is from its libcudart. Everything else about the metadata lives in the
+# backend, so the table below only names what the project is.
+[build-system]
+requires = []
+build-backend = "pantheonsim_backend"
+backend-path = ["packaging/pip"]
+
+[project]
+name = "pantheonsim"
+dynamic = [
+  "version", "description", "readme", "requires-python", "license", "authors", "keywords",
+  "classifiers", "urls", "scripts",
+]
