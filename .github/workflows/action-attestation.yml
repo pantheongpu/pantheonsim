@@ -2,7 +2,9 @@ name: Action attestation
 
 # The action's verify-attestation input (action.yml, "Fetch the prebuilt simulator"), tried against
 # real releases. A prebuilt tarball is named after the source it was built from, so each leg checks
-# out the release's own source tree, puts this ref's action.yml over it, and runs that as the action.
+# out the release's own source tree and runs that as the action, with its "Fetch the prebuilt
+# simulator" step, the new input and the new output replaced by this ref's (the rest of the
+# release's own action.yml is kept: an older release's differs from this ref's in other steps).
 # PANTHEONSIM_REPO points the action at the repository whose release and attestations are used
 # (this repository for v0.2.2, which must have been released and attested; pantheongpu/pantheonsim
 # for v0.2.1, which has no attestations). A leg that expects a refusal builds from source,
@@ -43,13 +45,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: The release's source tree, with this ref's action.yml
+      - name: The release's source tree
         uses: actions/checkout@v4
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.tag }}
           path: release-src
-      - run: cp action.yml release-src/action.yml
+
+      - name: Its action.yml, with this ref's prebuilt step, input and output
+        run: |
+          python3 - <<'PY'
+          import yaml
+          new = yaml.safe_load(open('action.yml'))
+          old = yaml.safe_load(open('release-src/action.yml'))
+          old['inputs']['verify-attestation'] = new['inputs']['verify-attestation']
+          old['outputs']['prebuilt-verified'] = new['outputs']['prebuilt-verified']
+          at = lambda d: next(i for i, s in enumerate(d['runs']['steps']) if s.get('id') == 'prebuilt')
+          old['runs']['steps'][at(old)] = new['runs']['steps'][at(new)]
+          yaml.safe_dump(old, open('release-src/action.yml', 'w'), sort_keys=False, width=100000)
+          PY
+          git -C release-src diff --stat
 
       - name: Serve the release's tarball from a local server
         if: matrix.mirror
