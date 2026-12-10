@@ -71,6 +71,8 @@ const std::unordered_map<std::string, Sreg>& sreg_table() {
       {"%cluster_nctarank", Sreg::ClusterNCtaRank},
       {"%is_explicit_cluster", Sreg::IsExplicitCluster},
       {"%current_graph_exec", Sreg::CurrentGraphExec},
+      {"%locality_domain_id", Sreg::LocalityDomainId},
+      {"%locality_domain_supplemental_sm", Sreg::LocalityDomainSupplementalSm},
   };
   return t;
 }
@@ -243,6 +245,10 @@ class Parser {
         }
         continue;
       }
+      if (t.text == ".metadata_section") {
+        parse_metadata_section();
+        continue;
+      }
       if (t.text == ".extern") {
         // ".extern .shared ..." declares dynamic shared memory; ".extern .func"
         // declares an external function (vprintf), which we skip.
@@ -360,7 +366,72 @@ class Parser {
     // An unsized extern array the module defines is not unresolved.
     for (auto it = m.unresolved_externs.begin(); it != m.unresolved_externs.end();)
       it = defined.count(*it) ? m.unresolved_externs.erase(it) : std::next(it);
+    // trace.mark's event-label "must be declared using .metadata_label in exactly one .metadata element within the PTX
+    // .metadata_section" (PTX ISA 9.5, 9.7.21.6).
+    for (const auto& [line, label] : trace_labels_used_)
+      if (!metadata_labels_.count(label))
+        fail(line, "trace.mark's event label '" + label + "' is not declared by a .metadata_label in the module's .metadata_section");
     return m;
+  }
+
+  // .metadata_section { .metadata_domain N  .metadata <index> { "<string>", <value>, ... } ... }  (PTX ISA 9.5, 11.2.1)
+  //   value = "<string>" | .b32 <integer> | .metadata_index <index> | .metadata_label "<label>"
+  // Metadata for performance tools (domain 1 is trace.mark's): it describes the events trace.mark raises and changes nothing a
+  // kernel computes, so it is checked as the ISA states it and kept only for trace.mark's labels.
+  void parse_metadata_section() {
+    const size_t line = next().line;   // .metadata_section
+    // "a module level directive implying redefinition of this directive within a module is not allowed."
+    if (metadata_section_seen_) fail(line, ".metadata_section is defined more than once in the module");
+    metadata_section_seen_ = true;
+    if (!version_at_least(9, 5)) fail(line, ".metadata_section requires PTX ISA .version 9.5 or later; this module is " + version_);
+    const auto quoted = [&](const std::string& what) {
+      const Token& s = next();
+      if (s.kind != Token::Kind::Word || s.text.size() < 2 || s.text.front() != '"' || s.text.back() != '"')
+        fail(s.line, what + " must be a double-quoted string, got '" + s.text + "'");
+      return s.text.substr(1, s.text.size() - 2);
+    };
+    expect_punct("{");
+    if (expect_word(".metadata_domain") != ".metadata_domain") fail(line, ".metadata_section starts with .metadata_domain");
+    const int64_t domain = expect_int(".metadata_domain's domain id");
+    // Table 71: the one supported domain, "trace.mark metadata domain", on sm_107f or higher in the same family.
+    if (domain != 1) fail(line, ".metadata_domain " + std::to_string(domain) + " is not a metadata domain the PTX ISA defines");
+    if (target_sm() != 107 || (target_suffix() != 'f' && target_suffix() != 'a'))
+      fail(line, ".metadata_domain 1 requires an sm_107f target (or sm_107a); this module targets " +
+                     (target_.empty() ? std::string("nothing") : target_));
+    std::set<int64_t> indices;
+    while (!peek_punct("}")) {
+      const Token& d = next();
+      if (d.kind != Token::Kind::Word || d.text != ".metadata")
+        fail(d.line, "expected .metadata or '}' in .metadata_section, got '" + d.text + "'");
+      const int64_t index = expect_int(".metadata's element index");
+      if (index < 0 || !indices.insert(index).second)
+        fail(d.line, ".metadata index " + std::to_string(index) + " is negative or not unique");
+      expect_punct("{");
+      quoted(".metadata's element string");
+      while (peek_punct(",")) {
+        next();
+        const Token& v = peek();
+        if (v.kind == Token::Kind::Word && v.text == ".b32") {
+          next();
+          expect_int(".b32 value");
+        } else if (v.kind == Token::Kind::Word && v.text == ".metadata_index") {
+          next();
+          const int64_t ref = expect_int(".metadata_index");
+          // "referring to the elem-index of an already-defined .metadata element"
+          if (!indices.count(ref) || ref == index)
+            fail(v.line, ".metadata_index " + std::to_string(ref) + " names no earlier .metadata element");
+        } else if (v.kind == Token::Kind::Word && v.text == ".metadata_label") {
+          next();
+          const std::string label = quoted(".metadata_label");
+          if (!metadata_labels_.insert(label).second)
+            fail(v.line, ".metadata_label \"" + label + "\" is declared more than once");
+        } else {
+          quoted(".metadata value");
+        }
+      }
+      expect_punct("}");
+    }
+    expect_punct("}");
   }
 
  private:
@@ -1402,6 +1473,9 @@ class Parser {
             fail(t.line, "%aggr_smem_size requires PTX ISA .version 8.1 or later; this module is " +
                              version_);
         }
+        // PTX ISA 9.5 (10.36, 10.37): sm_100 and later.
+        if (it->second == Sreg::LocalityDomainId || it->second == Sreg::LocalityDomainSupplementalSm)
+          require_95(t.line, w, 100);
         return SregOperand{it->second};
       }
       // Performance-monitor counters, 32- and 64-bit. They count hardware
@@ -1634,6 +1708,34 @@ class Parser {
   std::string cur_opcode_;   // the instruction being parsed, for literal sizes
   // And its .version, for the one instruction whose operand changed meaning.
   std::string version_;
+  // Labels trace.mark names, to be declared by the module's .metadata_section (checked when the module ends), and the
+  // labels that section declares.
+  std::vector<std::pair<size_t, std::string>> trace_labels_used_;
+  std::set<std::string> metadata_labels_;
+  bool metadata_section_seen_ = false;
+
+  bool version_at_least(int major, int minor) const {
+    int ma = 0, mi = 0;
+    std::sscanf(version_.c_str(), "%d.%d", &ma, &mi);
+    return ma > major || (ma == major && mi >= minor);
+  }
+  // The target's compute capability (sm_100a is 100) and its suffix ('a', 'f' or ' ').
+  int target_sm() const {
+    int sm = 0;
+    std::sscanf(target_.c_str(), "sm_%d", &sm);
+    return sm;
+  }
+  char target_suffix() const {
+    const std::string arch = target_.substr(0, target_.find(','));
+    return arch.empty() || std::isdigit(static_cast<unsigned char>(arch.back())) ? ' ' : arch.back();
+  }
+  // What the PTX ISA 9.5 additions require of a module, as ptxas refuses them.
+  void require_95(size_t line, const std::string& what, int min_sm) {
+    if (!version_at_least(9, 5)) fail(line, what + " requires PTX ISA .version 9.5 or later; this module is " + version_);
+    if (target_sm() < min_sm)
+      fail(line, what + " requires .target sm_" + std::to_string(min_sm) + " or higher; this module targets " +
+                     (target_.empty() ? std::string("nothing") : target_));
+  }
 
   Instr parse_instruction(const EntryFn& fn, std::vector<std::pair<size_t, std::string>>& bra_fixups) {
     Instr ins;
@@ -2581,9 +2683,15 @@ class Parser {
       bool have_ty = false;
       bool packed_half = false;
       FRound mround = FRound::Nearest;
-      bool exact = false, mftz = false;
+      bool exact = false, mftz = false, two_pi = false;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
+        // sin.approx.2pi / cos.approx.2pi (PTX ISA 9.5, 9.7.3.18-19): "the input operand a is interpreted in cycles, i.e. in a
+        // normalized domain where 1.0 represents one complete turn. The .ftz qualifier is required when .2pi is specified."
+        if (p == "2pi" && (op0 == "sin" || op0 == "cos")) {
+          two_pi = true;
+          continue;
+        }
         // .approx/.full select a hardware approximation, computed here at host
         // precision (documented divergence). .rn/.rz/.rm/.rp on sqrt and rcp
         // are the IEEE forms: correctly rounded in that mode, so applied.
@@ -2605,7 +2713,14 @@ class Parser {
       if (!have_ty) fail(ins.line, opcode + " missing type");
       if (!ty.is_real() || (ty.bits != 16 && ty.bits != 32 && ty.bits != 64))
         return unsupported(op0 + " on '" + parts.back() + "'");
+      if (two_pi) {
+        // As ptxas 13.5 refuses them: ".ftz modifier required for instruction 'sin' with modifier '.2pi'".
+        if (!version_at_least(9, 5)) fail(ins.line, opcode + " requires PTX ISA .version 9.5 or later; this module is " + version_);
+        if (!mftz) fail(ins.line, ".ftz modifier required for instruction '" + op0 + "' with modifier '.2pi'");
+        if (ty.bits != 32 || packed_half || ty.is_bfloat()) fail(ins.line, op0 + ".approx.2pi takes .f32 only");
+      }
       OpMath op;
+      op.two_pi = two_pi;
       op.op = mops.at(op0);
       op.ty = ty;
       op.packed = packed_half;
@@ -3964,16 +4079,42 @@ class Parser {
           {"elemtype", TmapField::ElemType}, {"interleave_layout", TmapField::InterleaveLayout},
           {"swizzle_mode", TmapField::SwizzleMode}, {"swizzle_atomicity", TmapField::SwizzleAtomicity},
           {"fill_mode", TmapField::FillMode}};
+      // .alloc_class = { .alloc_small, .alloc_large, .alloc_same } (PTX ISA 9.5): "can be specified with the .global_address
+      // field or without any field, to represent the underlying tensor allocation size as small, large, or unchanged". With
+      // .global_address all three; without a field, .alloc_small and .alloc_large; no type and no new_val then.
+      bool have_alloc = false;
+      bool alloc_same = false;
       for (size_t i = 2; i < parts.size(); ++i) {
         const std::string& p = parts[i];
         if (p == "tile") tile = true;
         else if (auto f = fields.find(p); f != fields.end()) { op.field = f->second; have_field = true; }
+        else if (p == "alloc_small" || p == "alloc_large" || p == "alloc_same") {
+          if (have_alloc) return unsupported("tensormap.replace with two allocation classes");
+          have_alloc = true;
+          alloc_same = p == "alloc_same";
+          op.alloc = p == "alloc_large" ? TmapAlloc::Large : p == "alloc_small" ? TmapAlloc::Small : TmapAlloc::Unchanged;
+        }
         else if (p == "global") op.space = Space::Global;
         else if (p == "shared") op.space = Space::Shared;
         else if (p == "b1024") b1024 = true;
         else if (p == "b32") have_ty = true;
         else if (p == "b64") { have_ty = true; b64 = true; }
         else return unsupported("tensormap.replace modifier '." + p + "'");
+      }
+      if (have_alloc) {
+        require_95(ins.line, "tensormap.replace's .alloc_class", 90);
+        if (have_field && op.field != TmapField::GlobalAddress)
+          fail(ins.line, "tensormap.replace takes an .alloc_class only with .global_address or without a field");
+        if (!have_field) {
+          if (alloc_same) fail(ins.line, "tensormap.replace without a field takes .alloc_small or .alloc_large, not .alloc_same");
+          if (have_ty) fail(ins.line, "tensormap.replace.tile.<alloc_class> takes no type and no new value");
+          op.field = TmapField::AllocClass;
+          have_field = have_ty = true;
+        }
+      } else if (have_field && op.field == TmapField::GlobalAddress) {
+        // "When the field is .global_address and .alloc_class is not specified, the Tensor Allocation Size of the descriptor
+        // is set to Small." (ptxas 13.5 clears the class bit for this form whatever the module's .version.)
+        op.alloc = TmapAlloc::Small;
       }
       if (!tile || !have_field || !b1024 || !have_ty)
         return unsupported("tensormap.replace form (expected tensormap.replace.tile.<field>.b1024.<type>)");
@@ -3985,6 +4126,15 @@ class Parser {
         if (sm < 90 || (last != 'a' && last != 'f'))
           fail(ins.line, "tensormap.replace requires an arch-specific target (.target sm_90a or "
                          "later a/f targets); this module targets " + (target_.empty() ? std::string("nothing") : target_));
+      }
+      if (op.field == TmapField::AllocClass) {
+        op.value = ImmInt{0};   // (no new value)
+        op.addr = parse_addr(fn);
+        if (op.addr.base_kind == Addr::Base::CallSlot) return unsupported("tensormap.replace through a call slot");
+        ins.op = op;
+        expect_punct(";");
+        ins.text = reconstruct_from(start_tok);
+        return ins;
       }
       const bool wide_field = op.field == TmapField::GlobalAddress || op.field == TmapField::GlobalStride;
       if (b64 != wide_field)
@@ -4018,6 +4168,31 @@ class Parser {
       }
       if (op.addr.base_kind == Addr::Base::CallSlot)
         return unsupported("tensormap.replace through a call slot");
+      ins.op = op;
+    } else if (op0 == "tensormap" && parts.size() > 2 && parts[1] == "query" && parts[2] == "alloc_class_large") {
+      // tensormap.query.alloc_class_large{.ss}.b1024 p, [addr];   .ss = { .global, .shared::cta, .const, .param{::entry} }
+      // PTX ISA 9.5, 9.7.10.30: "The resulting predicate operand p is set to True only if the tensor-map object's allocation
+      // class has been set to large (see tensormap.replace)." sm_90a, and the f targets of sm_100, sm_110 and sm_120.
+      require_95(ins.line, "tensormap.query.alloc_class_large", 90);
+      if (target_suffix() != 'a' && target_suffix() != 'f')
+        fail(ins.line, "tensormap.query.alloc_class_large requires an arch-specific target (.target sm_90a or later a/f "
+                       "targets); this module targets " + (target_.empty() ? std::string("nothing") : target_));
+      OpTensormapQuery op;
+      bool b1024 = false;
+      for (size_t i = 3; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "global") op.space = Space::Global;
+        else if (p == "shared") op.space = Space::Shared;
+        else if (p == "const") op.space = Space::Global;   // (constant memory is in the global window here)
+        else if (p == "param" || p == "param::entry") op.space = Space::Param;
+        else if (p == "b1024") b1024 = true;
+        else return unsupported("tensormap.query.alloc_class_large modifier '." + p + "'");
+      }
+      if (!b1024) fail(ins.line, "tensormap.query.alloc_class_large takes the type .b1024");
+      op.dst = expect_reg_operand("tensormap.query's predicate");
+      expect_punct(",");
+      op.addr = parse_addr(fn);
+      if (op.addr.base_kind == Addr::Base::CallSlot) return unsupported("tensormap.query through a call slot");
       ins.op = op;
     } else if (op0 == "tensormap" && parts.size() > 1 && parts[1] == "cp_fenceproxy") {
       // tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.<scope>.sync.aligned [dst], [src], 128
@@ -5269,8 +5444,87 @@ class Parser {
       // warp in the block.
       // fence.proxy.tensormap::generic takes the map's address and size; the
       // other proxy fences take nothing. Either way it orders, and orders only.
+      // fence.alias.sync_restrict::read.release.sys (PTX ISA 9.5, sm_90): a generic-proxy to generic-proxy alias fence whose
+      // "qualifier sync_restrict::read builds a release pattern that only releases prior reads". The host fence orders every
+      // prior access, reads among them, so it is a stronger fence than this one asks for. (ptxas 13.5 makes a NOP of it for
+      // sm_90a and sm_100a.)
+      if (opcode == "fence.alias.sync_restrict::read.release.sys")
+        require_95(ins.line, "fence.alias.sync_restrict::read.release.sys", 90);
       while (!at_end() && !peek_punct(";")) next();
       ins.op = OpFence{};
+    } else if (op0 == "trace" && parts.size() > 1 && parts[1] == "mark") {
+      // trace.mark{.payload_size} event-id {, payload} {, event-label};
+      // trace.mark.cond{.payload_size} event-id, {!}predicate {, payload} {, event-label};      .payload_size = { .b32, .b64 }
+      // PTX ISA 9.5, 9.7.21.6: "creates and marks an event for performance monitoring. The resulting event record consists
+      // of two components: timestamp and event information". The record goes to the performance tools, not to anything the
+      // kernel can read, and a simulator without a timing model has no timestamp to give it, so the instruction is checked as
+      // the ISA states it and runs as nothing. (ptxas 13.5 makes ELECT and a UIADD3 into URZ of it: no register, predicate
+      // the program reads, or memory changes.)
+      // The ISA's example omits the comma before the label; ptxas 13.5 takes the label only after one, as the syntax line has it.
+      if (target_sm() != 107 || (target_suffix() != 'f' && target_suffix() != 'a'))
+        fail(ins.line, "trace.mark requires an sm_107f target (or sm_107a); this module targets " +
+                           (target_.empty() ? std::string("nothing") : target_));
+      require_95(ins.line, "trace.mark", 107);
+      bool cond = false;
+      int payload_bits = 0;
+      for (size_t i = 2; i < parts.size(); ++i) {
+        if (parts[i] == "cond") cond = true;
+        else if (parts[i] == "b32") payload_bits = 32;
+        else if (parts[i] == "b64") payload_bits = 64;
+        else return unsupported("trace.mark modifier '." + parts[i] + "'");
+      }
+      const Operand id = parse_operand();
+      const auto* imm = std::get_if<ImmInt>(&id);
+      // "It must be an immediate non-negative integer in the range [0..4095]."
+      if (!imm || imm->value < 0 || imm->value > 4095)
+        fail(ins.line, "trace.mark's event-id must be an immediate from 0 to 4095");
+      if (cond) {
+        expect_punct(",");
+        if (peek_punct("!")) next();
+        (void)expect_reg_operand("trace.mark.cond's predicate");
+      }
+      if (payload_bits) {
+        expect_punct(",");
+        (void)parse_operand();
+      }
+      if (peek_punct(",")) {
+        next();
+        trace_labels_used_.emplace_back(ins.line, expect_word("trace.mark's event label"));
+      }
+      ins.op = OpNop{};
+    } else if (op0 == "fabric" && parts.size() > 1 && parts[1] == "submit") {
+      // fabric.submit{.op_restrict::fetching};  fabric.submit.commit_group;  (sm_100; .commit_group PTX ISA 9.5, 9.7.11.5.5)
+      // "Instruction fabric.submit submits prior fabric operations issued by the current thread." No fabric operation
+      // (fabric.try_get, try_put, try_red, try_pullred, try_atom and the .tensor forms) runs in this simulator -- each is refused
+      // by name -- so a thread never has one to submit: fabric.submit has nothing to do, and "fabric.submit.commit_group starts
+      // a new fabric submit group, tracking the submit of all prior fabric operations issued by the current thread", a group
+      // that is therefore empty and complete when made.
+      int min_sm = 100;
+      if (parts.size() == 3 && parts[2] == "commit_group") require_95(ins.line, "fabric.submit.commit_group", min_sm);
+      else if (parts.size() > 3 || (parts.size() == 3 && parts[2] != "op_restrict::fetching"))
+        return unsupported("fabric.submit form '" + opcode + "'");
+      else if (target_sm() < min_sm)
+        fail(ins.line, "fabric.submit requires .target sm_100 or higher; this module targets " +
+                           (target_.empty() ? std::string("nothing") : target_));
+      ins.op = OpNop{};
+    } else if (op0 == "fabric" && parts.size() > 1 && parts[1] == "wait") {
+      // fabric.wait.sync_restrict::read N;  fabric.wait.sync_restrict::reads;  (sm_100; ::read is PTX ISA 9.5, 9.7.11.5.6)
+      // "causes the executing thread to wait until only N or fewer of the most recent fabric submit groups are pending and all
+      // the prior fabric submit groups committed by the executing thread are complete." Every submit group here is empty and so
+      // complete (fabric.submit above), so the wait returns at once. The deprecated ::reads "has no effect".
+      if (parts.size() == 3 && parts[2] == "sync_restrict::read") {
+        require_95(ins.line, "fabric.wait.sync_restrict::read", 100);
+        const Operand n = parse_operand();
+        const auto* imm = std::get_if<ImmInt>(&n);
+        if (!imm || imm->value < 0) fail(ins.line, "fabric.wait.sync_restrict::read's N is a non-negative integer constant");
+      } else if (parts.size() == 3 && parts[2] == "sync_restrict::reads") {
+        if (target_sm() < 100)
+          fail(ins.line, "fabric.wait requires .target sm_100 or higher; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+      } else {
+        return unsupported("fabric.wait form '" + opcode + "'");
+      }
+      ins.op = OpNop{};
     } else if (op0 == "nanosleep") {
       // A backoff hint. Consuming it as a no-op is correct; the operand is a
       // duration nothing here can meaningfully honour.
@@ -5484,8 +5738,15 @@ class Parser {
       if (parts.size() > 3 && parts[3] == "commit_group") {
         ins.op = OpBulkGroup{};
       } else if (parts.size() > 3 && parts[3] == "wait_group") {
-        for (size_t i = 4; i < parts.size(); ++i)
-          if (parts[i] != "read") return unsupported("cp.async.bulk.wait_group modifier '." + parts[i] + "'");
+        // .sync_restrict::proxy::async (PTX ISA 9.5; ptxas 13.5 takes it from sm_90 like the plain wait): "only orders async-proxy global and shared memory accesses
+        // before subsequent async-proxy accesses; not before subsequent generic-proxy accesses". A weaker wait than the plain
+        // one, and every bulk operation here completes when it is issued (OpBulkGroup in the interpreter), so it waits for
+        // the same nothing.
+        if (parts.size() == 5 && parts[4] == "sync_restrict::proxy::async")
+          require_95(ins.line, "cp.async.bulk.wait_group.sync_restrict::proxy::async", 90);
+        else
+          for (size_t i = 4; i < parts.size(); ++i)
+            if (parts[i] != "read") return unsupported("cp.async.bulk.wait_group modifier '." + parts[i] + "'");
         Operand n = parse_operand();
         auto* imm = std::get_if<ImmInt>(&n);
         if (!imm || imm->value < 0)

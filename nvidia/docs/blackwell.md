@@ -337,6 +337,52 @@ Refused by name, and why:
   lookup table's place in Tensor Memory and the compressed matrix's descriptor are only
   in figures 279-282.
 
+## PTX ISA 9.5
+
+Each addition is taken with the target and `.version` ptxas 13.5 asks for, and refused
+below them with ptxas's reason (`tests/unit/test_ptx_isa95.cpp`).
+
+- **`sin.approx.2pi.ftz.f32`, `cos.approx.2pi.ftz.f32`** (any target): the operand is in
+  turns. ptxas makes a lone `MUFU.SIN` / `MUFU.COS` of each (sm_75, sm_89, sm_90), so the
+  interpreter runs the card's unit on the operand as it is. Checked on an L4 over all
+  2^32 operands: its hashes (`tools/numerics/mufu/l4.2pi-ptx.hashes.txt`, made by
+  `tools/numerics/mufu_2pi_probe.cpp`) are the RTX 3060's for the bare unit, so the
+  vectors `tests/unit/test_mufu_model.cpp` runs the PTX on are the card's results. `.ftz`
+  is required, as ptxas requires it.
+- **`tensormap.replace` `.alloc_small` / `.alloc_large` / `.alloc_same`** (with
+  `.global_address`, or without a field) and **`tensormap.query.alloc_class_large`**
+  (sm_90a, and the sm_100/110/120 `f` targets): the allocation class is bit 21 of the
+  map's word at 0x08, as ptxas 13.5 sets, clears and tests it. A `.global_address`
+  replace without a class makes it small (the ISA's 9.5 wording; ptxas 13.5 clears the
+  bit for every `.version`). The class decides how far out of bounds the card's copy
+  engine may address, which no copy here depends on, so it is kept and reported and
+  nothing else. `cuTensorMapEncodeTiled` makes a small map; what
+  `CU_TENSOR_MAP_ALLOC_CLASS_AUTO` picks on a card where the class matters is not
+  measured (an L4 refuses to encode a tensor map).
+- **`%locality_domain_id`, `%locality_domain_supplemental_sm`** (sm_100): 0 and 0. A
+  simulated device is one locality domain whose guaranteed set is every SM, which is
+  what an L4's driver reports (`CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT` 1,
+  `..._LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT` 58, all its SMs). ptxas reads both from a
+  per-SM byte table in constant bank 0 (at 0x40 on sm_100a, indexed by `SR_VIRTID`),
+  which a launch here leaves zero, so the SASS engine gives the same.
+- Run as nothing, with the reason:
+  - **`trace.mark`** (sm_107f / sm_107a), every form: its event record goes to
+    performance tools and holds a timestamp, and there is no timing model. ptxas 13.5
+    makes `ELECT` and a `UIADD3` into `URZ` of it. The event id must be an immediate
+    0..4095 and a label must be declared by a `.metadata_label`. The ISA's example
+    leaves out the comma before the label; ptxas takes the label only after one.
+  - **`.metadata_section`** (sm_107f, domain 1): parsed and checked (one per module,
+    unique indices, `.metadata_index` naming an earlier element, unique labels); it
+    describes `trace.mark` events and nothing a kernel computes.
+  - **`fabric.submit`, `fabric.submit.commit_group`, `fabric.wait.sync_restrict::read N`**
+    (and the deprecated `::reads`), sm_100: no fabric operation runs here (each is
+    refused by name), so every submit group is empty and complete. ptxas makes
+    `UTMACMDFLUSH` and `DEPBAR.LE SB0, N` of them, which decode.
+  - **`cp.async.bulk.wait_group.sync_restrict::proxy::async N`** (sm_90): a weaker wait
+    than the plain one, and bulk copies here complete when issued.
+  - **`fence.alias.sync_restrict::read.release.sys`** (sm_90): the host fence this
+    becomes orders all prior accesses, reads among them. ptxas makes a `NOP` of it.
+
 ## Refused by name
 
 - **`.ashift`.** The ISA says only that A's rows shift down one "except for
