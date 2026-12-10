@@ -20,4 +20,21 @@ out=$(LD_PRELOAD="$preload" ASAN_OPTIONS=detect_leaks=0 VGPU_QUIET=1 VGPU_GPU=am
       LD_LIBRARY_PATH="$shim" timeout 120 "$tmp/probe" "$shim" "$root/amd/tests/data" 2>&1)
 status=$?
 echo "$out"
+
+# Programs linked against each name of the SMI libraries (ROCm SMI is librocm_smi64.so.7 in ROCm 7 and .so.1 in the new stream; AMD
+# SMI is libamd_smi.so.26 and .so.27): each loads and reaches the shim, not the stand-in it was linked against.
+printf '%s\n' 'int rsmi_init(unsigned long f) { return 99; }' 'int amdsmi_init(unsigned long f) { return 99; }' > "$tmp/stand_in.c"
+printf '%s\n' 'int rsmi_init(unsigned long); int main(void) { return rsmi_init(0) == 0 ? 0 : 3; }' > "$tmp/rsmi.c"
+printf '%s\n' 'int amdsmi_init(unsigned long); int main(void) { return amdsmi_init(2) == 0 ? 0 : 3; }' > "$tmp/amdsmi.c"
+for n in librocm_smi64.so.1 librocm_smi64.so.7 libamd_smi.so.26 libamd_smi.so.27; do
+  prog=rsmi; [[ $n == libamd_smi* ]] && prog=amdsmi
+  mkdir -p "$tmp/$n.d"
+  gcc -shared -fPIC -Wl,-soname,"$n" -o "$tmp/$n.d/$n" "$tmp/stand_in.c" &&
+    gcc -o "$tmp/$prog.$n" "$tmp/$prog.c" -Wl,--no-as-needed "$tmp/$n.d/$n" || { echo "FAIL  could not link a program against $n"; status=1; continue; }
+  if LD_PRELOAD="$preload" ASAN_OPTIONS=detect_leaks=0 VGPU_QUIET=1 VGPU_GPU=amd/mi300x LD_LIBRARY_PATH="$shim" "$tmp/$prog.$n"; then
+    echo "ok    a program linked against $n reaches the shim"
+  else
+    echo "FAIL  a program linked against $n does not reach the shim"; status=1
+  fi
+done
 exit $status

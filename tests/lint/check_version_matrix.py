@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The version matrix covers every CUDA toolkit from 12.4 to 13.2 and every ROCm from 6.4 to 7.2.
+"""The version matrix covers every CUDA toolkit from 12.4 to 13.2 and every ROCm from 6.4 to 7.2, and ROCm's later releases:
+7.2.4, the 7.14 line (7.14.0, 7.14.1) and the 10.x line (10.0.0, 10.1.0, 10.2.0), each by the routes docs/rocm-newer-releases.md lists.
 
 The range is the one docs/install.md and docs/status.md promise. A version is covered when a workflow installs it:
 version-matrix.yml (the nightly matrix of small checks), cuda-toolkits.yml and ci.yml (the full suites) for CUDA,
@@ -19,6 +20,16 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 WF = ROOT / ".github" / "workflows"
 CUDA = ["12.4", "12.5", "12.6", "12.8", "12.9", "13.0", "13.1", "13.2"]  # 12.7 never shipped
 ROCM = ["6.4", "7.0", "7.1", "7.2"]
+# After 7.2.0: the release and the routes (rows of the rocm-newer job: release, route) the nightly installs it by. A release
+# of the support promise (docs/install.md) is in the matrix by every route AMD ships it through that this runs.
+ROCM_NEWER = {
+    "7.2.4": ["apt-legacy"],
+    "7.14.0": ["tarball", "pip"],
+    "7.14.1": ["tarball", "apt-core"],
+    "10.0.0": ["tarball"],
+    "10.1.0": ["tarball"],
+    "10.2.0": ["tarball", "apt-core", "pip"],
+}
 
 fail = False
 
@@ -74,6 +85,16 @@ if sorted(cuda_rows) != sorted(CUDA):
 if sorted(rocm_rows) != sorted(ROCM):
     bad(f"version-matrix.yml's ROCm rows are {rocm_rows}, not {ROCM}")
 
+# The later releases: one row per (release, route).
+newer = set(re.findall(r"\{ release: '([0-9.]+)', route: '([a-z-]+)'", matrix))
+for rel, routes in ROCM_NEWER.items():
+    for route in routes:
+        if (rel, route) not in newer:
+            bad(f"version-matrix.yml has no rocm-newer row for ROCm {rel} by {route}")
+for rel, route in sorted(newer):
+    if route not in ROCM_NEWER.get(rel, []):
+        bad(f"version-matrix.yml has a rocm-newer row for ROCm {rel} by {route}, which this lint does not know")
+
 # The programs and the pages that state the range.
 for f in re.findall(r"tests/version-matrix/[\w.]+", matrix):
     if not (ROOT / f).is_file():
@@ -81,7 +102,15 @@ for f in re.findall(r"tests/version-matrix/[\w.]+", matrix):
 install = (ROOT / "docs" / "install.md").read_text()
 if "12.4 to 13.2" not in install or "6.4, 7.0, 7.1 and 7.2" not in install:
     bad("docs/install.md does not state the range the matrix checks (CUDA 12.4 to 13.2, ROCm 6.4 to 7.2)")
+for rel in ROCM_NEWER:
+    if rel not in install:
+        bad(f"docs/install.md does not mention ROCm {rel}, which the matrix checks")
+for page in ("README.md", "docs/status.md", "docs/rocm-newer-releases.md"):
+    body = (ROOT / page).read_text()
+    for rel in ("7.2.4", "7.14", "10.2"):
+        if rel not in body:
+            bad(f"{page} does not mention ROCm {rel}, which the matrix checks")
 
 if not fail:
-    print(f"ok   CUDA {', '.join(CUDA)} and ROCm {', '.join(ROCM)} covered; matrix is scheduled")
+    print(f"ok   CUDA {', '.join(CUDA)} and ROCm {', '.join(ROCM)}, then {', '.join(ROCM_NEWER)}, covered; matrix is scheduled")
 sys.exit(1 if fail else 0)

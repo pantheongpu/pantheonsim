@@ -39,7 +39,8 @@ nvcc --version
 ## ROCm, for `hipcc`
 
 Install the user-space compiler packages only, not `amdgpu-dkms` (there is no GPU to drive). Pick the version with
-`ROCM`: 6.4, 7.0, 7.1 and 7.2 are the ones checked every night.
+`ROCM`: 6.4, 7.0, 7.1 and 7.2 are the ones checked every night. The 7.2 point releases up to 7.2.4 work the same way
+(`ROCM=7.2.4`); ROCm 7.14 and 10.x have their own install routes, below.
 
 <!-- install-step: rocm -->
 ```bash
@@ -55,6 +56,55 @@ sudo apt-get install -y --no-install-recommends hipcc hip-dev rocm-llvm rocm-dev
 export PATH="/opt/rocm/bin:$PATH"
 hipcc --version
 ```
+
+### ROCm 7.14 and 10.x, the new release stream
+
+AMD now ships ROCm in two streams. The legacy one above ends at 7.2.4. The new one (called the ROCm Core SDK, built by TheRock)
+has 7.14.0, 7.14.1, 10.0.0, 10.1.0 and 10.2.0 so far, and PantheonSim runs programs built by every one of them (measured, with
+the three ways to install each, in [rocm-newer-releases.md](rocm-newer-releases.md); the nightly matrix covers them). These
+blocks are not run by the clean-install check, since each release is several gigabytes. Use one route.
+
+apt packages (Ubuntu 24.04; 10.2 shown, for 7.14 the repository and key are `https://repo.amd.com/rocm/packages-multi-arch/` and the
+package is `amdrocm-core-dev7.14-gfx942`). They install to `/opt/rocm/core-10.2` and must not share a machine with the legacy
+packages, which also use `/opt/rocm`:
+
+```bash
+sudo apt-get install -y libatomic1 libquadmath0
+sudo mkdir -p /etc/apt/keyrings
+wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
+printf 'X-Repo-Id: amdrocm-stable\nTypes: deb\nURIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/amdrocm.gpg\nEnabled: yes\n' | sudo tee /etc/apt/sources.list.d/amdrocm-stable.sources
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends amdrocm-core-dev10.2-gfx942   # hipcc, headers, the libraries, for gfx942
+export PATH=/opt/rocm/core-10.2/bin:$PATH ROCM_PATH=/opt/rocm/core-10.2
+```
+
+pip (a Python 3.12 virtual environment; `whl-next` is 10.x, `https://repo.amd.com/rocm/whl-multi-arch/` is 7.14):
+
+```bash
+python3 -m venv ~/rocm-venv
+~/rocm-venv/bin/pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ "rocm[libraries,devel,device-gfx942]==10.2.0"
+export ROCM_PATH=$(~/rocm-venv/bin/rocm-sdk path --root) PATH=$(~/rocm-venv/bin/rocm-sdk path --root)/bin:$PATH
+```
+
+Tarball (3 to 4 GB for one GPU family; `gfx94X-dcgpu` has the MI300X; 7.14 is at
+`https://repo.amd.com/rocm/tarball-multi-arch/`, 10.x at `https://stable.repo.amd.com/rocm/core/tarball/`):
+
+```bash
+mkdir -p ~/therock && curl -fsSL https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz | tar -xz -C ~/therock
+export ROCM_PATH=$HOME/therock PATH=$HOME/therock/bin:$PATH
+```
+
+Then build as for any ROCm, and run with `--preload` (the apt packages' `hipcc` gives a program a `DT_RPATH`, which the loader
+searches before `LD_LIBRARY_PATH`, so without it the program reaches ROCm's own `libamdhip64` and finds no GPU):
+
+```bash
+hipcc --offload-arch=gfx942 hello.hip -o hello_hip
+LD_LIBRARY_PATH=$ROCM_PATH/lib vgpu run --preload --gpu amd/mi300x ./hello_hip
+```
+
+`hipRuntimeGetVersion` answers the release the loader would have found: the HIP version in the `include/hip/hip_version.h` beside
+a library directory on the program's run path or on `LD_LIBRARY_PATH` (7.17.26434 for 10.2.0, 7.14.60850 for 7.14), and 7.2's
+7.2.53211 when there is none.
 
 ## Build
 

@@ -2683,7 +2683,7 @@ set_tests_properties(amd_hip PROPERTIES DEPENDS vgpuhip
 add_test(NAME amd_rocblas_disasm COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas_disasm.sh)
 set_tests_properties(amd_rocblas_disasm PROPERTIES DEPENDS test_amd_gcn
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 1800)
-# Programs built by each current ROCm release (6.4, 7.0, 7.1, 7.2), run on the shim.
+# Programs built by each current ROCm release (6.4, 7.0, 7.1, 7.2, 7.2.4, 7.14.0, 7.14.1, 10.0 to 10.2), run on the shim.
 add_test(NAME amd_rocm_versions COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_versions.sh)
 set_tests_properties(amd_rocm_versions PROPERTIES DEPENDS vgpuhip
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 600)
@@ -2695,6 +2695,10 @@ set_tests_properties(amd_hip_new_symbols PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi"
 add_test(NAME amd_hsa_smi_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hsa_smi_new.sh)
 set_tests_properties(amd_hsa_smi_new PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi;vgpursmi"
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
+# hipBLAS and MIOpen of the ROCm release installed (any of 7.2.x to 10.2), the smallest program of each.
+add_test(NAME amd_rocm_libraries_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_libraries_new.sh)
+set_tests_properties(amd_rocm_libraries_new PROPERTIES DEPENDS "vgpuhip;vgpu_cli"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 1800)
 # AMD's rocBLAS, unmodified, where ROCm with rocBLAS is installed.
 add_test(NAME amd_rocblas COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas.sh)
 set_tests_properties(amd_rocblas PROPERTIES DEPENDS vgpuhip

@@ -147,7 +147,7 @@ jobs:
         # memory at a time, and the two CUTLASS tests start first (their COST),
         # so the lock chain overlaps the rest. The ml job below runs the other
         # tests at -j2 already.
-        run: ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*)$'
+        run: ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*)$'
 
       - name: Leak sweep
         # The end-to-end tests ran with VGPU_LEAK_CHECK=1 (CMakeLists.txt, the end): what each program's processes still held when their
@@ -804,7 +804,7 @@ jobs:
           ML_TESTS: ${{ inputs.ml_tests }}
         run: |
           set -o pipefail
-          ctest --test-dir build --output-on-failure -R "${ML_TESTS:-^(amd_pytorch.*|amd_rocblas|amd_hipsparselt.*)$}" 2>&1 | tee ml.log
+          ctest --test-dir build --output-on-failure -R "${ML_TESTS:-^(amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*)$}" 2>&1 | tee ml.log
           if grep -E '\*\*\*Skipped|Not Run' ml.log; then
             echo "::error::an ML test skipped; the runner's image should have what it needs"; exit 1
           fi
@@ -875,7 +875,7 @@ jobs:
           # minutes of it. They are left to that job; whatever needs ROCm or this image still runs here.
           already_run='e2e_sass_jit_shard_.*|e2e_sass_tier_shard_.*|test_sass_alu_runs_jit.*|test_jit_resid|test_amd_gcn_(gather|memory|tier)_same_bits.*'
           ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 4 -m 4)" \
-            -E "^(pantheon_workloads|.*ollama.*|e2e_cutlass.*|e2e_.*cute.*|e2e_tma.*|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*|amd_vllm.*|e2e_pytorch_sweep_full|e2e_pytorch_dist_full|$already_run)\$" \
+            -E "^(pantheon_workloads|.*ollama.*|e2e_cutlass.*|e2e_.*cute.*|e2e_tma.*|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*|amd_vllm.*|e2e_pytorch_sweep_full|e2e_pytorch_dist_full|$already_run)\$" \
             2>&1 | tee rest.log
           skipped=$(grep -oE 'Test +#[0-9]+: [A-Za-z0-9_]+ \.+\*\*\*(Skipped|Not Run)' rest.log \
                     | sed -E 's/Test +#[0-9]+: ([A-Za-z0-9_]+).*/\1/' || true)
