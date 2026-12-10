@@ -26,6 +26,9 @@ mkdir -p "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 failures=0
 gen=(-gencode arch=compute_90,code=compute_90 -cudart shared -Wno-deprecated-gpu-targets)
+# Under a sanitizer-built shim the program and the library carry the same sanitizer, as the other e2e programs do.
+read -r -a san <<<"$(shim_sanitizer_nvcc_flags "$shim")"
+gen+=("${san[@]}")
 
 # Runs a program under the simulator; on failure prints its output and a trace of it.
 check() {
