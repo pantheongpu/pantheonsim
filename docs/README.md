@@ -14,6 +14,7 @@ One line per document. Start with the repository [README](../README.md); the des
 * [toolchains.md](toolchains.md): compilers for your own programs (nvcc, hipcc).
 * [driver-api.md](driver-api.md): running a driver-API program.
 * [docker.md](docker.md): the container image.
+* [verify.md](verify.md): checking a release tarball or container image with `gh attestation verify`.
 * [github-action.md](github-action.md): CUDA and HIP tests in GitHub Actions.
 * [ci-other-platforms.md](ci-other-platforms.md): other CI systems.
 * [machine-simulator.md](machine-simulator.md): `vgpu shell`, the simulated machine.
