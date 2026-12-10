@@ -189,6 +189,16 @@ if [[ -x "$ptxas" ]]; then
     env TRITON_PTXAS_PATH=/opt/mine/ptxas "$vgpu" run --quiet --gpu nvidia/a10 /bin/sh -c 'echo TRITON_PTXAS_PATH=$TRITON_PTXAS_PATH'
   check "vgpu-ptxas reports a toolkit release, which Triton parses" "release 12.8" -- \
     env VGPU_PTXAS_VERSION=12.8 "$ptxas" --version
+  # A toolkit newer than the PTX the front end reads is reported at the cap, so
+  # Triton emits PTX .version 9.3 rather than one cuModuleLoadData refuses.
+  mkdir -p "$work/newcuda" "$work/oldcuda"
+  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 13.5, V13.5.40"\n' > "$work/newcuda/ptxas"
+  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 12.8, V12.8.93"\n' > "$work/oldcuda/ptxas"
+  chmod +x "$work/newcuda/ptxas" "$work/oldcuda/ptxas"
+  check "a toolkit past the PTX the front end reads is reported at the cap" "release 13.3, V13.3" -- \
+    env PATH="$work/newcuda:$PATH" "$ptxas" --version
+  check "an older toolkit is reported as it is" "release 12.8, V12.8.93" -- \
+    env PATH="$work/oldcuda:$PATH" "$ptxas" --version
   printf '.version 8.0\n.target sm_80\n' > "$work/k.ptx"
   if "$ptxas" -lineinfo -v --opt-level 3 --gpu-name=sm_120a "$work/k.ptx" -o "$work/k.cubin" &&
      cmp -s <(cat "$work/k.ptx"; printf '\0') "$work/k.cubin"; then
