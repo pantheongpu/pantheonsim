@@ -190,12 +190,12 @@ if [[ -x "$ptxas" ]]; then
   check "vgpu-ptxas reports a toolkit release, which Triton parses" "release 12.8" -- \
     env VGPU_PTXAS_VERSION=12.8 "$ptxas" --version
   # A toolkit newer than the PTX the front end reads is reported at the cap, so
-  # Triton emits PTX .version 9.3 rather than one cuModuleLoadData refuses.
+  # Triton emits PTX .version 9.5 rather than one cuModuleLoadData refuses.
   mkdir -p "$work/newcuda" "$work/oldcuda"
-  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 13.5, V13.5.40"\n' > "$work/newcuda/ptxas"
+  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 13.6, V13.6.20"\n' > "$work/newcuda/ptxas"
   printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 12.8, V12.8.93"\n' > "$work/oldcuda/ptxas"
   chmod +x "$work/newcuda/ptxas" "$work/oldcuda/ptxas"
-  check "a toolkit past the PTX the front end reads is reported at the cap" "release 13.3, V13.3" -- \
+  check "a toolkit past the PTX the front end reads is reported at the cap" "release 13.5, V13.5" -- \
     env PATH="$work/newcuda:$PATH" "$ptxas" --version
   check "an older toolkit is reported as it is" "release 12.8, V12.8.93" -- \
     env PATH="$work/oldcuda:$PATH" "$ptxas" --version

@@ -17,9 +17,9 @@
 #   --version  prints the real ptxas's version, which Triton reads to decide
 #              the PTX version it emits: the next ptxas on PATH, the toolkit's
 #              under $CUDA_HOME or /usr/local/cuda, or else release 13.0.
-#              A release past 13.3 is reported as 13.3: Triton would emit
-#              PTX .version 9.4 or later for it, and the front end reads PTX
-#              up to 9.3 (cuModuleLoadData refuses anything newer).
+#              A release past 13.5 is reported as 13.5: Triton would emit
+#              PTX .version 9.6 or later for it, and the front end reads PTX
+#              up to 9.5 (cuModuleLoadData refuses anything newer).
 #              VGPU_PTXAS_VERSION=12.8 names one outright, uncapped.
 #   otherwise  <input.ptx> -o <output>; every other option is accepted and
 #              changes nothing, since there is no machine code to shape.
@@ -29,7 +29,7 @@ self="$(readlink -f "$0")"
 # The newest toolkit release whose PTX the front end reads (Triton emits PTX
 # .version 9.N for release 13.N). Keep in step with check_ptx_image in
 # nvidia/src/driver_api.cpp.
-max_major=13 max_minor=3
+max_major=13 max_minor=5
 
 # Prints ptxas --version output, lowering "release X.Y, VX.Y.Z" past the cap.
 capped() {
