@@ -33,6 +33,7 @@
 #include "vgpu/regs.hpp"
 #include "vgpu/registry.hpp"
 #include "vgpu/telemetry.hpp"
+#include "vgpu/topology.hpp"
 
 namespace {
 
@@ -1615,8 +1616,9 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPcieReplayCounter(nvmlDevice_t device, uns
  * all links are up (a baseboard wires them), the capabilities are those of an
  * x86 host (peer access and peer atomics, no system-memory access), and error
  * counters are zero because nothing injects NVLink errors yet. The remote end
- * of a link is not modelled, so its type and PCI address are NOT_SUPPORTED
- * ("nvidia-smi topo -m" shows no NVLink either, for the same reason).
+ * of a link is not modelled, so its type and PCI address are NOT_SUPPORTED,
+ * except that a VGPU_TOPOLOGY file saying `fabric nvswitch` makes the type SWITCH. The traffic fields
+ * (138-141) are NOT_SUPPORTED: nothing counts a copy per link.
  */
 namespace {
 // The device, checked for NVLink and for a link in range; the error to return
@@ -1702,6 +1704,12 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkRemoteDeviceType(nvmlDevice_t device
   nvmlReturn_t rc = NVML_SUCCESS;
   if (!type) return NVML_ERROR_INVALID_ARGUMENT;
   if (!nvlink_device(device, link, &rc)) return rc;
+  // `fabric nvswitch` in the VGPU_TOPOLOGY file: the card's links end at NVSwitch chips. Without it the far end
+  // is not modelled.
+  if (const auto* t = vgpu::topology::active(); t && t->nvswitch) {
+    *type = NVML_NVLINK_DEVICE_TYPE_SWITCH;
+    return NVML_SUCCESS;
+  }
   return NVML_ERROR_NOT_SUPPORTED;
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkRemotePciInfo_v2(nvmlDevice_t device, unsigned int link,
@@ -1866,6 +1874,16 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPcieLinkMaxSpeed(nvmlDevice_t device, unsi
   return NVML_SUCCESS;
 }
 
+// A VGPU_TOPOLOGY file that cannot be used makes the topology queries fail (NVML_ERROR_UNKNOWN) and say why once on
+// stderr, rather than quietly answering as if it were not set.
+static bool topology_file_unusable() {
+  const auto& L = vgpu::topology::loaded();
+  if (!L.set || L.error.empty()) return false;
+  static std::once_flag said;
+  std::call_once(said, [&] { std::fprintf(stderr, "libnvidia-ml: VGPU_TOPOLOGY: %s\n", L.error.c_str()); });
+  return true;
+}
+
 // Every GPU sits behind the host bridge: the topology `vgpu smi topo` prints
 // (PHB). The far end of an NVLink is not modelled (see NVLink above), so even
 // the SXM profiles that name their links report the host bridge here.
@@ -1876,7 +1894,11 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t a, nvm
   if (!index_of(a, &ia)) return bad(a);
   if (!index_of(b, &ib)) return bad(b);
   if (!level || ia == ib) return NVML_ERROR_INVALID_ARGUMENT;
-  *level = NVML_TOPOLOGY_HOSTBRIDGE;
+  if (topology_file_unusable()) return NVML_ERROR_UNKNOWN;
+  // VGPU_TOPOLOGY (vgpu/topology.hpp): a listed pair answers the level of its PCIe path; an NVLink pair its
+  // `pcie=` path (host bridge unless the file says otherwise). Any other pair is behind the host bridge.
+  const auto* link = vgpu::topology::find(ia, ib);
+  *level = static_cast<nvmlGpuTopologyLevel_t>(link ? vgpu::topology::nvml_level(*link) : NVML_TOPOLOGY_HOSTBRIDGE);
   return NVML_SUCCESS;
 }
 // Peer reads, writes and atomics work between two devices that have a peer path (cuDeviceCanAccessPeer
@@ -1894,7 +1916,11 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t a, nvmlDevice_t b,
   if (!index_of(a, &ia)) return bad(a);
   if (!index_of(b, &ib)) return bad(b);
   if (!status || ia == ib) return NVML_ERROR_INVALID_ARGUMENT;
-  const bool path = g_snap.devices[ia].peer_access && g_snap.devices[ib].peer_access;
+  if (topology_file_unusable()) return NVML_ERROR_UNKNOWN;
+  // `p2p=0` in the VGPU_TOPOLOGY file takes the path away from a pair; its NVLink pairs, and only those, answer
+  // OK at the NVLink index. A pair the file does not list keeps the profile's answer.
+  const auto* link = vgpu::topology::find(ia, ib);
+  const bool path = g_snap.devices[ia].peer_access && g_snap.devices[ib].peer_access && !(link && link->no_p2p);
   switch (static_cast<int>(cap)) {
     case NVML_P2P_CAPS_INDEX_READ:
     case NVML_P2P_CAPS_INDEX_WRITE:
@@ -1906,7 +1932,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t a, nvmlDevice_t b,
     // CUDA 12.0's (the same value, 4; the newer name does not exist there).
     case 4: *status = path ? NVML_P2P_STATUS_OK : NVML_P2P_STATUS_NOT_SUPPORTED; break;
     case NVML_P2P_CAPS_INDEX_NVLINK: {
-      const bool linked = path && vgpu::telemetry::nvlink_pair_links(g_snap.devices[ia], g_snap.devices[ib]) != 0;
+      const bool linked = path && (link ? link->kind == vgpu::topology::Kind::Nv
+                                        : vgpu::telemetry::nvlink_pair_links(g_snap.devices[ia], g_snap.devices[ib]) != 0);
       *status = linked ? NVML_P2P_STATUS_OK : NVML_P2P_STATUS_NOT_SUPPORTED;
       break;
     }

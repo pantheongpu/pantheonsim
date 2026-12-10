@@ -909,7 +909,7 @@ jobs:
     # The suite is run in three interleaved thirds (ctest -I N,,3 below), one job each. On the capped burst containers
     # (--cpus=8 --memory=10g) ci/jobs.sh gives ctest -j1, and the 1040 tests added up to 225 min on a quiet host and over
     # 6 h on a busy one: PR #765 was cancelled at the 6 h limit three times (run 46060515719), each time part-way through
-    # the list (e2e_xarch_ptx, 11 min on a quiet host, was merely the test running when the clock ran out; it was not
+    # the list (e2e_xarch_ptx, then one test, about 24 min on a quiet host, was merely the test running when the clock ran out; it was not
     # hung). A third is about 75 min to 2 h. tests/lint/check_sanitizer_shards.py keeps the three and the strides in step.
     strategy:
       fail-fast: false

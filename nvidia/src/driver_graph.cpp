@@ -1215,6 +1215,23 @@ VGPU_EXPORT CUresult cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgra
   return cuGraphAddNode_v2(out, graph, deps, nullptr, n, params);
 }
 
+// The second forms CUDA 13.4's cuda.h declares (cuGraphAddNode_v3, cuGraphNodeSetParams_v2), with the same parameter lists as the
+// ones above (read from the 13.4 and 13.5 headers, 2026-12-08, not run). They matter beyond a program that names them: a
+// runtime of 13.4 or later asks cuGetProcAddress for cuGraphAddNode and cuGraphNodeSetParams at its own version (13040), and
+// driver_proc_versions.inc answers with these names. The header does not say what differs from the forms before them, so they
+// do what those do.
+VGPU_EXPORT CUresult cuGraphAddNode_v3(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, const CUgraphEdgeData* edges,
+                                       size_t n, CUgraphNodeParams* params) {
+  return cuGraphAddNode_v2(out, graph, deps, edges, n, params);
+}
+VGPU_EXPORT CUresult cuGraphNodeSetParams(CUgraphNode node, CUgraphNodeParams* params);
+VGPU_EXPORT CUresult cuGraphNodeSetParams_v2(CUgraphNode node, CUgraphNodeParams* params) {
+  return cuGraphNodeSetParams(node, params);
+}
+
+// Re-capturing into a graph the program already has (CUDA 13.3, with a callback the driver calls per node): not simulated.
+VGPU_EXPORT CUresult cuStreamBeginRecaptureToGraph(CUstream, CUstreamCaptureMode, CUgraph, void*, void*) { return kNotSupported; }
+
 VGPU_EXPORT CUresult cuGraphNodeSetParams(CUgraphNode node, CUgraphNodeParams* params) {
   if (!params) return kInvalidValue;
   switch (params->type) {
@@ -1345,6 +1362,7 @@ VGPU_PT_ALIAS(cuGraphLaunch_ptsz, cuGraphLaunch)
 VGPU_PT_ALIAS(cuGraphUpload_ptsz, cuGraphUpload)
 VGPU_PT_ALIAS(cuStreamBatchMemOp_v2_ptsz, cuStreamBatchMemOp_v2)
 VGPU_PT_ALIAS(cuStreamBeginCaptureToGraph_ptsz, cuStreamBeginCaptureToGraph)
+VGPU_PT_ALIAS(cuStreamBeginRecaptureToGraph_ptsz, cuStreamBeginRecaptureToGraph)
 VGPU_PT_ALIAS(cuStreamBeginCapture_v2_ptsz, cuStreamBeginCapture_v2)
 VGPU_PT_ALIAS(cuStreamEndCapture_ptsz, cuStreamEndCapture)
 VGPU_PT_ALIAS(cuStreamGetCaptureInfo_v3_ptsz, cuStreamGetCaptureInfo_v3)

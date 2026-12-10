@@ -17,21 +17,28 @@
 #
 #   VGPU_NIGHTLY=1           every standalone program of nvidia/tests/e2e (not only the short list)
 #   VGPU_XARCH_PROFILES      the profiles (default as above); VGPU_XARCH_PROGRAMS names programs; VGPU_DIFF_JOBS caps the builds
+#   VGPU_XARCH_SHARD=k/n     runs every nth item, from k (0 <= k < n). An item is one program at one virtual architecture in ptx mode (program@NN, the
+#                            unit that is built once and run on every profile that can; sorted by program, then in the order of the passes) and one
+#                            program in native mode. The n shards together are the whole run, once each; CMakeLists.txt registers e2e_xarch_ptx
+#                            as five of them. A program keeps its comparisons: what is split is which passes of it a shard builds and runs.
+#   VGPU_XARCH_LIST=1        prints the items this run would take, one a line, and builds and runs nothing (tests/lint/check_shard_partition.sh)
 #   VGPU_XARCH_KEEP=<dir>    copies the binaries, outputs and digests there (for looking at a failure)
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 . "$root/tests/shim_guard.sh"
 shim="${VGPU_BUILD_DIR:-$root/build}/shim"
-shopt -s nullglob
-carts=("$shim"/libcudart.so.[0-9]*)
-shopt -u nullglob
-(( ${#carts[@]} )) || { echo "SKIP: libvgpucudart not built"; exit 0; }
-nvcc_bin="$(pick_nvcc_for_shim "$shim")"
-[[ -n "$nvcc_bin" ]] || { echo "SKIP: no nvcc matching this shim's toolkit"; exit 0; }
-nvcc_host_compiler_fix
 mode="${VGPU_XARCH_MODE:-ptx}"
 case "$mode" in ptx|native) ;; *) echo "usage: VGPU_XARCH_MODE=ptx|native $0"; exit 2 ;; esac
-if [[ $mode == native ]] && ! grep -rq VGPU_SASS_LOG "$root/nvidia/src" 2>/dev/null; then echo "SKIP: this simulator has no SASS path"; exit 0; fi
+if [[ -z ${VGPU_XARCH_LIST:-} ]]; then   # (listing the items needs no shim and no nvcc)
+  shopt -s nullglob
+  carts=("$shim"/libcudart.so.[0-9]*)
+  shopt -u nullglob
+  (( ${#carts[@]} )) || { echo "SKIP: libvgpucudart not built"; exit 0; }
+  nvcc_bin="$(pick_nvcc_for_shim "$shim")"
+  [[ -n "$nvcc_bin" ]] || { echo "SKIP: no nvcc matching this shim's toolkit"; exit 0; }
+  nvcc_host_compiler_fix
+  if [[ $mode == native ]] && ! grep -rq VGPU_SASS_LOG "$root/nvidia/src" 2>/dev/null; then echo "SKIP: this simulator has no SASS path"; exit 0; fi
+fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/vgpu-xarch.XXXXXX")"
 trap '[[ -n ${VGPU_XARCH_KEEP:-} ]] && { mkdir -p "$VGPU_XARCH_KEEP"; cp -r "$work"/. "$VGPU_XARCH_KEEP"/; }; rm -rf "$work"' EXIT
 
@@ -66,15 +73,44 @@ declare -A xarch_groups=()
 xarch_nodigest=" "
 if [[ -f "$root/nvidia/tests/e2e/xarch_expect.sh" ]]; then . "$root/nvidia/tests/e2e/xarch_expect.sh"; fi
 
+if [[ $mode == native ]]; then passes="75 80 86 89 90 100 120"; else passes="75 80 90 100 90a 100a"; fi
+
+# The items of this run (VGPU_XARCH_SHARD: every nth of them, whatever the nvcc can build, so the shards are the whole run once each):
+# sel_passes[<program>] = the passes of it this run builds and runs; a program none of whose items falls here is left out of progs.
+shard_k=0; shard_n=1
+if [[ -n ${VGPU_XARCH_SHARD:-} ]]; then
+  if [[ ! $VGPU_XARCH_SHARD =~ ^([0-9]+)/([0-9]+)$ ]] || (( ${BASH_REMATCH[2]} == 0 || ${BASH_REMATCH[1]} >= ${BASH_REMATCH[2]} )); then
+    echo "FAIL: VGPU_XARCH_SHARD wants k/n with k < n, got '$VGPU_XARCH_SHARD'"; exit 1
+  fi
+  shard_k=${BASH_REMATCH[1]}; shard_n=${BASH_REMATCH[2]}
+fi
+declare -A sel_passes=()
+items=(); selected=(); i=0
+while read -r p; do
+  [[ -z $p || $skip == *" $p "* || ! -f "$root/nvidia/tests/e2e/$p.cu" ]] && continue
+  if [[ $mode == native ]]; then   # (one item: the program, on every generation)
+    if (( i % shard_n == shard_k )); then sel_passes[$p]="$passes"; selected+=("$p"); items+=("$p"); fi
+    i=$((i + 1))
+  else
+    for v in $passes; do
+      if (( i % shard_n == shard_k )); then sel_passes[$p]+="${sel_passes[$p]:+ }$v"; items+=("$p@$v"); fi
+      i=$((i + 1))
+    done
+    [[ -n ${sel_passes[$p]:-} ]] && selected+=("$p")
+  fi
+done < <(printf '%s\n' "${progs[@]}" | sort -u)
+if [[ -n ${VGPU_XARCH_LIST:-} ]]; then printf '%s\n' "${items[@]}"; exit 0; fi
+progs=("${selected[@]}")
+if (( ${#progs[@]} == 0 )); then echo "ok: no item falls to shard $shard_k/$shard_n"; exit 0; fi
+
 supported="$("$nvcc_bin" --list-gpu-code 2>/dev/null)"
 read -r -a san_flags <<< "$(shim_sanitizer_nvcc_flags "$shim")"
-if [[ $mode == native ]]; then passes="75 80 86 89 90 100 120"; else passes="75 80 90 100 90a 100a"; fi
-export nvcc_bin root work rdc skip mode passes
+export nvcc_bin root work rdc skip mode
 export san="${san_flags[*]}" supported="${supported//$'\n'/ }"
-printf '%s\n' "${progs[@]}" | sort -u | xargs -P "${VGPU_DIFF_JOBS:-$("$root/ci/jobs.sh" -p sass)}" -L 1 bash -c '
+printf '%s\n' "${progs[@]}" | sort -u | while read -r p; do echo "$p ${sel_passes[$p]}"; done | xargs -P "${VGPU_DIFF_JOBS:-$("$root/ci/jobs.sh" -p sass)}" -L 1 bash -c '
   [[ $skip == *" $0 "* || ! -f "$root/nvidia/tests/e2e/$0.cu" ]] && exit 0
   sep=(); [[ $rdc == *" $0 "* ]] && sep=(-rdc=true -lcudadevrt)
-  for a in $passes; do
+  for a in "$@"; do
     [[ " $supported " == *" sm_${a%a} "* ]] || continue
     if [[ $mode == native ]]; then gen=(-arch=sm_$a); else gen=(-gencode arch=compute_$a,code=compute_$a); fi
     if "$nvcc_bin" -std=c++17 "${gen[@]}" -cudart shared -w -Wno-deprecated-gpu-targets -Xlinker --as-needed $san \
@@ -143,7 +179,7 @@ for p in "${progs[@]}"; do
     sigfile() { echo "$work/$p.v${cc[$1]}.$1.sig"; }
     (( ${#ran[@]} >= 2 )) && compare "$p" native "${ran[@]}"
   else
-    for virt in $passes; do
+    for virt in ${sel_passes[$p]}; do
       bin="$work/$p.v$virt"
       [[ -f $bin.ok ]] || continue
       built=1

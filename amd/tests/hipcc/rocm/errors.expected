@@ -68,6 +68,8 @@
 907|hipErrorCapturedEvent|operation not permitted on an event last recorded in a capturing stream|hipErrorCapturedEvent|operation not permitted on an event last recorded in a capturing stream
 908|hipErrorStreamCaptureWrongThread|attempt to terminate a thread-local capture sequence from another thread|hipErrorStreamCaptureWrongThread|attempt to terminate a thread-local capture sequence from another thread
 910|hipErrorGraphExecUpdateFailure|the graph update was not performed because it included changes which violated constraints specific to instantiated graph update|hipErrorGraphExecUpdateFailure|the graph update was not performed because it included changes which violated constraints specific to instantiated graph update
+911|hipErrorInvalidChannelDescriptor|invalid resource description of texture passed to the api|hipErrorInvalidChannelDescriptor|invalid resource description of texture passed to the api
+912|hipErrorInvalidTexture|invalid texture object passed to the api|hipErrorInvalidTexture|invalid texture object passed to the api
 999|hipErrorUnknown|unknown error|hipErrorUnknown|unknown error
 1052|hipErrorRuntimeMemory|runtime memory call returned error|hipErrorRuntimeMemory|runtime memory call returned error
 1053|hipErrorRuntimeOther|runtime call other than memory returned error|hipErrorRuntimeOther|runtime call other than memory returned error

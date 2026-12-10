@@ -1,4 +1,4 @@
-// Every hipError_t of ROCm 7.1's hip_runtime_api.h, by value, with its name
+// Every hipError_t of ROCm 7.1's hip_runtime_api.h (911 and 912's texts from ROCm 7.2.0's libamdhip64), by value, with its name
 // and the text hipGetErrorString gives: E(value, name, text). Where two names
 // share a value (hipErrorMemoryAllocation, hipErrorInitializationError,
 // hipErrorMapBufferObjectFailed, hipErrorInvalidResourceHandle), the first the
@@ -99,8 +99,8 @@ E(906, "hipErrorStreamCaptureImplicit", "operation would make the legacy stream 
 E(907, "hipErrorCapturedEvent", "operation not permitted on an event last recorded in a capturing stream")
 E(908, "hipErrorStreamCaptureWrongThread", "attempt to terminate a thread-local capture sequence from another thread")
 E(910, "hipErrorGraphExecUpdateFailure", "the graph update was not performed because it included changes which violated constraints specific to instantiated graph update")
-E(911, "hipErrorInvalidChannelDescriptor", "invalid channel descriptor")
-E(912, "hipErrorInvalidTexture", "invalid texture")
+E(911, "hipErrorInvalidChannelDescriptor", "invalid resource description of texture passed to the api")
+E(912, "hipErrorInvalidTexture", "invalid texture object passed to the api")
 E(999, "hipErrorUnknown", "unknown error")
 E(1052, "hipErrorRuntimeMemory", "runtime memory call returned error")
 E(1053, "hipErrorRuntimeOther", "runtime call other than memory returned error")

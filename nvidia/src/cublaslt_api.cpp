@@ -1786,3 +1786,21 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t, cublasLtMat
   result->wavesCount = 1.0f;
   return CUBLAS_STATUS_SUCCESS;
 }
+
+// The two stream forms cublasLt.h of CUDA 13.5 declares (cublasLtMatmulAlgoGetHeuristicForStream, cublasLtMatmulAlgoCheckForStream;
+// read from that header, 2026-12-08, not run against NVIDIA's library). The header says the stream gives "the execution context"
+// and "context limitations", and the status codes are those of the calls without it; the device here has one context and no
+// limitation a stream could change, so each answers what the call without the stream answers.
+VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristicForStream(
+    cublasLtHandle_t h, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t pref, int requested,
+    cublasLtMatmulHeuristicResult_t* results, int* returned, cudaStream_t) {
+  return cublasLtMatmulAlgoGetHeuristic(h, desc, Adesc, Bdesc, Cdesc, Ddesc, pref, requested, results, returned);
+}
+VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoCheckForStream(cublasLtHandle_t h, cublasLtMatmulDesc_t desc,
+                                                            cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+                                                            cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc,
+                                                            const cublasLtMatmulAlgo_t* algo,
+                                                            cublasLtMatmulHeuristicResult_t* result, cudaStream_t) {
+  return cublasLtMatmulAlgoCheck(h, desc, Adesc, Bdesc, Cdesc, Ddesc, algo, result);
+}

@@ -1,6 +1,6 @@
 // Every error code's name and text, from hipGetErrorName/String and their
 // driver forms, for each value from 0 to 1100 that either knows: what
-// rocm/errors.expected holds as ROCm 7.1's own libamdhip64 answers it (over
+// rocm/errors.expected holds as ROCm 7.2.0's own libamdhip64 answers it (over
 // this HSA runtime), line for line. Built by build.sh; run_hipcc.sh diffs.
 #include <hip/hip_runtime.h>
 
