@@ -238,5 +238,15 @@ check("pyproject.toml uses the in-tree backend and the project name the backend 
       'build-backend = "pantheonsim_backend"' in open(os.path.join(ROOT, "pyproject.toml")).read()
       and 'name = "pantheonsim"' in open(os.path.join(ROOT, "pyproject.toml")).read())
 
+# --- 5. the release checklist the owner follows ----------------------------------------------------------------------
+checklist = open(os.path.join(ROOT, "docs", "release-checklist.md")).read()
+check("the release checklist names the workflow file, both environments and both project names the workflow and pyproject use",
+      "publish-pypi.yml" in checklist and "`pypi`" in checklist and "`testpypi`" in checklist
+      and "`pantheonsim-cu12`" in checklist and "owner" in checklist.lower() and "pantheongpu" in checklist
+      and re.search(r"name: \$\{\{ inputs\.repository \}\}", pub) is not None)
+check("the recipe's maintainers are the two GitHub accounts the checklist names",
+      re.search(r"recipe-maintainers:\n\s+- saqibkh\n\s+- maheenkhalid96", meta) is not None
+      and "saqibkh" in checklist and "maheenkhalid96" in checklist)
+
 print("\n%s" % ("FAIL: %d check(s) failed" % len(failures) if failures else "PASS: packaging checks"))
 sys.exit(1 if failures else 0)

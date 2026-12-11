@@ -174,6 +174,8 @@ Per release, in this order:
 
 ### One-time steps only the project owner can do
 
+The click-by-click version, with the exact field values, is [release-checklist.md](release-checklist.md).
+
 - **Reserve the PyPI names.** `pantheonsim` and `pantheonsim-cu12` are both free (checked 2026-12-09: pypi.org answers 404 for them,
   and for `pantheon-sim`). A project name is created by its first upload, so reserve them with a *pending trusted publisher*: sign in at
   pypi.org, Account settings, Publishing, "Add a new pending publisher", once for each name, with owner `pantheongpu`, repository
