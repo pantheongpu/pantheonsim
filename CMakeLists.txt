@@ -2608,6 +2608,10 @@ vgpu_unit_test(test_ptx_link)
 target_include_directories(test_ptx_link PRIVATE nvidia/src)
 target_sources(test_ptx_link PRIVATE nvidia/src/fatbin.cpp nvidia/src/ptx_link.cpp)
 target_link_libraries(test_ptx_link PRIVATE ${CMAKE_DL_LIBS})
+vgpu_unit_test(test_fatbin_zstd_threads)
+target_include_directories(test_fatbin_zstd_threads PRIVATE nvidia/src)
+target_sources(test_fatbin_zstd_threads PRIVATE nvidia/src/fatbin.cpp)
+target_link_libraries(test_fatbin_zstd_threads PRIVATE ${CMAKE_DL_LIBS})
 
 # The C harness: an "external application" built with a plain C compiler
 # against the documented ABI only (vgpu_cuda.h + libvgpucuda.so).
