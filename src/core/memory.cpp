@@ -306,7 +306,7 @@ bool MemoryManager::heap_contains(uint64_t addr) const {
 
 const MemoryManager::Allocation* MemoryManager::resolve_mapped(uint64_t addr, uint64_t len,
                                                                const char* op, uint64_t* base_out,
-                                                               bool writing) const {
+                                                               bool writing, const MemoryManager* accessor) const {
   if (maps_.empty() && reserved_.empty()) return nullptr;
   auto mu = maps_.upper_bound(addr);
   if (mu != maps_.begin()) {
@@ -329,6 +329,16 @@ const MemoryManager::Allocation* MemoryManager::resolve_mapped(uint64_t addr, ui
         throw Error::make(Err::InvalidPointer, op, " at ", Hex{addr},
                           " is through a read-only mapping (cuMemSetAccess granted read access "
                           "only)");
+      // Per-device access: only another device's kernel is held to it (the owner's own and host-side accesses stay as the flags above say).
+      if (__builtin_expect(m.restricted, 0) && accessor && accessor != this) {
+        const unsigned dev = static_cast<unsigned>((accessor->va_base_ - kDeviceVaBase) / kDeviceVaStride);
+        if (!((m.read_mask >> dev) & 1))
+          throw Error::make(Err::InvalidPointer, op, " at ", Hex{addr}, " is mapped but device ", dev,
+                            " has not been given access to it (cuMemSetAccess)");
+        if (writing && !((m.write_mask >> dev) & 1))
+          throw Error::make(Err::InvalidPointer, op, " at ", Hex{addr}, " is through a mapping device ", dev,
+                            " may only read (cuMemSetAccess granted it read access only)");
+      }
       const auto h = handles_.find(m.handle);
       if (h == handles_.end())
         throw Error::make(Err::Internal, op, " at ", Hex{addr}, ": mapping has no handle");
@@ -363,7 +373,8 @@ uint64_t MemoryManager::mapped_run(uint64_t addr, uint64_t len) const {
 }
 
 const MemoryManager::Allocation& MemoryManager::resolve(uint64_t addr, uint64_t len, const char* op,
-                                                        uint64_t* base_out, bool writing, bool page_slack) const {
+                                                        uint64_t* base_out, bool writing, bool page_slack,
+                                                        const MemoryManager* accessor) const {
   SharedGuard table_guard(table_lock_.get());
   auto up = live_.upper_bound(addr);
   if (up != live_.begin()) {
@@ -395,11 +406,19 @@ const MemoryManager::Allocation& MemoryManager::resolve(uint64_t addr, uint64_t 
       throw Error::make(Err::OutOfBounds, op, " at ", Hex{addr}, " is ", addr - (base + a.size),
                         " bytes past the end of the ", a.size, "-byte allocation at ", Hex{base});
   }
-  if (const Allocation* mapped = resolve_mapped(addr, len, op, base_out, writing)) return *mapped;
+  if (const Allocation* mapped = resolve_mapped(addr, len, op, base_out, writing, accessor)) return *mapped;
   // Another device's window, with peer access enabled to it (set_peer): that device's allocation, and its diagnostics.
-  if (is_device_va(addr) && (addr < va_base_ || addr - va_base_ >= kDeviceVaStride))
-    if (const MemoryManager* peer = peers_->by_window[(addr - kDeviceVaBase) / kDeviceVaStride].load(std::memory_order_acquire))
-      return peer->resolve(addr, len, op, base_out, writing, page_slack);
+  if (is_device_va(addr) && (addr < va_base_ || addr - va_base_ >= kDeviceVaStride)) {
+    const size_t w = (addr - kDeviceVaBase) / kDeviceVaStride;
+    if (const MemoryManager* peer = peers_->by_window[w].load(std::memory_order_acquire))
+      return peer->resolve(addr, len, op, base_out, writing, page_slack, accessor ? accessor : this);
+    // No peer access, but cuMemSetAccess may have granted this device a mapping there: that mapping only.
+    if (const MemoryManager* owner = peers_->vmm_owner[w].load(std::memory_order_acquire)) {
+      SharedGuard owner_guard(owner->table_lock_.get());
+      if (const Allocation* mapped = owner->resolve_mapped(addr, len, op, base_out, writing, accessor ? accessor : this))
+        return *mapped;
+    }
+  }
   // Freed allocation?
   auto fup = freed_.upper_bound(addr);
   if (fup != freed_.begin()) {
@@ -1576,8 +1595,58 @@ void MemoryManager::set_access(uint64_t va, uint64_t size, bool readable, bool w
                         ": ", Hex{at}, " is not the start of a mapping inside that range");
     it->second.readable = readable;
     it->second.writable = writable;
+    it->second.read_mask = readable ? 0xffffffffu : 0;   // every device alike: not restricted
+    it->second.write_mask = writable ? 0xffffffffu : 0;
+    it->second.restricted = false;
     at += it->second.size;
   }
+}
+
+void MemoryManager::set_access_for(uint64_t va, uint64_t size, const DeviceAccess* d, size_t count, int device_count) {
+  if (memo_sink_) memo_sink_->on_poison("set_access");
+  ExclusiveGuard table_guard(table_lock_.get());
+  if (size == 0 || size % kVmmGranularity || va % kVmmGranularity)
+    throw Error::make(Err::InvalidValue, "granting access to ", size, " bytes at ", Hex{va},
+                      ": the address and size must be multiples of the ", kVmmGranularity,
+                      "-byte granularity");
+  for (uint64_t at = va; at < va + size;) {
+    auto it = maps_.find(at);
+    if (it == maps_.end() || it->second.size > va + size - at)
+      throw Error::make(Err::InvalidValue, "granting access to ", size, " bytes at ", Hex{va},
+                        ": ", Hex{at}, " is not the start of a mapping inside that range");
+    at += it->second.size;
+  }
+  const uint32_t all = device_count >= 32 ? 0xffffffffu : ((1u << device_count) - 1);
+  for (uint64_t at = va; at < va + size;) {
+    Mapping& m = maps_.find(at)->second;
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t bit = 1u << d[i].dev;
+      m.read_mask = d[i].readable || d[i].writable ? (m.read_mask | bit) : (m.read_mask & ~bit);
+      m.write_mask = d[i].writable ? (m.write_mask | bit) : (m.write_mask & ~bit);
+    }
+    m.readable = m.read_mask != 0;
+    m.writable = m.write_mask != 0;
+    // Uniform when every device has the same answer for reading and for writing: then the flags above are the whole story.
+    const bool uniform_r = m.read_mask == 0 || (m.read_mask & all) == all;
+    const bool uniform_w = m.write_mask == 0 || (m.write_mask & all) == all;
+    m.restricted = !(uniform_r && uniform_w);
+    at += m.size;
+  }
+}
+
+bool MemoryManager::access_for(uint64_t va, int dev, bool* readable, bool* writable) const {
+  SharedGuard table_guard(table_lock_.get());
+  auto mu = maps_.upper_bound(va);
+  if (mu == maps_.begin()) return false;
+  auto prev = std::prev(mu);
+  if (va - prev->first >= prev->second.size) return false;
+  const Mapping& m = prev->second;
+  // Uniform mapping: every device has the mapping's flags. Restricted: the masks say.
+  const bool r = m.restricted ? ((m.read_mask >> dev) & 1) : m.readable;
+  const bool w = m.restricted ? ((m.write_mask >> dev) & 1) : m.writable;
+  if (readable) *readable = r;
+  if (writable) *writable = w;
+  return true;
 }
 
 bool MemoryManager::access_at(uint64_t va, bool* readable, bool* writable) const {
@@ -1979,6 +2048,18 @@ void MemoryManager::set_peer(MemoryManager& peer, bool enabled) {
   }
 }
 
+void MemoryManager::link_vmm_owner(MemoryManager& owner) {
+  if (&owner == this) return;
+  const uint64_t w = (owner.va_base_ - kDeviceVaBase) / kDeviceVaStride;
+  if (w >= kDeviceVaWindows) return;
+  std::lock_guard<std::mutex> g(peers_->mu);
+  if (peers_->vmm_owner[w].load(std::memory_order_relaxed)) return;
+  peers_->vmm_owner[w].store(&owner, std::memory_order_release);
+  // Counted as a link so the launch cache stops trusting its history of both devices' memory, as set_peer does.
+  peers_->links.fetch_add(1, std::memory_order_relaxed);
+  owner.peers_->links.fetch_add(1, std::memory_order_relaxed);
+}
+
 bool MemoryManager::find_allocation(uint64_t addr, uint64_t* base, uint64_t* size) const {
   SharedGuard table_guard(table_lock_.get());
   auto up = live_.upper_bound(addr);
@@ -2117,7 +2198,7 @@ void MemoryManager::store_quad(uint64_t addr, const uint64_t in[2]) {
   }
   uint64_t base = 0;
   auto& a = const_cast<Allocation&>(
-      resolve_scalar(addr, 16, "device memory write", &base, /*writing=*/false, /*page_slack=*/false));
+      resolve_scalar(addr, 16, "device memory write", &base, /*writing=*/true, /*page_slack=*/false));
   const uint64_t off = addr - base;
   const uint64_t chunk_idx = off / kChunkSize;
   uint8_t* chunk = a.chunks[chunk_idx].load(std::memory_order_acquire);
@@ -2195,7 +2276,7 @@ MemoryManager::ScalarAt MemoryManager::scalar_location(uint64_t addr, uint32_t s
   }
   uint64_t base = 0;
   auto& a = const_cast<Allocation&>(resolve_scalar(addr, size, create ? "device memory write" : "device memory read",
-                                                   &base, /*writing=*/false, /*page_slack=*/!create));
+                                                   &base, /*writing=*/create, /*page_slack=*/!create));
   const uint64_t off = addr - base;
   const uint64_t chunk_idx = off / kChunkSize;
   uint8_t* chunk = a.chunks[chunk_idx].load(std::memory_order_acquire);

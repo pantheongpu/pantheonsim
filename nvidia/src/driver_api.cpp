@@ -2411,22 +2411,29 @@ static CUresult cuMemSetAccess_impl(CUdeviceptr ptr, size_t size, const CUmemAcc
   return api("cuMemSetAccess", true, false, [&](ShimState& s) {
     if (!desc || count == 0) return CUDA_ERROR_INVALID_VALUE;
     vgpu::MemoryManager& mem = owner_memory(s, ptr);
-    // Each descriptor names a device and what it may do. The engine keeps one
-    // set of flags per mapping, which is the right model while every device
-    // here reaches the memory through the same address.
-    bool readable = false, writable = false;
+    // Each descriptor names a device and what it may do (documented in the CUDA driver API for cuMemSetAccess: access is set "for each
+    // location specified in desc"; a device not named keeps what it had). The engine keeps the access per device, and a device that is
+    // given any access to a mapping of another device's memory may reach it without cuCtxEnablePeerAccess (CUDA programming guide,
+    // virtual memory management: the grant is the peer access for that mapping). Validated whole before anything changes.
+    std::vector<vgpu::MemoryManager::DeviceAccess> grants;
+    grants.reserve(count);
     for (size_t i = 0; i < count; ++i) {
       if (desc[i].location.type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_INVALID_VALUE;
       if (desc[i].location.id < 0 || desc[i].location.id >= s.rt->device_count())
         return CUDA_ERROR_INVALID_DEVICE;
+      vgpu::MemoryManager::DeviceAccess g;
+      g.dev = desc[i].location.id;
       switch (desc[i].flags) {
-        case CU_MEM_ACCESS_FLAGS_PROT_READWRITE: readable = writable = true; break;
-        case CU_MEM_ACCESS_FLAGS_PROT_READ: readable = true; break;
+        case CU_MEM_ACCESS_FLAGS_PROT_READWRITE: g.readable = g.writable = true; break;
+        case CU_MEM_ACCESS_FLAGS_PROT_READ: g.readable = true; break;
         case CU_MEM_ACCESS_FLAGS_PROT_NONE: break;
         default: return CUDA_ERROR_INVALID_VALUE;
       }
+      grants.push_back(g);
     }
-    mem.set_access(ptr, size, readable, writable);
+    mem.set_access_for(ptr, size, grants.data(), grants.size(), s.rt->device_count());
+    for (const auto& g : grants)
+      if (g.readable) s.rt->device(g.dev).memory().link_vmm_owner(mem);
     return CUDA_SUCCESS;
   });
 }
@@ -2440,7 +2447,7 @@ static CUresult cuMemGetAccess_impl(unsigned long long* flags, const CUmemLocati
     if (location->type != CU_MEM_LOCATION_TYPE_DEVICE) return CUDA_ERROR_INVALID_VALUE;
     if (location->id < 0 || location->id >= s.rt->device_count()) return CUDA_ERROR_INVALID_DEVICE;
     bool readable = false, writable = false;
-    if (!owner_memory(s, ptr).access_at(ptr, &readable, &writable)) return CUDA_ERROR_INVALID_VALUE;
+    if (!owner_memory(s, ptr).access_for(ptr, location->id, &readable, &writable)) return CUDA_ERROR_INVALID_VALUE;
     *flags = writable ? CU_MEM_ACCESS_FLAGS_PROT_READWRITE
                       : readable ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_NONE;
     return CUDA_SUCCESS;

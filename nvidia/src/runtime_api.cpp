@@ -871,6 +871,24 @@ bool registered_ptx(State& s, RegisteredModule& m) {
   return m.has_ptx;
 }
 
+// Said when a launch names a stub nothing registered (pantheonsim #785). The registration is done by code nvcc put in
+// the application, before this runtime is called, so the runtime can only say where the stub lives. A shared library
+// built with -rdc=true device-links itself, and its link stub registers the library's kernels only once both of its
+// objects (the library's and libcudadevrt's) have called it. libcudadevrt's call goes to a symbol named after
+// libcudadevrt's module id, which every -rdc library and every executable that links one defines: the dynamic loader
+// binds the library's call to the executable's copy, the library's stub is called once instead of twice, and its
+// kernels are never registered. Linking the library with -Xlinker -Bsymbolic keeps the call inside it.
+void unregistered_stub_hint(const void* func) {
+  Dl_info info{};
+  if (!func || !dladdr(func, &info) || !info.dli_fname) return;
+  std::fprintf(stderr,
+               "[vgpu] the stub lies in %s. If that is a shared library built with -rdc=true, its device-link "
+               "registration never completed: its call for libcudadevrt was bound to another object's "
+               "__cudaRegisterLinkedBinary_* symbol of the same name. Link the library with -Xlinker -Bsymbolic "
+               "(pantheonsim #785)\n",
+               info.dli_fname);
+}
+
 // The registered kernel for a host stub, with its module settled. When translation units built for different
 // architectures each registered the stub (the same template kernel instantiated in a unit for sm_80 and another
 // for sm_90 only), the module this device has code for is used: the newest registration that does, else the
@@ -1343,7 +1361,17 @@ VGPU_EXPORT void** __cudaRegisterFatBinary(void* fatCubin) {
     rm->fatbin = fatCubin;
     RegisteredModule* raw = rm.get();
     s.modules.push_back(std::move(rm));
-    if (trace()) std::fprintf(stderr, "[vgpu][trace] __cudaRegisterFatBinary -> %p\n", (void*)raw);
+    if (trace()) {
+      // What the wrapper says it is (magic, version; version 2 carries the relocatable fatbins of a -rdc build), so a
+      // trace shows which registration belongs to which binary.
+      int magic = 0, version = 0;
+      if (fatCubin) {
+        std::memcpy(&magic, fatCubin, 4);
+        std::memcpy(&version, static_cast<const uint8_t*>(fatCubin) + 4, 4);
+      }
+      std::fprintf(stderr, "[vgpu][trace] __cudaRegisterFatBinary -> %p (wrapper %p, magic 0x%x, version %d)\n",
+                   (void*)raw, fatCubin, static_cast<unsigned>(magic), version);
+    }
     return reinterpret_cast<void**>(raw);
   } catch (const std::exception& e) {
     if (!quiet()) std::fprintf(stderr, "[vgpu] __cudaRegisterFatBinary: %s\n", e.what());
@@ -1351,7 +1379,18 @@ VGPU_EXPORT void** __cudaRegisterFatBinary(void* fatCubin) {
   }
 }
 
-VGPU_EXPORT void __cudaRegisterFatBinaryEnd(void**) {}
+// The end of a binary's registration: what the trace says it registered, so a binary that registered no kernel (a
+// -rdc build whose entity callback never ran) is visible as such.
+VGPU_EXPORT void __cudaRegisterFatBinaryEnd(void** fatCubinHandle) {
+  if (!trace()) return;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  size_t kernels = 0;
+  for (const auto& kv : s.kernels)
+    if (reinterpret_cast<void**>(kv.second.mod) == fatCubinHandle) ++kernels;
+  std::fprintf(stderr, "[vgpu][trace] __cudaRegisterFatBinaryEnd: %p holds %zu registered kernel stubs\n",
+               (void*)fatCubinHandle, kernels);
+}
 VGPU_EXPORT void __cudaUnregisterFatBinary(void**) {}
 // nvcc's host code calls this before its first use of a __managed__ variable
 // (through __nv_init_managed_rt): the module has to be loaded for the variable
@@ -1930,8 +1969,10 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
   const auto body = [&](State& s) -> cudaError_t {
     auto it = find_kernel(s, func);
     if (it == s.kernels.end()) {
-      if (!quiet())
+      if (!quiet()) {
         std::fprintf(stderr, "[vgpu] cudaLaunchKernel: unregistered kernel stub %p\n", func);
+        unregistered_stub_hint(func);
+      }
       return cudaErrorInvalidDeviceFunction;
     }
     KernelInfo& ki = it->second;

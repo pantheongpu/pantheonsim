@@ -4,11 +4,11 @@
 //   group_ok_       cuCtxEnablePeerAccess, then a kernel on device 1 sums, stores into and atomically adds to device 0's memory.
 //   group_without_  the same read without enabling peer access: the kernel faults (CUDA_ERROR_ILLEGAL_ADDRESS), as on a card.
 //   group_disabled_ enabled and disabled again: the same fault.
-//   group_vmm_enabled_ / group_vmm_noenable_
-//                   a physical allocation made on device 1 (cuMemCreate), mapped, cuMemSetAccess for device 0 only; a kernel on
-//                   device 0 reads it, with peer access enabled (device 0 to 1) and without. CUDA's documentation has the
-//                   cuMemSetAccess grant make the memory reachable from the granted device; what the simulator does without
-//                   cuCtxEnablePeerAccess is printed, and is the open question on #787 (the test accepts either answer).
+//   group_vmm_*     a physical allocation made on device 1 (cuMemCreate), mapped, cuMemSetAccess per device (access is per location,
+//                   from the CUDA driver API documentation): a grant to device 0 makes the mapping reachable from its kernel with or
+//                   without cuCtxEnablePeerAccess; a mapping only device 1 was granted faults a device 0 kernel (illegal address);
+//                   read-only for device 0 faults its store; a mapping both devices were granted behaves as before (regression);
+//                   cuMemGetAccess answers per location. Documented behaviour, not measured on a card.
 // One process per group (a fault ends the context): the filter argument picks the group.
 #include <cuda.h>
 
@@ -181,10 +181,13 @@ VTEST(group_disabled_the_read_faults_after_peer_access_is_disabled) {
 
 namespace {
 
+enum class Grant { kBothRW, kDevice0Only, kDevice1Only, kDevice0Read };
+
 // A 2 MiB physical allocation on device 1, mapped into a range reserved with device 1's context current (so it sits in
-// device 1's address window), filled with 0..kN-1 by device 1 and then granted to device 0 only. Returns the mapping's
-// address; the kernel under test runs on device 0.
-CUdeviceptr vmm_on_device1(Pair& p, size_t* size_out) {
+// device 1's address window), filled with 0..kN-1 by device 1 and then granted as `g` says. Returns the mapping's address; the
+// kernel under test runs on device 0. Per the CUDA driver API documentation a cuMemSetAccess call sets the flags "for each
+// location specified in desc", so a device that is to lose access is named with PROT_NONE.
+CUdeviceptr vmm_on_device1(Pair& p, size_t* size_out, Grant g) {
   CUmemAllocationProp prop;
   std::memset(&prop, 0, sizeof prop);
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -198,54 +201,156 @@ CUdeviceptr vmm_on_device1(Pair& p, size_t* size_out) {
   CUdeviceptr va = 0;
   if (cuMemAddressReserve(&va, gran, 0, 0, 0) != CUDA_SUCCESS) throw vtest::Failure("cuMemAddressReserve failed");
   if (cuMemMap(va, gran, 0, h, 0) != CUDA_SUCCESS) throw vtest::Failure("cuMemMap failed");
-  CUmemAccessDesc both[2];
-  std::memset(both, 0, sizeof both);
-  for (int i = 0; i < 2; ++i) {
-    both[i].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    both[i].location.id = i;
-    both[i].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  }
-  if (cuMemSetAccess(va, gran, both, 2) != CUDA_SUCCESS) throw vtest::Failure("cuMemSetAccess (both) failed");
+  auto set = [&](CUmemAccess_flags f0, CUmemAccess_flags f1) {
+    CUmemAccessDesc d[2];
+    std::memset(d, 0, sizeof d);
+    for (int i = 0; i < 2; ++i) {
+      d[i].location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+      d[i].location.id = i;
+      d[i].flags = i == 0 ? f0 : f1;
+    }
+    return cuMemSetAccess(va, gran, d, 2);
+  };
+  if (set(CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ACCESS_FLAGS_PROT_READWRITE) != CUDA_SUCCESS)
+    throw vtest::Failure("cuMemSetAccess (both) failed");
   std::vector<uint32_t> h32(kN);
   for (uint32_t i = 0; i < kN; ++i) h32[i] = i;
   if (cuMemcpyHtoD(va, h32.data(), kN * 4) != CUDA_SUCCESS) throw vtest::Failure("filling the mapping failed");
-  // Now device 0 only.
-  if (cuMemSetAccess(va, gran, both, 1) != CUDA_SUCCESS) throw vtest::Failure("cuMemSetAccess (device 0) failed");
+  CUresult rc = CUDA_SUCCESS;
+  switch (g) {
+    case Grant::kBothRW: break;
+    case Grant::kDevice0Only: rc = set(CU_MEM_ACCESS_FLAGS_PROT_READWRITE, CU_MEM_ACCESS_FLAGS_PROT_NONE); break;
+    case Grant::kDevice1Only: rc = set(CU_MEM_ACCESS_FLAGS_PROT_NONE, CU_MEM_ACCESS_FLAGS_PROT_READWRITE); break;
+    case Grant::kDevice0Read: rc = set(CU_MEM_ACCESS_FLAGS_PROT_READ, CU_MEM_ACCESS_FLAGS_PROT_READWRITE); break;
+  }
+  if (rc != CUDA_SUCCESS) throw vtest::Failure("the final cuMemSetAccess failed");
   *size_out = gran;
   return va;
 }
 
+CUdeviceptr result_word_on_device0(Pair& p) {
+  cuCtxSetCurrent(p.d0.ctx);
+  CUdeviceptr r = 0;
+  cuMemAlloc(&r, 4);
+  cuMemsetD32(r, 0, 1);
+  return r;
+}
+
 }  // namespace
 
+// Granted to device 0 only, peer access enabled: device 0 reads it.
 VTEST(group_vmm_enabled_device0_reads_device1_mapping_with_peer_access) {
   Pair p;
   size_t gran = 0;
-  const CUdeviceptr va = vmm_on_device1(p, &gran);
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice0Only);
   cuCtxSetCurrent(p.d0.ctx);
   VCHECK_EQ(cuCtxEnablePeerAccess(p.d1.ctx, 0), CUDA_SUCCESS);
-  CUdeviceptr res0 = 0;
-  cuMemAlloc(&res0, 4);
-  cuMemsetD32(res0, 0, 1);
-  const CUresult rc = p.run_sum(p.d0, va, res0);
-  std::printf("NOTE vmm, peer access enabled: kernel on device 0 reads device 1's mapping: rc=%d sum=%u\n", (int)rc,
-              rc == CUDA_SUCCESS ? read_word(p.d0, res0) : 0u);
-  VCHECK_EQ(rc, CUDA_SUCCESS);
+  const CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_SUCCESS);
   VCHECK_EQ(read_word(p.d0, res0), kSum);
 }
 
-VTEST(group_vmm_noenable_device0_reads_device1_mapping_without_peer_access) {
+// The grant is what makes the mapping reachable from device 0 (CUDA programming guide, virtual memory management): no
+// cuCtxEnablePeerAccess. Documented, not measured on a card.
+VTEST(group_vmm_noenable_device0_reads_device1_mapping_granted_without_peer_access) {
   Pair p;
   size_t gran = 0;
-  const CUdeviceptr va = vmm_on_device1(p, &gran);
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice0Only);
+  const CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_SUCCESS);
+  VCHECK_EQ(read_word(p.d0, res0), kSum);
+}
+
+// The failing scenario of #787: only device 1 was granted, so device 0's kernel faults, with peer access enabled and without.
+VTEST(group_vmm_ungranted_enabled_device0_faults_when_only_device1_was_granted) {
+  Pair p;
+  size_t gran = 0;
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice1Only);
   cuCtxSetCurrent(p.d0.ctx);
-  CUdeviceptr res0 = 0;
-  cuMemAlloc(&res0, 4);
-  cuMemsetD32(res0, 0, 1);
-  const CUresult rc = p.run_sum(p.d0, va, res0);
-  std::printf("NOTE vmm, peer access NOT enabled: kernel on device 0 reads device 1's mapping: rc=%d (0 success, 700 illegal address)\n",
-              (int)rc);
-  VCHECK(rc == CUDA_SUCCESS || rc == CUDA_ERROR_ILLEGAL_ADDRESS);
-  if (rc == CUDA_SUCCESS) VCHECK_EQ(read_word(p.d0, res0), kSum);
+  VCHECK_EQ(cuCtxEnablePeerAccess(p.d1.ctx, 0), CUDA_SUCCESS);
+  const CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_ERROR_ILLEGAL_ADDRESS);
+}
+
+VTEST(group_vmm_ungranted_noenable_device0_faults_when_only_device1_was_granted) {
+  Pair p;
+  size_t gran = 0;
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice1Only);
+  const CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_ERROR_ILLEGAL_ADDRESS);
+}
+
+// Read-only for device 0: its read works, its store faults.
+VTEST(group_vmm_readonly_read_ok) {
+  Pair p;
+  size_t gran = 0;
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice0Read);
+  const CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_SUCCESS);
+  VCHECK_EQ(read_word(p.d0, res0), kSum);
+}
+
+VTEST(group_vmm_readonly_store_faults) {
+  Pair p;
+  size_t gran = 0;
+  CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice0Read);
+  CUdeviceptr counter = result_word_on_device0(p);
+  cuCtxSetCurrent(p.d0.ctx);
+  void* params[] = {&va, &counter};
+  VCHECK_EQ(cuLaunchKernel(p.d0.wr, 1, 1, 1, kThreads, 1, 1, 0, nullptr, params, nullptr), CUDA_SUCCESS);
+  VCHECK_EQ(cuCtxSynchronize(), CUDA_ERROR_ILLEGAL_ADDRESS);
+}
+
+// Regression: a mapping every device was granted behaves as it did, from either device, with no peer access enabled.
+VTEST(group_vmm_all_granted_both_devices_read_and_write) {
+  Pair p;
+  size_t gran = 0;
+  CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kBothRW);
+  CUdeviceptr res0 = result_word_on_device0(p);
+  VCHECK_EQ(p.run_sum(p.d0, va, res0), CUDA_SUCCESS);
+  VCHECK_EQ(read_word(p.d0, res0), kSum);
+  CUdeviceptr res1 = 0;
+  cuCtxSetCurrent(p.d1.ctx);
+  cuMemAlloc(&res1, 4);
+  cuMemsetD32(res1, 0, 1);
+  VCHECK_EQ(p.run_sum(p.d1, va, res1), CUDA_SUCCESS);
+  VCHECK_EQ(read_word(p.d1, res1), kSum);
+  void* params[] = {&va, &res0};
+  cuCtxSetCurrent(p.d0.ctx);
+  VCHECK_EQ(cuMemsetD32(res0, 0, 1), CUDA_SUCCESS);   // the sum run left kSum in it
+  VCHECK_EQ(cuLaunchKernel(p.d0.wr, 1, 1, 1, kThreads, 1, 1, 0, nullptr, params, nullptr), CUDA_SUCCESS);
+  VCHECK_EQ(cuCtxSynchronize(), CUDA_SUCCESS);
+  VCHECK_EQ(read_word(p.d0, res0), kThreads);   // the counter: every thread added one
+}
+
+// cuMemGetAccess answers per location.
+VTEST(group_vmm_getaccess_per_location) {
+  Pair p;
+  size_t gran = 0;
+  const CUdeviceptr va = vmm_on_device1(p, &gran, Grant::kDevice0Read);
+  CUmemLocation loc;
+  std::memset(&loc, 0, sizeof loc);
+  loc.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  unsigned long long f = 99;
+  loc.id = 0;
+  VCHECK_EQ(cuMemGetAccess(&f, &loc, va), CUDA_SUCCESS);
+  VCHECK_EQ(f, (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_READ);
+  loc.id = 1;
+  VCHECK_EQ(cuMemGetAccess(&f, &loc, va), CUDA_SUCCESS);
+  VCHECK_EQ(f, (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_READWRITE);
+  // Revoke device 1 by name: device 0 keeps its read access (a device not named keeps what it had).
+  CUmemAccessDesc d;
+  std::memset(&d, 0, sizeof d);
+  d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  d.location.id = 1;
+  d.flags = CU_MEM_ACCESS_FLAGS_PROT_NONE;
+  VCHECK_EQ(cuMemSetAccess(va, gran, &d, 1), CUDA_SUCCESS);
+  loc.id = 1;
+  VCHECK_EQ(cuMemGetAccess(&f, &loc, va), CUDA_SUCCESS);
+  VCHECK_EQ(f, (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_NONE);
+  loc.id = 0;
+  VCHECK_EQ(cuMemGetAccess(&f, &loc, va), CUDA_SUCCESS);
+  VCHECK_EQ(f, (unsigned long long)CU_MEM_ACCESS_FLAGS_PROT_READ);
 }
 
 VTEST_MAIN
