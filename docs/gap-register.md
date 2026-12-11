@@ -162,6 +162,13 @@ health-surface refusals, which are far more numerous than the ones named here.
     (interpreter.cpp, `map.oob_nan` in the tile load; tests/unit/test_hopper.cpp). What is not
     established is the exact value the hardware writes, which the ISA does not
     state; treat it as unverified, not as unsupported.
+  - Unverified, not unsupported: a tensor map's allocation class (PTX ISA 9.5,
+    `tensormap.replace .alloc_class` and `tensormap.query.alloc_class_large`) is kept
+    and reported (tensormap.hpp, `alloc_large`), but `cuTensorMapEncodeTiled` always
+    makes a small map; the class `CU_TENSOR_MAP_ALLOC_CLASS_AUTO` gives on a card where
+    it matters, and `cuTensorMapSetAllocationClass`, are not measured (an L4 refuses to
+    encode a map, and the driver call stays refused here). See nvidia/docs/blackwell.md,
+    "PTX ISA 9.5".
   - Done, so not refused: `wgmma`, TMA, mbarrier transaction counts,
     `barrier.cluster`, distributed shared memory, tcgen05 `.ws`, textures,
     surfaces, grid sync (see the "Implemented: Hopper, Blackwell..." section).

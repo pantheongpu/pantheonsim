@@ -5237,6 +5237,15 @@ class Interpreter {
       case Sreg::ReservedSmemCap: return reserved_smem_base() + reserved_smem_bytes();
       case Sreg::GridId: memo::g_reads_gridid.store(true, std::memory_order_relaxed); return grid_id_;
       case Sreg::CurrentGraphExec: return cfg_.current_graph_exec;
+      // %locality_domain_id: "Returns the ID of the locality domain on which the calling thread's cluster was launched ...
+      // in the range [0, N) where N is the number of locality domains on the device", and
+      // %locality_domain_supplemental_sm: "Returns 0 if the SM on which the calling thread's CTA was launched belongs to the
+      // per-locality-domain guaranteed minimum set of SMs" (PTX ISA 9.5, 10.36-37). A simulated device is one domain whose
+      // guaranteed set is all of its SMs -- what an L4 reports (driver 620.70.10: CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT 1,
+      // CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT 58, its SM count) -- so both are 0. The SASS engine gives the
+      // same: ptxas reads them from a per-SM table in constant bank 0 (at 0x40 on sm_100) that a launch here leaves zero.
+      case Sreg::LocalityDomainId: return 0;
+      case Sreg::LocalityDomainSupplementalSm: return 0;
       // Not PTX registers: the ones a SPIR-V / OpenCL frontend reads (see Sreg).
       case Sreg::WarpSize: return W_;
       case Sreg::GlobalOffsetX: return cfg_.global_offset[0];
@@ -8415,6 +8424,29 @@ class Interpreter {
       exec_tensormap_replace(w, ctx, ins, *op, m);
       return;
     }
+    if (const auto* op = std::get_if<OpTensormapQuery>(&ins.op)) {
+      // tensormap.query.alloc_class_large: "set to True only if the tensor-map object's allocation class has been set to
+      // large" -- the class bit tensormap.replace and the encoder keep (vgpu/exec/tensormap.hpp).
+      Lanes _s_a;
+      const Lanes& base = addr_base(w, ctx, ins, op->addr, _s_a);
+      // A parameter's or constant's address is already its generic one (see OpCvta).
+      const uint64_t sbase = op->space == Space::Param ? 0 : space_base(op->space);
+      Mask& p = pred_slot(w, op->dst);
+      for (uint32_t lane = 0; lane < W_; ++lane) {
+        if (!(m & (Mask{1} << lane))) continue;
+        const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op->addr.offset);
+        if (addr % 64) ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess, "a tensor map must be 64-byte aligned");
+        uint64_t q[16];
+        for (int i = 0; i < 16; ++i) q[i] = load_routed(w, ctx, ins, lane, addr + 8 * i, 8);
+        exec::TensorMap t;
+        if (!t.decode(q))
+          ctx_fail(ins, static_cast<int>(lane), Err::InvalidValue,
+                   "tensormap.query on 128 bytes that are not a tensor map made by cuTensorMapEncodeTiled (or a copy of one)");
+        if (t.alloc_large) p |= Mask{1} << lane;
+        else p &= ~(Mask{1} << lane);
+      }
+      return;
+    }
     if (const auto* op = std::get_if<OpTensormapCopy>(&ins.op)) {
       // A plain 128-byte copy; the proxy fence it carries orders it before
       // the tensor-map reads that follow, which here are ordinary loads.
@@ -8843,13 +8875,18 @@ class Interpreter {
             // reciprocal or ex2 too small to be normal is 0 (an RTX 3060's).
             if (vgpu::mufu::enabled()) {
               // The card's approximation, formed as ptxas forms it around the one instruction (approx32 below).
-              r[lane] = approx32(op->op, op->ftz, static_cast<uint32_t>(v[lane]));
+              r[lane] = approx32(op->op, op->ftz, static_cast<uint32_t>(v[lane]), op->two_pi);
               continue;
             }
             float x = f32(v[lane]);
             if (op->ftz && std::fpclassify(x) == FP_SUBNORMAL) x = std::copysign(0.0f, x);
             float y;
-            if (op->op == MathOp::Sin || op->op == MathOp::Cos) {
+            if (op->two_pi) {
+              // sin.approx.2pi.ftz and cos.approx.2pi.ftz: the angle is already in turns, the unit's own operand (MUFU flushes
+              // a subnormal one, and .ftz is required with .2pi).
+              const double angle = static_cast<double>(x) * 6.28318530717958647692;
+              y = static_cast<float>(op->op == MathOp::Sin ? std::sin(angle) : std::cos(angle));
+            } else if (op->op == MathOp::Sin || op->op == MathOp::Cos) {
               // sin.approx and cos.approx take radians; the instruction ptxas makes of them (MUFU.SIN, MUFU.COS) takes turns, and
               // ptxas puts `FMUL.RZ x, 0.15915494` (1 / 2pi as a float, rounded toward zero) in front of it. That product is what
               // the SASS executor's MUFU sees, so it is formed here too: for an argument of many turns the rounding of the
@@ -12708,13 +12745,16 @@ class Interpreter {
   // the card's unit (vgpu/exec/mufu_model.hpp). Read off the SASS of each form:
   //   rcp.approx.ftz, rsqrt.approx.ftz, sqrt.approx.ftz, ex2.approx.ftz, lg2.approx.ftz, tanh.approx    the instruction alone
   //   sin.approx, cos.approx (with or without .ftz)    FMUL.RZ x, 0.15915494 (1 / 2pi cut toward zero), then MUFU.SIN / COS (turns)
+  //   sin.approx.2pi.ftz, cos.approx.2pi.ftz (PTX ISA 9.5)    MUFU.SIN / COS alone (ptxas 13.5, sm_75 to sm_90): the operand
+  //                    is in turns already. An L4 running the PTX gives the bare unit's results on all 2^32 operands
+  //                    (tools/numerics/mufu/l4.2pi-ptx.hashes.txt equals rtx3060.hashes.txt's SIN and COS lines).
   //   rcp.approx       s = 2^24 for |x| below the smallest normal number, 0.25 for |x| above 2^126, else 1:  s * MUFU.RCP(x * s)
   //   rsqrt.approx     |x| below the smallest normal number: MUFU.RSQ(x * 2^24) * 4096
   //   sqrt.approx      the same range: MUFU.SQRT(x * 2^24) * 2^-12
   //   ex2.approx       x below -126: MUFU.EX2(x * 0.5) squared
   //   lg2.approx       |x| below the smallest normal number: MUFU.LG2(x * 2^24) + -24
   // The multiplies and the add outside the instruction are IEEE ones (to nearest, subnormals kept); a NaN is the canonical one.
-  static uint64_t approx32(MathOp op, bool ftz, uint32_t bits) {
+  static uint64_t approx32(MathOp op, bool ftz, uint32_t bits, bool two_pi = false) {
     namespace mu = vgpu::mufu;
     const auto fb = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
     const auto bf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
@@ -12723,8 +12763,8 @@ class Interpreter {
     const bool small = ax < std::numeric_limits<float>::min();   // (false for a NaN, as the SASS's unordered compare leaves it unscaled)
     float y;
     switch (op) {
-      case MathOp::Sin: y = unit(mu::OpSin, mul_rz32(x, 0x1.45f306p-3f)); break;
-      case MathOp::Cos: y = unit(mu::OpCos, mul_rz32(x, 0x1.45f306p-3f)); break;
+      case MathOp::Sin: y = unit(mu::OpSin, two_pi ? x : mul_rz32(x, 0x1.45f306p-3f)); break;
+      case MathOp::Cos: y = unit(mu::OpCos, two_pi ? x : mul_rz32(x, 0x1.45f306p-3f)); break;
       case MathOp::Rcp:
         if (ftz) y = unit(mu::OpRcp, x);
         else {
@@ -13802,7 +13842,7 @@ class Interpreter {
                               const OpTensormapReplace& op, Mask m) {
     Lanes _s_a, _s_v;
     const Lanes base = addr_base(w, ctx, ins, op.addr, _s_a);
-    const Lanes& val = read_operand(w, ctx, ins, op.value, _s_v);
+    const Lanes& val = read_operand(w, ctx, ins, op.value, _s_v);   // (0 for the field-less .alloc_class form)
     const uint64_t sbase = space_base(op.space);
     const bool wide = op.field == TmapField::GlobalAddress || op.field == TmapField::GlobalStride;
     for (uint32_t lane = 0; lane < W_; ++lane) {
@@ -13909,7 +13949,13 @@ class Interpreter {
           if (v > 1) bad("fill mode " + std::to_string(v) + " is not in the ISA's table");
           t.oob_nan = static_cast<uint8_t>(v);
           break;
+        case TmapField::AllocClass: break;   // the class alone, below
       }
+      // The allocation class (PTX ISA 9.5): .alloc_large / .alloc_small set it, .alloc_same leaves it, and a .global_address
+      // replace without one makes it small (the parser turns that into Small). It decides only how wide a window of
+      // out-of-bounds addresses the card's copy engine may generate, which no copy here depends on;
+      // tensormap.query.alloc_class_large reads it back.
+      if (op.alloc != TmapAlloc::Unchanged) t.alloc_large = op.alloc == TmapAlloc::Large;
       t.encode(q);
       for (int i = 0; i < 16; ++i) store_routed(w, ctx, ins, lane, addr + 8 * i, 8, q[i]);
     }
@@ -17724,6 +17770,7 @@ bool plain_for_trial(const ptx::EntryFn& fn, std::set<const ptx::EntryFn*>& seen
         std::holds_alternative<ptx::OpSuld>(op) || std::holds_alternative<ptx::OpSust>(op) || std::holds_alternative<ptx::OpClc>(op) ||
         std::holds_alternative<ptx::OpBulkCopy>(op) || std::holds_alternative<ptx::OpStAsync>(op) ||
         std::holds_alternative<ptx::OpTensormapReplace>(op) || std::holds_alternative<ptx::OpTensormapCopy>(op) ||
+        std::holds_alternative<ptx::OpTensormapQuery>(op) ||
         std::holds_alternative<ptx::OpTcgen05>(op) || std::holds_alternative<ptx::OpWgmma>(op) || std::holds_alternative<ptx::OpCoopMma>(op))
       return false;
     if (const auto* c = std::get_if<ptx::OpCall>(&op)) {

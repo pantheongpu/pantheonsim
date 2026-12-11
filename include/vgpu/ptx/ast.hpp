@@ -116,6 +116,11 @@ enum class Sreg : uint8_t {
   WarpSize,
   GlobalOffsetX, GlobalOffsetY, GlobalOffsetZ,
   WorkDim,
+  // PTX ISA 9.5 (sm_100 and later), after the rest so that no value moves: the locality domain the block's cluster was
+  // launched on, and whether its SM is a supplemental SM of that domain. A simulated device is one locality domain whose
+  // guaranteed set is every SM (as an L4 reports: CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT 1, and _MULTIPROCESSOR_COUNT
+  // its 58 SMs), so both read 0.
+  LocalityDomainId, LocalityDomainSupplementalSm,
 };
 
 // A virtual register reference. `id` is a dense per-kernel index assigned at
@@ -239,7 +244,8 @@ enum class MathOp { Ex2, Lg2, Sin, Cos, Sqrt, Rsqrt, Rcp, Tanh };
 // 32-bit register. The type carries which of f16/bf16 the halves are.
 // round: sqrt/rcp's .rn/.rz/.rm/.rp (the IEEE forms; .approx is left to
 // host precision). ftz: f32 subnormal inputs and results to signed zero.
-struct OpMath { MathOp op; Type ty; bool packed = false; Reg dst; Operand src; FRound round = FRound::Nearest; bool exact = false; bool ftz = false; };
+// two_pi: sin.approx.2pi / cos.approx.2pi (PTX ISA 9.5), the angle in turns rather than radians.
+struct OpMath { MathOp op; Type ty; bool packed = false; Reg dst; Operand src; FRound round = FRound::Nearest; bool exact = false; bool ftz = false; bool two_pi = false; };
 
 // Bitfield extract/insert.
 struct OpBfe { Type ty; Reg dst; Operand a, b, c; };        // b=start, c=len
@@ -639,12 +645,18 @@ struct OpBulkCopy {
 // tensormap.replace (sm_90a): one field of a 128-byte tensor map in global or
 // shared memory rewritten in place, as CUTLASS's grouped GEMMs retarget a map
 // per group. `ord` picks the dimension for the per-dimension fields.
+// AllocClass is the form with no field (`tensormap.replace.tile.alloc_class`, PTX ISA 9.5), which sets the allocation class
+// alone.
 enum class TmapField {
   GlobalAddress, Rank, BoxDim, GlobalDim, GlobalStride, ElementStride,
-  ElemType, InterleaveLayout, SwizzleMode, SwizzleAtomicity, FillMode,
+  ElemType, InterleaveLayout, SwizzleMode, SwizzleAtomicity, FillMode, AllocClass,
 };
+// The allocation class a replace sets (.alloc_small, .alloc_large, .alloc_same; PTX ISA 9.5). A .global_address replace with
+// none sets Small (the ISA's 9.5 clarification); every other field leaves the class as it is.
+enum class TmapAlloc : uint8_t { Unchanged, Small, Large };
 struct OpTensormapReplace {
   TmapField field = TmapField::GlobalAddress;
+  TmapAlloc alloc = TmapAlloc::Unchanged;
   Space space = Space::Generic;
   Addr addr;
   uint32_t ord = 0;
@@ -653,6 +665,8 @@ struct OpTensormapReplace {
   // parser); bytes from 8.5 on.
   bool stride_in_16b = false;
 };
+// tensormap.query.alloc_class_large{.ss}.b1024 p, [addr] (PTX ISA 9.5): p is true when the map's allocation class is large.
+struct OpTensormapQuery { Space space = Space::Generic; Addr addr; Reg dst; };
 // tensormap.cp_fenceproxy: 128 bytes from shared to global memory, fenced
 // for the tensor-map proxy.
 struct OpTensormapCopy { Addr dst; Addr src; };
@@ -1398,7 +1412,7 @@ struct OpCoopMma {
 using Op = std::variant<OpLd, OpSt, OpMov, OpMovPack, OpMovUnpack, OpCvta, OpCvt, OpNot, OpNeg, OpAbs, OpMath, OpBfe, OpBfi,
                         OpBrev, OpPopcClz, OpShfl, OpVote, OpPrmt, OpLop3, OpSlct, OpTestp, OpSad, OpMatch, OpMul24, OpSzext, OpFns, OpMbarrier, OpBfind, OpElect, OpIsSpacep, OpCvtFp8, OpVideo, OpCopysign, OpDp4a, OpBmsk, OpTrap, OpTex, OpTxq, OpSuld, OpSust, OpBarRed, OpMovPred, OpRedux, OpCvtF16x2, OpCvtTf32, OpCvtPack, OpLdMatrix, OpStMatrix, OpMma, OpWgmma, OpTcgen05, OpClc, OpClusterBarrier, OpBulkCopy, OpBulkGroup, OpIntBin, OpMadLo, OpMulWide, OpMadWide, OpMulHi, OpMadHi, OpShf, OpIsTypep, OpStBulk, OpStack,
                         OpFloatBin, OpFloatMinMax3, OpFma, OpF16x2Bin, OpF16x2Fma, OpF16x2Neg, OpF32x2, OpWmmaMma, OpWmmaLoad, OpWmmaStore, OpSetp, OpSet, OpSelp, OpPredBin, OpNotPred, OpAtom, OpBra, OpBrx, OpBar,
-                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapCopy, OpSpCompress, OpSpDecompress, OpPackedInt, OpF8x4Arith, OpLibm, OpWgCollective, OpCoopMma>;
+                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapQuery, OpTensormapCopy, OpSpCompress, OpSpDecompress, OpPackedInt, OpF8x4Arith, OpLibm, OpWgCollective, OpCoopMma>;
 
 // An instruction of the commonest, simplest forms, decoded once at parse time
 // for the interpreter's inner loop. The general Instr is ~1 KB of variant and

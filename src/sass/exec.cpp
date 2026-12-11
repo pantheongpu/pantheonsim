@@ -1074,6 +1074,9 @@ void Runner::build_bank0(const std::vector<std::vector<uint8_t>>& args) {
   //   sm_90              0x0    0xc     SWINHI  0x20    0x28   0xd0       0x208  0x44/0x48
   //   sm_100, sm_120     0x360  0x370   SWINHI  0x2f8   0x37c  0x120      0x358  0x254/0x258
   // (SWINHI: the shared window's high word comes from a special register.)
+  // From 0x40 on sm_100 (ptxas 13.5, sm_100a): a byte per SM, read at (SR_VIRTID >> 22) & 0x7f, whose bit 0 is
+  // %locality_domain_id and bit 2 %locality_domain_supplemental_sm (PTX ISA 9.5). Left zero: one locality domain whose
+  // guaranteed set is every SM, as the PTX engine has it (interpreter.cpp, Sreg::LocalityDomainId).
   const int sm = m_.sm;
   const size_t ntid = sm >= 100 ? 0x360 : 0x0, nctaid = sm >= 100 ? 0x370 : 0xc;
   const size_t local = sm >= 100 ? 0x2f8 : 0x20, stackf = sm >= 100 ? 0x37c : 0x28;

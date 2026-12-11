@@ -185,7 +185,9 @@ void sass_on_the_vectors() {
 // out[i] = <form>(in[i]) (or <form>(a[i], b[i])) for i < n, on registers of `width` bits.
 std::vector<uint64_t> run_ptx(const std::string& form, int width, const std::vector<uint64_t>& a, const std::vector<uint64_t>* b = nullptr) {
   const std::string t = width == 64 ? "f64" : "f32", w = std::to_string(width / 8);
-  std::string ptx = ".version 8.0\n.target sm_86\n.address_size 64\n.visible .entry k(.param .u64 pa, .param .u64 pb, .param .u64 po, .param .u32 pn)\n{\n"
+  // (The .2pi forms are PTX ISA 9.5.)
+  const std::string version = form.find(".2pi") != std::string::npos ? "9.5" : "8.0";
+  std::string ptx = ".version " + version + "\n.target sm_86\n.address_size 64\n.visible .entry k(.param .u64 pa, .param .u64 pb, .param .u64 po, .param .u32 pn)\n{\n"
                     " .reg .b32 %r<8>; .reg .b64 %rd<10>; .reg ." + t + " %a, %b, %c; .reg .pred %p;\n"
                     " ld.param.u64 %rd1,[pa]; ld.param.u64 %rd2,[pb]; ld.param.u64 %rd3,[po]; ld.param.u32 %r6,[pn];\n"
                     " mov.u32 %r1,%tid.x; mov.u32 %r2,%ctaid.x; mov.u32 %r3,%ntid.x; mad.lo.u32 %r4,%r2,%r3,%r1;\n"
@@ -214,9 +216,12 @@ std::vector<uint64_t> run_ptx(const std::string& form, int width, const std::vec
   return r;
 }
 
-// The PTX form ptxas makes the one instruction of, or nothing (MUFU.SIN and MUFU.COS have none: sin.approx multiplies first).
+// The PTX form ptxas makes the one instruction of, or nothing. sin.approx and cos.approx multiply by 1/2pi first; the .2pi forms
+// of PTX ISA 9.5 take turns, the unit's own operand, and ptxas 13.5 makes the bare MUFU.SIN and MUFU.COS of them.
 const char* lone_form(int op) {
   switch (op) {
+    case 0: return "cos.approx.2pi.ftz.f32";
+    case 1: return "sin.approx.2pi.ftz.f32";
     case 2: return "ex2.approx.ftz.f32";
     case 3: return "lg2.approx.ftz.f32";
     case 4: return "rcp.approx.ftz.f32";
@@ -726,6 +731,39 @@ VTEST(the_sass_executor_runs_the_probes_hash_kernel) {
 }
 
 VTEST(the_ptx_interpreter_gives_the_cards_result_for_the_lone_forms) { ptx_on_the_vectors(); }
+
+// sin.approx.2pi.ftz.f32 and cos.approx.2pi.ftz.f32 on an L4, the PTX compiled by its driver (tools/numerics/mufu_2pi_probe.cpp):
+// the hash of every chunk of 2^26 operands, and of all 2^32, is the bare MUFU.SIN's and MUFU.COS's on the RTX 3060, so the
+// vectors above (an RTX 3060's MUFU results) are the card's .2pi results too, and the L4 printed those same lines for them.
+// The PTX interpreter's .2pi forms on consecutive operands across binade boundaries and the special values: the model.
+VTEST(the_2pi_forms_are_the_bare_unit_on_the_card_and_here) {
+  std::map<std::string, std::string> l4, rtx;
+  const auto read = [](const std::string& path, std::map<std::string, std::string>& out) {
+    std::ifstream in(std::string(VGPU_SOURCE_DIR) + "/" + path);
+    if (!in) throw vtest::Failure("cannot read " + path);
+    for (std::string line; std::getline(in, line);) {
+      if (line.empty() || line[0] == '#') continue;
+      std::istringstream ss(line);
+      std::string op, first, h;
+      ss >> op >> first >> h;
+      if (op == "SIN" || op == "COS") out[op + " " + first] = h;
+    }
+  };
+  read("tools/numerics/mufu/l4.2pi-ptx.hashes.txt", l4);
+  read("tools/numerics/mufu/rtx3060.hashes.txt", rtx);
+  VCHECK_EQ(l4.size(), size_t{130});
+  VCHECK(l4 == rtx);
+  for (int op : {0, 1}) {
+    std::vector<uint64_t> in;
+    for (uint32_t base : {0x3e7fff00u, 0xbf7fff80u, 0x007fff80u, 0x4b7fff80u, 0x7f7fff80u, 0xff7fff80u, 0x7f800000u})
+      for (uint32_t i = 0; i < 256; ++i) in.push_back(base + i);
+    const std::vector<uint64_t> r = run_ptx(lone_form(op), 32, in);
+    for (size_t i = 0; i < in.size(); ++i)
+      if (r[i] != mufu::eval(static_cast<unsigned>(op), static_cast<uint32_t>(in[i])))
+        throw vtest::Failure(std::string("PTX ") + lone_form(op) + "(" + hex(in[i]) + "): " + hex(r[i]) + ", the unit gives " +
+                             hex(mufu::eval(static_cast<unsigned>(op), static_cast<uint32_t>(in[i]))));
+  }
+}
 
 // Every PTX approximate form on the operands where ptxas puts more than the instruction around it, and the divisions.
 VTEST(the_ptx_forms_are_what_ptxas_makes_of_them_on_the_card) {

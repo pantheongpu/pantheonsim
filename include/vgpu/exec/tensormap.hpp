@@ -32,6 +32,10 @@ struct TensorMap {
   uint8_t interleave = 0;
   TmapSwizzle swizzle = TmapSwizzle::None;
   uint8_t oob_nan = 0;                      // CU_TENSOR_MAP_FLOAT_OOB_FILL_NAN_REQUEST_ZERO_FMA
+  // The allocation class (PTX ISA 9.5 tensormap.replace .alloc_class, CUtensorMapAllocClass): large when set. The encoder
+  // leaves it small; what the driver's CU_TENSOR_MAP_ALLOC_CLASS_AUTO picks for a map on a card where the class has an
+  // effect was not measured (an L4, where it has none, refuses to encode a map at all).
+  bool alloc_large = false;
   std::array<uint64_t, 5> dim{};            // elements
   std::array<uint64_t, 5> stride{};         // bytes; stride[0] is the element size
   std::array<uint32_t, 5> box{};            // elements traversed per dimension
@@ -69,7 +73,9 @@ struct TensorMap {
   //              tensormap.replace numbering; tf32 is f32 or f32.ftz with
   //              bit 16), 11-12 the interleave, 13-14 the swizzle (none, 32,
   //              64, 128 bytes), 15 the NaN fill, 19-21 the 128-byte
-  //              swizzle's atomicity (16, 32, 32 with the 8-byte flip, 64)
+  //              swizzle's atomicity (16, 32, 32 with the 8-byte flip, 64),
+  //              21 the allocation class (1: large; ptxas 13.5 sets and clears this bit for tensormap.replace's
+  //              .alloc_large / .alloc_small and tests it for tensormap.query.alloc_class_large)
   //   0x0c+4i    the stride of dimension i + 1 in 16-byte units, low 32 bits;
   //              0x1c holds bits 32-35 of each, a nibble apiece
   //   0x20+4i    dimension i's extent - 1
@@ -79,8 +85,8 @@ struct TensorMap {
   // What no replace reaches is this simulator's own: the im2col fields at
   // 0x70 and, at 0x78, a magic value, so a map nothing encoded (an
   // uninitialized __grid_constant__, a pointer to the wrong buffer) is
-  // reported as that. CuTe clears bit 21 at 0x08 for a map whose global
-  // prefix is not contiguous; nothing here keeps anything there.
+  // reported as that. CuTe clears bit 21 at 0x08 (the allocation class)
+  // for a map whose global prefix is not contiguous.
   static uint32_t type_code(TmapType t, bool* tf32) {
     static const uint8_t codes[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 8, 7, 8, 11, 12, 13};
     *tf32 = t == TmapType::TF32 || t == TmapType::TF32Ftz;
@@ -110,7 +116,8 @@ struct TensorMap {
     static const uint8_t swz_mode[] = {0, 1, 2, 3, 3, 3, 3}, swz_atom[] = {0, 0, 0, 0, 1, 2, 3};
     const uint8_t sw = static_cast<uint8_t>(swizzle) % 7;
     put32(0x08, ((rank - 1) & 7) << 4 | code << 7 | (uint32_t{interleave} & 3) << 11 | uint32_t{swz_mode[sw]} << 13 |
-                    (uint32_t{oob_nan} & 1) << 15 | (tf32 ? 1u << 16 : 0) | uint32_t{swz_atom[sw]} << 19);
+                    (uint32_t{oob_nan} & 1) << 15 | (tf32 ? 1u << 16 : 0) | uint32_t{swz_atom[sw]} << 19 |
+                    (alloc_large ? 1u << 21 : 0));
     uint32_t hi = 0;
     for (int i = 0; i < 4; ++i) {
       put32(0x0c + 4 * i, static_cast<uint32_t>(stride[i + 1] >> 4));
@@ -169,6 +176,7 @@ struct TensorMap {
                        : atom == 2 ? TmapSwizzle::B128Atom32Flip8
                                    : TmapSwizzle::B128Atom64;
     oob_nan = static_cast<uint8_t>((w8 >> 15) & 1);
+    alloc_large = (w8 >> 21) & 1;
     const uint32_t hi = get32(0x1c);
     stride[0] = type_bytes(type);
     for (int i = 0; i < 4; ++i)

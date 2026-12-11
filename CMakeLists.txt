@@ -1502,6 +1502,8 @@ vgpu_unit_test(test_mufu_sfu_sim)   # no framework: the A100 rows of SFU-Sim (ar
 target_compile_definitions(test_mufu_sfu_sim PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # Hopper (sm_90a): the warpgroup MMA, against the ISA's own layout examples.
 vgpu_unit_test(test_hopper)
+# PTX ISA 9.5: sin/cos .2pi refusals, trace.mark, .metadata_section, fabric waits, the allocation class, locality registers.
+vgpu_unit_test(test_ptx_isa95)
 # Blackwell (sm_100a): Tensor Memory and tcgen05, against the ISA's figures.
 vgpu_unit_test(test_blackwell)
 # Rubin (sm_107a): the forms of PTX ISA 9.4, from the documentation alone.
@@ -4492,6 +4494,13 @@ if(TARGET vgpucudart)
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_SASS_PROGRAMS=minmax_forms:80;VGPU_SASS_ARCHS=sm_80 sm_86 sm_89 sm_90 sm_100 sm_120"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 1800)
+  # Two packed-half min or max operations in a row (VHMNMX from sm_90, two HMNMX2 before), against an L4's bytes.
+  add_test(NAME e2e_minmax3_half COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_sass_archs.sh)
+  set_tests_properties(e2e_minmax3_half PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_SASS_PROGRAMS=minmax3_half:80;VGPU_SASS_ARCHS=sm_80 sm_89 sm_90 sm_100 sm_120"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 1800)
 endif()
 
 # The SASS executor's fast paths against its general path (VGPU_FASTPATH=0): answers and counters.
@@ -5618,7 +5627,7 @@ endif()
 foreach(_t e2e_cutlass_gemm e2e_cutlass_sm120 e2e_cutlass_sm100 e2e_cutlass_hopper e2e_cutlass_sm103
            e2e_cutlass_sm100_conv e2e_cutlass_fmha e2e_tma_gemm_cute e2e_wgmma_cute
            e2e_tma_reduce_cute e2e_tensormap_replace_cute e2e_sass_archs e2e_device_runtime
-           e2e_sync_masks e2e_dpx_intrinsics e2e_minmax_forms e2e_packed_f32x2)
+           e2e_sync_masks e2e_dpx_intrinsics e2e_minmax_forms e2e_minmax3_half e2e_packed_f32x2)
   if(TEST ${_t})
     set_property(TEST ${_t} APPEND PROPERTY RESOURCE_LOCK nvcc_memory)
   endif()

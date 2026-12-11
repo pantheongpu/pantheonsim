@@ -192,7 +192,7 @@ VTEST(the_corpora_decode_to_the_same_bits_on_every_architecture) {
   uint64_t pc = 0;
   for (const sass::Word& w : corpus_words()) words.push_back({w, (pc += 16) & 0xfffff0});
   const std::vector<int> archs(std::begin(kArchs), std::end(kArchs));
-  check("corpora", run_pass("corpora", words, archs), "58343ad8c0f1fb6e73bc5b95b1d259d7");
+  check("corpora", run_pass("corpora", words, archs), "037498991bfa33c6e9a7481265bed5e9");
 }
 
 VTEST(words_with_flipped_bits_decode_to_the_same_bits) {
@@ -209,7 +209,7 @@ VTEST(words_with_flipped_bits_decode_to_the_same_bits) {
     words.push_back({w, 16 * (rng.next() % 4096)});
   }
   const std::vector<int> archs = {75, 86, 90, 100, 120};
-  check("flipped", run_pass("flipped", words, archs), "accd3141539a5d629722d28f85b4ffde");
+  check("flipped", run_pass("flipped", words, archs), "807ac7fe72f32e7fbbc257db64afb6af");
 }
 
 VTEST(random_opcodes_decode_to_the_same_bits) {
