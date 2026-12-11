@@ -115,6 +115,9 @@ jobs:
           - { release: '10.1.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.1.0.tar.gz' }
           - { release: '10.2.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz' }
           - { release: '7.14.1', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
+          # The repository holds 7.14.0-3 and 7.14.1-0 side by side; the package versions pin the release (every dependency of the
+          # meta package is pinned to its own version, so apt takes the whole 7.14.0 set or fails).
+          - { release: '7.14.0', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942=7.14.0-3' }
           - { release: '10.2.0', route: 'apt-core', source: 'amdrocm-core-dev10.2-gfx942' }
           - { release: '7.14.0', route: 'pip', source: 'https://repo.amd.com/rocm/whl-multi-arch/' }
           - { release: '10.2.0', route: 'pip', source: 'https://stable.repo.amd.com/rocm/whl-next/' }
@@ -181,6 +184,22 @@ jobs:
           hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
           LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload ./hip_check | tee out.txt
           grep -qx PASS out.txt
+
+      - name: The release's exports against the shim
+        # Symbol tables only: every HIP, HSA, AMD SMI and ROCm SMI function the release exports is defined by the shim, or is a
+        # listed gap (amd/tests/data/release-exports-undefined.txt).
+        if: matrix.route != 'apt-legacy'
+        run: amd/tests/e2e/check_release_exports.sh "$ROCM_PATH" "$VGPU_SHIM_DIR"
+
+      - name: The program for two more architectures
+        # CDNA4 (MI350X) and RDNA3 (RX 7900 XTX), built by the release's hipcc and run on the simulated cards.
+        run: |
+          export HIP_PATH="$ROCM_PATH"
+          for a in gfx950:amd/mi350x gfx1100:amd/rx7900xtx; do
+            hipcc --offload-arch="${a%%:*}" tests/version-matrix/hip_check.hip -o "hip_check_${a%%:*}"
+            LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload --gpu "${a#*:}" "./hip_check_${a%%:*}" | tee "out_${a%%:*}.txt"
+            tail -1 "out_${a%%:*}.txt" | grep -qx PASS
+          done
 
       - name: hipBLAS and MIOpen of the release
         # (The legacy 7.2.4 row has only the compiler packages the setup action unpacks; its libraries are rocm-libraries.yml's.)

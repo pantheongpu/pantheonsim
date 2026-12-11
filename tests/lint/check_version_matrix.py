@@ -24,7 +24,7 @@ ROCM = ["6.4", "7.0", "7.1", "7.2"]
 # of the support promise (docs/install.md) is in the matrix by every route AMD ships it through that this runs.
 ROCM_NEWER = {
     "7.2.4": ["apt-legacy"],
-    "7.14.0": ["tarball", "pip"],
+    "7.14.0": ["tarball", "pip", "apt-core"],
     "7.14.1": ["tarball", "apt-core"],
     "10.0.0": ["tarball"],
     "10.1.0": ["tarball"],
@@ -94,6 +94,13 @@ for rel, routes in ROCM_NEWER.items():
 for rel, route in sorted(newer):
     if route not in ROCM_NEWER.get(rel, []):
         bad(f"version-matrix.yml has a rocm-newer row for ROCm {rel} by {route}, which this lint does not know")
+
+# The exports check runs in the job, and its script and allow-list exist.
+if "amd/tests/e2e/check_release_exports.sh" not in matrix:
+    bad("version-matrix.yml does not run amd/tests/e2e/check_release_exports.sh")
+for f in ("amd/tests/e2e/check_release_exports.sh", "amd/tests/data/release-exports-undefined.txt"):
+    if not (ROOT / f).is_file():
+        bad(f"{f} does not exist")
 
 # The programs and the pages that state the range.
 for f in re.findall(r"tests/version-matrix/[\w.]+", matrix):
