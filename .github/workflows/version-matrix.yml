@@ -115,9 +115,9 @@ jobs:
           - { release: '10.1.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.1.0.tar.gz' }
           - { release: '10.2.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz' }
           - { release: '7.14.1', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
-          # The repository holds 7.14.0-3 and 7.14.1-0 side by side; the package versions pin the release (every dependency of the
-          # meta package is pinned to its own version, so apt takes the whole 7.14.0 set or fails).
-          - { release: '7.14.0', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942=7.14.0-3' }
+          # The repository holds 7.14.0-3 and 7.14.1-0 side by side and apt takes the newest of any package a dependency leaves
+          # unpinned, which the other packages' exact pins then refuse: an apt preference pins the whole set to 7.14.0-3.
+          - { release: '7.14.0', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
           - { release: '10.2.0', route: 'apt-core', source: 'amdrocm-core-dev10.2-gfx942' }
           - { release: '7.14.0', route: 'pip', source: 'https://repo.amd.com/rocm/whl-multi-arch/' }
           - { release: '10.2.0', route: 'pip', source: 'https://stable.repo.amd.com/rocm/whl-next/' }
@@ -157,6 +157,9 @@ jobs:
           else
             wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
             printf 'X-Repo-Id: amdrocm-stable\nTypes: deb\nURIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/amdrocm.gpg\nEnabled: yes\n' | sudo tee /etc/apt/sources.list.d/amdrocm-stable.sources
+          fi
+          if [[ "$RELEASE" == 7.14.0 ]]; then
+            printf 'Package: amdrocm-*\nPin: version 7.14.0-*\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/amdrocm-7.14.0 > /dev/null
           fi
           scripts/apt-retry.sh update -qq
           scripts/apt-retry.sh install -y -qq --no-install-recommends "$PKG"
