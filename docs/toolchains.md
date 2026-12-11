@@ -30,5 +30,5 @@ the `gfx` name of a simulated AMD GPU. `make doctor` reports which compiler it f
 Without a compiler, `./run` still works: `nvidia-smi`, Python, PyTorch and any program
 built elsewhere run; `nvcc` and `hipcc` are simply not there to call. Programs built with CUDA 12 or 13
 run on a simulator built for the same CUDA major (the default build is 13; the
-[container images](docker.md) come in both), and ROCm 6.4 and 7.x programs work
+[container images](docker.md) come in both), and ROCm 6.4 to 7.2.4, 7.14 and 10.x programs work
 ([status.md](status.md)).

@@ -6,7 +6,10 @@ A program built by hipcc binds each call to a version as well as a name, and the
 loader refuses a library that defines the name under any other version, so the
 mapping has to be the real library's. Only names are read from it.
 
-  amd/tools/hip-version-script.py <real libamdhip64.so> <our object files...> [out.map]
+  amd/tools/hip-version-script.py <real libamdhip64.so> [--also <newer libamdhip64.so>...] <our object files...> [out.map]
+
+--also names a later release's library: a function the first does not define gets the version that library gives
+it, and one both define keeps the first's, so the older releases' versions never move.
 
 Give it the object files (build/CMakeFiles/vgpuhip.dir/amd/src/hip_api.cpp.o and
 hip_cxx.cpp.o), not the library: a function added since the map was last written is not in
@@ -16,7 +19,11 @@ import subprocess
 import sys
 
 ORDER = ['hip_4.2', 'hip_4.3', 'hip_4.4', 'hip_4.5', 'hip_5.0', 'hip_5.1', 'hip_5.2', 'hip_5.3', 'hip_5.5',
-         'hip_5.6', 'hip_6.0', 'hip_6.1', 'hip_6.2', 'hip_6.4', 'hip_6.5', 'hip_7.1', 'hip_7.2']
+         'hip_5.6', 'hip_6.0', 'hip_6.1', 'hip_6.2', 'hip_6.4', 'hip_6.5', 'hip_7.1', 'hip_7.2',
+         # The new stream (ROCm 7.14, TheRock, and 10.x) adds a node per HIP minor, and one for the profiler's
+         # Ext calls. They stay declared whether or not a function sits in them: a program built with that
+         # stream's hipcc that binds any call there is refused by the loader without the node.
+         'hip_7.14', 'hip_7.15', 'hip_7.16', 'hip_7.17', 'hip_7.18', 'hip_profiler_ext']
 
 HEADER = '''/* The symbol versions libamdhip64 defines, as ROCm 7.1's own library defines them.
  *
@@ -36,6 +43,8 @@ PRIVATE = '''VGPU_PRIVATE {
   global:
     vgpu_hip_profiler_attach;
     vgpu_hip_profiler_device;
+    vgpu_hip_profiler_reserve_ids;
+    vgpu_hip_profiler_next_dispatch_id;
 };'''
 
 
@@ -81,9 +90,18 @@ def ours(objects, known):
 
 
 def main():
-    real, objects = sys.argv[1], sys.argv[2:]
+    args = sys.argv[1:]
+    real, args = args[0], args[1:]
+    also = []
+    while args and args[0] == '--also':
+        also.append(args[1])
+        args = args[2:]
+    objects = args
     dest = objects.pop() if objects and objects[-1].endswith('.map') else 'amd/src/libamdhip64.map'
     known = versions(real)
+    for lib in also:
+        for name, ver in versions(lib).items():
+            known.setdefault(name, ver)
     nodes = {k: [] for k in ORDER}
     for name in ours(objects, known):
         nodes[known.get(name, 'hip_4.2')].append(name)

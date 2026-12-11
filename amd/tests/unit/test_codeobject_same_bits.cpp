@@ -7,6 +7,13 @@
 // The digests were recorded from the build before the change (VGPU_CODEOBJECT_UPDATE=<file> writes them). A code object
 // that is not in the repository (ROCm's own, hundreds of kernels in one) is checked the same way by running the old and the
 // new reader on it and comparing: VGPU_CODEOBJECT_EXTRA=<file or directory> prints a digest per object for that.
+//
+// Adding code objects to the repository (a new ROCm release's test binaries under amd/tests/hipcc/rocm/<release>/, a new
+// hsaco) means adding their lines here, or the count check at the end fails (353 read, 337 recorded, which is how PR #803
+// failed). The reader is the one that recorded the file, so the procedure is: build the tree with the reader unchanged,
+// run `VGPU_CODEOBJECT_UPDATE=/tmp/new.txt build/test_amd_codeobject_same_bits`, and check that `diff` of the old file
+// against /tmp/new.txt shows only added lines (a changed line is a reader change, which this test exists to catch, not a
+// digest to re-record), then copy /tmp/new.txt over the file. Never re-record from a tree whose reader was changed.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>

@@ -9,7 +9,7 @@ name: Version matrix
 # Nightly and by hand, not on every pull request; a pull request that changes this file or its programs runs it once.
 on:
   pull_request:
-    paths: [.github/workflows/version-matrix.yml, tests/version-matrix/**, action.yml, scripts/apt-retry.sh]
+    paths: [.github/workflows/version-matrix.yml, tests/version-matrix/**, amd/tests/newlibs/**, action.yml, scripts/apt-retry.sh]
   schedule:
     - cron: '47 3 * * *'
   workflow_dispatch:
@@ -91,3 +91,104 @@ jobs:
           hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
           vgpu run ./hip_check | tee out.txt
           grep -qx PASS out.txt
+
+  # ROCm after the 7.2.0 the rows above end at: the newest 7.2 point release from the same apt repository, and the
+  # new release stream (TheRock: 7.14 and ROCm 10.x, "the ROCm Core SDK"), which AMD ships as one directory with bin/,
+  # lib/ and amdgcn/ at its top, and installs three ways: a tarball (the gfx942 one, 3 to 4 GB), apt packages
+  # (stable.repo.amd.com for 10.x, repo.amd.com for 7.14; /opt/rocm/core-<release>) and a pip wheel (the rocm package,
+  # whl-next for 10.x and whl-multi-arch for 7.14). Each row builds hipcc's program, runs it, and runs the smallest
+  # hipBLAS and MIOpen programs of the release (amd/tests/newlibs/). docs/rocm-newer-releases.md has the table.
+  # tests/lint/check_version_matrix.py checks that every release the docs promise is a row here.
+  rocm-newer:
+    name: ROCm ${{ matrix.release }} (${{ matrix.route }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: '7.2.4', route: 'apt-legacy', source: '' }
+          - { release: '7.14.0', route: 'tarball', source: 'https://repo.amd.com/rocm/tarball-multi-arch/therock-dist-linux-gfx94X-dcgpu-7.14.0.tar.gz' }
+          - { release: '7.14.1', route: 'tarball', source: 'https://repo.amd.com/rocm/tarball-multi-arch/therock-dist-linux-gfx94X-dcgpu-7.14.1.tar.gz' }
+          - { release: '10.0.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.0.0.tar.gz' }
+          - { release: '10.1.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.1.0.tar.gz' }
+          - { release: '10.2.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz' }
+          - { release: '7.14.1', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
+          - { release: '10.2.0', route: 'apt-core', source: 'amdrocm-core-dev10.2-gfx942' }
+          - { release: '7.14.0', route: 'pip', source: 'https://repo.amd.com/rocm/whl-multi-arch/' }
+          - { release: '10.2.0', route: 'pip', source: 'https://stable.repo.amd.com/rocm/whl-next/' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: PantheonSim with ROCm ${{ matrix.release }}
+        uses: ./
+        with:
+          gpu: amd/mi300x
+          rocm: ${{ matrix.route == 'apt-legacy' && matrix.release || 'none' }}
+
+      - name: Unpack the release stream's tarball
+        if: matrix.route == 'tarball'
+        env:
+          URL: ${{ matrix.source }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/therock"
+          curl -fsSL --retry 5 "$URL" | tar -xz -C "$RUNNER_TEMP/therock"
+          echo "$RUNNER_TEMP/therock/bin" >> "$GITHUB_PATH"
+          echo "ROCM_PATH=$RUNNER_TEMP/therock" >> "$GITHUB_ENV"
+
+      - name: Install the release stream's apt packages
+        # 7.14 is at repo.amd.com/rocm/packages-multi-arch and 10.x at stable.repo.amd.com/rocm/core/packages; the packages
+        # land in /opt/rocm/core-<release>. (They share /opt/rocm with the legacy packages: one release stream per machine.)
+        if: matrix.route == 'apt-core'
+        env:
+          PKG: ${{ matrix.source }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          scripts/apt-retry.sh install -y -qq --no-install-recommends libatomic1 libquadmath0
+          sudo mkdir -p /etc/apt/keyrings
+          if [[ "$RELEASE" == 7.14.* ]]; then
+            wget -qO- https://repo.amd.com/rocm/packages-multi-arch/gpg/rocm.gpg | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
+            echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/amdrocm.gpg] https://repo.amd.com/rocm/packages-multi-arch/ubuntu2404 stable main" | sudo tee /etc/apt/sources.list.d/amdrocm.list
+          else
+            wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
+            printf 'X-Repo-Id: amdrocm-stable\nTypes: deb\nURIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/amdrocm.gpg\nEnabled: yes\n' | sudo tee /etc/apt/sources.list.d/amdrocm-stable.sources
+          fi
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends "$PKG"
+          root=$(ls -d /opt/rocm/core-${RELEASE%.*}* | head -1)
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "ROCM_PATH=$root" >> "$GITHUB_ENV"
+
+      - name: Install the release stream's pip package
+        if: matrix.route == 'pip'
+        env:
+          INDEX: ${{ matrix.source }}
+          RELEASE: ${{ matrix.release }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/rocm-venv"
+          "$RUNNER_TEMP/rocm-venv/bin/python" -m pip install -q --index-url "$INDEX" "rocm[libraries,devel,device-gfx942]==$RELEASE"
+          root=$("$RUNNER_TEMP/rocm-venv/bin/rocm-sdk" path --root)
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "ROCM_PATH=$root" >> "$GITHUB_ENV"
+
+      - name: Build and run the check
+        # --preload: the apt packages' hipcc gives a program a DT_RPATH, which the loader searches before LD_LIBRARY_PATH.
+        run: |
+          export HIP_PATH="$ROCM_PATH"
+          hipcc --version | head -3
+          hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
+          LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload ./hip_check | tee out.txt
+          grep -qx PASS out.txt
+
+      - name: hipBLAS and MIOpen of the release
+        # (The legacy 7.2.4 row has only the compiler packages the setup action unpacks; its libraries are rocm-libraries.yml's.)
+        if: matrix.route != 'apt-legacy'
+        run: |
+          export HIP_PATH="$ROCM_PATH"
+          for p in hipblas:hipblas miopen:MIOpen; do
+            hipcc -O2 -std=c++17 --offload-arch=gfx942 "amd/tests/newlibs/${p%%:*}.cpp" -o "${p%%:*}" -L"$ROCM_PATH/lib" -l"${p#*:}" -Wl,-rpath,"$ROCM_PATH/lib"
+            LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload "./${p%%:*}" | tee "${p%%:*}.txt"
+            tail -1 "${p%%:*}.txt" | grep -qx PASS
+          done

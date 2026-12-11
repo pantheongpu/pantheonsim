@@ -35,7 +35,7 @@ Programs built by `nvcc` from CUDA 12 or 13 run. Kernels execute from SASS when 
 
 ## AMD and ROCm
 
-`hipcc` programs from ROCm 6.4, 7.0, 7.1 and 7.2 run on the simulator's own HIP and HSA runtimes. Supported targets are gfx90a, gfx942, gfx950, gfx1250, gfx1030, gfx1031, gfx1100 and gfx1201. rocBLAS, hipBLASLt, MIOpen, RCCL, PyTorch for ROCm, `rocprofv3`, `rocm-smi` and `amd-smi` run. rocBLAS passes 162,807 float and double tests of its own quick suite. See [amd/README.md](../amd/README.md) and [rocprofiler.md](../amd/docs/rocprofiler.md).
+`hipcc` programs from ROCm 6.4, 7.0, 7.1, 7.2 (and its point releases to 7.2.4), 7.14.0, 7.14.1, 10.0.0, 10.1.0 and 10.2.0 (the new release stream, installed by apt, pip or tarball; [docs/rocm-newer-releases.md](rocm-newer-releases.md) says what was measured for each) run on the simulator's own HIP and HSA runtimes. Supported targets are gfx90a, gfx942, gfx950, gfx1250, gfx1030, gfx1031, gfx1100 and gfx1201. rocBLAS, hipBLASLt, MIOpen, RCCL, PyTorch for ROCm, `rocprofv3`, `rocm-smi` and `amd-smi` run. rocBLAS passes 162,807 float and double tests of its own quick suite. See [amd/README.md](../amd/README.md) and [rocprofiler.md](../amd/docs/rocprofiler.md).
 
 HIPK/kpack device code is supported and requires `librocm_kpack.so.0`.
 

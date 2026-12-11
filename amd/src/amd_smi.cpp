@@ -432,6 +432,41 @@ AMDSMI_API int amdsmi_topo_get_link_weight(void* a, void* b, uint64_t* weight) {
   *weight = r < 0 ? 0 : instinct(sa) && instinct(sb) ? 15 : 40;
   return kSuccess;
 }
+// The two processors' link in one answer (amdsmi_link_topology_t, 64 bytes, ROCm 10's library): what the three calls above
+// give, with the link enabled and the framebuffer shared (every simulated pair can reach one another's memory).
+struct LinkTopology {
+  uint64_t weight;
+  int32_t link_status;   // AMDSMI_LINK_STATUS_ENABLED = 0
+  int32_t link_type;
+  uint8_t num_hops;
+  uint8_t fb_sharing;
+  uint32_t reserved[10];
+};
+static_assert(sizeof(LinkTopology) == 64, "amdsmi_link_topology_t");
+AMDSMI_API int amdsmi_get_link_topology(void* a, void* b, LinkTopology* info) {
+  if (!info) return kInval;
+  uint64_t hops = 0, weight = 0;
+  int type = 0;
+  if (const int r = amdsmi_topo_get_link_type(a, b, &hops, &type); r != kSuccess) return r;
+  if (const int r = amdsmi_topo_get_link_weight(a, b, &weight); r != kSuccess) return r;
+  std::memset(info, 0, sizeof *info);
+  info->weight = weight;
+  info->link_status = 0;
+  info->link_type = type;
+  info->num_hops = static_cast<uint8_t>(hops);
+  info->fb_sharing = 1;
+  return kSuccess;
+}
+// No NIC is simulated: a socket has none, so the list is empty (the processors of a NIC type are none here), and a bad
+// socket is as unknown as it is to amdsmi_get_processor_handles.
+AMDSMI_API int amdsmi_get_nic_processor_handles(void* socket, uint32_t* count, void** handles) {
+  if (!g_init) return kNotInit;
+  if (!count) return kInval;
+  (void)handles;
+  if (ordinal(socket, kSocketBase) < 0) return kNotFound;
+  *count = 0;
+  return kSuccess;
+}
 AMDSMI_API int amdsmi_is_P2P_accessible(void* a, void* b, bool* ok) {
   if (!ok) return kInval;
   Sample sa{}, sb{};

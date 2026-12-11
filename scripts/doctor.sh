@@ -121,7 +121,7 @@ if have hipcc; then
   fi
 else
   note "hipcc not found: only needed to compile your own HIP programs"
-  hint "AMD's ROCm repository (rocm.docs.amd.com); PantheonSim supports ROCm 6.4 and 7.x"
+  hint "AMD's ROCm repository (rocm.docs.amd.com); PantheonSim supports ROCm 6.4 to 7.2.4, 7.14 and 10.x"
 fi
 rocm=""
 for f in "${ROCM_PATH:-/opt/rocm}/.info/version" /opt/rocm/.info/version; do

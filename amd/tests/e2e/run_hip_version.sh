@@ -44,6 +44,42 @@ linked gcc -o "$tmp/seven" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-neede
   && expect "one that needs .so.7 is on ROCm 7.2's 7.2.53211" "runtime 70253211 driver 70253211" "$(run "$tmp/seven")"
 linked gcc -o "$tmp/both" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib6/libamdhip64.so.6" "$tmp/lib7/libamdhip64.so.7" \
   && expect "one that needs both (a ROCm 7 program with a ROCm 6 library) is on 7.2" "runtime 70253211 driver 70253211" "$(run "$tmp/both")"
+
+# A program whose run path leads into a ROCm install learns that install's HIP_VERSION (include/hip/hip_version.h beside its lib/):
+# the releases of AMD's two streams all name libamdhip64.so.7, so the name alone cannot tell 7.2.4 from 10.2.0.
+fake_install() {  # fake_install <dir> <major> <minor> <patch>
+  mkdir -p "$1/lib" "$1/include/hip" "$1/bin"
+  printf '#define HIP_VERSION_MAJOR %s\n#define HIP_VERSION_MINOR %s\n#define HIP_VERSION_PATCH %s\n#define HIP_VERSION_GITHASH "0000000"\n' \
+    "$2" "$3" "$4" > "$1/include/hip/hip_version.h"
+}
+fake_install "$tmp/r10_2" 7 17 26434
+fake_install "$tmp/r7_14" 7 14 60850
+fake_install "$tmp/r7_2_4" 7 2 53211
+fake_install "$tmp/r6_3" 6 3 42134
+fake_install "$tmp/r_odd" 3 1 1
+linked gcc -o "$tmp/v10" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,"$shim:$tmp/r10_2/lib" \
+  && expect "a program built by ROCm 10.2 (HIP 7.17.26434) is told 7.17.26434" "runtime 71726434 driver 71726434" "$(run "$tmp/v10")"
+linked gcc -o "$tmp/v714" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,"$tmp/r7_14/lib" \
+  && expect "one built by ROCm 7.14 is told 7.14.60850" "runtime 71460850 driver 71460850" "$(run "$tmp/v714")"
+linked gcc -o "$tmp/v724" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,"$tmp/r7_2_4/lib" \
+  && expect "one built by ROCm 7.2.4 is told 7.2.53211" "runtime 70253211 driver 70253211" "$(run "$tmp/v724")"
+linked gcc -o "$tmp/v6" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib6/libamdhip64.so.6" -Wl,-rpath,"$tmp/r6_3/lib" \
+  && expect "one built by ROCm 6.3 is told 6.3.42134" "runtime 60342134 driver 60342134" "$(run "$tmp/v6")"
+linked gcc -o "$tmp/vodd" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,"$tmp/r_odd/lib" \
+  && expect "an install whose header names no HIP 5 to 99 is not believed (default 7.2)" "runtime 70253211 driver 70253211" "$(run "$tmp/vodd")"
+linked gcc -o "$tmp/v7six" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib6/libamdhip64.so.6" -Wl,-rpath,"$tmp/r10_2/lib" \
+  && expect "a ROCm 6 program with a ROCm 10 run path keeps 6.4" "runtime 60443483 driver 60443483" "$(run "$tmp/v7six")"
+# $ORIGIN: bin/ beside lib/ and include/, as the new stream's tarball lays them out.
+fake_install "$tmp/origin" 7 15 26333
+linked gcc -o "$tmp/origin/bin/prog" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" -Wl,-rpath,'$ORIGIN/../lib' \
+  && expect "a run path of \$ORIGIN/../lib finds the install around the program (ROCm 10.0, HIP 7.15.26333)" "runtime 71526333 driver 71526333" "$(run "$tmp/origin/bin/prog")"
+# No run path (hipcc of ROCm 7.14 and 10.0 sets none): the install is on LD_LIBRARY_PATH, as the real loader would need it, behind the
+# shim's directory. ROCM_PATH and HIP_PATH are not what the loader goes by and change nothing.
+linked gcc -o "$tmp/plain" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/lib7/libamdhip64.so.7" \
+  && expect "an install on LD_LIBRARY_PATH (7.14, HIP 7.14.60850) is the one the program is told" "runtime 71460850 driver 71460850" \
+       "$(LD_PRELOAD="$preload" VGPU_QUIET=1 VGPU_GPU=amd/mi300x LD_LIBRARY_PATH="$shim:$tmp/r7_14/lib" "$tmp/plain")" \
+  && expect "ROCM_PATH and HIP_PATH naming an install change nothing (default 7.2)" "runtime 70253211 driver 70253211" \
+       "$(ROCM_PATH="$tmp/r10_2" HIP_PATH="$tmp/r10_2" run "$tmp/plain")"
 # And one that loads the library by name at run time, as Python's ctypes does, needing neither.
 cat > "$tmp/loads.c" <<'C'
 #include <dlfcn.h>

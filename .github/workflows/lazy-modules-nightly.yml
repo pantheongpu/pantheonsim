@@ -74,4 +74,4 @@ jobs:
         env:
           VGPU_LAZY_MODULE_BYTES: "0"
         # The same exclusions as the build job; the ML tests are the ml job's.
-        run: ctest --test-dir build --output-on-failure -R '^e2e_' -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*)$'
+        run: ctest --test-dir build --output-on-failure -R '^e2e_' -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*)$'

@@ -113,7 +113,8 @@ and `.so.7`) and gives each function the symbol version the real one does,
 since a program built by `hipcc` asks for `hipMalloc@hip_4.2`, not just
 `hipMalloc`.
 
-Programs built by each current ROCm release -- 6.4, 7.0, 7.1 and 7.2 -- run on
+Programs built by each current ROCm release -- 6.4, 7.0, 7.1 and 7.2, its point releases to 7.2.4, and the new
+stream's 7.14.0, 7.14.1, 10.0.0, 10.1.0 and 10.2.0 (docs/rocm-newer-releases.md) -- run on
 it. The version each function carries is the same in all of them, and each
 later release only adds functions. `hipGetDeviceProperties` without a suffix
 fills the older layout (hipDeviceProp_tR0000) that every release keeps under

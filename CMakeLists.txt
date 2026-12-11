@@ -500,6 +500,10 @@ add_custom_command(TARGET vgpuamdsmi POST_BUILD
   COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/shim"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so.26"
   COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so"
+  # ROCm 10 (and 7.14's successors) ship the library as libamd_smi.so.27; a program built there asks for that
+  # name, and the loader goes by the file name. The functions it binds that this does not define fail at the
+  # call (docs/rocm-newer-releases.md lists them), not at load.
+  COMMAND ${CMAKE_COMMAND} -E create_symlink "../libamd_smi.so.26.2.2" "${CMAKE_BINARY_DIR}/shim/libamd_smi.so.27"
   COMMENT "Creating AMD SMI shim symlinks (build/shim/libamd_smi.so)")
 # ---------------------------------------------------------------------------
 # libvgpucudart: the CUDA *runtime* API shim. Lets unmodified nvcc-compiled
@@ -2681,10 +2685,22 @@ set_tests_properties(amd_hip PROPERTIES DEPENDS vgpuhip
 add_test(NAME amd_rocblas_disasm COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas_disasm.sh)
 set_tests_properties(amd_rocblas_disasm PROPERTIES DEPENDS test_amd_gcn
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 1800)
-# Programs built by each current ROCm release (6.4, 7.0, 7.1, 7.2), run on the shim.
+# Programs built by each current ROCm release (6.4, 7.0, 7.1, 7.2, 7.2.4, 7.14.0, 7.14.1, 10.0 to 10.2), run on the shim.
 add_test(NAME amd_rocm_versions COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_versions.sh)
 set_tests_properties(amd_rocm_versions PROPERTIES DEPENDS vgpuhip
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 600)
+# The calls ROCm 7.14, TheRock and 10.x added, under their version nodes (no ROCm needed).
+add_test(NAME amd_hip_new_symbols COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hip_new_symbols.sh)
+set_tests_properties(amd_hip_new_symbols PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
+# The HSA and AMD SMI functions those releases added, and librocm_smi64 under both names (no ROCm needed).
+add_test(NAME amd_hsa_smi_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_hsa_smi_new.sh)
+set_tests_properties(amd_hsa_smi_new PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi;vgpursmi"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 120)
+# hipBLAS and MIOpen of the ROCm release installed (any of 7.2.x to 10.2), the smallest program of each.
+add_test(NAME amd_rocm_libraries_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_libraries_new.sh)
+set_tests_properties(amd_rocm_libraries_new PROPERTIES DEPENDS "vgpuhip;vgpu_cli"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 1800)
 # AMD's rocBLAS, unmodified, where ROCm with rocBLAS is installed.
 add_test(NAME amd_rocblas COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas.sh)
 set_tests_properties(amd_rocblas PROPERTIES DEPENDS vgpuhip

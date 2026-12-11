@@ -56,6 +56,26 @@ expect "an AMD run without the HIP shim names it" "no HIP shim at $tmp/none/shim
 expect "... and the target that builds it" "--target vgpuhip" "$out"
 [[ $rc -eq 2 ]] && echo "ok    ... and exits 2" || { echo "FAIL  ... exit code $rc, expected 2"; fail=1; }
 
+# A program built by the new stream's apt packages carries a DT_RPATH (not RUNPATH) to ROCm's own library directory, which the
+# loader searches before LD_LIBRARY_PATH: the real libamdhip64 wins and the simulator is never reached. `vgpu run` says so, and
+# --preload (which now covers the AMD libraries too) puts the shim ahead of the search.
+mkdir -p "$tmp/rocm/lib"
+gcc -shared -fPIC -Wl,-soname,libamdhip64.so.7 -o "$tmp/rocm/lib/libamdhip64.so.7" "$tmp/stand_in.c"
+gcc -o "$tmp/rpath7" "$root/amd/tests/e2e/hip_version.c" -Wl,--no-as-needed "$tmp/rocm/lib/libamdhip64.so.7" \
+  -Wl,--disable-new-dtags,-rpath,"$tmp/rocm/lib" || { echo "FAIL  could not link the RPATH program"; exit 1; }
+out=$(LD_PRELOAD="$preload" "$tmp/hip/vgpu" run --quiet --gpu amd/mi300x "$tmp/rpath7" 2>&1)
+expect "a HIP program with a DT_RPATH to a ROCm install reaches the real library, and vgpu run says so" "has a DT_RPATH holding" "$out"
+expect "... and names the stand-in it reached" "runtime -1" "$out"
+if [[ -z "$preload" ]]; then
+  # --preload sets LD_PRELOAD to the shim alone, so under a sanitizer build the sanitizer runtime would no longer come first.
+  out=$("$tmp/hip/vgpu" run --quiet --preload --gpu amd/mi300x "$tmp/rpath7" 2>&1)
+  expect "with --preload the shim answers (default 7.2)" "runtime 70253211" "$out"
+else
+  echo "ok    with --preload the shim answers (not run under a sanitizer runtime: --preload replaces LD_PRELOAD)"
+fi
+out=$("$tmp/hip/vgpu" run --gpu amd/mi300x --preload --print-env "$tmp/rpath7" 2>&1)
+expect "... and the preload names the HIP shim's library" "LD_PRELOAD=$tmp/hip/shim/libamdhip64.so.7" "$out"
+
 # A program that needs an AMD library this build does not have (ROCm SMI is its own target).
 echo 'int main(void){return 0;}' > "$tmp/prog.c"
 gcc -shared -fPIC -Wl,-soname,librocm_smi64.so.7 -o "$tmp/lib6/librocm_smi64.so.7" "$tmp/stand_in.c"
