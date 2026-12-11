@@ -31,7 +31,7 @@ stream and an event); the six programs are the ones in `amd/tests/hipcc/rocm/`.
 | 7.2.0 | repo.radeon.com apt 7.2, debs unpacked | yes | .so.7 | PASS | ok (already tested) | five 7.2.4 symbols missing from the shim | fixed (stubs) |
 | 7.2.1, 7.2.2, 7.2.3 | repo.radeon.com apt, debs unpacked | yes | .so.7 | PASS | not rebuilt, same ABI as 7.2.4 | nothing at load | same as 7.2.4 |
 | 7.2.4 | repo.radeon.com apt, debs unpacked | yes (clang 22, HIP 7.2.53211) | .so.7 | PASS | ok, binaries added | same 52-symbol gap below, none used by the programs | fixed (stubs) |
-| 7.14.0 | tarball, pip (`whl-multi-arch`); apt pins failed on dependency pins, so not by apt | yes (HIP 7.14.60850) | .so.7 | PASS | ok, binaries added | nothing beyond 7.14.1's | same fix |
+| 7.14.0 | tarball, pip (`whl-multi-arch`), apt (needs an apt preference pinning every `amdrocm-*` package to 7.14.0-3: without it apt takes 7.14.1 for the packages a dependency leaves unpinned and the exact pins refuse the mix) | yes (HIP 7.14.60850) | .so.7 | PASS | ok, binaries added | nothing beyond 7.14.1's | same fix |
 | 7.14.1 (TheRock) | tarball, gfx94X-dcgpu | yes (clang 23, HIP 7.14.60850) | .so.7 | PASS | ok, binaries added | new version node `hip_7.14` undefined in the shim | fixed |
 | 10.0.0 | tarball, gfx94X-dcgpu | yes (clang 23, HIP 7.15) | .so.7 | PASS | ok, binaries added | nodes `hip_7.14`, `hip_7.15` | fixed |
 | 10.1.0 | tarball, gfx94X-dcgpu | yes | .so.7 | PASS | ok, binaries added | same nodes as 10.2 | same fix |
@@ -106,8 +106,8 @@ MIOpen's Find picks a different algorithm count per release (1 to 4); each resul
   getters and setters, batched prefetch and discard and cluster occupancy are not modelled.
 - 116 exported C names of 10.2's
   `librocm_smi64.so.1` were not compared one by one, only the names both libraries have are covered.
-- The apt route of 7.14.0 failed (dependency pins), so 7.14.0 is covered by tarball and pip only. pip was run for 7.14.0 and
-  10.2.0 only; the tarball for all five releases. The apt route for 7.14.1 and 10.2.0 only.
+- pip was run for 7.14.0 and 10.2.0 only; the tarball for all five releases; apt for 7.14.0 (pinned by a preference, see the
+  table), 7.14.1 and 10.2.0.
 - `rocm-smi`, `amd-smi` and `rocminfo` of the new stream print "driver not loaded" with no kernel driver: their own checks run
   before any library call, so the simulator does not reach them.
 - hipBLAS, MIOpen and rocBLAS were run only as small programs (and rocBLAS's own check set), not their full test suites, and
@@ -118,7 +118,11 @@ MIOpen's Find picks a different algorithm count per release (1 to 4); each resul
 
 `amd_hip_new_symbols` (ctest, no ROCm needed) checks the symbol list, the version nodes, one stub call and
 `libamd_smi.so.27`. `amd_rocm_versions` now runs the six programs built by 7.2.4, 7.14.1, 10.0.0 and 10.2.0 as well. The
-nightly `version-matrix.yml` has a `rocm-newer` job with ten rows (7.2.4 apt; the tarball of each new release; apt for 7.14.1
-and 10.2.0; pip for 7.14.0 and 10.2.0). It was written from the commands run on the AWS box and has not run in GitHub Actions
-yet; `tests/lint/check_version_matrix.py` keeps the rows and the pages that state the range in step. `amd_rocm_libraries_new`
+nightly `version-matrix.yml` has a `rocm-newer` job with eleven rows (7.2.4 apt; the tarball of each new release; apt for 7.14.0,
+7.14.1 and 10.2.0; pip for 7.14.0 and 10.2.0). Written from the commands run on the AWS box, it has run in GitHub Actions
+(runs 48633590397, 48704839807, and by hand on branch r803-proof, 48770106626: every row green). Each row also builds the program
+for gfx950 (MI350X) and gfx1100 (RX 7900 XTX) and runs it on the simulated cards, and `amd/tests/e2e/check_release_exports.sh`
+reads the release's symbol tables: every HIP, HSA, AMD SMI and ROCm SMI function it exports is defined by the shim (10.2.0:
+555, 282, 258 and 116 names; the gap list `amd/tests/data/release-exports-undefined.txt` is empty). The 70 AMD SMI names first
+counted were a miscount: 10.2.0's `libamd_smi.so.27` exports 258, all defined, and the 68 of the data file are all among them. `tests/lint/check_version_matrix.py` keeps the rows and the pages that state the range in step. `amd_rocm_libraries_new`
 runs the hipBLAS and MIOpen programs where a ROCm with those libraries is installed, and skips otherwise.

@@ -115,6 +115,9 @@ jobs:
           - { release: '10.1.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.1.0.tar.gz' }
           - { release: '10.2.0', route: 'tarball', source: 'https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-gfx94X-dcgpu-10.2.0.tar.gz' }
           - { release: '7.14.1', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
+          # The repository holds 7.14.0-3 and 7.14.1-0 side by side and apt takes the newest of any package a dependency leaves
+          # unpinned, which the other packages' exact pins then refuse: an apt preference pins the whole set to 7.14.0-3.
+          - { release: '7.14.0', route: 'apt-core', source: 'amdrocm-core-dev7.14-gfx942' }
           - { release: '10.2.0', route: 'apt-core', source: 'amdrocm-core-dev10.2-gfx942' }
           - { release: '7.14.0', route: 'pip', source: 'https://repo.amd.com/rocm/whl-multi-arch/' }
           - { release: '10.2.0', route: 'pip', source: 'https://stable.repo.amd.com/rocm/whl-next/' }
@@ -155,6 +158,9 @@ jobs:
             wget -qO- https://stable.repo.amd.com/rocm/gpg/packages.gpg | gpg --dearmor | sudo tee /etc/apt/keyrings/amdrocm.gpg > /dev/null
             printf 'X-Repo-Id: amdrocm-stable\nTypes: deb\nURIs: https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/\nSuites: stable\nComponents: main\nArchitectures: amd64\nSigned-By: /etc/apt/keyrings/amdrocm.gpg\nEnabled: yes\n' | sudo tee /etc/apt/sources.list.d/amdrocm-stable.sources
           fi
+          if [[ "$RELEASE" == 7.14.0 ]]; then
+            printf 'Package: amdrocm-*\nPin: version 7.14.0-*\nPin-Priority: 1001\n' | sudo tee /etc/apt/preferences.d/amdrocm-7.14.0 > /dev/null
+          fi
           scripts/apt-retry.sh update -qq
           scripts/apt-retry.sh install -y -qq --no-install-recommends "$PKG"
           root=$(ls -d /opt/rocm/core-${RELEASE%.*}* | head -1)
@@ -181,6 +187,22 @@ jobs:
           hipcc --offload-arch=gfx942 tests/version-matrix/hip_check.hip -o hip_check
           LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload ./hip_check | tee out.txt
           grep -qx PASS out.txt
+
+      - name: The release's exports against the shim
+        # Symbol tables only: every HIP, HSA, AMD SMI and ROCm SMI function the release exports is defined by the shim, or is a
+        # listed gap (amd/tests/data/release-exports-undefined.txt).
+        if: matrix.route != 'apt-legacy'
+        run: amd/tests/e2e/check_release_exports.sh "$ROCM_PATH" "$VGPU_SHIM_DIR"
+
+      - name: The program for two more architectures
+        # CDNA4 (MI350X) and RDNA3 (RX 7900 XTX), built by the release's hipcc and run on the simulated cards.
+        run: |
+          export HIP_PATH="$ROCM_PATH"
+          for a in gfx950:amd/mi350x gfx1100:amd/rx7900xtx; do
+            hipcc --offload-arch="${a%%:*}" tests/version-matrix/hip_check.hip -o "hip_check_${a%%:*}"
+            LD_LIBRARY_PATH="$ROCM_PATH/lib" vgpu run --preload --gpu "${a#*:}" "./hip_check_${a%%:*}" | tee "out_${a%%:*}.txt"
+            tail -1 "out_${a%%:*}.txt" | grep -qx PASS
+          done
 
       - name: hipBLAS and MIOpen of the release
         # (The legacy 7.2.4 row has only the compiler packages the setup action unpacks; its libraries are rocm-libraries.yml's.)
