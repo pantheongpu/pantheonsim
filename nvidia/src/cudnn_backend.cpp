@@ -3748,7 +3748,9 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
       std::vector<int64_t> indices;
       if (graph_has_tf32_conv(graph)) indices.push_back(kTf32Engine);
       indices.push_back(0);
-      if (count) *count = static_cast<int64_t>(indices.size());
+      // With a result array the count is what was written, never more than was asked for (PyTorch's cudnn-frontend asks for one result and sizes its
+      // list by the count: two for one asked left an empty entry and the convolution crashed). Without an array it is how many there are.
+      if (count) *count = values ? std::min<int64_t>(requested, static_cast<int64_t>(indices.size())) : static_cast<int64_t>(indices.size());
       for (int64_t i = 0; i < requested && i < static_cast<int64_t>(indices.size()) && values; ++i) {
         Desc* cfg = nullptr;
         std::memcpy(&cfg, static_cast<char*>(values) + i * sizeof(void*), sizeof(void*));
