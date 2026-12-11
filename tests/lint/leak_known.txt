@@ -146,3 +146,4 @@ e2e_xarch_ptx_shard_1of5 device_allocs=28,device_bytes=1574384  # the same progr
 e2e_xarch_ptx_shard_2of5 device_allocs=28,device_bytes=1574384  # the same programs, on the PTX engine (figures are per shard, as the leak sweep measured them)
 e2e_xarch_ptx_shard_3of5 device_allocs=14,device_bytes=1574384  # the same programs, on the PTX engine (figures are per shard, as the leak sweep measured them)
 e2e_xarch_ptx_shard_4of5 device_allocs=28,device_bytes=983040  # the same programs, on the PTX engine (figures are per shard, as the leak sweep measured them)
+e2e_rdc_issues device_allocs=265,device_bytes=12365  # the programs do not free their kernels or modules before they exit
