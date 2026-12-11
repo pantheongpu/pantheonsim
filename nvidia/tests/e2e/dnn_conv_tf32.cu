@@ -163,6 +163,7 @@ int main() {
     int64_t got_one = -1;
     cudnnBackendGetAttribute(heur, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &got_one, &one_cfg);
     if (got_one != 1) std::printf("FAIL: one heuristics result asked for, %lld counted\n", (long long)got_one);
+    cudnnBackendDestroyDescriptor(one_cfg);
   }
   bool any_tf32 = false, tf32_all_tf32 = true, any_plain = false, first_notes = false;
   for (int64_t i = 0; i < n; ++i) {
