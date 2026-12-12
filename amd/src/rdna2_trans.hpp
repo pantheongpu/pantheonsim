@@ -21,5 +21,8 @@ float log2(float x);
 // v_sin_f32 (the angle in turns): the card's bits for |x| < 3 * 2^-13 (the float product x * 6.2831826, 0x40c90fd5; 230 binades and two half binades, measured, tests/unit/test_rdna2_trans_binades.cpp), the host's
 // turns_trig above (the card's sine of a larger angle is a function of the operand truncated to 2^-31, not modelled: docs/numerics/math-functions.md).
 float sin_turns(float x);
+// v_cos_f32 (the angle in turns): the card's bits for exponent fields 111 to 121 (|x| in [2^-16, 2^-5)), one run-length table a binade (rdna2_cos.cpp); the host's turns_trig elsewhere, which the card's results confirm
+// (1.0 below exponent field 111 and for a whole number of turns); the rest of the range is not modelled.
+float cos_turns(float x);
 
 }  // namespace vgpu::amd::rdna2
