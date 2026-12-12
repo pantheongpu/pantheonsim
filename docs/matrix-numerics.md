@@ -391,7 +391,7 @@ class `measured` and the run as its evidence, and into the other profiles of its
 | any Ada, Hopper or datacenter Blackwell card | an FP8 `mma.sync` run: `khattak_fp8_vectors` on the card makes the `ada` and `via_f16` rules `measured` (and says whether a driver's own `ptxas` lowers it as ours does) |
 | H100 | FP8 `wgmma` with a nonzero accumulator or an f16 accumulator (the rule is implemented from zero-accumulator vectors), and f16, bf16, tf32 `wgmma`: no recorded data |
 | V100 (sm_70) | run 2026-12-07 (card table above); the profile `nvidia/v100` has the card's wmma f16 rule since 2026-12-08 (the t4 and rtx2080ti profiles' `Ampere` rule disagrees with it on 676 of 4,194,304 dump results, as expected of another generation). What is open: FTTN's block-width cell (1 on the card, 4 in the paper), the card's limits and memory (not read), cuBLAS and `mma.m8n8k4` on the card, and the simulator's own C++ run against the dump |
-| MI250X, MI300X, MI100 | everything AMD |
+| MI210 or MI250X, MI300X, MI350X, RX 7900 XTX, RX 9070 XT, MI100 | everything AMD: `tools/fttn/card-run-amd.sh <out-dir>` is the one command ([adversarial-inputs.md](numerics/adversarial-inputs.md)) |
 
 ## The other place bits can differ: math functions
 

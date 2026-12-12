@@ -2714,6 +2714,10 @@ set_tests_properties(amd_hsa_smi_new PROPERTIES DEPENDS "vgpuhip;vgpuamdsmi;vgpu
 add_test(NAME amd_rocm_libraries_new COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocm_libraries_new.sh)
 set_tests_properties(amd_rocm_libraries_new PROPERTIES DEPENDS "vgpuhip;vgpu_cli"
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 1800)
+# The AMD matrix-core probe a rented card runs (#730), built by a ROCm hipcc and run on five simulated cards: its verdict must be the simulator's rule.
+add_test(NAME amd_matrix_probe COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_amd_matrix_probe.sh)
+set_tests_properties(amd_matrix_probe PROPERTIES DEPENDS "vgpuhip;vgpu_cli"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:" TIMEOUT 900)
 # AMD's rocBLAS, unmodified, where ROCm with rocBLAS is installed.
 add_test(NAME amd_rocblas COMMAND ${CMAKE_SOURCE_DIR}/amd/tests/e2e/run_rocblas.sh)
 set_tests_properties(amd_rocblas PROPERTIES DEPENDS vgpuhip
@@ -4794,6 +4798,10 @@ if(Python3_Interpreter_FOUND)
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})
+  # The block-FMA and Xscope-style tools (#664, #730): their selftests, the family against the cards' recorded vectors, the AMD card-run analysis.
+  add_test(NAME numerics_tools
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/numerics/check_numerics_tools.py ${CMAKE_SOURCE_DIR})
+  set_tests_properties(numerics_tools PROPERTIES TIMEOUT 300)
   # A profile's `measured` provenance needs a vectors file that backs it (selftest, then the tree).
   add_test(NAME lint_provenance_vectors_selftest
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_provenance_vectors.py --selftest)
