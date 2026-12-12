@@ -1821,6 +1821,9 @@ vgpu_unit_test(test_devrt)
 vgpu_unit_test(test_telemetry)
 # The VGPU_TOPOLOGY file format (include/vgpu/topology.hpp): parse, refuse, validate against the profiles, NVML levels.
 vgpu_unit_test(test_topology)
+# NVLink traffic (include/vgpu/nvlink_traffic.hpp, #787 step 3): the per-pair peer-copy counts, their spread over a pair's
+# links by the VGPU_TOPOLOGY table or the profile, and the telemetry segment's version.
+vgpu_unit_test(test_nvlink_traffic)
 vgpu_unit_test(test_ras)
 vgpu_unit_test(test_regs)
 target_compile_definitions(test_regs PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

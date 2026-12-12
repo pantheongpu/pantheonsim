@@ -494,7 +494,7 @@ Still open, each with the reason:
 ### Health, RAS and registers (docs/telemetry.md, docs/registers.md, docs/machine-simulator.md)
 
 - NVML/NVIDIA: the far end of an NVLink is modelled only by a `VGPU_TOPOLOGY` file (the type SWITCH with `fabric nvswitch`; the far
-  end's PCI address stays NOT_SUPPORTED); NVLink traffic fields 138-141 are NOT_SUPPORTED, nothing counts a copy per link;
+  end's PCI address stays NOT_SUPPORTED); NVLink traffic fields 138-141 count peer copies (docs/telemetry.md) but a pair's copy is spread evenly over its links, RAW is DATA, and kernel peer accesses and driver 2D/3D peer copies are not counted;
   NVLink error counters read zero and `nvlink -s` speeds exist for NVLink 3 and 4 only (:176); ECC mode cannot be
   changed (:181); some paths cannot arm ECC errors (:236); `--on alu` is bit flips with no counting (:210);
   rocm-smi's RAS table columns are not checked against a card (src/cli/smi.cpp:1716); resetting ECC errors

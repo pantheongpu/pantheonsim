@@ -168,6 +168,18 @@ void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_b
   refresh_locked(ordinal, end_update(now));
 }
 
+void Publisher::note_peer_copy(uint32_t src, uint32_t dst, uint64_t bytes) {
+  if (src == dst || bytes == 0) return;
+  std::lock_guard<std::mutex> lock(writers_);
+  DeviceSample* s = device(src);
+  DeviceSample* d = device(dst);
+  if (!s || !d || src >= shared_->device_count || dst >= shared_->device_count) return;
+  begin_update();
+  s->peer_tx_bytes[dst] += bytes;
+  d->peer_rx_bytes[src] += bytes;
+  end_update();
+}
+
 void Publisher::refresh(uint32_t ordinal, int64_t now) {
   std::lock_guard<std::mutex> lock(writers_);
   refresh_locked(ordinal, now);
@@ -414,6 +426,8 @@ bool read_snapshot(Shared* out, const std::string& dir) {
     agg.vram_used_bytes = 0;
     agg.kernels_launched = 0;
     agg.bytes_moved = 0;
+    std::memset(agg.peer_tx_bytes, 0, sizeof agg.peer_tx_bytes);
+    std::memset(agg.peer_rx_bytes, 0, sizeof agg.peer_rx_bytes);
     agg.proc_count = 0;
     uint32_t util = 0, mem_util = 0;
     for (const Shared& p : pubs) {
@@ -422,6 +436,10 @@ bool read_snapshot(Shared* out, const std::string& dir) {
       agg.vram_used_bytes += s.vram_used_bytes;
       agg.kernels_launched += s.kernels_launched;
       agg.bytes_moved += s.bytes_moved;
+      for (int o = 0; o < kMaxDevices; ++o) {
+        agg.peer_tx_bytes[o] += s.peer_tx_bytes[o];
+        agg.peer_rx_bytes[o] += s.peer_rx_bytes[o];
+      }
       util = std::max(util, s.utilization_gpu);
       mem_util = std::max(mem_util, s.utilization_mem);
       // Report the busiest publisher's derived readings for this device.

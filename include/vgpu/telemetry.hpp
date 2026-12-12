@@ -40,7 +40,8 @@ inline constexpr uint32_t kVersion = 7;  // 2: reliability and link; 3: clock-ev
                                          // 4: the link's maximum apart from its current state;
                                          // 5: NVLink generation and link count;
                                          // 6: the framebuffer the driver keeps for itself;
-                                         // 7: whether two of these devices have a peer path
+                                         // 7: whether two of these devices have a peer path;
+                                         // 8: the bytes of peer copies between each pair (NVLink traffic, #787)
 inline constexpr int kMaxDevices = 16;
 inline constexpr int kMaxProcs = 8;
 
@@ -100,6 +101,12 @@ struct DeviceSample {
   // total, and not in what is free or used. ECC and page tables, as on a card.
   uint64_t vram_reserved_bytes;
 
+  // Peer copies (a copy between two devices with peer access enabled between them), by the other device's ordinal
+  // on the machine: the bytes this device sent to it and received from it. REAL counts of the bytes copied; whether a
+  // pair's copies went over NVLink, and over which links, is decided where they are read (vgpu/nvlink_traffic.hpp).
+  uint64_t peer_tx_bytes[kMaxDevices];
+  uint64_t peer_rx_bytes[kMaxDevices];
+
   uint32_t proc_count;
   ProcSample procs[kMaxProcs];
 };
@@ -156,6 +163,8 @@ class Publisher {
   // `now_ns`, when the caller has just read the steady clock (the one now_ns() in telemetry.cpp reads, in
   // nanoseconds since its epoch), saves reading it again here.
   void note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now_ns = -1);
+  // A peer copy of `bytes` from device `src` to device `dst` (machine ordinals): counted once for each side.
+  void note_peer_copy(uint32_t src, uint32_t dst, uint64_t bytes);
   // Recomputes the derived (synthetic) columns from real activity. Cheap;
   // called on every update and by observers' liveness checks. `now_ns` as above.
   void refresh(uint32_t ordinal, int64_t now_ns = -1);
