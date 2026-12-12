@@ -86,7 +86,12 @@ int main(int argc, char** argv) {
   hipMemcpy(dC, C.data(), n * 4, hipMemcpyHostToDevice);
   hipLaunchKernelGGL(probe, dim3(n), dim3(prop.warpSize), 0, 0, dA, dB, dC, dD);
   std::vector<uint32_t> D(n);
-  if (hipMemcpy(D.data(), dD, n * 4, hipMemcpyDeviceToHost) != hipSuccess) { fprintf(stderr, "launch failed\n"); return 1; }
+  const hipError_t e_launch = hipGetLastError(), e_sync = hipDeviceSynchronize();
+  const hipError_t e_copy = hipMemcpy(D.data(), dD, n * 4, hipMemcpyDeviceToHost);
+  if (e_launch != hipSuccess || e_sync != hipSuccess || e_copy != hipSuccess) {
+    fprintf(stderr, "launch failed: launch %s, sync %s, copy %s\n", hipGetErrorString(e_launch), hipGetErrorString(e_sync), hipGetErrorString(e_copy));
+    return 1;
+  }
   hipFree(dA); hipFree(dB); hipFree(dC); hipFree(dD);
   FILE* f = fopen(argv[2], "w");
   for (int i = 0; i < n; i++) fprintf(f, "%08x\n", D[i]);

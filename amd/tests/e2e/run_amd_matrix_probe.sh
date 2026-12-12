@@ -40,7 +40,7 @@ for p in mi300x:gfx942 mi250x:gfx90a mi350x:gfx950 rx7900xtx:gfx1100 rx9070xt:gf
     LD_LIBRARY_PATH="$rocm/lib" VGPU_QUIET=1 "$build/vgpu" run --preload --gpu "amd/$prof" -- "$d/probe" "$tmp/vectors.txt" "$d/results.txt" 2>"$d/run.err"
   fi
   rc=$?
-  if (( rc != 0 )); then echo "FAIL  the probe on the simulated $prof ($gfx): rc=$rc"; tail -5 "$d/run.err" | sed 's/^/        /'; fail=1; continue; fi
+  if (( rc != 0 )); then echo "FAIL  the probe on the simulated $prof ($gfx): rc=$rc"; tail -25 "$d/run.err" | sed 's/^/        /'; fail=1; continue; fi
   cp "$tmp/vectors.txt" "$d/vectors.txt"; echo "gfx $gfx" > "$d/gpu.txt"
   bash "$root/tools/fttn/card-run-amd.sh" --analyze "$d" > "$d/report.txt" 2>&1
   verdict=$(python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print(j["verdict"], j["mismatches_of_today"])' "$d/matrix-sum.json" 2>/dev/null)
