@@ -3092,6 +3092,12 @@ if(TARGET vgpunccl)
     set_tests_properties(e2e_nccl_comm_ops_${_n} PROPERTIES DEPENDS vgpunccl TIMEOUT 300
       ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:")
   endforeach()
+  # The same program on four H100s that a VGPU_TOPOLOGY file joins by NVLink behind NVSwitch: the library's answers (no multimem,
+  # no device API, one LSA team, no NVLS) are the file transport's, and do not change with the machine the file describes.
+  add_test(NAME e2e_nccl_comm_ops_nvswitch_4
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_nccl_comm_ops.sh 4 nvswitch)
+  set_tests_properties(e2e_nccl_comm_ops_nvswitch_4 PROPERTIES DEPENDS vgpunccl TIMEOUT 300
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}" SKIP_REGULAR_EXPRESSION "^SKIP:")
   # A network trained across processes, one simulated GPU each, split four ways --
   # data, tensor, pipeline (two ranks) and sharded parallel -- with cuBLAS for the
   # products and NCCL between the processes, against one process on the whole
