@@ -27,33 +27,31 @@ typedef _Float16 h16 __attribute__((ext_vector_type(16)));
 typedef float f4 __attribute__((ext_vector_type(4)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 
-__device__ static _Float16 half_of(uint16_t bits) { _Float16 h; __builtin_memcpy(&h, &bits, 2); return h; }
-
-__global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, uint32_t* d) {
+// Every lane runs the same instructions: the lanes that are not row 0 of A or column 0 of B read a block of zeros instead of the operands, and the
+// accumulator is chosen with an integer select, so nothing is divergent between the loads and the matrix instruction.
+__global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, const uint16_t* zeros, uint32_t* d) {
   const int v = blockIdx.x, l = threadIdx.x;
-  const uint16_t* A = a + 16 * v;
-  const uint16_t* B = b + 16 * v;
   const bool first = (l % 16) == 0;            // row 0 of A, column 0 of B
+  const _Float16* A = reinterpret_cast<const _Float16*>(first ? a + 16 * v : zeros);
+  const _Float16* B = reinterpret_cast<const _Float16*>(first ? b + 16 * v : zeros);
+  const float c0 = __uint_as_float(l == 0 ? c[v] : 0u);
   uint32_t out = 0xdeadbeefu;
 #if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__gfx950__)
   h4 x, y;
-  for (int i = 0; i < 4; i++) { x[i] = first ? half_of(A[4 * (l / 16) + i]) : (_Float16)0; y[i] = first ? half_of(B[4 * (l / 16) + i]) : (_Float16)0; }
-  f4 acc = {0, 0, 0, 0};
-  if (l == 0) acc[0] = __uint_as_float(c[v]);
+  for (int i = 0; i < 4; i++) { x[i] = A[4 * (l / 16) + i]; y[i] = B[4 * (l / 16) + i]; }
+  f4 acc = {c0, 0, 0, 0};
   acc = __builtin_amdgcn_mfma_f32_16x16x16f16(x, y, acc, 0, 0, 0);
   out = __float_as_uint(acc[0]);
 #elif defined(__GFX11__)
   h16 x, y;
-  for (int i = 0; i < 16; i++) { x[i] = first ? half_of(A[i]) : (_Float16)0; y[i] = first ? half_of(B[i]) : (_Float16)0; }
-  f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
-  if (l == 0) acc[0] = __uint_as_float(c[v]);
+  for (int i = 0; i < 16; i++) { x[i] = A[i]; y[i] = B[i]; }
+  f8 acc = {c0, 0, 0, 0, 0, 0, 0, 0};
   acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, acc);
   out = __float_as_uint(acc[0]);
 #elif defined(__GFX12__)
   h8 x, y;
-  for (int i = 0; i < 8; i++) { x[i] = first ? half_of(A[8 * (l / 16) + i]) : (_Float16)0; y[i] = first ? half_of(B[8 * (l / 16) + i]) : (_Float16)0; }
-  f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
-  if (l == 0) acc[0] = __uint_as_float(c[v]);
+  for (int i = 0; i < 8; i++) { x[i] = A[8 * (l / 16) + i]; y[i] = B[8 * (l / 16) + i]; }
+  f8 acc = {c0, 0, 0, 0, 0, 0, 0, 0};
   acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, y, acc);
   out = __float_as_uint(acc[0]);
 #endif
@@ -79,12 +77,13 @@ int main(int argc, char** argv) {
   hipDeviceProp_t prop;
   if (hipGetDeviceProperties(&prop, 0) != hipSuccess) { fprintf(stderr, "no device\n"); return 1; }
   fprintf(stderr, "%s (%s), wave %d, %d inputs\n", prop.name, prop.gcnArchName, prop.warpSize, n);
-  uint16_t *dA, *dB; uint32_t *dC, *dD;
+  uint16_t *dA, *dB, *dZ; uint32_t *dC, *dD;
+  hipMalloc(&dZ, 64); hipMemset(dZ, 0, 64);
   hipMalloc(&dA, A.size() * 2); hipMalloc(&dB, B.size() * 2); hipMalloc(&dC, n * 4); hipMalloc(&dD, n * 4);
   hipMemcpy(dA, A.data(), A.size() * 2, hipMemcpyHostToDevice);
   hipMemcpy(dB, B.data(), B.size() * 2, hipMemcpyHostToDevice);
   hipMemcpy(dC, C.data(), n * 4, hipMemcpyHostToDevice);
-  hipLaunchKernelGGL(probe, dim3(n), dim3(prop.warpSize), 0, 0, dA, dB, dC, dD);
+  hipLaunchKernelGGL(probe, dim3(n), dim3(prop.warpSize), 0, 0, dA, dB, dC, dZ, dD);
   std::vector<uint32_t> D(n);
   const hipError_t e_launch = hipGetLastError(), e_sync = hipDeviceSynchronize();
   const hipError_t e_copy = hipMemcpy(D.data(), dD, n * 4, hipMemcpyDeviceToHost);
@@ -92,7 +91,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "launch failed: launch %s, sync %s, copy %s\n", hipGetErrorString(e_launch), hipGetErrorString(e_sync), hipGetErrorString(e_copy));
     return 1;
   }
-  hipFree(dA); hipFree(dB); hipFree(dC); hipFree(dD);
+  hipFree(dZ); hipFree(dA); hipFree(dB); hipFree(dC); hipFree(dD);
   FILE* f = fopen(argv[2], "w");
   for (int i = 0; i < n; i++) fprintf(f, "%08x\n", D[i]);
   fclose(f);
