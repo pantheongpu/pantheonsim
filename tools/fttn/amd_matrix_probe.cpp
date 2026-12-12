@@ -29,8 +29,11 @@ typedef float f8 __attribute__((ext_vector_type(8)));
 
 // Every lane runs the same instructions: the lanes that are not row 0 of A or column 0 of B read a block of zeros instead of the operands, and the
 // accumulator is chosen with an integer select, so nothing is divergent between the loads and the matrix instruction.
-__global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, const uint16_t* zeros, uint32_t* d) {
-  const int v = blockIdx.x, l = threadIdx.x;
+// One block of one wave does every input in turn and every lane stores its first accumulator register (d[v * wave + lane]), as the simulator's own
+// WMMA tests do; the host reads lane 0's.
+__global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, const uint16_t* zeros, uint32_t* d, int n) {
+  const int l = threadIdx.x, wave = blockDim.x;
+  for (int v = 0; v < n; v++) {
   const bool first = (l % 16) == 0;            // row 0 of A, column 0 of B
   const _Float16* A = reinterpret_cast<const _Float16*>(first ? a + 16 * v : zeros);
   const _Float16* B = reinterpret_cast<const _Float16*>(first ? b + 16 * v : zeros);
@@ -55,7 +58,8 @@ __global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, c
   acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(x, y, acc);
   out = __float_as_uint(acc[0]);
 #endif
-  if (l == 0) d[v] = out;
+  d[v * wave + l] = out;
+  }
 }
 
 int main(int argc, char** argv) {
@@ -79,19 +83,20 @@ int main(int argc, char** argv) {
   fprintf(stderr, "%s (%s), wave %d, %d inputs\n", prop.name, prop.gcnArchName, prop.warpSize, n);
   uint16_t *dA, *dB, *dZ; uint32_t *dC, *dD;
   hipMalloc(&dZ, 64); hipMemset(dZ, 0, 64);
-  hipMalloc(&dA, A.size() * 2); hipMalloc(&dB, B.size() * 2); hipMalloc(&dC, n * 4); hipMalloc(&dD, n * 4);
+  hipMalloc(&dA, A.size() * 2); hipMalloc(&dB, B.size() * 2); hipMalloc(&dC, n * 4); hipMalloc(&dD, (size_t)n * prop.warpSize * 4);
   hipMemcpy(dA, A.data(), A.size() * 2, hipMemcpyHostToDevice);
   hipMemcpy(dB, B.data(), B.size() * 2, hipMemcpyHostToDevice);
   hipMemcpy(dC, C.data(), n * 4, hipMemcpyHostToDevice);
-  hipLaunchKernelGGL(probe, dim3(n), dim3(prop.warpSize), 0, 0, dA, dB, dC, dZ, dD);
-  std::vector<uint32_t> D(n);
+  hipLaunchKernelGGL(probe, dim3(1), dim3(prop.warpSize), 0, 0, dA, dB, dC, dZ, dD, n);
+  std::vector<uint32_t> DW((size_t)n * prop.warpSize), D(n);
   const hipError_t e_launch = hipGetLastError(), e_sync = hipDeviceSynchronize();
-  const hipError_t e_copy = hipMemcpy(D.data(), dD, n * 4, hipMemcpyDeviceToHost);
+  const hipError_t e_copy = hipMemcpy(DW.data(), dD, DW.size() * 4, hipMemcpyDeviceToHost);
   if (e_launch != hipSuccess || e_sync != hipSuccess || e_copy != hipSuccess) {
     fprintf(stderr, "launch failed: launch %s, sync %s, copy %s\n", hipGetErrorString(e_launch), hipGetErrorString(e_sync), hipGetErrorString(e_copy));
     return 1;
   }
   hipFree(dZ); hipFree(dA); hipFree(dB); hipFree(dC); hipFree(dD);
+  for (int i = 0; i < n; i++) D[i] = DW[(size_t)i * prop.warpSize];
   FILE* f = fopen(argv[2], "w");
   for (int i = 0; i < n; i++) fprintf(f, "%08x\n", D[i]);
   fclose(f);
