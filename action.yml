@@ -276,7 +276,9 @@ runs:
         BUILD: ${{ steps.paths.outputs.build }}
         VERSION: ${{ steps.paths.outputs.version }}
         ASSET: ${{ steps.paths.outputs.asset }}
-        REPO: ${{ github.action_repository || 'pantheongpu/pantheonsim' }}
+        # Not github.action_repository: through a wrapper action (pantheongpu/setup-pantheonsim) that is the
+        # wrapper's repository, which has no releases, so every prebuilt download was a 404.
+        REPO: pantheongpu/pantheonsim
         PREBUILT_INPUT: ${{ inputs.prebuilt }}
         VERIFY: ${{ inputs.verify-attestation }}
         GH_TOKEN: ${{ github.token }}
