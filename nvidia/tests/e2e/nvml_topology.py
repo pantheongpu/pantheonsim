@@ -31,6 +31,33 @@ for i in range(2 if NOLINKS else 4):
     h.append(x)
 
 
+# NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
+# or UINT_MAX for all of them. They count the bytes of peer copies; RAW is DATA (the overhead of a real link is not
+# measured); a pair's copy is spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
+class FieldValue(ctypes.Structure):
+    _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
+                ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
+                ("value", ctypes.c_ulonglong)]
+
+
+ALL = 0xFFFFFFFF
+DATA_TX, DATA_RX, RAW_TX, RAW_RX = 138, 139, 140, 141
+
+
+def field(dev, fid, scope):
+    fv = FieldValue(fieldId=fid, scopeId=scope)
+    rc = lib.nvmlDeviceGetFieldValues(h[dev], 1, ctypes.byref(fv))
+    return (rc, fv.nvmlReturn, fv.value if fv.nvmlReturn == SUCCESS else None)
+
+
+if NOLINKS:
+    for fid in (DATA_TX, DATA_RX, RAW_TX, RAW_RX):
+        check(f"a card without NVLinks: field {fid} is NOT_SUPPORTED", field(0, fid, ALL)[:2] == (SUCCESS, NOT_SUPPORTED),
+              field(0, fid, ALL))
+    sys.exit(1 if fails else 0)
+
+
+
 def level(a, b):
     v = ctypes.c_int(-1)
     return lib.nvmlDeviceGetTopologyCommonAncestor(h[a], h[b], ctypes.byref(v)), v.value
@@ -70,31 +97,6 @@ pci = ctypes.create_string_buffer(256)
 rc = lib.nvmlDeviceGetNvLinkRemotePciInfo_v2(h[0], ctypes.c_uint(0), pci)
 check("fabric nvswitch: the switch's PCI address is not modelled", rc == NOT_SUPPORTED, rc)
 
-
-# NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
-# or UINT_MAX for all of them. They count the bytes of peer copies; RAW is DATA (the overhead of a real link is not
-# measured); a pair's copy is spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
-class FieldValue(ctypes.Structure):
-    _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
-                ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
-                ("value", ctypes.c_ulonglong)]
-
-
-ALL = 0xFFFFFFFF
-DATA_TX, DATA_RX, RAW_TX, RAW_RX = 138, 139, 140, 141
-
-
-def field(dev, fid, scope):
-    fv = FieldValue(fieldId=fid, scopeId=scope)
-    rc = lib.nvmlDeviceGetFieldValues(h[dev], 1, ctypes.byref(fv))
-    return (rc, fv.nvmlReturn, fv.value if fv.nvmlReturn == SUCCESS else None)
-
-
-if NOLINKS:
-    for fid in (DATA_TX, DATA_RX, RAW_TX, RAW_RX):
-        check(f"a card without NVLinks: field {fid} is NOT_SUPPORTED", field(0, fid, ALL)[:2] == (SUCCESS, NOT_SUPPORTED),
-              field(0, fid, ALL))
-    sys.exit(1 if fails else 0)
 
 # Nothing has been copied: a card with links counts zero (a real count, not NOT_SUPPORTED).
 for fid in (DATA_TX, DATA_RX, RAW_TX, RAW_RX):

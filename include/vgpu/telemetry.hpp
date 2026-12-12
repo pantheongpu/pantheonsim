@@ -36,7 +36,7 @@
 namespace vgpu::telemetry {
 
 inline constexpr uint32_t kMagic = 0x56475054;  // "VGPT"
-inline constexpr uint32_t kVersion = 7;  // 2: reliability and link; 3: clock-event reasons;
+inline constexpr uint32_t kVersion = 8;  // 2: reliability and link; 3: clock-event reasons;
                                          // 4: the link's maximum apart from its current state;
                                          // 5: NVLink generation and link count;
                                          // 6: the framebuffer the driver keeps for itself;
