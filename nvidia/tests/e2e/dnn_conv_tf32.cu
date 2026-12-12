@@ -156,6 +156,15 @@ int main() {
   std::vector<Desc> cfgs((size_t)n);
   for (auto& c : cfgs) c = make(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
   if (n) cudnnBackendGetAttribute(heur, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, n, &n, cfgs.data());
+  // With a result array the count is what was written, never more than was asked for (PyTorch's cudnn-frontend asks for one result and sizes its list
+  // by the count). Nothing is printed when that holds, as on a card.
+  if (n > 1) {
+    Desc one_cfg = make(CUDNN_BACKEND_ENGINECFG_DESCRIPTOR);
+    int64_t got_one = -1;
+    cudnnBackendGetAttribute(heur, CUDNN_ATTR_ENGINEHEUR_RESULTS, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &got_one, &one_cfg);
+    if (got_one != 1) std::printf("FAIL: one heuristics result asked for, %lld counted\n", (long long)got_one);
+    cudnnBackendDestroyDescriptor(one_cfg);
+  }
   bool any_tf32 = false, tf32_all_tf32 = true, any_plain = false, first_notes = false;
   for (int64_t i = 0; i < n; ++i) {
     Desc eng = make(CUDNN_BACKEND_ENGINE_DESCRIPTOR);
