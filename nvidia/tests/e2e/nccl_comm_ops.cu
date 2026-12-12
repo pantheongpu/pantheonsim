@@ -1044,6 +1044,13 @@ int main() {
 #endif
                ,
            "properties: rank, size, device");
+    // Under a VGPU_TOPOLOGY that names NVSwitch (run_nccl_comm_ops.sh nvswitch) the machine has what the file says, and this
+    // library's file transport still has what it has: no multimem, no device API, no host RMA, every rank in one LSA team.
+    // The answers come from the transport, not from the topology (docs/nvlink-traffic.md, step 4).
+    if (std::getenv("NCCL_EXPECT_FILE_TRANSPORT")) {
+      expect(rq == ncclSuccess && !pr.multimemSupport && !pr.deviceApiSupport && !pr.hostRmaSupport && pr.nLsaTeams == 1,
+             "properties: the file transport's answers do not change with the topology");
+    }
     ncclCommProperties_t pr0 = NCCL_COMM_PROPERTIES_INITIALIZER;
     cudaSetDevice(dev_of(0));
     ncclCommQueryProperties(world[0], &pr0);

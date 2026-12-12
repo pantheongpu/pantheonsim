@@ -1,8 +1,8 @@
 # NVLink traffic counters (#787): what is done and what is left
 
-Status on main: steps 1, 2 and 3 of the plan in pantheonsim #787 are done. The per-run topology is the `VGPU_TOPOLOGY` file
+Status on main: steps 1 to 4 of the plan in pantheonsim #787 are done. The per-run topology is the `VGPU_TOPOLOGY` file
 (docs/telemetry.md, "Topology file"), so the question of profile or per-run option is settled by the code. What remains is
-step 4 (NCCL answers per topology) and step 5 (calibration on a card machine).
+step 5 (calibration on a card machine).
 
 ## Step 3: per-link TX/RX bytes (done)
 
@@ -36,8 +36,30 @@ publisher, the segment version) and by `nvml_topology` (a 12 MiB peer copy over 
 Not counted: kernel loads, stores and atomics through a peer pointer; the driver's 2D and 3D peer copies
 (`cuMemcpy3DPeer` goes through `cuMemcpy3D`).
 
-## Steps 4 and 5
+## Step 4: what NCCL says under a topology (decided, tested)
 
-NCCL algorithm and NVLS answers per topology and the nvidia-smi calibration need either a design decision (what NCCL
-reports when the topology file names an NVSwitch) or a card (one p4d.24xlarge for A100, one p5.48xlarge for H100, which needs
-the whole 192-vCPU P quota in us-east-1). Neither is started.
+The question was what NCCL reports when the topology file names an NVSwitch. The answer is that its capability answers do
+not follow the file, and that is the truthful one. `VGPU_TOPOLOGY` says what the machine has (NVML, `nvidia-smi topo -m`,
+peer access); NCCL's answers (`ncclCommQueryProperties`, the algorithms a forced `algSelection` can name) say what this
+library's transport can give a program. That transport is a directory of files between ranks (nvidia/docs/libraries.md,
+"NCCL: a file-backed transport"). It has no peer mappings, so there is no device API, no multimem, no host RMA, and one
+LSA team, whatever fabric the file describes; a program that checks `ncclCommQueryProperties` first, as the API intends,
+takes its fallback. NVLS and NVLSTree are likewise unavailable: both need multicast memory objects. Reporting `multimemSupport`
+for an NVSwitch file would promise a pointer `ncclDevCommCreate` cannot give.
+
+`e2e_nccl_comm_ops_nvswitch_4` runs the whole `nccl_comm_ops` program on four H100s that the file joins pairwise by NV18
+behind `fabric nvswitch`, and additionally asserts (`NCCL_EXPECT_FILE_TRANSPORT=1`) that the properties still say no multimem,
+no device API, no host RMA and one LSA team. The forced-NVLS refusals in the same program run under it too.
+
+What is not modelled, because there is nothing here to measure it against: which algorithm and how many channels a real NCCL
+would pick for a collective on a given topology (ring or tree, NVLS), the NCCL_DEBUG topology and graph printout, and the
+collectives' bandwidth. The transport computes every collective one way, so none of these can change a result; they could
+only change a log line or a timing, and the simulator is functional-only.
+
+## Step 5
+
+Calibration of the NVLink counters and of an NVSwitch machine's NCCL answers needs a card machine: one p4d.24xlarge (A100)
+or one p5.48xlarge (H100, which takes the whole 192-vCPU P quota in us-east-1). Not started, and no spend is approved for it.
+Missing, exactly: a measured `nvidia-smi nvlink -gt d` / `-gt r` before and after a known peer copy (the real spread over
+links and the raw-over-data overhead), what `ncclCommQueryProperties` reports for `multimemSupport` and `nLsaTeams` on an NVSwitch
+board, and whether forcing `nvls` on one succeeds. None of it is known here, so none of it is guessed.
