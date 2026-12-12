@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 
 #include "vgpu/error.hpp"
 
@@ -54,9 +55,8 @@ struct Zstd {
 
 const Zstd* zstd() {
   static Zstd z;
-  static bool tried = false;
-  if (!tried) {
-    tried = true;
+  static std::once_flag once;   // (several threads may ask first: each waits for the one load)
+  std::call_once(once, [] {
     void* h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_GLOBAL);
     if (h) {
       z.compress = reinterpret_cast<size_t (*)(void*, size_t, const void*, size_t, int)>(
@@ -68,7 +68,7 @@ const Zstd* zstd() {
           dlsym(h, "ZSTD_getFrameContentSize"));
       z.is_error = reinterpret_cast<unsigned (*)(size_t)>(dlsym(h, "ZSTD_isError"));
     }
-  }
+  });
   return (z.decompress && z.content_size && z.is_error) ? &z : nullptr;
 }
 
