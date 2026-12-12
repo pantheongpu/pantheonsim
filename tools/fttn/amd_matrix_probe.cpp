@@ -42,14 +42,14 @@ __global__ void probe(const uint16_t* a, const uint16_t* b, const uint32_t* c, u
   if (l == 0) acc[0] = __uint_as_float(c[v]);
   acc = __builtin_amdgcn_mfma_f32_16x16x16f16(x, y, acc, 0, 0, 0);
   out = __float_as_uint(acc[0]);
-#elif defined(__gfx11__)
+#elif defined(__GFX11__)
   h16 x, y;
   for (int i = 0; i < 16; i++) { x[i] = first ? half_of(A[i]) : (_Float16)0; y[i] = first ? half_of(B[i]) : (_Float16)0; }
   f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};
   if (l == 0) acc[0] = __uint_as_float(c[v]);
   acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, acc);
   out = __float_as_uint(acc[0]);
-#elif defined(__gfx12__)
+#elif defined(__GFX12__)
   h8 x, y;
   for (int i = 0; i < 8; i++) { x[i] = first ? half_of(A[8 * (l / 16) + i]) : (_Float16)0; y[i] = first ? half_of(B[8 * (l / 16) + i]) : (_Float16)0; }
   f8 acc = {0, 0, 0, 0, 0, 0, 0, 0};

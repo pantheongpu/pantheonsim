@@ -85,7 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # 4. the probe and the script
 src = open(os.path.join(root, "tools", "fttn", "amd_matrix_probe.cpp")).read()
-for token in ("__builtin_amdgcn_mfma_f32_16x16x16f16", "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(", "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12", "__gfx908__", "__gfx950__", "__gfx11__", "__gfx12__"):
+for token in ("__builtin_amdgcn_mfma_f32_16x16x16f16", "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32(", "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12", "__gfx908__", "__gfx950__", "__GFX11__", "__GFX12__"):
     check(token in src, "the probe has " + token)
 r = subprocess.run(["bash", "-n", os.path.join(root, "tools", "fttn", "card-run-amd.sh")], capture_output=True, text=True)
 check(r.returncode == 0, "card-run-amd.sh is valid shell")
