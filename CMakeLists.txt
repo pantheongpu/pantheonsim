@@ -4810,6 +4810,13 @@ if(Python3_Interpreter_FOUND)
   # merge-conflict guard, so a new one cannot spend runner time on a PR that conflicts.
   add_test(NAME lint_pr_guard_coverage
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_pr_guard_coverage.py)
+  # A `! cmd` line of a workflow step that is not the step's last command never fails the step (bash ignores
+  # errexit for a negated command); the lint finds those in the workflows, actions and docs examples, and its
+  # self-test checks that it finds what it is for.
+  add_test(NAME lint_negated_commands
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_negated_commands.py)
+  add_test(NAME lint_negated_commands_selftest
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_negated_commands.py --self-test)
   # Every job that can land on the shared burst pool carries the pool owner's resource cap
   # (BURST_CONTAINER_OPTIONS, or BURST_MEM_LIMIT_GIB and BURST_JOBS_MAX for a job outside a container).
   add_test(NAME lint_burst_cap
