@@ -28,6 +28,7 @@
 #include <thread>
 
 #include "vgpu/host_cpus.hpp"
+#include "vgpu/nvlink_traffic.hpp"
 #include "vgpu/profile.hpp"
 #include "vgpu/ras.hpp"
 #include "vgpu/regs.hpp"
@@ -1106,6 +1107,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count
     kMemoryTemp = 82, kPcieReplay = 94, kPcieReplayRollover = 95, kPcieL0ToRecovery = 169,
     kPcieCorrectable = 173, kPcieNaksReceived = 174, kPcieBadTlp = 176, kPcieNaksSent = 177,
     kPcieBadDllp = 178, kPcieNonFatal = 179, kPcieFatal = 180, kPcieLcrc = 182, kPcieLane = 183,
+    kNvlinkDataTx = 138, kNvlinkDataRx = 139, kNvlinkRawTx = 140, kNvlinkRawRx = 141,
   };
   const long long now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1159,6 +1161,20 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count
         v.valueType = NVML_VALUE_TYPE_UNSIGNED_LONG_LONG;
         v.value.ullVal = pcie_count(v.fieldId);
         v.nvmlReturn = NVML_SUCCESS;
+        break;
+      // NVLink traffic (#787): the bytes of peer copies over the card's links, in KiB, a count that only grows.
+      // scopeId names the link, or is UINT_MAX for all of them. RAW is DATA (the protocol overhead is not
+      // measured) and the spread over a pair's links is even (modelled); vgpu/nvlink_traffic.hpp has the rules.
+      // A card without NVLinks has no such counter.
+      case kNvlinkDataTx: case kNvlinkDataRx: case kNvlinkRawTx: case kNvlinkRawRx:
+        if (!d || d->nvlink_count == 0) break;
+        if (v.scopeId != vgpu::nvlink_traffic::kAllLinks && v.scopeId >= d->nvlink_count) {
+          v.nvmlReturn = NVML_ERROR_INVALID_ARGUMENT;
+          break;
+        }
+        set_ull(v, vgpu::nvlink_traffic::link_bytes(g_snap, idx, v.scopeId,
+                                                    v.fieldId == kNvlinkDataTx || v.fieldId == kNvlinkRawTx,
+                                                    vgpu::topology::active()) / 1024);
         break;
       // The memory sensor, only where real cards of the model report one.
       case kMemoryTemp:

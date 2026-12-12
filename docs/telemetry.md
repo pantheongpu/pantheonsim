@@ -177,9 +177,17 @@ What is not real, because nothing public gives it:
   injects them yet), and the remote end is not modelled, so remote type and PCI
   address are NOT_SUPPORTED (with `fabric nvswitch` in a `VGPU_TOPOLOGY` file the remote type is SWITCH; the PCI
   address stays NOT_SUPPORTED). The traffic counters, NVML fields 138-141 (`NVLINK_THROUGHPUT_DATA_TX/RX`,
-  `RAW_TX/RX`), are NOT_SUPPORTED per field: nothing counts the bytes of a simulated peer copy per link (a copy goes
-  through host memory), a kernel's loads and stores through a peer pointer are not counted at all, and the
-  protocol overhead of the RAW fields is not measured, so a number would be made up. The deprecated
+  `RAW_TX/RX`), are counts of the bytes of peer copies (a copy between two devices with peer access enabled between
+  them: `cudaMemcpyPeer*`, `cudaMemcpy` and `cudaMemcpyAsync`, `cuMemcpyPeer*` and `cuMemcpyDtoD*` of two devices' memory), in KiB, the
+  `scopeId` naming a link or `UINT_MAX` for all of them; a link the card does not have is `INVALID_ARGUMENT`, and a
+  card without NVLinks answers NOT_SUPPORTED. The byte counts are real; the rest is modelled: a pair's copy is spread
+  evenly over the pair's links (a real card spreads it by address hash, so one link's figure is not a card's, the sum
+  over the links is exact), RAW equals DATA because the protocol overhead of a real link is unmeasured, and a pair
+  counts only when NVLink joins it (the `VGPU_TOPOLOGY` file's `NV<n>` links, else the profile's count) and its peer
+  path is not taken away. Not counted: a kernel's loads and stores through a peer pointer, the 2D and 3D copies of the
+  driver API, and copies through the host (peer access not enabled). Rules in `include/vgpu/nvlink_traffic.hpp`;
+  the segment is version 8 (the per-pair byte counts), and a reader of another version takes no segment of this one.
+  The deprecated
   utilization-counter entry points are not in current `nvml.h` and are not exported. `nvlink -s` prints speeds only for NVLink 3 and 4. `nvlink -p`, `-R`, `-ec`,
   `-gLowPwrInfo`, `-gBwMode`, `-gLWidth` and `-info` are refused on a GPU with links
   (a GPU without prints its name only, as the real tool does).

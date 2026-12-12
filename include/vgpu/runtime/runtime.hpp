@@ -71,6 +71,12 @@ class Device {
     if (telemetry_) telemetry_->note_transfer(static_cast<uint32_t>(physical_), bytes, seconds, now_ns);
   }
 
+  // Reports a peer copy from this device to the device `dst_physical` (its machine ordinal) to telemetry.
+  void note_peer_copy(int dst_physical, uint64_t bytes) {
+    if (telemetry_ && dst_physical >= 0)
+      telemetry_->note_peer_copy(static_cast<uint32_t>(physical_), static_cast<uint32_t>(dst_physical), bytes);
+  }
+
   // Destroys everything this device holds -- loaded modules and their globals,
   // texture objects, every allocation -- as cudaDeviceReset documents. Handles
   // issued before the reset are invalid afterwards; the device itself stays
