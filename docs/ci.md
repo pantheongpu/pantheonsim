@@ -11,8 +11,12 @@ by running the suite on a developer machine.
 |---|---|---|
 | build + unit tests, pantheon workloads, AMD code objects | GitHub-hosted `ubuntu-24.04` (4 cores, 16 GB) | `SIM_RUNS_ON` if set |
 | PyTorch, ROCm and the rest of the suite (`ml`) | runner `pantheonsim-ci` on the pantheonsim.com host | `ML_RUNS_ON` |
-| ollama (NVIDIA and each AMD GPU) | the burst pool, label `pantheonsim-burst` | `BURST_RUNS_ON` |
-| SASS, ASan + UBSan, ThreadSanitizer, and `find the toolchain images` | the burst pool too, unless `CONTAINER_RUNS_ON` is set | `CONTAINER_RUNS_ON`, else `BURST_RUNS_ON` |
+| ollama on every AMD GPU (one job for the six GPUs since 2026-12) | the burst pool, label `pantheonsim-burst` | `BURST_RUNS_ON` |
+| SASS and ollama on every NVIDIA GPU (one CUDA 13 job since 2026-12), ASan + UBSan, ThreadSanitizer | the burst pool too, unless `CONTAINER_RUNS_ON` is set | `CONTAINER_RUNS_ON`, else `BURST_RUNS_ON` |
+| `find the toolchain images` (ci-image-ref.yml) | GitHub-hosted `ubuntu-24.04` since 2026-12 | none |
+
+The review of 2026-12 (what each job costs, what was merged, trimmed or fixed, and what is left to do) is
+[ci-review.md](ci-review.md).
 
 The memory ledger (`ci/jobs.sh --check`) lets one heavy job in at a time per host, 5 GiB of capacity, except on an AWS burst runner (`burst-*`) and on server2 (`server2-1`, `server2-2`), which take two, 10 GiB (`CI_RESERVE_CAPACITY_GIB` overrides it). server2 has 29 GiB, about 23 available beside its production Postgres and two other runners, so it stays at 10: in the 137 jobs of 2026-11-24..12-04 its two runners failed 11 (8%, the rate of hosted runners) and 6 of those were memory-gate timeouts behind a single heavy job. `tests/lint/check_ci_jobs.sh` holds the defaults.
 

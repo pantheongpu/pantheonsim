@@ -18,7 +18,7 @@ on:
         required: false
         default: false
       nvidia_only:
-        description: "Skip the jobs an NVIDIA-side change does not need (pantheon workloads, ollama on every GPU and on each AMD GPU, AMD code objects)"
+        description: "Skip what an NVIDIA-side change does not need (pantheon workloads, the ollama steps of the CUDA 13 job, ollama on the AMD GPUs, AMD code objects)"
         type: boolean
         required: false
         default: false
@@ -263,9 +263,14 @@ jobs:
           directory: pantheonsim
 
   sass:
-    name: SASS on every architecture
+    name: SASS on every architecture, ollama on every NVIDIA GPU (CUDA 13)
     if: github.event_name != 'push'
-    # The build job's toolkit is Ubuntu's CUDA 12.0, which targets up to
+    # One job for the two that need the CUDA 13 build. Each was a job of its own until 2026-12, and each built the
+    # same tree (Release, CUDA 13, key cuda13-release) in the same image on the same pool: about 6.5 minutes of
+    # build and a minute of setup twice, and two places in the pool's queue (median wait 64 and 94 minutes,
+    # docs/ci-review.md). Now the build is made once and both use it.
+    #
+    # The SASS tests: the build job's toolkit is Ubuntu's CUDA 12.0, which targets up to
     # sm_90a; Blackwell's SASS (sm_100, sm_120) needs CUDA 12.8 or later. This
     # job builds against CUDA 13 and runs the SASS tests: the decoder against
     # nvdisasm's corpora, which code a binary runs, and programs built for
@@ -273,10 +278,16 @@ jobs:
     # their PTX (nvidia/tests/e2e/run_sass_archs.sh). A run started by hand
     # with cutlass_sass also builds the CUTLASS tests' SASS (sm_90a, sm_100a,
     # sm_120a) and requires it to run, which takes a few hours.
+    #
+    # Ollama: shims built against CUDA 13 make Ollama pick its cuda_v13 backend,
+    # whose PTX starts at sm_75 and so covers every profile. A dispatch with
+    # nvidia_only skips the ollama steps (not the SASS ones). The ollama steps run when the build did, whatever the
+    # SASS tests said, so a SASS failure does not hide the ollama result (as when they were two jobs).
+    #
     # GitHub's hosted runner unless the repository variable BURST_RUNS_ON names
-    # another pool, e.g. ["pantheonsim-burst"]: AWS instances
-    # started while the pull request backlog is long and terminated when it is
-    # empty. This is one of the three long jobs (SASS, ASan, TSan) that go to
+    # another pool, e.g. ["pantheonsim-burst"]: instances
+    # started while the pull request backlog is long and stopped when it is
+    # empty. This is one of the long jobs (SASS and ollama, ASan, TSan) that go to
     # the pool, and it runs in the toolchain image there as it does here.
     # The pool's owner can cap what a job takes with the repository variables
     # BURST_CONTAINER_OPTIONS (docker options such as `--cpus=12 --memory=16g`),
@@ -284,7 +295,9 @@ jobs:
     # All are empty, meaning no cap, until set; tests/lint/check_burst_cap.py
     # keeps every job on BURST_RUNS_ON passing them on.
     runs-on: ${{ fromJSON(vars.CONTAINER_RUNS_ON || vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
-    timeout-minutes: ${{ inputs.cutlass_sass && 330 || 180 }}
+    # SASS about 10 minutes and ollama about 20 on the pool (the two jobs' medians, 2026-12-09..13); the CUTLASS
+    # SASS run of a dispatch takes a few hours.
+    timeout-minutes: ${{ inputs.cutlass_sass && 350 || 210 }}
     # The cuda13.0 toolchain image (.github/ci-image), or, when there is none,
     # the runner itself with the install step below.
     needs: image
@@ -293,9 +306,14 @@ jobs:
       credentials:
         username: ${{ github.actor }}
         password: ${{ github.token }}
+      # The IPC tests need more than Docker's 64 MB of /dev/shm.
       options: --shm-size=2g -v /tmp/pantheonsim-ci-reserve:/tmp/pantheonsim-ci-reserve ${{ vars.BURST_CONTAINER_OPTIONS }}
     env:
       NVCC_PREPEND_FLAGS: ''
+      OLLAMA_VERSION: v0.21.0
+      # Pulled before the test (and cached), so a registry 503 is retried
+      # rather than failing the job; the cache key names the model.
+      VGPU_OLLAMA_MODEL: smollm2:135m
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
@@ -304,7 +322,7 @@ jobs:
       # This job needs a lot of memory, and on a shared runner another job may
       # hold most of it. Wait up to 2 hours (another heavy job on the host can hold the slot for most of an hour) for the memory (CI_MEM_WAIT_SECS: a peak
       # from another job usually passes), then fail here, alone, if this one cannot fit, rather than
-      # take the machine down part-way (the minimums are in ci/jobs.sh).
+      # take the machine down part-way (the minimums are in ci/jobs.sh; sass and ollama ask for the same).
       - name: Check the memory
         env:
           CI_MEM_WAIT_SECS: '7200'
@@ -315,10 +333,13 @@ jobs:
         if: ${{ !job.container.id }}
         run: |
           sudo flock /tmp/pool-apt.lock apt-get update -qq
-          sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
+          sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates zstd
           wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i /tmp/keyring.deb
           sudo flock /tmp/pool-apt.lock apt-get update -qq
+          # Every library the simulator stands in for: each shim is compiled
+          # against that library's own header, so a missing one fails the build
+          # (libcurand-dev did).
           sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends \
             cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0 \
             cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0 \
@@ -334,6 +355,7 @@ jobs:
           key: cuda13-release
 
       - name: Build VirtualGPU
+        id: build
         env:
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
@@ -361,90 +383,8 @@ jobs:
             echo "::error::a CUTLASS test skipped; this job installs what they need"; exit 1
           fi
 
-      - name: Save the compile cache
-        if: always()
-        uses: ./.github/actions/ccache-save
-        with:
-          key: cuda13-release
-
-      # The jobs run as root in the container, in a workspace that belongs to the runner's
-      # user. On a runner that lasts (the burst pool) what they leave there is root's, and the
-      # next job's checkout cannot clean it. Hand it back, whatever the outcome.
-      - name: Return the workspace to the runner's user
-        if: always() && job.container.id
-        run: chown -R "$(stat -c %u:%g "$GITHUB_WORKSPACE/..")" "$GITHUB_WORKSPACE" || true
-
-      # The memory share this job took in the host's ledger (ci/jobs.sh --check), given back whatever the
-      # outcome so the next heavy job on the host can start. A share a killed runner never gives back
-      # expires by itself (CI_RESERVE_TTL_SECS).
-      - name: Give back the memory reservation
-        if: always()
-        run: ci/jobs.sh --release
-
-      - name: Clean the runner
-        if: always()
-        uses: ./.github/actions/clean-runner
-
-  ollama:
-    name: ollama on every GPU
-    # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
-    if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
-    # GitHub's hosted runner unless BURST_RUNS_ON names a pool (see the SASS job).
-    runs-on: ${{ fromJSON(vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
-    # Fourteen GPUs take about 18 minutes on 8 cores; a 4-core runner is slower.
-    timeout-minutes: 210
-    # The toolchain image (.github/ci-image), or, when there is none, the
-    # runner itself with the install step below.
-    needs: image
-    container:
-      image: ${{ needs.image.outputs.cuda13_0 }}
-      credentials:
-        username: ${{ github.actor }}
-        password: ${{ github.token }}
-      # The IPC tests need more than Docker's 64 MB of /dev/shm.
-      options: --shm-size=2g -v /tmp/pantheonsim-ci-reserve:/tmp/pantheonsim-ci-reserve ${{ vars.BURST_CONTAINER_OPTIONS }}
-    env:
-      # Shims built against CUDA 13 make Ollama pick its cuda_v13 backend,
-      # whose PTX starts at sm_75 and so covers every profile.
-      NVCC_PREPEND_FLAGS: ''
-      OLLAMA_VERSION: v0.21.0
-      # Pulled before the test (and cached), so a registry 503 is retried
-      # rather than failing the job; the cache key names the model.
-      VGPU_OLLAMA_MODEL: smollm2:135m
-    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
-    steps:
-      - uses: actions/checkout@v4
-      - uses: ./.github/actions/pr-guard
-
-      # This job needs a lot of memory, and on a shared runner another job may
-      # hold most of it. Wait up to 2 hours (another heavy job on the host can hold the slot for most of an hour) for the memory (CI_MEM_WAIT_SECS: a peak
-      # from another job usually passes), then fail here, alone, if this one cannot fit, rather than
-      # take the machine down part-way (the minimums are in ci/jobs.sh).
-      - name: Check the memory
-        env:
-          CI_MEM_WAIT_SECS: '7200'
-          GH_TOKEN: ${{ github.token }}
-        run: ci/jobs.sh --check ollama
-
-      - name: Install CUDA 13
-        if: ${{ !job.container.id }}
-        run: |
-          sudo flock /tmp/pool-apt.lock apt-get update -qq
-          sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates zstd
-          wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i /tmp/keyring.deb
-          sudo flock /tmp/pool-apt.lock apt-get update -qq
-          # Every library the simulator stands in for: each shim is compiled
-          # against that library's own header, so a missing one fails the build
-          # (libcurand-dev did).
-          sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends \
-            cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0 \
-            cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0 \
-            libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0
-          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
-          echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
-
       - name: Install ollama
+        if: ${{ !cancelled() && !inputs.nvidia_only && steps.build.outcome == 'success' }}
         run: |
           # A directory of its own: on a runner that lasts, the last job left root-owned files in a fixed one, and tar
           # could neither replace them nor set their times ("Cannot utime", "File exists").
@@ -464,23 +404,8 @@ jobs:
           fetch_ollama ollama-linux-amd64.tar.zst
           echo "$ollama_dir/bin" >> "$GITHUB_PATH"
 
-      # Compile cache (.github/actions/ccache): the library's objects from an earlier build, when the source and the compiler are the same.
-      - name: Compile cache
-        id: ccache
-        uses: ./.github/actions/ccache
-        with:
-          key: cuda13-release
-
-      - name: Build VirtualGPU
-        env:
-          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
-          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
-        run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(ci/jobs.sh -p ollama)"
-          ls build/shim/libcudart.so.*
-
       - name: The model, from the cache
+        if: ${{ !cancelled() && !inputs.nvidia_only && steps.build.outcome == 'success' }}
         id: model
         uses: actions/cache/restore@v4
         with:
@@ -488,21 +413,29 @@ jobs:
           key: ollama-model-${{ env.VGPU_OLLAMA_MODEL }}-v1
 
       - name: The model, from the registry on a cache miss (retried)
+        if: ${{ !cancelled() && !inputs.nvidia_only && steps.build.outcome == 'success' }}
         run: |
           echo "OLLAMA_MODELS=$GITHUB_WORKSPACE/ollama-models" >> "$GITHUB_ENV"
           OLLAMA_MODELS="$GITHUB_WORKSPACE/ollama-models" tests/e2e/ollama_fetch_model.sh "$VGPU_OLLAMA_MODEL"
 
       - name: Keep the model
-        if: steps.model.outputs.cache-hit != 'true'
+        if: ${{ !cancelled() && !inputs.nvidia_only && steps.build.outcome == 'success' && steps.model.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v4
         with:
           path: ollama-models
           key: ollama-model-${{ env.VGPU_OLLAMA_MODEL }}-v1
 
       - name: A model on every simulated NVIDIA GPU
+        if: ${{ !cancelled() && !inputs.nvidia_only && steps.build.outcome == 'success' }}
         env:
           VGPU_OLLAMA_PULL: '1'
         run: ctest --test-dir build --output-on-failure -R '^e2e_ollama$'
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: cuda13-release
 
       # The Ollama install above goes in the runner's temp directory, and a runner that lasts (the
       # burst pool) keeps it: several GB a run, 140 GB of it before anyone looked. Remove it, whatever
@@ -511,10 +444,9 @@ jobs:
         if: always()
         run: rm -rf "$RUNNER_TEMP"/ollama.* || true
 
-      # The job runs as root in the container, in a workspace that belongs to the runner's
-      # user. On a runner that lasts (the burst pool) what it leaves there is root's, and a job
-      # that is not in a container (the AMD ollama jobs, the image finder) then cannot clean
-      # it at checkout. Hand it back, whatever the outcome.
+      # The jobs run as root in the container, in a workspace that belongs to the runner's
+      # user. On a runner that lasts (the burst pool) what they leave there is root's, and the
+      # next job's checkout cannot clean it. Hand it back, whatever the outcome.
       - name: Return the workspace to the runner's user
         if: always() && job.container.id
         run: chown -R "$(stat -c %u:%g "$GITHUB_WORKSPACE/..")" "$GITHUB_WORKSPACE" || true
@@ -531,19 +463,16 @@ jobs:
         uses: ./.github/actions/clean-runner
 
   ollama-amd:
-    name: ollama on ${{ matrix.gpu }}
+    name: ollama on every AMD GPU
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
     if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
     # GitHub's hosted runner unless BURST_RUNS_ON names a pool (see the SASS job).
     runs-on: ${{ fromJSON(vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
-    # A simulated GPU takes some 3 to 17 minutes to load a model and generate
-    # three tokens, so each GPU has a job of its own.
-    timeout-minutes: 240
-    strategy:
-      fail-fast: false
-      matrix:
-        # One GPU for each code path: the MI325X is the MI300X's gfx942 with more memory (amd/mi325x still runs in the nightly vLLM job).
-        gpu: [amd/mi300x, amd/mi350x, amd/mi250x, amd/rx6900xt, amd/rx7900xtx, amd/rx9070xt]
+    # One job for the six GPUs, one after the other (amd/tests/e2e/run_ollama_amd.sh loops over VGPU_OLLAMA_PROFILES).
+    # Until 2026-12 each GPU had a job of its own, when a GPU took 3 to 17 minutes; on 2026-12-09..13 each of the six
+    # jobs took 3.8 minutes (median) of which the test was seconds, and each waited for the pool on its own (median
+    # 25 to 49 minutes) and built the HIP runtime on its own (1.5 minutes). docs/ci-review.md has the numbers.
+    timeout-minutes: 150
     env:
       OLLAMA_VERSION: v0.21.0
       # No container here, so the ceilings go to ci/jobs.sh (empty means none).
@@ -552,6 +481,8 @@ jobs:
       # Pulled before the test (and cached), so a registry 503 is retried
       # rather than failing the job; the cache key names the model.
       VGPU_OLLAMA_MODEL: smollm2:135m
+      # One GPU for each code path: the MI325X is the MI300X's gfx942 with more memory (amd/mi325x still runs in the nightly vLLM job).
+      VGPU_OLLAMA_PROFILES: amd/mi300x amd/mi350x amd/mi250x amd/rx6900xt amd/rx7900xtx amd/rx9070xt
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       # The container jobs (ASan, TSan, SASS) run as root in a workspace that belongs to the
@@ -645,11 +576,12 @@ jobs:
           path: ollama-models
           key: ollama-model-${{ env.VGPU_OLLAMA_MODEL }}-v1
 
-      - name: A model on the simulated GPU
+      - name: A model on every simulated AMD GPU
+        # Verbose: the test prints an ok or FAIL line per GPU and check, which a passing ctest would hide; with one job
+        # for the six GPUs those lines are where each GPU's result is read.
         env:
           VGPU_OLLAMA_PULL: '1'
-          VGPU_OLLAMA_PROFILES: ${{ matrix.gpu }}
-        run: ctest --test-dir build --output-on-failure -R '^amd_ollama$'
+        run: ctest --test-dir build --verbose -R '^amd_ollama$'
 
       # The Ollama install above goes in the runner's temp directory, and a runner that lasts (the
       # burst pool) keeps it: several GB a run. Remove it, whatever the outcome.
@@ -963,10 +895,27 @@ jobs:
           sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
 
+      # Compile cache (.github/actions/ccache): the three shards build the same instrumented tree, and so does the next run.
+      # Shard 1 alone writes the cache (on main, nightly), the others read it.
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: asan-o1
+          max-size: 2G
+
+      # -O1, as ThreadSanitizer below and as AddressSanitizer's own documentation advises ("to get a reasonable
+      # performance add -O1 or higher"): the Debug build's -O0 runs every instrumented test slower than it has to.
+      # The price is small: the optimiser can drop a load whose value is never used, and with it a report of that
+      # load. -fno-omit-frame-pointer and -g keep the stacks readable. The expected saving is an estimate
+      # (docs/ci-review.md); if the shards' test step does not get shorter, take the flag out again.
       - name: Build instrumented
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-san -j"$(ci/jobs.sh -p asan)"
 
@@ -980,6 +929,14 @@ jobs:
           # and the plain builds run the full matrix.
           VGPU_TIER_ARCHS: "sm_80 sm_90"
           VGPU_TIER_PROGRAMS: "sass_tier_steps:75"
+          # On a pull request, one shard of eight of each AMD same-bits digest family (shard 0of8, every eighth corpus
+          # shape, so every instruction family the corpus has is still run under the sanitizers) and no
+          # e2e_differential_determinism. Those were 9,000 of the 17,800 test-seconds of the three ASan jobs (run
+          # 49024129630): the digests are single-threaded runs of one interpreter over a corpus, the same code path for
+          # every shape, and determinism runs the e2e_differential_diff programs again under other CPU affinities, which
+          # ASan and UBSan do not look at (ThreadSanitizer still runs it). The nightly run of this workflow runs all of
+          # them, and the plain build job runs every digest shard on every pull request. docs/ci-review.md.
+          ASAN_EXCLUDE: ${{ github.event_name == 'pull_request' && '^(pantheon_workloads|test_amd_gcn_(tier|gather|memory)_same_bits_shard_[1-7]of8|test_amd_matrix_fast_shard_[1-7]of8|e2e_differential_determinism)$' || '^pantheon_workloads$' }}
         # Up to four at a time (fewer when under 24 GiB are free, ci/jobs.sh; it was two, and
         # the tier and JIT tests are now shards, CMakeLists.txt vgpu_shard_tests): 534 tests, 1840 s
         # one at a time in run 38424481981 (2031 s in 38612576048), the
@@ -988,7 +945,7 @@ jobs:
         # minute the jobs queued behind this one wait. The ml job runs these
         # tests at -j2 on every run, and the tests that take the nvcc_memory lock
         # (CMakeLists.txt) still run one at a time.
-        run: ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E pantheon_workloads -I "${{ matrix.shard }},,3" --timeout 2400
+        run: ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E "$ASAN_EXCLUDE" -I "${{ matrix.shard }},,3" --timeout 2400
 
       - name: Slowest tests
         # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
@@ -1008,6 +965,13 @@ jobs:
             [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 6 -m 4) ($f)"; exit 0; }
           done
           echo "peak memory: no cgroup counter to read"
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: asan-o1
+          save: ${{ matrix.shard == 1 }}
 
       # The jobs run as root in the container, in a workspace that belongs to the runner's
       # user. On a runner that lasts (the burst pool) what they leave there is root's, and the
@@ -1077,7 +1041,18 @@ jobs:
           sudo flock /tmp/pool-apt.lock apt-get install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
 
+      # Compile cache (.github/actions/ccache), as in the ASan jobs.
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: tsan
+          max-size: 2G
+
       - name: Build instrumented
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" \
@@ -1122,6 +1097,12 @@ jobs:
             [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 6 -m 4) ($f)"; exit 0; }
           done
           echo "peak memory: no cgroup counter to read"
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: tsan
 
       # The jobs run as root in the container, in a workspace that belongs to the runner's
       # user. On a runner that lasts (the burst pool) what they leave there is root's, and the

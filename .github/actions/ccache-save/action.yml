@@ -8,6 +8,11 @@ inputs:
   key:
     description: the same key the setup step was given
     required: true
+  save:
+    description: >
+      'false' in a job that only reads the cache: it prints the statistics and saves nothing. For a key that several jobs of one
+      run restore (the workloads matrix, the three ASan shards), so that only the one job that builds what the key stands for writes it.
+    default: 'true'
 runs:
   using: composite
   steps:
@@ -20,7 +25,7 @@ runs:
         # Objects nobody used for a while are not worth carrying in the cache.
         [ "$PANTHEON_CCACHE" = shared ] && ccache --evict-older-than 3d || true
     - name: Save the compile cache
-      if: env.PANTHEON_CCACHE == 'shared' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      if: env.PANTHEON_CCACHE == 'shared' && inputs.save == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .ccache
