@@ -7,7 +7,8 @@ name: SASS and PTX
 # needs its own coverage:
 #
 #   ptx     the build job's suite again with VGPU_SASS=0 (nightly and by
-#           hand: it repeats a 40-minute run).
+#           hand: it repeats a 40-minute run), less the tests about the SASS
+#           path itself (ctest label sass_path).
 #   interp  the build job's suite again with VGPU_TIER=0: the SASS interpreter
 #           without the pre-decoded tier, which is on by default (nightly and
 #           by hand, as ptx).
@@ -72,6 +73,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The checkout belongs to the runner's user and the job runs as root in the container: trust this one
+      # repository, or git refuses it and the tests that ask git which files are tracked fail (lint_curl_retries
+      # failed every night this way, 2026-12-11 and 12-12).
+      - name: Trust the checkout
+        if: job.container.id
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Is there a SASS path?
         id: sass
         run: |
@@ -86,8 +94,20 @@ jobs:
           scripts/apt-retry.sh install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit nvidia-profiler
 
+      # Compile cache (.github/actions/ccache): main's objects for this toolchain and these flags (ci.yml's
+      # cuda12-release), read only. The three nightly legs each built the whole tree from nothing (17 minutes).
+      - name: Compile cache
+        if: steps.sass.outputs.here
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda12-release
+
       - name: Build
         if: steps.sass.outputs.here
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(ci/jobs.sh -p release)"
@@ -97,9 +117,11 @@ jobs:
         env:
           VGPU_SASS: '0'
         # The build job's set, less the AMD tests, which VGPU_SASS does not
-        # touch.
+        # touch, and less the tests labelled sass_path (CMakeLists.txt): their subject is the SASS path, so with
+        # VGPU_SASS=0 they fail by design ("its SASS did not run"); this leg failed every night on those 32 until
+        # 2026-12. The build job runs them.
         run: |
-          ctest --test-dir build --output-on-failure \
+          ctest --test-dir build --output-on-failure -LE sass_path \
             -E '^(pantheon_workloads|amd_.*|test_amd.*|.*ollama.*)$'
 
   interp:
@@ -123,6 +145,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard
 
+      # The checkout belongs to the runner's user and the job runs as root in the container: trust this one
+      # repository, or git refuses it and the tests that ask git which files are tracked fail (lint_curl_retries
+      # failed every night this way, 2026-12-11 and 12-12).
+      - name: Trust the checkout
+        if: job.container.id
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Is there a SASS path?
         id: sass
         run: |
@@ -137,8 +166,20 @@ jobs:
           scripts/apt-retry.sh install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit nvidia-profiler
 
+      # Compile cache (.github/actions/ccache): main's objects for this toolchain and these flags (ci.yml's
+      # cuda12-release), read only. The three nightly legs each built the whole tree from nothing (17 minutes).
+      - name: Compile cache
+        if: steps.sass.outputs.here
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda12-release
+
       - name: Build
         if: steps.sass.outputs.here
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(ci/jobs.sh -p release)"
@@ -175,6 +216,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard
 
+      # The checkout belongs to the runner's user and the job runs as root in the container: trust this one
+      # repository, or git refuses it and the tests that ask git which files are tracked fail (lint_curl_retries
+      # failed every night this way, 2026-12-11 and 12-12).
+      - name: Trust the checkout
+        if: job.container.id
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Is there a SASS path?
         id: sass
         run: |
@@ -189,8 +237,20 @@ jobs:
           scripts/apt-retry.sh install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit nvidia-profiler
 
+      # Compile cache (.github/actions/ccache): main's objects for this toolchain and these flags (ci.yml's
+      # cuda12-release), read only. The three nightly legs each built the whole tree from nothing (17 minutes).
+      - name: Compile cache
+        if: steps.sass.outputs.here
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda12-release
+
       - name: Build
         if: steps.sass.outputs.here
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(ci/jobs.sh -p release)"
