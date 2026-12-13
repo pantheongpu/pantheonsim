@@ -5553,6 +5553,13 @@ set_tests_properties(e2e_async_host_events PROPERTIES
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 300)
+# An event recorded again while a stream still waits on its earlier record: the wait follows the record it was issued against,
+# and a ring of streams that re-record every step does not deadlock.
+add_test(NAME e2e_async_event_rerecord COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_async_event_rerecord.sh)
+set_tests_properties(e2e_async_event_rerecord PROPERTIES
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 300)
 # cuLaunchHostFunc, the driver API's half of the same (#487): queued behind the stream, returns at once, driver events, streams and the
 # work issued after it follow it.
 add_test(NAME e2e_async_host_events_driver COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_async_host_events_driver.sh)

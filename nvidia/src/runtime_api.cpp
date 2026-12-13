@@ -7094,6 +7094,11 @@ struct RtEvent {
   // reached yet. While it is above zero the event is not complete: cudaEventQuery and cudaStreamQuery say
   // cudaErrorNotReady and cudaEventElapsedTime too. Guarded by g_event_mu.
   unsigned outstanding = 0;
+  // A wait binds to the newest record of the event at the moment it is issued, as CUDA specifies: a later record of the
+  // same event is not something the wait has to see complete. `issued` numbers every record (queued or not) and `pending`
+  // holds the numbers of the queued ones that the stream's worker has not reached. Guarded by g_event_mu.
+  uint64_t issued = 0;
+  std::unordered_set<uint64_t> pending;
   std::chrono::steady_clock::time_point when{};
   // Last recorded on a capturing stream: which capture, and the position that
   // stream had reached. A cudaStreamWaitEvent on it depends on that position --
@@ -7184,6 +7189,7 @@ struct LaneItem {
   cudaHostFn_t fn = nullptr;
   void* user = nullptr;
   cudaEvent_t ev = nullptr;
+  uint64_t seq = 0;                        // Record: its number among the event's records; Wait: the record it waits for
   std::shared_ptr<RtEvent> ref;            // Record, Wait: the event's state, held from the queueing call (the handle may be destroyed first)
   std::vector<std::pair<Lane*, uint64_t>> deps;   // Barrier: lanes and the position each had to reach
 };
@@ -7311,10 +7317,11 @@ void lane_worker(Lane* l) {
         if (RtEvent* r = it.ref.get()) {
           r->when = std::chrono::steady_clock::now();
           if (r->outstanding) --r->outstanding;
+          r->pending.erase(it.seq);
         }
         break;
       case LaneItem::Wait:
-        g_async_cv.wait(lk, [&] { return !it.ref || it.ref->outstanding == 0; });
+        g_async_cv.wait(lk, [&] { return !it.ref || it.ref->pending.count(it.seq) == 0; });
         break;
       case LaneItem::Barrier:
         g_async_cv.wait(lk, [&] {
@@ -7551,11 +7558,14 @@ static bool async_libraries_loaded() {
 // and the event is complete the moment it is recorded. Caller holds g_event_mu and gives `blocking` from
 // stream_is_blocking, called before the lock was taken.
 static bool async_record_locked(RtEvent* r, cudaEvent_t e, cudaStream_t stream, bool blocking) {
+  const uint64_t seq = ++r->issued;   // the newest record of the event, whether it has to be queued or not
   if (!g_async_used.load(std::memory_order_relaxed) || !order_busy(stream, blocking)) return false;
   LaneItem it;
   it.kind = LaneItem::Record;
   it.ev = e;
+  it.seq = seq;
   it.ref = find_event_ref(e);
+  r->pending.insert(seq);
   ++r->outstanding;
   lane_push(stream, blocking, std::move(it));
   return true;
@@ -7568,9 +7578,11 @@ static void async_wait_event_on_stream(cudaStream_t stream, cudaEvent_t e) {
   std::lock_guard<std::mutex> lock(g_event_mu);
   std::shared_ptr<RtEvent> r = find_event_ref(e);
   if (!r || r->outstanding == 0) return;
+  if (r->pending.count(r->issued) == 0) return;   // the newest record is complete: nothing to wait for
   LaneItem it;
   it.kind = LaneItem::Wait;
   it.ev = e;
+  it.seq = r->issued;   // not the later records: they may sit behind work that itself waits on this stream
   it.ref = std::move(r);
   lane_push(stream, blocking, std::move(it));
 }
