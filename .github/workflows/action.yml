@@ -2,8 +2,24 @@ name: Action
 
 # The GitHub Action in action.yml, used the way a project would use it: install,
 # then compile and run a CUDA program on the simulated GPUs it provides.
+#
+# On a pull request only when something the action runs changes: the action itself, the scripts and the CI
+# helper it calls, the CLI it drives (vgpu run, test, shell), the programs below, and this file. Until 2026-12 every
+# pull request ran all nine jobs (10 to 24 minutes each, about 150 runner-minutes), and each built the simulator
+# from that pull request's source and saved the build in the Actions cache, about 600 MB a job: those entries were
+# most of the repository's 10 GB cache and pushed main's compile caches out of it. The simulator itself is built
+# and tested by ci.yml on every pull request; this still runs every night on main.
 on:
   pull_request:
+    paths:
+      - action.yml
+      - scripts/**
+      - ci/jobs.sh
+      - src/cli/**
+      - tests/cmake-cuda/**
+      - tests/cmake-hip/**
+      - tests/workloads/run_pantheon_workloads.sh
+      - .github/workflows/action.yml
   schedule:
     - cron: '29 5 * * *'
   workflow_dispatch:

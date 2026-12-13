@@ -8,11 +8,17 @@ name: ROCm libraries
 # hipSPARSELt are built ahead of time and checked in.
 #
 # The wheel is some 13 GB installed, so this is a workflow of its own: on
-# changes to the AMD side or to what it is built on, weekly, and by hand.
+# changes to the AMD side, nightly (the PyTorch models weekly), and by hand.
+#
+# A pull request that changes only the shared code (src/, include/, CMakeLists.txt) no longer starts it
+# (2026-12): ci.yml's ml job runs the same tests (amd_pytorch*, amd_rocblas, amd_hipsparselt*, and amd_libraries
+# in its rest-of-the-suite step) on every pull request against an installed ROCm, so what this adds is the wheel's
+# copies of the libraries, which only an AMD-side change or a new wheel can break between two nightly runs. It
+# was 35 minutes at the median and ran on most pull requests (45 in 2026-12-09..13). docs/ci-review.md.
 
 on:
   pull_request:
-    paths: ["amd/**", "src/**", "include/**", "CMakeLists.txt", ".github/workflows/rocm-libraries.yml"]
+    paths: ["amd/**", ".github/workflows/rocm-libraries.yml"]
   schedule:
     - cron: "17 6 * * 1"
     - cron: "37 5 * * *"
