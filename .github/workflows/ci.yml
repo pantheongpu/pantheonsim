@@ -50,8 +50,73 @@ jobs:
   image:
     uses: ./.github/workflows/ci-image-ref.yml
 
+  # Which of the heavy jobs below a pull request needs (ci/changed_paths.sh): a change that touches only docs, issue templates or other
+  # workflows runs the lint job and nothing else; any other change, and every push to main, schedule and manual run, runs everything.
+  # A skipped job counts as passing, so the `gate` job at the end is the one check to require: it fails when any job it needs failed or
+  # was cancelled, and passes when every job passed or was skipped.
+  changes:
+    name: which jobs this change needs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: { contents: read, pull-requests: read }
+    outputs:
+      heavy: ${{ steps.paths.outputs.heavy }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
+      - name: Classify the changed files
+        id: paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: ci/changed_paths.sh step
+
+  # The checks that read the source tree only (tests/lint, the profile's lint tests): a configure, no build. Runs for every change.
+  lint:
+    name: lint
+    needs: [image, changes]
+    runs-on: ${{ fromJSON(vars.SIM_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 30
+    container:
+      image: ${{ vars.SIM_RUNS_ON == '' && needs.image.outputs.cuda12_0 || '' }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+      options: --shm-size=2g
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: Trust the checkout
+        if: job.container.id
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install toolchain
+        if: runner.environment == 'github-hosted' && !job.container.id
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Lint tests
+        # Labelled lint in tests/ci/test-profile.tsv: the lint tests that need no built library. The others run in the build job.
+        run: ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 2 -m 4)" -L '^lint$' --no-tests=error
+
+      - name: Clean the runner
+        if: always()
+        uses: ./.github/actions/clean-runner
+
   build-and-test:
     name: build + unit tests
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true'
     # GitHub's hosted runner unless the repository variable SIM_RUNS_ON names
     # another, e.g. ["self-hosted", "pantheonsim-ci"] for the runner on the
     # pantheonsim.com host (pantheonsim-web/deploy/gh-runner). Its image has
@@ -100,7 +165,7 @@ jobs:
         env:
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_WERROR=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_WERROR=ON -DVGPU_CI_TEST_ENV=ON
 
       - name: Build
         run: cmake --build build -j"$(ci/jobs.sh -p release)"
@@ -147,7 +212,7 @@ jobs:
         # memory at a time, and the two CUTLASS tests start first (their COST),
         # so the lock chain overlaps the rest. The ml job below runs the other
         # tests at -j2 already.
-        run: ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*)$'
+        run: ci/with_peak_sampler.sh peaks-unit.tsv ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*)$'
 
       - name: Leak sweep
         # The end-to-end tests ran with VGPU_LEAK_CHECK=1 (CMakeLists.txt, the end): what each program's processes still held when their
@@ -160,6 +225,15 @@ jobs:
         # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
         if: always()
         run: ci/slowest_tests.sh build
+
+      - name: Keep the per-test peak memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: peaks-unit-${{ github.run_id }}
+          path: peaks-unit.tsv
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Keep the CUTLASS test binaries
         # Only after every test passed, so the directory holds both tests'
@@ -183,7 +257,7 @@ jobs:
   workloads:
     name: pantheon workloads
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
-    if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
+    if: ${{ github.event_name != 'push' && !inputs.nvidia_only && needs.changes.outputs.heavy == 'true' }}
     # GitHub's hosted runner unless the repository variable SIM_RUNS_ON names
     # another, e.g. ["self-hosted", "pantheonsim-ci"] for the runner on the
     # pantheonsim.com host (pantheonsim-web/deploy/gh-runner). Its image has
@@ -195,7 +269,7 @@ jobs:
     timeout-minutes: 60
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     container:
       image: ${{ vars.SIM_RUNS_ON == '' && needs.image.outputs.cuda12_0 || '' }}
       credentials:
@@ -264,7 +338,7 @@ jobs:
 
   sass:
     name: SASS on every architecture
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && needs.changes.outputs.heavy == 'true'
     # The build job's toolkit is Ubuntu's CUDA 12.0, which targets up to
     # sm_90a; Blackwell's SASS (sm_100, sm_120) needs CUDA 12.8 or later. This
     # job builds against CUDA 13 and runs the SASS tests: the decoder against
@@ -287,7 +361,7 @@ jobs:
     timeout-minutes: ${{ inputs.cutlass_sass && 330 || 180 }}
     # The cuda13.0 toolchain image (.github/ci-image), or, when there is none,
     # the runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     container:
       image: ${{ needs.image.outputs.cuda13_0 }}
       credentials:
@@ -388,14 +462,14 @@ jobs:
   ollama:
     name: ollama on every GPU
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
-    if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
+    if: ${{ github.event_name != 'push' && !inputs.nvidia_only && needs.changes.outputs.heavy == 'true' }}
     # GitHub's hosted runner unless BURST_RUNS_ON names a pool (see the SASS job).
     runs-on: ${{ fromJSON(vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
     # Fourteen GPUs take about 18 minutes on 8 cores; a 4-core runner is slower.
     timeout-minutes: 210
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     container:
       image: ${{ needs.image.outputs.cuda13_0 }}
       credentials:
@@ -532,8 +606,9 @@ jobs:
 
   ollama-amd:
     name: ollama on ${{ matrix.gpu }}
+    needs: changes
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
-    if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
+    if: ${{ github.event_name != 'push' && !inputs.nvidia_only && needs.changes.outputs.heavy == 'true' }}
     # GitHub's hosted runner unless BURST_RUNS_ON names a pool (see the SASS job).
     runs-on: ${{ fromJSON(vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
     # A simulated GPU takes some 3 to 17 minutes to load a model and generate
@@ -671,7 +746,7 @@ jobs:
   amd-code-objects:
     name: AMD code objects and CDNA decoding
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
-    if: ${{ github.event_name != 'push' && !inputs.nvidia_only }}
+    if: ${{ github.event_name != 'push' && !inputs.nvidia_only && needs.changes.outputs.heavy == 'true' }}
     # GitHub's hosted runner unless the repository variable SIM_RUNS_ON names
     # another, e.g. ["self-hosted", "pantheonsim-ci"] for the runner on the
     # pantheonsim.com host (pantheonsim-web/deploy/gh-runner). Its image has
@@ -681,7 +756,7 @@ jobs:
     # The tests take 12-16 minutes on a hosted runner; 20 was cancelling one run in three.
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     container:
       image: ${{ vars.SIM_RUNS_ON == '' && needs.image.outputs.cuda12_0 || '' }}
       credentials:
@@ -772,7 +847,8 @@ jobs:
     # The other jobs stay on GitHub's hosted runners, which there are many of;
     # this one runner takes this job alone. Where the variable is unset the
     # job does not run.
-    if: github.event_name != 'push' && vars.ML_RUNS_ON != ''
+    needs: changes
+    if: github.event_name != 'push' && vars.ML_RUNS_ON != '' && needs.changes.outputs.heavy == 'true'
     runs-on: ${{ fromJSON(vars.ML_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: 240
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
@@ -905,12 +981,16 @@ jobs:
 
   sanitizers:
     name: ASan + UBSan (${{ matrix.shard }}/3)
-    if: github.event_name != 'push'
-    # The suite is run in three interleaved thirds (ctest -I N,,3 below), one job each. On the capped burst containers
-    # (--cpus=8 --memory=10g) ci/jobs.sh gives ctest -j1, and the 1040 tests added up to 225 min on a quiet host and over
-    # 6 h on a busy one: PR #765 was cancelled at the 6 h limit three times (run 46060515719), each time part-way through
-    # the list (e2e_xarch_ptx, then one test, about 24 min on a quiet host, was merely the test running when the clock ran out; it was not
-    # hung). A third is about 75 min to 2 h. tests/lint/check_sanitizer_shards.py keeps the three and the strides in step.
+    # A pull request runs the tests labelled asan_pr (memory- and execution-heavy ones: no digests, tables, lint or per-architecture duplicates);
+    # main, the nightly schedule and a manual run run the whole suite. The repository variable SAN_FULL_ON_PUSH=false takes main's full run away
+    # (the nightly one stays) if merges outpace it.
+    if: (github.event_name != 'push' || vars.SAN_FULL_ON_PUSH != 'false') && needs.changes.outputs.heavy == 'true'
+    # The tests are run in three shards, one job each, chosen by label (asan_pr_<k> on a pull request, asan_full_<k> otherwise): which test is in which
+    # shard is tests/ci/test-profile.tsv's asan_pr_shard and asan_full_shard columns, the greedy balance (longest test first, onto the lightest shard) of
+    # the tests' measured ASan seconds, so the shards end together (ci_profile.py predict; tests/ci/ci_profile.py rebalance after a durations refresh).
+    # It used to be ctest -I N,,3, every third test by number, which gave 153, 102 and 73 minutes (run 49024066377). On the capped burst containers
+    # (--cpus=8 --memory=10g) ci/jobs.sh gave ctest -j1 and the 1040 tests added up to 225 min on a quiet host and over 6 h on a busy one:
+    # PR #765 was cancelled at the 6 h limit three times (run 46060515719). tests/lint/check_sanitizer_shards.py keeps the matrix and the labels in step.
     strategy:
       fail-fast: false
       matrix:
@@ -923,7 +1003,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.CONTAINER_RUNS_ON || vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     timeout-minutes: 240
     container:
       image: ${{ needs.image.outputs.cuda12_0 }}
@@ -965,10 +1045,14 @@ jobs:
 
       - name: Build instrumented
         run: |
-          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVGPU_CI_TEST_ENV=ON \
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
           cmake --build build-san -j"$(ci/jobs.sh -p asan)"
+
+      - name: Every test has a profile row
+        # A test without a row in tests/ci/test-profile.tsv has no label, so no sanitizer job would run it: say so here, before the hours.
+        run: python3 -I tests/ci/ci_profile.py check-ctest build-san --subset
 
       - name: Run under sanitizers
         env:
@@ -980,15 +1064,16 @@ jobs:
           # and the plain builds run the full matrix.
           VGPU_TIER_ARCHS: "sm_80 sm_90"
           VGPU_TIER_PROGRAMS: "sass_tier_steps:75"
-        # Up to four at a time (fewer when under 24 GiB are free, ci/jobs.sh; it was two, and
-        # the tier and JIT tests are now shards, CMakeLists.txt vgpu_shard_tests): 534 tests, 1840 s
-        # one at a time in run 38424481981 (2031 s in 38612576048), the
-        # longest 173 s, on a 24-core machine that otherwise idles through them;
-        # the pool has one runner (server2-1), so each minute here is also a
-        # minute the jobs queued behind this one wait. The ml job runs these
-        # tests at -j2 on every run, and the tests that take the nvcc_memory lock
-        # (CMakeLists.txt) still run one at a time.
-        run: ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E pantheon_workloads -I "${{ matrix.shard }},,3" --timeout 2400
+        # Three at a time (fewer where under 9 GiB are free, ci/jobs.sh; it was one on the capped burst containers, six GiB a test): the tests are
+        # chosen by label, a third of them per job (see the shard comment above), and run with the per-test memory sampler beside them
+        # (ci/peak_rss_sampler.py: peaks-asan-<shard>.tsv, uploaded below). Three GiB a test is a guess: the first runs of the sampler give the
+        # measurement that replaces it (peak_mib in tests/ci/test-profile.tsv; docs/ci-test-audit.md, "What the next measurement unlocks").
+        # The tests that take the nvcc_memory lock (CMakeLists.txt) still run one at a time.
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then set=asan_pr; else set=asan_full; fi
+          echo "scope: $set, shard ${{ matrix.shard }} of 3"
+          ci/with_peak_sampler.sh "peaks-asan-${{ matrix.shard }}.tsv" \
+            ctest --test-dir build-san --output-on-failure -j"$(ci/jobs.sh -g 3 -m 3)" -L "^${set}_${{ matrix.shard }}$" --no-tests=error --timeout 2400
 
       - name: Slowest tests
         # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
@@ -998,6 +1083,15 @@ jobs:
           CI_TEST_LIMIT_SECONDS: 2400
         run: ci/slowest_tests.sh build-san
 
+      - name: Keep the per-test peak memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: peaks-asan-${{ matrix.shard }}-${{ github.run_id }}
+          path: peaks-asan-${{ matrix.shard }}.tsv
+          if-no-files-found: ignore
+          retention-days: 30
+
       # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci.md). It reads the
       # container's own memory counter, cgroup v2's memory.peak or v1's max_usage_in_bytes, and never fails the job.
       - name: Report the peak memory
@@ -1005,7 +1099,7 @@ jobs:
         continue-on-error: true
         run: |
           for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
-            [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 6 -m 4) ($f)"; exit 0; }
+            [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 3 -m 3) ($f)"; exit 0; }
           done
           echo "peak memory: no cgroup counter to read"
 
@@ -1029,7 +1123,9 @@ jobs:
 
   threads:
     name: ThreadSanitizer
-    if: github.event_name != 'push'
+    # A pull request runs the tests labelled tsan_pr (those whose programs start threads or processes); main, the nightly schedule and a manual
+    # run run every test but the single-threaded golden digests (tsan_full). SAN_FULL_ON_PUSH=false takes main's run away.
+    if: (github.event_name != 'push' || vars.SAN_FULL_ON_PUSH != 'false') && needs.changes.outputs.heavy == 'true'
     # GitHub's hosted runner unless the repository variable BURST_RUNS_ON names
     # another pool, e.g. ["pantheonsim-burst"]: AWS instances
     # started while the pull request backlog is long and terminated when it is
@@ -1038,7 +1134,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.CONTAINER_RUNS_ON || vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
     # The toolchain image (.github/ci-image), or, when there is none, the
     # runner itself with the install step below.
-    needs: image
+    needs: [image, changes]
     container:
       image: ${{ needs.image.outputs.cuda12_0 }}
       credentials:
@@ -1079,30 +1175,33 @@ jobs:
 
       - name: Build instrumented
         run: |
-          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DVGPU_CI_TEST_ENV=ON \
             -DCMAKE_CXX_FLAGS="-fsanitize=thread -g -O1" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
           cmake --build build-tsan -j"$(ci/jobs.sh -p tsan)"
+
+      - name: Every test has a profile row
+        run: python3 -I tests/ci/ci_profile.py check-ctest build-tsan --subset
 
       - name: Run under TSan
         # TSan cannot map its shadow memory under this kernel's ASLR entropy, so
         # the run needs randomization off. Without this every test aborts with
         # "unexpected memory mapping" before it starts.
         #
-        # Up to four at a time (fewer when under 24 GiB are free, ci/jobs.sh; it was two): 534 tests, 1436 s
-        # one at a time in run 38424481981 (1586 s in 38612576048), the longest
-        # 150 s, on a 24-core machine that otherwise idles through them. See the
-        # ASan job above for why it is safe.
-        #
-        # Left out: the golden-digest tests of the AMD executor and the video codecs. They run on one thread (nothing in their
-        # sources starts one), and ThreadSanitizer only reports races between threads, so they took about 1500 s of this job
-        # (it runs one test at a time) and could find nothing. ASan and UBSan run them, and so do the plain builds.
+        # A pull request runs the tests labelled tsan_pr: those whose programs start threads or processes (tests/ci/test-profile.tsv, the
+        # threads column: a grep of the test's sources and scripts, so a guess where it says unknown, which counts as yes). ThreadSanitizer
+        # only reports races between threads, so a one-thread test cannot fail here. main, the nightly schedule and a manual run run
+        # tsan_full: everything but the golden-digest tests of the AMD executor and the video codecs (they took about 1500 s of this job on
+        # one thread and could find nothing; ASan and UBSan run them, and so do the plain builds), which is what this job always ran.
+        # Three at a time like the ASan job (it was four where memory allowed; one on the capped burst containers).
         env:
           VGPU_TIER_ARCHS: "sm_80 sm_90"
           VGPU_TIER_PROGRAMS: "sass_tier_steps:75"
         run: |
-          single_thread='test_amd_gcn_same_bits|test_amd_gcn_gather_same_bits(_shard_[0-9]+of[0-9]+)?|test_amd_gcn_tier_same_bits(_shard_[0-9]+of[0-9]+)?|test_amd_gcn_memory_same_bits(_shard_[0-9]+of[0-9]+)?|test_amd_gcn_packed_same_bits|test_amd_matrix_fast(_shard_[0-9]+of[0-9]+)?|test_decode_same_bits|test_hevc_decode|test_h264_decode|test_mpeg2_decode|test_nvenc_.*'
-          setarch "$(uname -m)" -R ctest --test-dir build-tsan --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -E "^(pantheon_workloads|$single_thread)$"
+          if [ "${{ github.event_name }}" = pull_request ]; then set=tsan_pr; else set=tsan_full; fi
+          echo "scope: $set"
+          setarch "$(uname -m)" -R ci/with_peak_sampler.sh peaks-tsan.tsv \
+            ctest --test-dir build-tsan --output-on-failure -j"$(ci/jobs.sh -g 3 -m 3)" -L "^${set}$" --no-tests=error
 
       - name: Slowest tests
         # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
@@ -1112,6 +1211,15 @@ jobs:
           CI_TEST_LIMIT_SECONDS: 2400
         run: ci/slowest_tests.sh build-tsan
 
+      - name: Keep the per-test peak memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: peaks-tsan-${{ github.run_id }}
+          path: peaks-tsan.tsv
+          if-no-files-found: ignore
+          retention-days: 30
+
       # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci.md). It reads the
       # container's own memory counter, cgroup v2's memory.peak or v1's max_usage_in_bytes, and never fails the job.
       - name: Report the peak memory
@@ -1119,7 +1227,7 @@ jobs:
         continue-on-error: true
         run: |
           for f in /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory/memory.max_usage_in_bytes; do
-            [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 6 -m 4) ($f)"; exit 0; }
+            [ -r "$f" ] && { echo "peak memory of this job: $(( $(cat "$f") / 1048576 )) MiB at ctest -j$(ci/jobs.sh -g 3 -m 3) ($f)"; exit 0; }
           done
           echo "peak memory: no cgroup counter to read"
 
@@ -1141,3 +1249,29 @@ jobs:
         if: always()
         uses: ./.github/actions/clean-runner
 
+  # The one check to require: it reports whatever was skipped. A pull request that only touches docs, templates or other workflows skips the
+  # heavy jobs (the `changes` job); a skipped job is not a failure, but a failed, cancelled or never-finished one is.
+  gate:
+    name: CI gate
+    if: always()
+    needs: [changes, image, lint, build-and-test, workloads, sass, ollama, ollama-amd, amd-code-objects, ml, sanitizers, threads]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 -I - <<'PY'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          bad = {k: v["result"] for k, v in needs.items() if v["result"] not in ("success", "skipped")}
+          for k, v in sorted(needs.items()):
+              print("%-18s %s" % (k, v["result"]))
+          heavy = needs["changes"]["outputs"].get("heavy")
+          print("heavy jobs needed: %s" % heavy)
+          if needs["changes"]["result"] != "success" or needs["lint"]["result"] != "success":
+              bad["changes/lint"] = "must succeed"
+          if bad:
+              sys.exit("not passing: %s" % bad)
+          PY

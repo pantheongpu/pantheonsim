@@ -37,7 +37,7 @@ Slowest jobs (run time, not queue time), run 38424481981:
 | pantheon workloads | 1667 | build 677, workloads 940 |
 | ThreadSanitizer | 1605 | build 99, ctest 1436 |
 
-ASan + UBSan runs as three jobs, each `ctest -I N,,3` (every third test) with `--timeout 2400` and `timeout-minutes: 240`. Under the burst containers' `--cpus=8 --memory=10g`, `ci/jobs.sh -g 6 -m 4` gives `-j1`; the one job then took 3 h 45 min on a quiet host and was cancelled at the 6 h limit three times on a busy one (PR #765, run 46060515719, stopped at `e2e_xarch_ptx`, which was not hung: one test then, 1,411 s under ASan on a quiet 16-vCPU host (the earlier "11 min" was a low estimate), now five shards). `tests/lint/check_sanitizer_shards.py` (`lint_sanitizer_shards`) keeps the matrix, the stride and the limits in step.
+ASan + UBSan runs as three jobs, each the tests that carry one label (`ctest -L '^asan_pr_<k>$'` on a pull request, `asan_full_<k>` on main, nightly and manual runs), with `--timeout 2400` and `timeout-minutes: 240`; which test is in which third is balanced by measured time in `tests/ci/test-profile.tsv` (it was `ctest -I N,,3`, every third test by number: 153, 103 and 73 minutes). A pull request runs the memory- and execution-heavy tests, not the digests, tables, lint and per-architecture duplicates; the full suite runs under both sanitizers on main and nightly (`docs/ci-test-audit.md`). Under the burst containers' `--cpus=8 --memory=10g`, `ci/jobs.sh -g 6 -m 4` gave `-j1` and the one job then took 3 h 45 min on a quiet host and was cancelled at the 6 h limit three times on a busy one (PR #765, run 46060515719, stopped at `e2e_xarch_ptx`, which was not hung: one test then, 1,411 s under ASan on a quiet 16-vCPU host, now five shards); the sanitizer jobs now use `-g 3 -m 3` (a guess; `ci/peak_rss_sampler.py` measures per-test memory to replace it). `tests/lint/check_sanitizer_shards.py` (`lint_sanitizer_shards`) keeps the matrix, the labels and the limits in step.
 | ollama on every GPU | 350 | |
 | SASS on every architecture | 213 | |
 
@@ -155,8 +155,7 @@ ml runner. A test that needs ROCm or the runner's image still runs there.
 
 For local use: the binary still runs the whole test (`build/test_amd_gcn_tier_same_bits`, `nvidia/tests/e2e/run_sass_jit.sh`), `ctest -R
 test_amd_gcn_tier_same_bits` and `ctest -R '^e2e_sass_jit_shard'` run all the parts, and `-DVGPU_TEST_SHARDS=OFF` registers the old single
-tests under the old names. `e2e_sass_jit_full` (the nightly) is unchanged. In `ci.yml`'s ThreadSanitizer job the exclusion list
-names the tier shards, as it named the whole test.
+tests under the old names. `e2e_sass_jit_full` (the nightly) is unchanged. The full ThreadSanitizer run leaves out the tier shards through the `tsan_full` column of `tests/ci/test-profile.tsv`, as its old exclusion list did.
 
 Shards only help when there are ctest slots to run them in, so the unit, ASan, TSan, `ml` and AMD code-object jobs now allow up to four
 (`ci/jobs.sh -g 6 -m 4`; was `-m 2`, and no `-j` at all in the AMD code-object job). The memory rule is unchanged: a machine with less
