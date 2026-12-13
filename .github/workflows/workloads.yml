@@ -45,14 +45,117 @@ defaults:
   run:
     shell: bash
 
+env:
+  # CUDA 13 packages from NVIDIA's repository: the compiler and the headers
+  # of every library the simulator stands in for.
+  CUDA13_PACKAGES: >-
+    cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0
+    cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0
+    libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0
+
 jobs:
   # The toolchain images (.github/ci-image), found by ci-image-ref.yml.
   image:
     uses: ./.github/workflows/ci-image-ref.yml
 
+  # The simulator, once per CUDA version, for every machine of that version below. Until 2026-12 each of the
+  # eighteen machines built it itself: 14 minutes at the median of a 19-minute job, the same build eighteen times
+  # (2026-12-09..13, docs/ci-review.md). Built without the repository's tests (VGPU_BUILD_TESTS=OFF: the libraries, the
+  # shims and vgpu, all the workloads use) and packed with the paths it was built at, which are the same in every job
+  # of the same image.
+  build:
+    name: build the simulator, CUDA ${{ matrix.cuda }}
+    needs: image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.cuda == '12.0' && needs.image.outputs.cuda12_0 || needs.image.outputs.cuda13_0 }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ['12.0', '13.0']
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pantheonsim
+      - uses: ./pantheonsim/.github/actions/pr-guard
+
+      - name: Install CUDA ${{ matrix.cuda }}
+        if: ${{ !job.container.id }}
+        # From the checkout, where scripts/ is (the job checks out into pantheonsim/).
+        working-directory: pantheonsim
+        env:
+          CUDA: ${{ matrix.cuda }}
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          if [[ "$CUDA" == 12.0 ]]; then
+            # Ubuntu's own toolkit. Its nvcc rejects GCC 13's headers, so it
+            # compiles with GCC 12.
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
+            echo "NVCC_PREPEND_FLAGS=-ccbin g++-12" >> "$GITHUB_ENV"
+          else
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
+            wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+            sudo dpkg -i /tmp/keyring.deb
+            [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+            scripts/apt-retry.sh update -qq
+            read -ra packages <<<"$CUDA13_PACKAGES"
+            scripts/apt-retry.sh install -y -qq --no-install-recommends "${packages[@]}"
+            echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
+            echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
+          fi
+
+      # Compile cache (.github/actions/ccache): the library's objects from main's last build with this toolchain
+      # (ci.yml's keys: cuda12-release for 12.0, cuda13-release for 13.0, the same flags).
+      - name: Compile cache
+        id: ccache
+        uses: ./pantheonsim/.github/actions/ccache
+        with:
+          key: ${{ matrix.cuda == '12.0' && 'cuda12-release' || 'cuda13-release' }}
+
+      - name: Build VirtualGPU
+        working-directory: pantheonsim
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+        run: |
+          nvcc --version | tail -2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_BUILD_TESTS=OFF
+          cmake --build build -j"$(ci/jobs.sh -p release)"
+          ls build/shim/libcudart.so.*
+
+      # Read-only: ci.yml's full builds (with the tests) write these keys; a build without the tests would leave
+      # the next pull request's SASS and workloads jobs to compile every test again.
+      - name: Compile cache statistics
+        if: always()
+        uses: ./pantheonsim/.github/actions/ccache-save
+        with:
+          key: ${{ matrix.cuda == '12.0' && 'cuda12-release' || 'cuda13-release' }}
+          save: 'false'
+
+      # One tar, so the shims' symbolic links and modes survive (an artifact keeps neither). The object files are
+      # what the build was made from, not what the workloads load. In the workspace, not the runner's temp directory:
+      # the runner.temp expression names the host's path, which a step in the container does not see.
+      - name: Pack the build
+        run: |
+          tar -C "$GITHUB_WORKSPACE/pantheonsim" -cf "$GITHUB_WORKSPACE/sim-build.tar" \
+            --exclude='build/CMakeFiles' --exclude='*.o' build
+          ls -lh "$GITHUB_WORKSPACE/sim-build.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sim-build-cuda${{ matrix.cuda }}
+          path: sim-build.tar
+          retention-days: 1
+          if-no-files-found: error
+
   machine:
     name: ${{ matrix.count }} x ${{ matrix.gpu }}, CUDA ${{ matrix.cuda }}
-    needs: image
+    needs: [image, build]
     runs-on: ubuntu-24.04
     # The CUDA version's toolchain image, or (empty) the runner itself with
     # the install step below.
@@ -103,13 +206,6 @@ jobs:
           # profile cites its release notes); the CUDA 13.0 toolchain image cannot compile
           # for sm_107, so every workload fails to build. Give it a row, on a 13.4 image,
           # and delete this line when the toolchain image moves to 13.4 or later.
-    env:
-      # CUDA 13 packages from NVIDIA's repository: the compiler and the headers
-      # of every library the simulator stands in for.
-      CUDA13_PACKAGES: >-
-        cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0
-        cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0
-        libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
@@ -125,6 +221,8 @@ jobs:
 
       - name: Install CUDA ${{ matrix.cuda }}
         if: ${{ !job.container.id }}
+        # From the checkout, where scripts/ is (the job checks out into pantheonsim/).
+        working-directory: pantheonsim
         env:
           CUDA: ${{ matrix.cuda }}
         run: |
@@ -147,13 +245,16 @@ jobs:
             echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
           fi
 
-      - name: Build VirtualGPU
-        working-directory: pantheonsim
+      # The simulator, built once for this CUDA version by the build job above, unpacked where that job built it.
+      - uses: actions/download-artifact@v4
+        with:
+          name: sim-build-cuda${{ matrix.cuda }}
+          path: sim-build
+      - name: Unpack the simulator
         run: |
-          nvcc --version | tail -2
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(ci/jobs.sh -p release)"
-          ls build/shim/libcudart.so.*
+          tar -xf "$GITHUB_WORKSPACE/sim-build/sim-build.tar" -C "$GITHUB_WORKSPACE/pantheonsim"
+          rm -rf "$GITHUB_WORKSPACE/sim-build"
+          ls pantheonsim/build/shim/libcudart.so.*
 
       - name: Run every workload
         working-directory: pantheonsim
@@ -227,7 +328,7 @@ jobs:
 
   summary:
     name: every machine
-    needs: machine
+    needs: [build, machine]
     if: always()
     runs-on: ubuntu-24.04
     permissions:
@@ -263,6 +364,7 @@ jobs:
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.machine.result }}
+          # A build a newer push cancelled leaves the machines skipped: that says nothing about main either.
+          RESULT: ${{ needs.build.result == 'cancelled' && 'cancelled' || needs.machine.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: ci/track-workloads-issue.sh
