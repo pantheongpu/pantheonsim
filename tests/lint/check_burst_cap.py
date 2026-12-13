@@ -28,8 +28,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 EXEMPT = {
-    ("ci-image-ref.yml", "find"):
-        "only resolves the toolchain image names (a few API calls), builds nothing",
+    # (workflow file, job): why it may run on the pool without the cap. Empty: the image finder, the one entry
+    # there was, runs on GitHub's hosted runner since 2026-12 (ci-image-ref.yml).
 }
 
 

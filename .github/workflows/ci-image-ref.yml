@@ -24,10 +24,13 @@ on:
 jobs:
   find:
     name: find the toolchain images
-    # With the burst pool (BURST_RUNS_ON, ci.yml) it runs there too: every other job
-    # of a run waits for this one, so in GitHub's queue it holds the whole run up. It needs
-    # only docker, so it takes CONTAINER_RUNS_ON's pool first, as the container jobs do.
-    runs-on: ${{ fromJSON(vars.CONTAINER_RUNS_ON || vars.BURST_RUNS_ON || '"ubuntu-24.04"') }}
+    # On GitHub's hosted runner, whatever the pool variables say. Every job of a run that runs in an image waits
+    # for this one, and it is a minute of work (a few registry calls). On the pool (where it ran until 2026-12) it
+    # waited for a free slot like the hour-long jobs: on 2026-12-09..13 its queue time was 8 minutes at the median
+    # and over 4 hours at the 90th percentile, against seconds at the median on a hosted runner, and the hosted
+    # jobs of the workloads, differential, SASS/PTX and external-suite workflows waited behind it too
+    # (docs/ci-review.md).
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       cuda12_0: ${{ steps.find.outputs.cuda12_0 }}
