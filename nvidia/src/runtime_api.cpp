@@ -3223,6 +3223,16 @@ static void profile_cross_device_copy(State& s, size_t count, int src_dev, int d
   }
 }
 
+// A copy between two devices with peer access enabled between them, counted for telemetry (the NVLink traffic
+// counters, vgpu/nvlink_traffic.hpp). A copy without peer access goes through the host and is not NVLink traffic.
+static void count_peer_copy(State& s, int src_dev, int dst_dev, size_t count) {
+  if (count == 0 || src_dev < 0 || dst_dev < 0 || src_dev == dst_dev || src_dev >= s.rt->device_count() ||
+      dst_dev >= s.rt->device_count())
+    return;
+  if (!s.peer_access.count({dst_dev, src_dev}) && !s.peer_access.count({src_dev, dst_dev})) return;
+  s.rt->device(src_dev).note_peer_copy(s.rt->device(dst_dev).physical(), count);
+}
+
 static cudaError_t cudaMemcpyPeer_body(void* dst, int dstDevice, const void* src, int srcDevice,
                                        size_t count) {
   if (count != 0) if (const cudaError_t legacy_ = legacy_capture_gate(nullptr)) return legacy_;
@@ -3239,6 +3249,7 @@ static cudaError_t cudaMemcpyPeer_body(void* dst, int dstDevice, const void* src
       s.rt->device(srcDevice).memory().read(reinterpret_cast<uint64_t>(src), tmp.data(), count);
       s.rt->device(dstDevice).memory().write(reinterpret_cast<uint64_t>(dst), tmp.data(), count);
     }
+    count_peer_copy(s, srcDevice, dstDevice, count);
     if (vgpu::profiling::enabled()) {
       if (srcDevice != dstDevice)
         profile_cross_device_copy(s, count, srcDevice, dstDevice, t_stream_ctx.async, t_stream_ctx.stream, t0,
@@ -3496,6 +3507,7 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
     const auto _t1 = std::chrono::steady_clock::now();
     current(s).note_transfer(count, std::chrono::duration<double>(_t1 - _t0).count(),
                              std::chrono::duration_cast<std::chrono::nanoseconds>(_t1.time_since_epoch()).count());
+    if (kind == cudaMemcpyDeviceToDevice && dd && sd) count_peer_copy(s, device_of_address(src), device_of_address(dst), count);
     if (vgpu::profiling::enabled() && kind == cudaMemcpyDeviceToDevice && dd && sd &&
         device_of_address(src) != device_of_address(dst)) {
       const uint64_t end_ns = vgpu::profiling::now_ns();

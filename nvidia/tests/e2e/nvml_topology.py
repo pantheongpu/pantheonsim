@@ -1,6 +1,8 @@
 """NVML's topology and peer queries under VGPU_TOPOLOGY (pantheonsim #787 step 2), through ctypes against the shim.
 
-usage: nvml_topology.py <shim dir> <gpu profile>
+usage: nvml_topology.py <shim dir> <gpu profile> [nolinks]
+
+With `nolinks` (a profile without NVLinks, no topology file) only the NVLink traffic fields are checked: NOT_SUPPORTED.
 
 The environment (VGPU_GPU, VGPU_DEVICE_COUNT=4, VGPU_TELEMETRY_PATH, VGPU_TOPOLOGY) is the runner's. The file lists
 0-1 as NV12 (pcie=PIX), 0-2 as SYS with p2p=0, 0-3 as NODE and 1-2 as PXB, and `fabric nvswitch`; the pairs it leaves
@@ -21,11 +23,39 @@ def check(name, ok, got=""):
 
 
 assert lib.nvmlInit_v2() == SUCCESS
+NOLINKS = len(sys.argv) > 3 and sys.argv[3] == "nolinks"
 h = []
-for i in range(4):
+for i in range(2 if NOLINKS else 4):
     x = ctypes.c_void_p()
     assert lib.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(i), ctypes.byref(x)) == SUCCESS
     h.append(x)
+
+
+# NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
+# or UINT_MAX for all of them. They count the bytes of peer copies; RAW is DATA (the overhead of a real link is not
+# measured); a pair's copy is spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
+class FieldValue(ctypes.Structure):
+    _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
+                ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
+                ("value", ctypes.c_ulonglong)]
+
+
+ALL = 0xFFFFFFFF
+DATA_TX, DATA_RX, RAW_TX, RAW_RX = 138, 139, 140, 141
+
+
+def field(dev, fid, scope):
+    fv = FieldValue(fieldId=fid, scopeId=scope)
+    rc = lib.nvmlDeviceGetFieldValues(h[dev], 1, ctypes.byref(fv))
+    return (rc, fv.nvmlReturn, fv.value if fv.nvmlReturn == SUCCESS else None)
+
+
+if NOLINKS:
+    for fid in (DATA_TX, DATA_RX, RAW_TX, RAW_RX):
+        check(f"a card without NVLinks: field {fid} is NOT_SUPPORTED", field(0, fid, ALL)[:2] == (SUCCESS, NOT_SUPPORTED),
+              field(0, fid, ALL))
+    sys.exit(1 if fails else 0)
+
 
 
 def level(a, b):
@@ -68,18 +98,35 @@ rc = lib.nvmlDeviceGetNvLinkRemotePciInfo_v2(h[0], ctypes.c_uint(0), pci)
 check("fabric nvswitch: the switch's PCI address is not modelled", rc == NOT_SUPPORTED, rc)
 
 
-# NVLink traffic counters are not modelled (nothing counts the bytes of a simulated peer copy per link, and the
-# protocol overhead of a real link is unmeasured): the throughput fields 138-141 (data and raw, TX and RX) answer
-# NOT_SUPPORTED per field, as does any field the card does not have, and the call itself succeeds.
-class FieldValue(ctypes.Structure):
-    _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
-                ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
-                ("value", ctypes.c_ulonglong)]
+# Nothing has been copied: a card with links counts zero (a real count, not NOT_SUPPORTED).
+for fid in (DATA_TX, DATA_RX, RAW_TX, RAW_RX):
+    check(f"before any copy field {fid} is zero over all links", field(0, fid, ALL) == (SUCCESS, SUCCESS, 0), field(0, fid, ALL))
+check("a link the card does not have is INVALID_ARGUMENT (the A100 has 12)", field(0, DATA_TX, 12)[:2] == (SUCCESS, INVALID_ARGUMENT),
+      field(0, DATA_TX, 12))
 
+# A peer copy of 12 MiB from device 0 to device 1, through the runtime shim in this process: the pair is NV12, so
+# each of its 12 links carries 1 MiB.
+import glob
+cudart = ctypes.CDLL(sorted(glob.glob(os.path.join(shim, "libcudart.so.[0-9]*")))[0])
+cudart.cudaMalloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t]
+cudart.cudaMemcpyPeer.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+size = 12 * 1024 * 1024
+ptr = [ctypes.c_void_p(), ctypes.c_void_p()]
+for dev in (0, 1):
+    assert cudart.cudaSetDevice(dev) == 0
+    assert cudart.cudaMalloc(ctypes.byref(ptr[dev]), size) == 0
+assert cudart.cudaSetDevice(0) == 0
+rc = cudart.cudaDeviceEnablePeerAccess(1, 0)
+check("peer access from device 0 to device 1 is enabled", rc == 0, rc)
+rc = cudart.cudaMemcpyPeer(ptr[1], 1, ptr[0], 0, size)
+check("the 12 MiB peer copy succeeds", rc == 0, rc)
 
-for fid in (138, 139, 140, 141):
-    fv = FieldValue(fieldId=fid, scopeId=0)
-    rc = lib.nvmlDeviceGetFieldValues(h[0], 1, ctypes.byref(fv))
-    check(f"NVLink throughput field {fid} is NOT_SUPPORTED, not a made-up zero", (rc, fv.nvmlReturn) == (SUCCESS, NOT_SUPPORTED),
-          (rc, fv.nvmlReturn))
+for fid, dev, want in ((DATA_TX, 0, 12288), (RAW_TX, 0, 12288), (DATA_RX, 1, 12288), (RAW_RX, 1, 12288),
+                       (DATA_RX, 0, 0), (DATA_TX, 1, 0), (DATA_TX, 2, 0), (DATA_RX, 3, 0)):
+    check(f"device {dev} field {fid} over all links is {want} KiB", field(dev, fid, ALL) == (SUCCESS, SUCCESS, want),
+          field(dev, fid, ALL))
+for link in (0, 5, 11):
+    check(f"device 0 sent 1024 KiB over link {link}", field(0, DATA_TX, link) == (SUCCESS, SUCCESS, 1024), field(0, DATA_TX, link))
+    check(f"device 1 received 1024 KiB over link {link}", field(1, DATA_RX, link) == (SUCCESS, SUCCESS, 1024), field(1, DATA_RX, link))
+check("link 12 is still INVALID_ARGUMENT", field(0, DATA_TX, 12)[:2] == (SUCCESS, INVALID_ARGUMENT), field(0, DATA_TX, 12))
 sys.exit(1 if fails else 0)

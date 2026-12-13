@@ -6615,7 +6615,7 @@ struct Machine {
           write_float(w, in, lane, static_cast<float>(op == "v_sin_f32_e32"_op ? std::sin(static_cast<double>(x)) : std::cos(static_cast<double>(x))));
           return;
         }
-        write_float(w, in, lane, std::isnan(x) ? x : in.arch == gcn::Target::Gfx1030 && op == "v_sin_f32_e32"_op ? rdna2::sin_turns(x) : trans::turns_trig(static_cast<double>(x), op == "v_sin_f32_e32"_op));
+        write_float(w, in, lane, std::isnan(x) ? x : in.arch == gcn::Target::Gfx1030 ? (op == "v_sin_f32_e32"_op ? rdna2::sin_turns(x) : rdna2::cos_turns(x)) : trans::turns_trig(static_cast<double>(x), op == "v_sin_f32_e32"_op));
       });
     }
     break;

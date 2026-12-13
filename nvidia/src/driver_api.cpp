@@ -1729,6 +1729,28 @@ static CUresult memcpy_dtoh(void* dst, CUdeviceptr src, size_t n, CUstream strea
     return CUDA_SUCCESS;
   });
 }
+// The device whose memory holds `p`, or -1 (managed memory, host memory, or nothing).
+static int owner_device_of(ShimState& s, CUdeviceptr p) {
+  for (int d = 0; d < s.rt->device_count(); ++d)
+    if (s.rt->device(d).memory().owns(p)) return d;
+  return -1;
+}
+// A copy between two devices' memories with peer access enabled between their contexts (in either direction), counted
+// for telemetry (the NVLink traffic counters, vgpu/nvlink_traffic.hpp). Without peer access the copy goes through the
+// host and is not NVLink traffic.
+static void count_peer_copy(ShimState& s, CUdeviceptr dst, CUdeviceptr src, size_t n) {
+  if (n == 0) return;
+  const int sd = owner_device_of(s, src), dd = owner_device_of(s, dst);
+  if (sd < 0 || dd < 0 || sd == dd) return;
+  for (const auto& [a, b] : s.peer_access) {
+    const auto ia = s.contexts.find(a), ib = s.contexts.find(b);
+    if (ia == s.contexts.end() || ib == s.contexts.end()) continue;
+    if ((ia->second == sd && ib->second == dd) || (ia->second == dd && ib->second == sd)) {
+      s.rt->device(sd).note_peer_copy(s.rt->device(dd).physical(), n);
+      return;
+    }
+  }
+}
 static CUresult memcpy_dtod(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream stream, bool async) {
   const StreamContext stream_context(stream);
   return api("cuMemcpyDtoD", true, false, [&](ShimState& s) {
@@ -1736,12 +1758,14 @@ static CUresult memcpy_dtod(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream
     // A large copy between ordinary device allocations goes chunk to chunk, with no buffer (managed memory takes dev_read / dev_write).
     if (n > 16384 && !managed_range(s, src, n) && !managed_range(s, dst, n) &&
         owner_memory(s, src).copy_to(owner_memory(s, dst), dst, src, n)) {
+      count_peer_copy(s, dst, src, n);
       record_copy(s, 3, reinterpret_cast<const void*>(dst), reinterpret_cast<const void*>(src), n, t0, stream, async);
       return CUDA_SUCCESS;
     }
     std::vector<uint8_t> tmp(n);
     dev_read(s, tmp.data(), src, n);
     dev_write(s, dst, tmp.data(), n);
+    count_peer_copy(s, dst, src, n);
     record_copy(s, 3, reinterpret_cast<const void*>(dst), reinterpret_cast<const void*>(src), n, t0, stream, async);
     return CUDA_SUCCESS;
   });

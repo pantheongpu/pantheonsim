@@ -71,6 +71,7 @@ e2e_modern_dtypes device_allocs=4,device_bytes=180  # the program does not free 
 e2e_multiarch_modules device_allocs=1,device_bytes=128  # the program does not free it before it exits
 e2e_nccl_comm_ops_3 device_allocs=3,device_bytes=49152  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_nccl_comm_ops_4 device_allocs=4,device_bytes=65536  # found by the sweep after #714 and #720; the program does not free it before it exits
+e2e_nccl_comm_ops_nvswitch_4 device_allocs=4,device_bytes=65536  # the same program on H100s under a topology file; the program does not free it before it exits
 e2e_ncu device_allocs=2,device_bytes=32768  # the program does not free it before it exits
 e2e_numerics_mathfn device_allocs=6,device_bytes=3160  # the program does not free it before it exits
 e2e_nvcomp_paths device_allocs=945,device_bytes=8339576  # found by the sweep after #714 and #720; the program does not free it before it exits

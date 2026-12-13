@@ -19,5 +19,10 @@ link 0 2 SYS p2p=0
 link 0 3 NODE
 link 1 2 PXB
 TOPO
+rc=0
 VGPU_TELEMETRY_PATH="$tmp/run" VGPU_STATE_DIR="$tmp/state" VGPU_GPU=nvidia/a100 VGPU_DEVICE_COUNT=4 \
-  VGPU_TOPOLOGY="$tmp/topology" python3 "$root/nvidia/tests/e2e/nvml_topology.py" "$build/shim" nvidia/a100
+  VGPU_TOPOLOGY="$tmp/topology" python3 "$root/nvidia/tests/e2e/nvml_topology.py" "$build/shim" nvidia/a100 || rc=1
+# A profile without NVLinks has no NVLink traffic fields.
+VGPU_TELEMETRY_PATH="$tmp/run-nolinks" VGPU_STATE_DIR="$tmp/state-nolinks" VGPU_GPU=nvidia/a10 VGPU_DEVICE_COUNT=2 \
+  python3 "$root/nvidia/tests/e2e/nvml_topology.py" "$build/shim" nvidia/a10 nolinks || rc=1
+exit $rc

@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 
 #include "vgpu/error.hpp"
 
@@ -50,7 +51,16 @@ SharedState::SharedState(const std::string& path, bool create, uint32_t magic, u
   if (__atomic_compare_exchange_n(&h->magic, &expected, magic, false, __ATOMIC_ACQ_REL,
                                   __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&h->version, version, __ATOMIC_RELEASE);
-  } else if (expected != magic || __atomic_load_n(&h->version, __ATOMIC_ACQUIRE) != version) {
+  } else {
+    // The winner stores the version a moment after it claims the magic. A file whose magic
+    // is ours and whose version is still zero is being claimed right now, not stale:
+    // clearing it here would erase what the winner (or a third process) has already counted.
+    // The wait is bounded so a claimer that died between the two stores cannot hang us.
+    if (expected == magic)
+      for (int spin = 0; spin < 100000 && __atomic_load_n(&h->version, __ATOMIC_ACQUIRE) == 0; ++spin)
+        std::this_thread::yield();
+  }
+  if (expected != 0 && (expected != magic || __atomic_load_n(&h->version, __ATOMIC_ACQUIRE) != version)) {
     for (size_t i = 0; i < words_; ++i) __atomic_store_n(&words()[i], uint64_t{0}, __ATOMIC_RELAXED);
     __atomic_store_n(&h->version, version, __ATOMIC_RELEASE);
     __atomic_store_n(&h->magic, magic, __ATOMIC_RELEASE);

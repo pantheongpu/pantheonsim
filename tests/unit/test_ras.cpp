@@ -149,6 +149,24 @@ VTEST(concurrent_injections_all_count) {
   VCHECK_EQ(ras::read(kGpu).lifetime.ecc_total(Severity::Corrected), 1600u);
 }
 
+// Every round starts from a machine with no state files, so the threads race to create and claim
+// them. One that saw the claimer's magic before its version used to take the file for stale and
+// zero it, and the count came up short (seen as 1599 of 1600 under ThreadSanitizer).
+VTEST(threads_racing_to_create_the_state_lose_no_count) {
+  for (int round = 0; round < 100; ++round) {
+    TempMachine m("create-race");  // removed and recreated each round
+    (void)round;
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t)
+      workers.emplace_back([] {
+        ras::inject_ecc(kGpu, Severity::Corrected, Location::DeviceMemory, 1, Retirement::Pages);
+      });
+    for (auto& w : workers) w.join();
+    VCHECK_EQ(ras::read(kGpu).lifetime.ecc_total(Severity::Corrected), 4u);
+    VCHECK_EQ(ras::read(kGpu).since_load.ecc_total(Severity::Corrected), 4u);
+  }
+}
+
 VTEST(a_state_file_from_another_build_is_started_again) {
   TempMachine m("stale");
   ras::inject_ecc(kGpu, Severity::Corrected, Location::DeviceMemory, 7, Retirement::Pages);

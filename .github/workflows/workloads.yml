@@ -82,6 +82,7 @@ jobs:
         # coverage job accepts exactly those, and the summary counts the rows.
         include:
           - { key: t4-x1-cuda12.0,    gpu: nvidia/t4,          count: 1, cuda: '12.0' }  # Turing 7.5
+          - { key: v100-x1-cuda12.0,  gpu: nvidia/v100,        count: 1, cuda: '12.0' }  # Volta 7.0; CUDA 13 cannot build for sm_70
           - { key: a100-x1-cuda12.0,  gpu: nvidia/a100,        count: 1, cuda: '12.0' }  # Ampere 8.0
           - { key: a10-x2-cuda12.0,   gpu: nvidia/a10,         count: 2, cuda: '12.0' }  # Ampere 8.6
           - { key: l4-x1-cuda13.0,    gpu: nvidia/l4,          count: 1, cuda: '13.0' }  # Ada 8.9
