@@ -100,13 +100,30 @@ jobs:
           echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
           echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
 
+      # Compile cache (.github/actions/ccache), one key per toolkit, written by the nightly run on main and read by
+      # pull requests. Until 2026-12 every leg compiled the whole tree from nothing (16 to 20 minutes).
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda${{ matrix.cuda }}-release
+
       - name: Configure
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           nvcc --version | tail -2
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
         run: cmake --build build -j"$(ci/jobs.sh -p release)"
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: cuda${{ matrix.cuda }}-release
 
       - name: The shims follow this toolkit
         # libcudart.so.12 from 12.x headers: a 13 here would mean the build
@@ -122,8 +139,22 @@ jobs:
         # The build job's set. The ML tests are the ml job's, the workloads
         # and ollama ci.yml's, and CUTLASS's builds take hours. The two _jit_link
         # repeats of a unit test (7 to 11 minutes) are left to the build job.
+        #
+        # On a pull request the AMD tests are left out as well: nothing in them is compiled against the CUDA
+        # toolkit this leg is about (the HIP runtime and the AMD executor), so they repeat ci.yml's run of the same
+        # tests, about 2,500 test-seconds a leg (the build job's run of them, 2026-12-13). The nightly run keeps them,
+        # which is also where 22.04's libraries meet them (the 12.4 leg).
+        #
+        # Up to four at a time where the memory allows (ci/jobs.sh: two on a 16 GB hosted runner), as in ci.yml's
+        # build job, which runs the same tests that way; until 2026-12 this ran one at a time, 100 to 144 minutes.
         env:
           SKIP: ${{ matrix.skip }}
+          PR_SKIP: ${{ github.event_name == 'pull_request' && '|amd_.*|test_amd.*' || '' }}
         run: |
-          ctest --test-dir build --output-on-failure \
-            -E "^(pantheon_workloads|.*ollama.*|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*|amd_vllm.*|e2e_cutlass.*|test_sass_alu_runs_jit_link|test_sass_dispatch_counts_jit_link$SKIP)\$"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" \
+            -E "^(pantheon_workloads|.*ollama.*|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*|amd_vllm.*|e2e_cutlass.*|test_sass_alu_runs_jit_link|test_sass_dispatch_counts_jit_link$SKIP$PR_SKIP)\$"
+
+      - name: Slowest tests
+        # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
+        if: always()
+        run: ci/slowest_tests.sh build
