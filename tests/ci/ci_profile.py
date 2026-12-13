@@ -251,7 +251,7 @@ TSAN_LEFT_OUT = re.compile(r"^(test_amd_gcn_same_bits|test_amd_gcn_gather_same_b
 LINT_NEEDS_BUILD = {"lint_odr_globals", "lint_ptx_word_moves_aligned", "lint_shim_dynsyms", "lint_shim_symbols", "lint_static_tls",
                     "lint_hot_unit_layout", "lint_header_exports"}
 # Tests registered by the CI machinery itself; they have no CI log lines until a run has them.
-EXTRA = {"lint_ci_profile": "lint", "lint_changed_paths": "lint", "lint_ci_shards": "lint", "lint_peak_sampler": "lint"}
+EXTRA = {"lint_ci_profile": "lint", "lint_changed_paths": "lint", "lint_ci_shards": "lint", "lint_peak_sampler": "lint", "pantheon_workloads": "e2e"}
 
 
 def seed(args):
@@ -269,7 +269,7 @@ def seed(args):
             base = re.sub(r"(_shard_\d+of\d+|_shards_partition|_gfx\d+|_simd_\w+|_tier0|_jit\w*|_notier|_pages0|_fastpath0|_switched_on|_plain)$", "", name)
             cmd = best_command(base, templates)
         hit, files, blob = evidence_for(name, cmd, exe_src)
-        if kind == "lint" and name in LINT_NEEDS_BUILD:
+        if kind == "lint" and (name in LINT_NEEDS_BUILD or name.endswith("_shards_partition")):   # the partition tests run the built test binary
             kind = "lint_build"   # reads the build directory: not for the lint-only job
         r["kind"] = kind
         r["pure"] = "yes" if kind in ("lint", "lint_build", "digest") else "no"
