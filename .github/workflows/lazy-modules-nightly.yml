@@ -41,7 +41,10 @@ jobs:
     name: e2e with every module parsed lazily
     needs: image
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # It reached the 120 minutes of its old limit on every run of 2026-12-09..13 (four nightly, two pull requests)
+    # and was cancelled part-way, so it had not reported a result. With the changes below (tests side by side, the
+    # compile cache, the CUTLASS binaries) it should fit well inside this; the old limit stays the warning sign.
+    timeout-minutes: 180
     # The build job's toolchain image, or (empty) the runner itself with the
     # install step below.
     container:
@@ -65,13 +68,49 @@ jobs:
           scripts/apt-retry.sh install -y -qq --no-install-recommends \
             build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit nvidia-profiler
 
+      # The checkout belongs to the runner's user and the job runs as root in the container: trust this one
+      # repository, or git refuses it (tests ask git which files are tracked).
+      - name: Trust the checkout
+        if: job.container.id
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # Compile cache (.github/actions/ccache): main's objects for this toolchain and these flags (ci.yml's
+      # cuda12-release), read only.
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda12-release
+
       - name: Build
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j"$(ci/jobs.sh -p release)"
 
+      # The CUTLASS tests' nvcc compiles (about 2,000 s, ci.yml's build job) do not depend on the simulator; ci.yml's
+      # build job keeps their binaries in the Actions cache. Read only, and any of its directories will do: each
+      # binary's name is a hash of everything it was built from (nvidia/tests/e2e/cutlass_fetch.sh), so a binary built
+      # from other inputs (another nvcc) is only not found, and compiled here as before.
+      - name: CUTLASS test binaries, from the cache
+        uses: actions/cache/restore@v4
+        with:
+          path: cutlass-bin-cache
+          key: cutlass-bin-${{ runner.os }}-${{ runner.arch }}-lazy-modules
+          restore-keys: cutlass-bin-${{ runner.os }}-${{ runner.arch }}-
+
       - name: End-to-end tests, every module lazy
         env:
           VGPU_LAZY_MODULE_BYTES: "0"
-        # The same exclusions as the build job; the ML tests are the ml job's.
-        run: ctest --test-dir build --output-on-failure -R '^e2e_' -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*)$'
+        # The same exclusions as the build job; the ML tests are the ml job's. Up to four at a time where the memory
+        # allows (ci/jobs.sh), as in the build job; until 2026-12 one at a time, which did not finish in 120 minutes.
+        run: |
+          export VGPU_CUTLASS_BIN_CACHE="$GITHUB_WORKSPACE/cutlass-bin-cache"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -R '^e2e_' -E '^(pantheon_workloads|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*)$'
+
+      - name: Slowest tests
+        # The longest tests of the run above, in the job's summary (ci/slowest_tests.sh).
+        if: always()
+        run: ci/slowest_tests.sh build
