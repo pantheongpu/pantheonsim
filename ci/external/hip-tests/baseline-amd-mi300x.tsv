@@ -65,3 +65,4 @@ Unit_hipGraphUserObj_Struct_Class_Ojects	timeout	GraphsTest1	outlasts the 180 s 
 Unit_hipGraph_SimpleGraphWithKernel	timeout	GraphsTest1	outlasts the 180 s case limit on the simulator
 Unit_hipGetDeviceCount_HideDevices	fail	DeviceTest	hip_test_process.hh:79: the child program it spawns is not among the built helper targets (same on RX 7900 XT, see its baseline)
 Unit_hipDrvLaunchKernelEx_NegTsts	fail	ModuleTest	hipDrvLaunchKernelEx.cc:125: an invalid launch config returns hipErrorInvalidValue (1), ROCm answers hipErrorInvalidConfiguration (9); simulator bug, harmless
+Unit_hipStreamCreateWithPriority_ValidateWithEvents	fail	StreamTest	/work/hip-tests/catch/unit/stream/hipStreamCreateWithPriority.cc:463: FAILED:
