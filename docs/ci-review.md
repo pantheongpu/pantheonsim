@@ -97,10 +97,11 @@ one), **trim** (less of it on pull requests, all of it nightly), **remove**.
 | build + unit tests | keep | the one job of every PR and merge that runs the whole plain suite; already sharded tests, ccache (99.5% hits), CUTLASS binary cache | none | none |
 | pantheon workloads (3 workloads, one A10) | keep | a quick end-to-end check on a hosted runner | none | none |
 | AMD code objects and CDNA decoding | keep | requires clang/llvm-objdump to be present, so it cannot skip | none | none |
-| SASS on every architecture + ollama on every GPU | **merge** (done) | same image, same CUDA 13 build, same pool | one build (6.5 min, measured) and one setup per PR; one pool slot fewer (the two waited 64 and 94 min at the median, measured) | none; the ollama steps run even when the SASS tests failed, as when they were two jobs |
+| SASS on every architecture + ollama on every GPU | **merge** (done) | same image, same CUDA 13 build, same pool | one build (6.5 min, measured) and one setup per PR (the merged job also needs `changes` and runs only when it says `heavy`); one pool slot fewer (the two waited 64 and 94 min at the median, measured) | none; the ollama steps run even when the SASS tests failed, as when they were two jobs |
 | ollama on amd/* (six jobs) | **merge** (done) | the script already loops over `VGPU_OLLAMA_PROFILES`; the six jobs each spent about a minute of setup, 0.8 of apt and 1.5 of build around a 4-second test | about 16 pool-minutes per PR (5 x 3.3, measured parts) and five pool slots | per-GPU lines now in the log (`ctest --verbose`) |
-| ASan + UBSan, three shards | **trim + improve** (done) | 50% of its 17,800 test-seconds were the AMD same-bits digest shards, single-threaded runs of one interpreter over a corpus; 967 s was `e2e_differential_determinism` (affinity and niceness variations, which ASan does not look at). The build was at -O0 and not cached | on PRs: 8,020 test-s of 17,804 (45%, measured from run 49024129630) = about 134 of 297 pool-minutes. `-O1`: a further 30 to 50% of what is left (**estimate**, from the usual ASan -O0/-O1 ratio; to be confirmed). ccache: about 5 of the 7.8 build minutes per shard (**estimate**, from the release build's 99.5% hits) | PR: shard 0of8 of each digest family still runs under the sanitizers (every eighth corpus shape of every family); nightly runs everything, and the plain build job runs every digest shard on every PR |
-| ThreadSanitizer | **improve** (done) | build not cached; it already leaves out the single-threaded tests | about 4 of 7.1 build minutes (**estimate**) | none |
+| which jobs this change needs, lint, CI gate | **add** (from the CI audit, docs/ci-test-audit.md) | a docs-only pull request ran every heavy job | the heavy jobs (everything but `lint`) skip when only docs, templates or other workflows changed (`ci/changed_paths.sh`); `CI gate` is the one check to require and treats a skipped job as passing | the heavy jobs run on every other change, and on every push to main, schedule and dispatch |
+| ASan + UBSan, three shards | **trim + improve** (done) | the three shards ran 17,800 test-seconds of which about half were the AMD same-bits digests and `e2e_differential_determinism`; the build was not cached | what a pull request runs is now chosen by label (`tests/ci/test-profile.tsv`: `asan_pr_<k>` on a pull request, `asan_full_<k>` nightly and on main), so the digest and determinism tests are left out of the pull-request set by their rows, not by a regex. ccache: about 5 of the 7.8 build minutes per shard (**estimate**, from the release build's 99.5% hits) | pull request: the tests the profile marks `asan_pr`; nightly and main: `asan_full`; the plain build job runs every digest shard on every PR |
+| ThreadSanitizer | **improve** (done) | build not cached; it runs the tests labelled `tsan_pr`/`tsan_full` (the multi-threaded ones) | about 4 of 7.1 build minutes (**estimate**) | none |
 | PyTorch, ROCm and the rest (`ml`) | keep | the only place ROCm's own programs and PyTorch's ROCm build run on every PR, and it fails on skips | none | none |
 | find the toolchain images (ci-image-ref.yml) | **improve** (done): GitHub-hosted | a minute of registry calls that every image job of six workflows waits for; on the pool it queued 8 min at the median and over 4 hours at p90 | 8 min median, hours at p90, off the start of every run of ci.yml, Workloads, SASS and PTX, Differential, External suites smoke, Lazy modules, Card-oracle diff (measured queue, hosted queue is seconds) | none |
 
@@ -135,11 +136,15 @@ Nothing was removed: every test that ran before still runs, on every pull reques
 
 ## What needs a CI run to prove
 
-1. **ASan at `-O1`**: the shards' test step shorter, and no new report. A new report is a defect the `-O0` build did
-   not reach; read it before taking the flag out.
-2. **ASan's PR trim**: `ASAN_EXCLUDE` leaves out shards 1 to 7 of four digest families and
-   `e2e_differential_determinism` on pull requests only; the nightly runs all. `ctest -I` picks the shards' tests
-   before `-E` removes them, so each shard simply runs fewer.
+1. **ASan stays at `-O0`**: the first version of this change built ASan at `-O1`; all three shards were killed by the
+   out-of-memory killer in `cc1plus` (`src/ptx/parser.cpp.o`, `src/ptx/builder.cpp.o`) two to five minutes into the
+   build, in run 49117337130, at 10 GiB of cgroup headroom and three compiles at once (`ci/jobs.sh -p asan`: 3 GiB a
+   job, unchanged by this change). The `-O0` build of the same sources in the same container passed on main (runs
+   49133947683, 49156489523). The flag is out; `-O1` would need fewer parallel compiles (`-p asan` at 4 or more GiB a
+   job) and a measurement that it shortens the test step before it comes back. ThreadSanitizer keeps its `-O1`
+   (main's own flag, it builds).
+2. **The sanitizer scope**: by label (`asan_pr_<k>`, `asan_full_<k>`, the TSan sets), from #819; this change added no
+   second mechanism. `tests/lint/check_ci_profile.py` and `check_sanitizer_shards.py` keep the rows and the matrix in step.
 3. **The merged CUDA 13 job**: SASS tests then ollama in one container, under one memory reservation; its median
    should be about 22 minutes.
 4. **The single AMD ollama job**: six GPUs one after the other, verbose. Confirm in its log that each GPU prints its
@@ -147,7 +152,7 @@ Nothing was removed: every test that ran before still runs, on every pull reques
 5. **Workloads' shared build**: the tar of `build/` (without `CMakeFiles` and object files) unpacked at the same path in
    a job of the same image. Check the artifact's size and that every machine passes as before; if a workload needs a
    file that was left out, the row fails at once and the fix is the exclude list.
-6. **ccache keys**: `asan-o1` and `tsan` (written by the nightly run on main, shard 1 for ASan), `cuda12.4-release`,
+6. **ccache keys**: `asan` and `tsan` (written by the nightly run on main, shard 1 for ASan), `cuda12.4-release`,
    `cuda12.8-release`, `cuda12.9-release` (written nightly), and the read-only users of `cuda12-release` /
    `cuda13-release`. The "ccache statistics" step of each job gives the hit rate from the second nightly run on.
 7. **The `ptx` leg**: green, or failing only on a real PTX defect. A new test that requires the SASS path goes in
@@ -164,7 +169,7 @@ Nothing was removed: every test that ran before still runs, on every pull reques
 - **Shard the build + unit tests job in two** (by family: the SASS tier/JIT and CUTLASS tests in one, the rest in
   the other). About 35 minutes off its wall time for about 10 more runner-minutes, but it is not what a pull request
   waits for (the pool is), so it is left until the pool jobs are faster.
-- **ASan in two shards instead of three**: after the trim each shard is about an hour; measure `-O1` first.
+- **ASan in two shards instead of three**, and **ASan at `-O1`**: not tried again after the out-of-memory kills above; measure with fewer parallel compiles first.
 - **The Action's per-PR build cache**: with the path filter it is written only by PRs that change the action. If the
   cache is still crowded, the action could skip the save on `pull_request` events (`action.yml` is used by other
   projects, so that is a change to its behaviour and wants its own review).

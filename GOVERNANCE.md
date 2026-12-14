@@ -29,8 +29,8 @@ what, how changes get in, and how that will change as more people contribute.
   workflow on `main`. A change to this list changes both this file and the
   branch protection.
 - The heavy jobs run on the project's self-hosted runners, which share their
-  memory: `SASS on every architecture`, `ollama on every GPU`, `ollama on
-  <AMD GPU>` (one per AMD GPU), `PyTorch, ROCm and the rest of the suite on the
+  memory: `SASS on every architecture, ollama on every NVIDIA GPU (CUDA 13)`,
+  `ollama on every AMD GPU`, `PyTorch, ROCm and the rest of the suite on the
   pantheonsim.com runner`, `ASan + UBSan` and `ThreadSanitizer`. They run on
   every pull request too and their results are shown on it, but they are not
   required: they can fail because a runner ran out of memory or went away,

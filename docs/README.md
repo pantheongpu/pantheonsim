@@ -41,6 +41,7 @@ One line per document. Start with the repository [README](../README.md); the des
 * [fuzzing.md](fuzzing.md): the libFuzzer targets for the PTX parser, the SASS decoder and the driver API, and how to run them.
 * [ci-runners.md](ci-runners.md): which runner a job uses.
 * [ci-merge-conflicts.md](ci-merge-conflicts.md): CI and merge conflicts.
+* [ci-test-audit.md](ci-test-audit.md): what each test costs and which CI job runs it; the pull-request sanitizer sets, the path filter, the shard balance.
 * [ci-card-check.md](ci-card-check.md): the e2e programs on a real GPU (design, not enabled).
 * [design-async-launch.md](design-async-launch.md): plan for kernels that run beside the host thread (not implemented).
 * [found-bugs.md](found-bugs.md): bugs in other people's programs the simulator found, with evidence and unsent report drafts.

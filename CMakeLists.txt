@@ -3587,6 +3587,14 @@ if(TARGET vgpucublas)
       TIMEOUT 300)
   endforeach()
 
+  # A sanitizer build runs the cuDNN-frontend FP8 attention test's nvcc compile and its shim calls on instrumented code with a
+  # whole shard's tests beside it. It took 21.8 s in a ThreadSanitizer run on main (49156489523) and hit the 300 s default in
+  # the ThreadSanitizer job of run 49117337130 (how long it needed is not known: ctest killed it at 300.1 s), so the
+  # sanitizer builds get three times the default. A plain build keeps 300 s.
+  if(CMAKE_CXX_FLAGS MATCHES "fsanitize" AND TEST e2e_dnn_fp8_attention_frontend)
+    set_tests_properties(e2e_dnn_fp8_attention_frontend PROPERTIES TIMEOUT 900)
+  endif()
+
   # The same NVRTC program on the shim's nvcc path (no toolkit libnvrtc): NVRTC's include search, no host
   # headers, so programs with their own <cstdint> (ThrustRTC) or int64_t (the jiterator) compile (#619).
   add_test(NAME e2e_nvrtc_paths_nvcc
@@ -4828,6 +4836,13 @@ if(Python3_Interpreter_FOUND)
   # merge-conflict guard, so a new one cannot spend runner time on a PR that conflicts.
   add_test(NAME lint_pr_guard_coverage
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_pr_guard_coverage.py)
+  # A `! cmd` line of a workflow step that is not the step's last command never fails the step (bash ignores
+  # errexit for a negated command); the lint finds those in the workflows, actions and docs examples, and its
+  # self-test checks that it finds what it is for.
+  add_test(NAME lint_negated_commands
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_negated_commands.py)
+  add_test(NAME lint_negated_commands_selftest
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_negated_commands.py --self-test)
   # Every job that can land on the shared burst pool carries the pool owner's resource cap
   # (BURST_CONTAINER_OPTIONS, or BURST_MEM_LIMIT_GIB and BURST_JOBS_MAX for a job outside a container).
   add_test(NAME lint_burst_cap
@@ -4922,6 +4937,25 @@ set_tests_properties(lint_cudnn_header_fetch PROPERTIES TIMEOUT 300)
 # job that cannot fit; synthetic meminfo and cgroup files stand in for the machine.
 add_test(NAME lint_ci_jobs COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_ci_jobs.sh)
 set_tests_properties(lint_ci_jobs PROPERTIES TIMEOUT 120)
+# The CI profile (tests/ci/test-profile.tsv, docs/ci-test-audit.md): every test has a row, and the sanitizer and lint jobs pick tests by the labels
+# set from it at the end of this file. These three check the profile, which paths a pull request needs the heavy jobs for, and the per-test
+# memory sampler. They are pure checks of files, so the sanitizer jobs of a pull request leave them to the plain builds.
+add_test(NAME lint_changed_paths COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_changed_paths.sh)
+set_tests_properties(lint_changed_paths PROPERTIES TIMEOUT 120)
+add_test(NAME lint_peak_sampler COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_peak_sampler.sh)
+set_tests_properties(lint_peak_sampler PROPERTIES TIMEOUT 120)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME lint_ci_shards COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/lint/check_ci_profile.py)
+  # Every ctest test has a row; in a sanitizer build, which registers a few tests fewer, a row may have no test.
+  if(CMAKE_CXX_FLAGS MATCHES "fsanitize")
+    set(_vgpu_profile_subset --subset)
+  else()
+    set(_vgpu_profile_subset "")
+  endif()
+  add_test(NAME lint_ci_profile
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/ci/ci_profile.py check-ctest ${CMAKE_BINARY_DIR} ${_vgpu_profile_subset})
+  set_tests_properties(lint_ci_profile PROPERTIES TIMEOUT 300)
+endif()
 # The memory reservation is released by every job that takes it (and its ledger mounted into the
 # pool's containers), and the setup action saves its build cache right after the build.
 add_test(NAME lint_ci_reservation
@@ -5795,6 +5829,94 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize")
       set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT
         "VGPU_LEAK_CHECK=1" "VGPU_LEAK_CHECK_FILE=${CMAKE_BINARY_DIR}/leak-check/${_t}.log")
     endif()
+  endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# The CI profile: tests/ci/test-profile.tsv, one row per test (docs/ci-test-audit.md). The first columns are read here, by position:
+#   test, asan_pr, tsan_pr, asan_full, tsan_full, asan_pr_shard, asan_full_shard, pure, threads, lock, mem_mib
+# and become ctest labels, so a CI job picks tests with `ctest -L`, not with a list of names in the workflow:
+#   asan_pr asan_pr_<k>      the tests a pull request runs under ASan + UBSan, and the shard k of 3 each is in (balanced by measured time)
+#   asan_full asan_full_<k>  the tests main, the nightly run and a manual run run under ASan + UBSan
+#   tsan_pr, tsan_full       the same for ThreadSanitizer (one job)
+#   pure, threads            digests, tables and lint (no sanitizer on a pull request); the test's programs start threads or processes
+#   lint                     the lint tests that need no built library (the lint-only CI job runs these)
+# lock names a RESOURCE_LOCK the test takes, so two tests that each need most of the machine's memory never run side by side; mem_mib, with
+# -DVGPU_CTEST_MEMORY=ON and `ctest --resource-spec-file` (tests/ci/ci_profile.py ctest-resources), makes the test ask for that much memory in
+# gibibyte slots, so ctest -j packs the small tests around the big ones. mem_mib is empty until a run of the memory sampler has measured it.
+# A test with no row has no label and runs in no sanitizer job: the profile lint (lint_ci_profile) and the sanitizer jobs' first step fail instead.
+# ---------------------------------------------------------------------------
+option(VGPU_CI_TEST_ENV "Put VGPU_CI_TEST_NAME=<test> in every test's environment (ci/peak_rss_sampler.py tells tests apart by it)" OFF)
+option(VGPU_CTEST_MEMORY "Tests with mem_mib in the CI profile ask ctest for that much memory (needs ctest --resource-spec-file)" OFF)
+set(_vgpu_profile "${CMAKE_SOURCE_DIR}/tests/ci/test-profile.tsv")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vgpu_profile}")
+if(EXISTS "${_vgpu_profile}")
+  file(STRINGS "${_vgpu_profile}" _vgpu_profile_rows)
+  list(REMOVE_AT _vgpu_profile_rows 0)
+  foreach(_row IN LISTS _vgpu_profile_rows)
+    # The fields are tab separated and none of them holds a ; or a bracket (tests/ci/ci_profile.py writes them so), so the row is a list; empty fields stay.
+    string(REPLACE "\t" ";" _f "${_row}")
+    list(LENGTH _f _n)
+    if(_n GREATER 11)
+      list(GET _f 0 _t)
+      if(TEST ${_t})
+        list(GET _f 1 _asan_pr)
+        list(GET _f 2 _tsan_pr)
+        list(GET _f 3 _asan_full)
+        list(GET _f 4 _tsan_full)
+        list(GET _f 5 _asan_pr_shard)
+        list(GET _f 6 _asan_full_shard)
+        list(GET _f 7 _pure)
+        list(GET _f 8 _threads)
+        list(GET _f 9 _lock)
+        list(GET _f 10 _mem_mib)
+        list(GET _f 11 _kind)
+        set(_labels "")
+        if(_asan_pr STREQUAL "yes")
+          list(APPEND _labels asan_pr)
+        endif()
+        if(_tsan_pr STREQUAL "yes")
+          list(APPEND _labels tsan_pr)
+        endif()
+        if(_asan_full STREQUAL "yes")
+          list(APPEND _labels asan_full)
+        endif()
+        if(_tsan_full STREQUAL "yes")
+          list(APPEND _labels tsan_full)
+        endif()
+        if(NOT _asan_pr_shard STREQUAL "")
+          list(APPEND _labels asan_pr_${_asan_pr_shard})
+        endif()
+        if(NOT _asan_full_shard STREQUAL "")
+          list(APPEND _labels asan_full_${_asan_full_shard})
+        endif()
+        if(_pure STREQUAL "yes")
+          list(APPEND _labels pure)
+        endif()
+        if(_threads STREQUAL "yes")
+          list(APPEND _labels threads)
+        endif()
+        if(_kind STREQUAL "lint")
+          list(APPEND _labels lint)
+        endif()
+        if(_labels)
+          set_property(TEST ${_t} APPEND PROPERTY LABELS ${_labels})
+        endif()
+        if(NOT _lock STREQUAL "")
+          set_property(TEST ${_t} APPEND PROPERTY RESOURCE_LOCK ${_lock})
+        endif()
+        if(VGPU_CTEST_MEMORY AND NOT _mem_mib STREQUAL "")
+          math(EXPR _gib "(${_mem_mib} + 1023) / 1024")
+          set_property(TEST ${_t} PROPERTY RESOURCE_GROUPS "mem:${_gib}")
+        endif()
+      endif()
+    endif()
+  endforeach()
+endif()
+if(VGPU_CI_TEST_ENV)
+  get_property(_vgpu_all_tests DIRECTORY PROPERTY TESTS)
+  foreach(_t ${_vgpu_all_tests})
+    set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT "VGPU_CI_TEST_NAME=${_t}")
   endforeach()
 endif()
 
