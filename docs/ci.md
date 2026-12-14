@@ -362,3 +362,4 @@ breaks main in a way only a heavy job sees (two green pull requests that break e
 hour; and the shared ccache entries written by the SASS and workloads jobs are now one a night, not one a merge, so a pull request
 may rebuild a day's worth of changed files. `workloads.yml` is unchanged: no pull request runs it. If branches must be up to date
 before merging (a branch protection setting, off today), the post-merge run would add nothing and the smoke job could go too.
+<!-- docs-only probe for the path filter -->
