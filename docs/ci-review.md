@@ -180,3 +180,11 @@ Nothing was removed: every test that ran before still runs, on every pull reques
   build job in front.
 - **`test_memcpy_chk` under `VGPU_TIER=0`**: a real finding (the interpreter's store path makes fortified copy calls),
   left failing for whoever owns that path.
+
+## First measured run of the merged workflow (2026-12-14, head 08842a25, run 49245512701)
+
+Measured, on a pool with no backlog (so these are job times, not queue times): ASan shards 36, 45 and 26 minutes (before: 103, 153 and 73
+on the audit's baseline), ThreadSanitizer 14.5 minutes, the merged CUDA 13 job 18.3 minutes, the AMD ollama job 4.3 minutes, build + unit tests
+71 minutes, `CI gate` passing. The only failure was an apt 403 from packages.microsoft.com in the Action workflow's "build-tests false" job,
+which passed on a re-run. The ASan numbers are not comparable with the earlier baseline alone: the pool was idle, and the run did not
+share the host with other heavy jobs.
