@@ -1,0 +1,218 @@
+WARNING: The version of the system or its configuration does not allow enabling CPU profiling:
+- CPU IP/backtrace sampling will be disabled.
+- CPU context switch tracing will be disabled.
+Try the 'nsys status --environment' command to learn more.
+
+f16 f16 32x40x48 NN: status 0 checksum 0xf78d24bb10971631 first 48a2 4b3d 4469 44fe
+bf16 bf16 32x40x48 NN: status 0 checksum 0xddb5732f4812a1f6 first 4114 4168 408d 409f
+f16 f32 32x40x48 NN: status 0 checksum 0x8091b24dfc314af8 first 41144a8c 41679241 408d1e86 409fc200
+bf16 f32 32x40x48 NN: status 0 checksum 0xfb454bc7bbb020c3 first 411445e9 4167a46f 408cd7c6 409f6715
+f16 f16 64x64x64 NN: status 0 checksum 0x543d33d5a94296b9 first c54d c2a5 bec8 b864
+f16 f16 64x64x64 TN: status 0 checksum 0x793768c7ad6cfc47 first 376c c1c2 4287 48b4
+f16 f16 64x64x64 NT: status 0 checksum 0xbf922c80a7e45c70 first c8bb 41e0 cd96 48bf
+f16 f32 128x96x256 NN: status 0 checksum 0xff137234256f9bf7 first 414f013b c24d8113 4299ea1a 42466b28
+f16 f32 128x96x256 TN: status 0 checksum 0xb509d6b0af78080a first c1e4f406 c0a70424 41a6cb09 41ac119f
+bf16 f32 128x96x256 NN: status 0 checksum 0x64f5237155c5f0e7 first 414f91e8 c24d7229 4299d9da 42468476
+f16 f16 96x80x512 alpha beta: status 0 checksum 0xf848abb5b883df9d first cab7 4635 4812 b889
+f16 f32 64x64x16 NN: status 0 checksum 0xb9664b06b665db71 first 3f8655b8 3e7018a8 c01138dc 3f1478b4
+f16 f32 64x64x8 NN: status 0 checksum 0x5a29d25c3ecfe0db first 40ba190f bf3f05fc be900416 40e4db25
+tf32 f32 128x128x128 NN: status 0 class tf32 checksum 0x2a8fbbd226bc8a29 first 41ed40b5 4121c64b 4141b16c 41da2c77
+tf32 f32 128x128x128 TN: status 0 class tf32 checksum 0x170ce9633c480a71 first 40aadf24 bf140e38 41a08eab 4110762f
+tf32 f32 128x128x128 NT alpha beta: status 0 class tf32 checksum 0x571e0dda1025e65a first 404ef553 417f9873 c1304190 40289bae
+splitk bf16 f32 64x64x256 NN: status 0 checksum 0x3cb26d9cbe946b8b first c160ed95 410957b6 c1479642 c15af1f2
+splitk bf16 f32 64x64x256 NN alpha beta: status 0 checksum 0xa1f32da9950f5a75 first c0ef3c4b 4075ef66 c0c31b26 c0dbcdbe
+splitk bf16 f32 64x64x256 NN alpha beta 1.3 0.7: status 0 checksum 0xdd4a14347868973f first c19c37ed 411e6b9b c17d3094 c18eea52
+splitk bf16 f32 64x64x256 NN alpha 1.3: status 0 checksum 0xf287109cadfb5796 first c1923407 41328b9f c181bb44 c18e5077
+splitk bf16 f32 64x64x256 NN beta 0.7: status 0 checksum 0x9819dc6988c0d6b3 first c174f560 40ea6f64 c141504e c15c25a9
+splitk bf16 f32 64x64x256 TN: status 0 checksum 0xb7dd24d293ac2441 first c1a2aeb3 41e501c5 41d1e4d7 41674630
+splitk bf16 f32 64x64x256 TN alpha beta: status 0 checksum 0x395d24de9ac1424b first c129d60e 415dd1c4 41542265 40e66a64
+splitk bf16 f32 64x64x256 TN alpha beta 1.3 0.7: status 0 checksum 0xd4b889264758fbb7 first c1dd809b 420fd2bf 4209ffd5 4195ba2a
+splitk bf16 f32 64x64x256 TN alpha 1.3: status 0 checksum 0xc3788563353ddacc first c1d37cb5 4214dac0 42086e58 41965405
+splitk bf16 f32 64x64x256 TN beta 0.7: status 0 checksum 0xaacf1d67b1da2b16 first c1acb299 41daf1c3 41d507d1 41661279
+splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7: status 0 checksum 0xfcde06811db7941c first c25b1eee c2de8104 c346642a 41880818
+splitk bf16 f32 64x128x1024 NN: status 0 checksum 0x94322c9d487825f0 first c29f5f2e c2062dfa 408f79e0 40386058
+splitk bf16 f32 64x128x1024 NN alpha beta: status 0 checksum 0xa1b3fde20e37a1f5 first c2211777 c184303e 3ff933f5 3f8cdf6a
+splitk bf16 f32 64x128x1024 NN alpha beta 1.3 0.7: status 0 checksum 0x008a455271d4c2e8 first c2d19755 c22ba557 40a0182e 4032c8be
+splitk bf16 f32 64x128x1024 NN alpha 1.3: status 0 checksum 0xa5ee11954be26819 first c2cf2eef c22e6ef8 40ba84d6 406fb072
+splitk bf16 f32 64x128x1024 NN beta 0.7: status 0 checksum 0x85b4ddc8eb1546f6 first c2a1c794 c2036459 406a1a70 3ff6f148
+splitk bf16 f32 64x128x2048 NT alpha beta: status 0 checksum 0x738def36bdc3e34b first 40c51a28 41c4b73a c1c7d489 3ef21e7e
+splitk bf16 f32 128x64x1536 TN alpha beta 1.3 0.7: status 0 checksum 0x1a28f17b59f61fdd first 421cdbb4 42a3e0e1 c278003a 42ccd7c1
+splitk bf16 f32 128x128x768 NN: status 0 checksum 0xf12a85726c52b8bd first 420c79c1 c0ef684a 40c51daa c10e371d
+splitk bf16 f32 128x128x768 NN alpha beta: status 0 checksum 0x97702cd5bbe034c8 first 41889e9d c068e6cc 4059ca7c c09132f1
+splitk bf16 f32 128x128x768 NN alpha beta 1.3 0.7: status 0 checksum 0x2b544726897bfb17 first 42313848 c1170f8b 410e990e c13d0e9b
+splitk bf16 f32 128x128x768 NN alpha 1.3: status 0 checksum 0xc3f23b64ca9219fe first 42369e47 c11b9d63 41002015 c138e13f
+splitk bf16 f32 128x128x768 NN beta 0.7: status 0 checksum 0x59e1afd75b58a392 first 420713c2 c0e64c99 40e20f9c c1126479
+splitk bf16 f32 128x128x1024 NN: status 0 checksum 0x8dd9d6c2e64ccc20 first c1b03460 419206af 41e4c163 c23373b5
+splitk bf16 f32 128x128x1024 NN alpha beta: status 0 checksum 0xa6ddfc06a92608c3 first c137ce79 411547ab 416a4996 c1b7306d
+splitk bf16 f32 128x128x1024 NN alpha beta 1.3 0.7: status 0 checksum 0x84125063429a7d03 first c1efb56c 41c263aa 4218903d c26e8506
+splitk bf16 f32 128x128x1024 NN alpha 1.3: status 0 checksum 0x91d4bc4d010bea72 first c1e510e3 41bdd57d 4214b0e6 c269499e
+splitk bf16 f32 128x128x1024 NN beta 0.7: status 0 checksum 0x1e9ad0170dc18a5a first c1bad8e9 419694dc 41ec8011 c238af1d
+splitk bf16 f32 256x64x1024 TT alpha beta 1.3 0.7: status 0 checksum 0xd2887a0fbc89011c first 42918a91 c1fe8d1b c2a2e1cc c2383179
+splitk f16 f16 64x64x128 TT: status 0 checksum 0x929fc685fef70717 first c750 4de1 bd99 c0a1
+splitk f16 f16 64x64x128 TT alpha beta: status 0 checksum 0x7ae4f136138ab112 first c2c0 49db b5f7 bd67
+splitk f16 f16 64x64x128 TT alpha beta 1.3 0.7: status 0 checksum 0xd5da58a0a054d332 first c85c 4f9c bb3b c319
+splitk f16 f16 64x64x128 TT alpha 1.3: status 0 checksum 0xfcf098362ab4c5c0 first c8c1 4fa4 bf47 c204
+splitk f16 f16 64x64x128 TT beta 0.7: status 0 checksum 0xdd53f4b2efeace3b first c686 4dd8 b7bf c1b6
+splitk f16 f16 64x128x1536 NN alpha beta: status 0 checksum 0xd8302d87580b1378 first 4e54 4d34 3efa c6b3
+splitk f16 f16 64x512x512 TT alpha beta 1.3 0.7: status 0 checksum 0xf3a6ffd978cb72cd first 5023 4ead d489 4e96
+splitk f16 f16 256x64x768 NN: status 0 checksum 0x929c9812d2444ce7 first 4458 c899 4f38 4db7
+splitk f16 f16 256x64x768 TN alpha beta: status 0 checksum 0x549f91de848bfa51 first 4e3a cbf4 cfbd 4d10
+splitk f16 f32 64x64x128 TN: status 0 checksum 0xd3d9719a8091ce76 first 400a6411 41196a4d c0c94a75 c006ac6d
+splitk f16 f32 64x64x128 TN alpha beta: status 0 checksum 0x210de2dc4c1135e7 first 3fae9809 4097e64d c0345d34 bf9f6a52
+splitk f16 f32 64x64x128 TN alpha beta 1.3 0.7: status 0 checksum 0xdeb8b7b0b5718eb9 first 406697a4 41455164 c0e86170 c051b6ce
+splitk f16 f32 64x64x128 TN alpha 1.3: status 0 checksum 0x5f888547f536c835 first 4033e87c 41477097 c102d6cc c02f135a
+splitk f16 f32 64x64x128 TN beta 0.7: status 0 checksum 0x7e703271d0ec07f4 first 403d1339 41174b1a c0abfe4e c0294fe1
+splitk f16 f32 64x64x256 NN: status 0 checksum 0xb91d48cf4b696331 first c16018e3 410a9e5f c1472e32 c15b37c8
+splitk f16 f32 64x64x256 NN alpha beta: status 0 checksum 0x67e623a65c50bdc4 first c0ee6799 40787cb8 c0c2b316 c0dc1394
+splitk f16 f32 64x64x256 NN alpha beta 1.3 0.7: status 0 checksum 0x488afb98d6783003 first c19badac 41201444 c17ca94c c18f17b7
+splitk f16 f32 64x64x256 NN alpha 1.3: status 0 checksum 0x434135c0723e7660 first c191a9c6 41343448 c18177a0 c18e7ddb
+splitk f16 f32 64x64x256 NN beta 0.7: status 0 checksum 0xf26974d2aa7a5e63 first c17420ae 40ecfcb6 c140e83e c15c6b7f
+splitk f16 f32 64x64x256 TN: status 0 checksum 0xf6f28c0a6a74b2ac first c1a30765 41e43a71 41d20f62 4166d6dc
+splitk f16 f32 64x64x256 TN alpha beta: status 0 checksum 0x086191f3ada1a629 first c12a2ec0 415d0a70 41544cf0 40e5fb10
+splitk f16 f32 64x64x256 TN alpha beta 1.3 0.7: status 0 checksum 0x80d2102397d8afc7 first c1ddf3e9 420f512e 420a1b7c 419571cd
+splitk f16 f32 64x64x256 TN alpha 1.3: status 0 checksum 0x4a8e9ecfd1f4ba65 first c1d3f003 4214592f 420889ff 41960ba8
+splitk f16 f32 64x64x256 TN beta 0.7: status 0 checksum 0x9aa303a72d01166b first c1ad0b4b 41da2a6f 41d5325c 4165a325
+splitk f16 f32 64x64x1536 TT alpha beta 1.3 0.7: status 0 checksum 0x0d987c64a84baa3a first c1c888a3 4207860f 42110617 c2188284
+splitk f16 f32 64x64x4096 NN: status 0 checksum 0x88ee0e382dd8ebdf first 4068cfdc c2d314bb 420b70d6 42cc095c
+splitk f16 f32 64x128x512 NT alpha beta: status 0 checksum 0x04fede59df957528 first bfe14b62 41379a10 c026f5fc 41f717c2
+splitk f16 f32 128x128x512 NN alpha beta 1.3 0.7: status 0 checksum 0xc56ae9d34122268c first c16f4553 40b7f754 4240bd93 428197ec
+splitk tf32 f32 64x64x2048 TT: status 0 class tf32 checksum 0xbc8abbf3ad58f046 first 42a66561 422395c2 c1d9c5be 3dafb000
+splitk tf32 f32 128x64x256 TN: status 0 class tf32 checksum 0xa6a90ce73e35d376 first c0682fa8 402405d8 414bb8a2 41ad85f6
+splitk tf32 f32 128x64x256 TN alpha beta: status 0 class tf32 checksum 0x14a7cee8e407cd2e first bfc6621b 3fd22f94 40bf5c1e 412cfa48
+splitk tf32 f32 128x64x256 TN alpha beta 1.3 0.7: status 0 class tf32 checksum 0x8729a99ac2125e0a first c07e8494 408aedcf 41778819 41e0d0fe
+splitk tf32 f32 128x64x256 TN alpha 1.3: status 0 class tf32 checksum 0xb1a1fe838e52cce5 first c096ebc6 40553acb 41846b36 41e1948c
+splitk tf32 f32 128x64x256 TN beta 0.7: status 0 class tf32 checksum 0x42e788dbee4071f8 first c038dcb0 4064a6ac 413a6a4f 41acc268
+splitk tf32 f32 128x64x1024 TT alpha beta 1.3 0.7: status 0 class tf32 checksum 0x17e94c91fc4edb4f first c0c69738 422b3f08 c10705be 41c04208
+splitk tf32 f32 128x256x256 NN: status 0 class tf32 checksum 0x82b7f4016268286f first c0c01d38 41ac1f78 c26c4ffd c11e32ab
+splitk tf32 f32 128x256x256 NN alpha beta: status 0 class tf32 checksum 0xa8e4f2cdab9dd0a7 first c04ef093 412f0278 c1ef8003 c0946fa0
+splitk tf32 f32 128x256x256 NN alpha beta 1.3 0.7: status 0 class tf32 checksum 0xe656ad976b37c178 first c107408a 41e3cd1b c29bd59b c13ffd9a
+splitk tf32 f32 128x256x256 NN alpha 1.3: status 0 class tf32 checksum 0x9ca8c99346af8dd6 first c0f9bf95 41dfc282 c2999a64 c14da844
+splitk tf32 f32 128x256x256 NN beta 0.7: status 0 class tf32 checksum 0x22c04d736d2dfefc first c0d4deb8 41b02a11 c270c66b c1108801
+splitk tf32 f32 128x256x512 NT alpha beta: status 0 class tf32 checksum 0x798b4b526e9a451d first c0ad2cb8 4136b75c c1d73ccc c0e17819
+splitk tf32 f32 256x64x1024 TN alpha beta 1.3 0.7: status 0 class tf32 checksum 0x1f771206623591fd first 4088faea 4269cff0 c27aac57 c28d065b
+splitk tf32 f32 512x64x512 NN: status 0 class tf32 checksum 0x6ebb660aaa48d7ba first 424b4c05 401be6f0 c1ce2031 4208d740
+chain f16 f32 128x96x256 NN alpha beta 1.3 0.7: status 0 checksum 0xec225e7e83e0986b first 418eb5f0 c2849326 42ca6367 428279c8
+chain f16 f32 128x96x256 NN alpha 1.3: status 0 checksum 0x14fe79fc9de1f486 first 41868d99 c28593e6 42c816bb 4280f8da
+chain f16 f32 128x96x256 NN beta 0.7: status 0 checksum 0x80fdcef625813913 first 415f51e9 c24b7f94 429c36c6 42496d05
+chain f16 f16 128x96x256 NN alpha beta 1.3 0.7: status 0 checksum 0xcabe11c8d310bd3d first 4c76 d425 5653 5414
+chain f16 f16 128x96x256 NN alpha 1.3: status 0 checksum 0x878c3cc4a771072b first 4c34 d42d 5641 5408
+chain f16 f16 128x96x256 NN beta 0.7: status 0 checksum 0x03a37592aeb2b9c2 first 4afb d25c 54e2 524b
+chain bf16 f32 128x96x256 NN alpha beta 1.3 0.7: status 0 checksum 0x5c234adb3eb1dc80 first 418f13fa c2848975 42ca4e47 42828a3b
+chain bf16 f32 128x96x256 NN alpha 1.3: status 0 checksum 0x7c5aa7262b1ebefa first 4186eba3 c2858a34 42c8019b 4281094c
+chain bf16 f32 128x96x256 NN beta 0.7: status 0 checksum 0x01b9a9dfac4b857c first 415fe296 c24b70aa 429c2686 42498653
+chain tf32 f32 128x128x128 NN alpha beta 1.3 0.7: status 0 class tf32 checksum 0xe474e3d57cb2ce48 first 421c94b4 416804c0 4167a287 420867b9
+chain tf32 f32 128x128x128 NN alpha 1.3: status 0 class tf32 checksum 0xd9fe0f208663eb36 first 421a36dc 41524e94 417bcd0c 420dd01a
+chain tf32 f32 128x128x128 NN beta 0.7: status 0 class tf32 checksum 0x00aa7c2b4c23efb4 first 41f1fc66 41377c77 412d86e8 41cf5bb6
+Collecting data...
+Generating '/tmp/nsys-ubuntu/nsys-report-637a.qdstrm'
+[1/8] [0%                          ] cublas.nsys-rep[1/8] [0%                          ] cublas.nsys-rep[1/8] [1%                          ] cublas.nsys-rep[1/8] [2%                          ] cublas.nsys-rep[1/8] [5%                          ] cublas.nsys-rep[1/8] [6%                          ] cublas.nsys-rep[1/8] [==19%                       ] cublas.nsys-rep[1/8] [==20%                       ] cublas.nsys-rep[1/8] [====================85%     ] cublas.nsys-rep[1/8] [=====================88%    ] cublas.nsys-rep[1/8] [=======================96%  ] cublas.nsys-rep[1/8] [========================98% ] cublas.nsys-rep[1/8] [========================100%] cublas.nsys-rep[1/8] [========================100%] cublas.nsys-rep
+[2/8] [0%                          ] cublas.sqlite[2/8] [1%                          ] cublas.sqlite[2/8] [2%                          ] cublas.sqlite[2/8] [3%                          ] cublas.sqlite[2/8] [4%                          ] cublas.sqlite[2/8] [5%                          ] cublas.sqlite[2/8] [6%                          ] cublas.sqlite[2/8] [7%                          ] cublas.sqlite[2/8] [8%                          ] cublas.sqlite[2/8] [9%                          ] cublas.sqlite[2/8] [10%                         ] cublas.sqlite[2/8] [11%                         ] cublas.sqlite[2/8] [12%                         ] cublas.sqlite[2/8] [13%                         ] cublas.sqlite[2/8] [14%                         ] cublas.sqlite[2/8] [=15%                        ] cublas.sqlite[2/8] [=16%                        ] cublas.sqlite[2/8] [=17%                        ] cublas.sqlite[2/8] [==18%                       ] cublas.sqlite[2/8] [==19%                       ] cublas.sqlite[2/8] [==20%                       ] cublas.sqlite[2/8] [==21%                       ] cublas.sqlite[2/8] [===22%                      ] cublas.sqlite[2/8] [===23%                      ] cublas.sqlite[2/8] [===24%                      ] cublas.sqlite[2/8] [====25%                     ] cublas.sqlite[2/8] [====26%                     ] cublas.sqlite[2/8] [====27%                     ] cublas.sqlite[2/8] [====28%                     ] cublas.sqlite[2/8] [=====29%                    ] cublas.sqlite[2/8] [=====30%                    ] cublas.sqlite[2/8] [=====31%                    ] cublas.sqlite[2/8] [=====32%                    ] cublas.sqlite[2/8] [======33%                   ] cublas.sqlite[2/8] [======34%                   ] cublas.sqlite[2/8] [======35%                   ] cublas.sqlite[2/8] [=======36%                  ] cublas.sqlite[2/8] [=======37%                  ] cublas.sqlite[2/8] [=======38%                  ] cublas.sqlite[2/8] [=======39%                  ] cublas.sqlite[2/8] [========40%                 ] cublas.sqlite[2/8] [========41%                 ] cublas.sqlite[2/8] [========42%                 ] cublas.sqlite[2/8] [=========43%                ] cublas.sqlite[2/8] [=========44%                ] cublas.sqlite[2/8] [=========45%                ] cublas.sqlite[2/8] [=========46%                ] cublas.sqlite[2/8] [==========47%               ] cublas.sqlite[2/8] [==========48%               ] cublas.sqlite[2/8] [==========49%               ] cublas.sqlite[2/8] [===========50%              ] cublas.sqlite[2/8] [===========51%              ] cublas.sqlite[2/8] [===========52%              ] cublas.sqlite[2/8] [===========53%              ] cublas.sqlite[2/8] [============54%             ] cublas.sqlite[2/8] [============55%             ] cublas.sqlite[2/8] [============56%             ] cublas.sqlite[2/8] [============57%             ] cublas.sqlite[2/8] [=============58%            ] cublas.sqlite[2/8] [=============59%            ] cublas.sqlite[2/8] [=============60%            ] cublas.sqlite[2/8] [==============61%           ] cublas.sqlite[2/8] [==============62%           ] cublas.sqlite[2/8] [==============63%           ] cublas.sqlite[2/8] [==============64%           ] cublas.sqlite[2/8] [===============65%          ] cublas.sqlite[2/8] [===============66%          ] cublas.sqlite[2/8] [===============67%          ] cublas.sqlite[2/8] [================68%         ] cublas.sqlite[2/8] [================69%         ] cublas.sqlite[2/8] [================70%         ] cublas.sqlite[2/8] [================71%         ] cublas.sqlite[2/8] [=================72%        ] cublas.sqlite[2/8] [=================73%        ] cublas.sqlite[2/8] [=================74%        ] cublas.sqlite[2/8] [==================75%       ] cublas.sqlite[2/8] [==================76%       ] cublas.sqlite[2/8] [==================77%       ] cublas.sqlite[2/8] [==================78%       ] cublas.sqlite[2/8] [===================79%      ] cublas.sqlite[2/8] [===================80%      ] cublas.sqlite[2/8] [===================81%      ] cublas.sqlite[2/8] [===================82%      ] cublas.sqlite[2/8] [====================83%     ] cublas.sqlite[2/8] [====================84%     ] cublas.sqlite[2/8] [====================85%     ] cublas.sqlite[2/8] [=====================86%    ] cublas.sqlite[2/8] [=====================87%    ] cublas.sqlite[2/8] [=====================88%    ] cublas.sqlite[2/8] [=====================89%    ] cublas.sqlite[2/8] [======================90%   ] cublas.sqlite[2/8] [======================91%   ] cublas.sqlite[2/8] [======================92%   ] cublas.sqlite[2/8] [=======================93%  ] cublas.sqlite[2/8] [=======================94%  ] cublas.sqlite[2/8] [=======================95%  ] cublas.sqlite[2/8] [=======================96%  ] cublas.sqlite[2/8] [========================97% ] cublas.sqlite[2/8] [========================98% ] cublas.sqlite[2/8] [========================99% ] cublas.sqlite[2/8] [========================100%] cublas.sqlite[2/8] [========================100%] cublas.sqlite
+SKIPPED: /home/ubuntu/out/cublas.sqlite does not contain NV Tools Extension (NVTX) data.
+[3/8] Executing 'nvtx_sum' stats report
+[4/8] Executing 'osrt_sum' stats report
+
+ Time (%)  Total Time (ns)  Num Calls   Avg (ns)    Med (ns)   Min (ns)  Max (ns)   StdDev (ns)       Name     
+ --------  ---------------  ---------  ----------  ----------  --------  ---------  -----------  --------------
+     95.8       2218335944         85  26098069.9  10077196.0      1550  311347917   44697475.4  poll          
+      3.7         86347201        524    164784.7     15496.0      1000    6332493     478620.2  ioctl         
+      0.2          5039221          8    629902.6    355061.0      5090    2344838     831085.0  futex         
+      0.1          2809538         25    112381.5      9870.0      6080    2020654     400167.9  mmap64        
+      0.0           612600          9     68066.7     28321.0     21271     385268     119051.7  sem_timedwait 
+      0.0           316234          3    105411.3     98844.0     98434     118956      11731.8  pthread_create
+      0.0           289797         43      6739.5      6220.0      3200      10251       1482.5  open64        
+      0.0           220182         14     15727.3      6206.0      3231     120946      30580.2  mmap          
+      0.0           193056         10     19305.6      9870.0      3490      88944      25569.4  fgets         
+      0.0           176846         26      6801.8      5655.0      2090      23581       5246.9  fopen         
+      0.0            68511         29      2362.4      2310.0      1089       5871        926.4  fclose        
+      0.0            51440         12      4286.7      4550.0      1300       5340       1052.1  write         
+      0.0            33702          6      5617.0      5690.0      2840       7381       1551.2  open          
+      0.0            32061          5      6412.2      6210.0      4690       9680       2036.3  munmap        
+      0.0            28992         15      1932.8      1460.0      1120       3840        939.7  read          
+      0.0            28041          4      7010.3      6855.5      3900      10430       2741.9  pipe2         
+      0.0            26931          8      3366.4      2700.0      1640       6591       1850.0  close         
+      0.0            15660          2      7830.0      7830.0      4980      10680       4030.5  socket        
+      0.0            12681          1     12681.0     12681.0     12681      12681          0.0  connect       
+      0.0             4000          2      2000.0      2000.0      1570       2430        608.1  fwrite        
+      0.0             2291          1      2291.0      2291.0      2291       2291          0.0  bind          
+      0.0             1550          1      1550.0      1550.0      1550       1550          0.0  listen        
+      0.0             1200          1      1200.0      1200.0      1200       1200          0.0  fcntl         
+
+[5/8] Executing 'cuda_api_sum' stats report
+
+ Time (%)  Total Time (ns)  Num Calls  Avg (ns)   Med (ns)   Min (ns)  Max (ns)   StdDev (ns)                Name              
+ --------  ---------------  ---------  ---------  ---------  --------  ---------  -----------  --------------------------------
+     47.6        122606878         41  2990411.7  2676053.0    102285    8412769    2228098.0  cuLibraryLoadData               
+     40.4        103935530        304   341893.2     2420.0      1730  102905159    5901830.3  cudaFree                        
+      6.5         16644317         95   175203.3      720.0       450    5833140     833155.3  cuKernelGetFunction             
+      2.7          6997652        400    17494.1    13675.5      4020      96224      12544.7  cudaMemcpy                      
+      1.7          4330568         31   139695.7     4670.0      4161    4172593     748478.8  cudaLaunchKernelExC             
+      0.4           962568        303     3176.8     1890.0      1280     127776       8749.3  cudaMalloc                      
+      0.3           865662         95     9112.2     7181.0      5101      45903       6334.3  cuLaunchKernel                  
+      0.2           530866        104     5104.5     4640.5       969      19931       2192.3  cudaDeviceSynchronize           
+      0.1           254468        880      289.2      240.0        90      18251        623.3  cuGetProcAddress_v2             
+      0.0           112306         70     1604.4      885.0       400      10201       1929.8  cuLibraryGetKernel              
+      0.0            67242         31     2169.1     1940.0      1440       6910        943.8  cudaEventRecord                 
+      0.0            44520          5     8904.0     7540.0      7330      13720       2742.1  cudaLaunchKernel                
+      0.0            38191        186      205.3      130.0        90        890        157.3  cuStreamGetCaptureInfo_v2       
+      0.0            34142          1    34142.0    34142.0     34142      34142          0.0  cudaEventQuery                  
+      0.0            14961         18      831.2      310.0       289       8711       1973.8  cudaEventCreateWithFlags        
+      0.0            12690          1    12690.0    12690.0     12690      12690          0.0  cudaGetDeviceProperties         
+      0.0            11170         18      620.6      325.0       230       5140       1137.7  cudaEventDestroy                
+      0.0             7160          4     1790.0     1820.0      1640       1880        106.8  cuInit                          
+      0.0             2960          3      986.7      170.0       140       2650       1440.6  cuModuleGetLoadingMode          
+      0.0             1891          5      378.2      330.0       240        620        145.4  cuKernelGetName                 
+      0.0             1880          3      626.7      610.0       320        950        315.3  cudaGetDriverEntryPointByVersion
+
+[6/8] Executing 'cuda_gpu_kern_sum' stats report
+
+ Time (%)  Total Time (ns)  Instances  Avg (ns)  Med (ns)  Min (ns)  Max (ns)  StdDev (ns)                                                  Name                                                
+ --------  ---------------  ---------  --------  --------  --------  --------  -----------  ----------------------------------------------------------------------------------------------------
+     14.4            58304         30    1943.5    1888.0      1632      3104        284.6  void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, floa…
+     11.4            46369          9    5152.1    6336.0      3424      6528       1535.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_16x16_128x2_nn_align8>(T1::Params)  
+      9.2            37440         10    3744.0    3680.0      3232      4448        495.7  void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_nn_align4>(T1::Params)               
+      6.8            27425         10    2742.5    2736.0      2401      3040        243.1  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_128x2_tn_align8>(T1::Params)   
+      5.8            23552          7    3364.6    3136.0      3072      3936        397.7  void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_tn_align4>(T1::Params)               
+      5.6            22592          8    2824.0    3056.0      2272      3136        382.4  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_128x2_nn_align8>(T1::Params)   
+      5.3            21504          6    3584.0    3760.0      2720      3808        427.4  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x2_nn_align8>(T1::Params)  
+      4.2            17248          5    3449.6    3104.0      2848      4544        708.9  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_16x16_128x2_nn_align8>(T1::Param…
+      4.2            17088          5    3417.6    3424.0      3296      3488         73.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x2_tn_align8>(T1::Params)  
+      3.9            15968          5    3193.6    3104.0      2848      3904        413.2  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_16x16_128x2_nn_align8>(T1::Params)   
+      3.9            15808          5    3161.6    3136.0      3136      3232         41.7  ampere_s16816gemm_bf16_64x64_ldg8_stages_64x5_nn                                                    
+      3.5            14144          5    2828.8    2816.0      2784      2944         66.4  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x1_nn_align8>(T1::Params)  
+      3.1            12608          5    2521.6    2528.0      2432      2592         57.2  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_32x32_128x2_tt_align8>(T1::Param…
+      2.2             9088          2    4544.0    4544.0      4384      4704        226.3  void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_nt_align4>(T1::Params)               
+      2.0             8064          1    8064.0    8064.0      8064      8064          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_16x16_128x2_tt_align8>(T1::Params)  
+      1.8             7392          2    3696.0    3696.0      3296      4096        565.7  void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_16x6_tt_align4>(T1::Params)               
+      1.3             5472          2    2736.0    2736.0      2688      2784         67.9  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_32x32_128x2_nn_align8>(T1::Param…
+      1.1             4448          1    4448.0    4448.0      4448      4448          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_16x16_128x2_tn_align8>(T1::Param…
+      1.0             4160          1    4160.0    4160.0      4160      4160          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_16x16_128x2_tt_align8>(T1::Param…
+      1.0             4064          1    4064.0    4064.0      4064      4064          0.0  void cutlass::Kernel2<cutlass_80_tensorop_s16816gemm_bf16_64x64_32x6_nt_align8>(T1::Params)         
+      1.0             4032          1    4032.0    4032.0      4032      4032          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_16x16_128x2_nt_align8>(T1::Params)   
+      0.9             3713          1    3713.0    3713.0      3713      3713          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_64x1_nn_align8>(T1::Params)    
+      0.9             3552          1    3552.0    3552.0      3552      3552          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x2_nt_align8>(T1::Params)  
+      0.8             3264          1    3264.0    3264.0      3264      3264          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_32x32_64x2_nn_align8>(T1::Params)
+      0.8             3104          1    3104.0    3104.0      3104      3104          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_bf16_s161616gemm_bf16_32x32_128x2_nn_align8>(T1::Par…
+      0.7             3008          1    3008.0    3008.0      3008      3008          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_bf16_32x32_128x1_tn_align8>(T1::Params)  
+      0.7             2912          1    2912.0    2912.0      2912      2912          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_16x16_128x2_tn_align8>(T1::Params)   
+      0.7             2816          1    2816.0    2816.0      2816      2816          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_128x1_tt_align8>(T1::Params)   
+      0.6             2560          1    2560.0    2560.0      2560      2560          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_32x32_128x2_nt_align8>(T1::Param…
+      0.6             2464          1    2464.0    2464.0      2464      2464          0.0  void cutlass::Kernel2<cutlass_80_wmma_tensorop_f16_s161616gemm_f16_32x32_128x2_tn_align8>(T1::Param…
+      0.5             1888          1    1888.0    1888.0      1888      1888          0.0  void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, __half, __half, float, __half, (bool)0, _…
+
+[7/8] Executing 'cuda_gpu_mem_time_sum' stats report
+
+ Time (%)  Total Time (ns)  Count  Avg (ns)  Med (ns)  Min (ns)  Max (ns)  StdDev (ns)           Operation          
+ --------  ---------------  -----  --------  --------  --------  --------  -----------  ----------------------------
+     86.8          2497104    300    8323.7    4416.0       480     79520      10756.8  [CUDA memcpy Host-to-Device]
+     13.2           380034    100    3800.3    3264.0      1280     11072       2473.1  [CUDA memcpy Device-to-Host]
+
+[8/8] Executing 'cuda_gpu_mem_size_sum' stats report
+
+ Total (MB)  Count  Avg (MB)  Med (MB)  Min (MB)  Max (MB)  StdDev (MB)           Operation          
+ ----------  -----  --------  --------  --------  --------  -----------  ----------------------------
+     29.711    300     0.099     0.049     0.001     1.049        0.141  [CUDA memcpy Host-to-Device]
+      3.889    100     0.039     0.033     0.003     0.131        0.033  [CUDA memcpy Device-to-Host]
+
+Generated:
+	/home/ubuntu/out/cublas.nsys-rep
+	/home/ubuntu/out/cublas.sqlite
