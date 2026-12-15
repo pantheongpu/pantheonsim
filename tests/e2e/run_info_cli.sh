@@ -54,10 +54,10 @@ expect "h100-pcie is the measured one" "tensor_sum: hopper [measured]" "$("$vgpu
 # ---- sequential, unknown, with the published model named as not in force); the other Blackwell profiles stay sequential, unknown ---------
 for gpu in b200 gb200 rtx5090 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
   out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
-  expect "$gpu: hopper, inferred" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"
-  expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
-  expect "$gpu: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [measured]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
-  expect "$gpu: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid:' <<<"$out")"
+  expect "$gpu: hopper, inferred" "tensor_sum: hopper [inferred]" "$(line 'tensor_sum:' <<<"$out")"
+  expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [inferred]" "$(line 'tensor_sum_chunk:' <<<"$out")"
+  expect "$gpu: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [inferred]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
+  expect "$gpu: grid 26" "tensor_sum_grid: 26 [inferred]" "$(line 'tensor_sum_grid:' <<<"$out")"
   lacks "$gpu: nothing left to opt in to" "tensor_sum_published" "$out"
 done
 for gpu in b200 gb200; do
