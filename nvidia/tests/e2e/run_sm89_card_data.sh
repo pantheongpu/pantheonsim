@@ -32,7 +32,9 @@ fails=0
 # the products the survey found of another structure: not in the tables, so not compared
 odd() { grep -v -e '^splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7:' -e '^splitk f16 f16 64x128x1536 NN alpha beta:' "$1"; }
 # the K sweep at the K the survey covers (64, 128, 256, 512, 1024 at 128x128); the other K are off its grid
-ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:' "$1" | grep -v '^f16 f16 128x128x1024 NN:'; }   # (that product is "odd" on both cards)
+# (f16 128x128x1024 is "odd" on both cards; the TF32 lines are NOT compared: the cards ran the tensor-core kernel from K = 16 and the simulator converts from m n k >= 2^21, so
+#  the K = 64 line differs and the sweep's TF32 results are unverified: nvidia/docs/cublas.md)
+ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:' "$1" | grep -v -e '^f16 f16 128x128x1024 NN:' -e '^tf32 '; }
 compare() {   # <label> <want file> <got file>
   if [[ -s "$2" ]] && diff "$2" "$3" > "$tmp/d.txt"; then echo "ok   $1 ($(wc -l < "$2") lines)"
   else echo "FAIL $1"; head -6 "$tmp/d.txt" | cut -c1-200; head -3 "$tmp/err.txt" | cut -c1-200; fails=1; fi

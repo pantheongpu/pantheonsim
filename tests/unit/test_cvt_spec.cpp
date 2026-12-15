@@ -249,7 +249,14 @@ void narrowing16(const char* mnemonic, const Fmt& f, std::initializer_list<std::
       const uint32_t ex = (x >> 23) & 255, fr = x & 0x7FFFFF;
       uint32_t want;
       bool compare = true;
-      if (ex == 255 && fr != 0) {                         // NaN in: any NaN out
+      if (ex == 255 && fr != 0) {                         // NaN in: any NaN out ...
+        if (f.container32) {
+          // ... except TF32: the PTX text says NaN, but an RTX 3060 truncates the payload (0xff801fff gives 0xff800000, an infinity),
+          // which is what the simulator does (src/exec/interpreter.cpp). The card is the arbiter here, so a NaN is held to the truncation.
+          const uint32_t trunc = x & ~0x1FFFu;
+          if (got != trunc && ++bad <= 5) std::printf("  %s: %08x -> %08x, the card's truncation gives %08x\n", label.c_str(), x, got, trunc);
+          continue;
+        }
         if (!nan_code(f, got)) ++bad, std::printf("  %s: %08x -> %08x, not a NaN\n", label.c_str(), x, got);
         continue;
       }

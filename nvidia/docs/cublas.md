@@ -77,7 +77,7 @@ the shapes real programs use (a 128x128x128 product converts on both, which is w
 measured over `m, n, k` in 1..1024 for `Sgemm`, `GemmEx` and `Lt`, all four transposes; it differs from the card for a few
 `(m, n, k)` where the card keeps the FP32 kernel up to `2^22`-`2^24` (large `m` and `n` with a small `k`), for batches
 (the card counts the batch, a batched `m = 3` product converts there and not here), and for FP16/BF16 kernels at `m = 3`.
-Other GPUs may switch at other sizes (an H100's heuristic was not measured).
+Other GPUs may switch at other sizes (an H100's heuristic was not measured). An L4 and an L40S (2026-12-15) do: their `GemmEx` with `FAST_TF32` ran the tensor-core kernel at 128x128xK from K = 16 (`m n k = 2^18`), where the simulator prints the plain FP32 product; the TF32 lines of those cards' K sweeps are therefore NOT compared and unverified (only the 128x128x128 pins are held, `e2e_sm89_card_data`).
 
 **The sum of a tensor-core product is the architecture's.** A FP16 or BF16 `GemmEx` (and a FP32 one taken to FP16, BF16 or TF32 by the
 math mode or a `FAST_*` compute type) is a chain of tensor-core steps on a card, each adding a chunk of products and the accumulator
