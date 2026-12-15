@@ -40,24 +40,24 @@ expect "t4: grid" "tensor_sum_grid: 25 [measured]" "$(line 'tensor_sum_grid:' <<
 contains "t4: the evidence names the card, driver, toolkit and date" \
   "numerics: card: Tesla T4 (this model), AWS; driver: 595.112.07; toolkit: CUDA 13.0; date: 2026-11-15." "$out"
 
-# ---- nvidia/h100 (the default profile of a run): an H100 SXM5, inferred from the H100 PCIe ------------------------------------------
+# ---- nvidia/h100 (the default profile of a run): an H100 SXM5, measured on a Lambda gpu_1x_h100_sxm5 (2026-12-15) ------------------------------------------
 out=$("$vgpu" info --gpu nvidia/h100 2>&1)
 expect "the profile a run uses when none is named" "VirtualGPU device: nvidia/h100" "$(head -1 <<<"$out")"
-expect "h100: hopper, inferred" "tensor_sum: hopper [inferred]" "$(line 'tensor_sum:' <<<"$out")"
-expect "h100: chunk 16" "tensor_sum_chunk: 16 [inferred]" "$(line 'tensor_sum_chunk:' <<<"$out")"
-expect "h100: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [inferred]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
-expect "h100: grid 26" "tensor_sum_grid: 26 [inferred]" "$(line 'tensor_sum_grid:' <<<"$out")"
-contains "h100: inferred from the card that was run" "an H100 PCIe (nvidia/profiles/h100-pcie.yaml)" "$out"
+expect "h100: hopper, measured" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"
+expect "h100: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
+expect "h100: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [measured]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
+expect "h100: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid:' <<<"$out")"
+contains "h100: the evidence names the card that was run" "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5" "$out"
 expect "h100-pcie is the measured one" "tensor_sum: hopper [measured]" "$("$vgpu" info --gpu nvidia/h100-pcie 2>&1 | line 'tensor_sum:')"
 
 # ---- Blackwell: b200 and gb200 sum by the Hopper rule, inferred from data others recorded on a B200 (RE-RECORDED 2026-11-16; before: ------
 # ---- sequential, unknown, with the published model named as not in force); the other Blackwell profiles stay sequential, unknown ---------
 for gpu in b200 gb200 rtx5090 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
   out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
-  expect "$gpu: hopper, inferred" "tensor_sum: hopper [inferred]" "$(line 'tensor_sum:' <<<"$out")"
-  expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [inferred]" "$(line 'tensor_sum_chunk:' <<<"$out")"
-  expect "$gpu: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [inferred]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
-  expect "$gpu: grid 26" "tensor_sum_grid: 26 [inferred]" "$(line 'tensor_sum_grid:' <<<"$out")"
+  expect "$gpu: hopper, inferred" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"
+  expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
+  expect "$gpu: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [measured]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
+  expect "$gpu: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid:' <<<"$out")"
   lacks "$gpu: nothing left to opt in to" "tensor_sum_published" "$out"
 done
 for gpu in b200 gb200; do
