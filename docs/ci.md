@@ -29,6 +29,10 @@ runner busy: queue time, not run time, is most of the wait on a pull request
 (time from job creation to start on the pool: TSan 11024 s and SASS 8540 s in run
 38588962078; ASan 15549 s, TSan 19141 s, an ollama job 21183 s in 38424481981).
 
+## Card replay (`card-replay`)
+
+Every recorded card dump, every third-party card vector set and the spec-checked cvt sweeps are replayed by an ordinary ctest test; `tools/accuracy/evidence.tsv` says which test replays which file, and `tools/accuracy/coverage_matrix.py` writes `tests/ci/card-replay.tsv` from it (`lint_accuracy_coverage` fails when it is stale, when a listed test or file is missing, when the test's sources never name its file, or when a dump in the card-dump directories is in neither the evidence nor the exempt list). The `card-replay` job of `ci.yml` builds like build-and-test (same compile cache) and runs the `pr` tier on a pull request that is heavy (docs-only pull requests skip it, as they skip the other heavy jobs, and the CI gate still reports) and every replay test on main, on the nightly schedule and on a manual run, then twice more with `VGPU_TIER=0` and `VGPU_SIMD=base`, so a verified result has to hold on the slow paths too. build-and-test runs the same tests; the job is there so that a regression in a verified result fails under its own name. docs/accuracy-coverage.md is the matrix.
+
 ## What the wall time is made of
 
 Slowest jobs (run time, not queue time), run 38424481981:

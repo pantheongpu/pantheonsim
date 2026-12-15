@@ -1518,6 +1518,8 @@ vgpu_unit_test(test_blackwell)
 vgpu_unit_test(test_rubin)
 # The interpreter's fast paths, bit for bit against its general path.
 vgpu_unit_test(test_fastpath)
+# cvt among f16, bf16, tf32 and the narrow floats, held to the formats' definitions (spec-checked, not card-verified: docs/accuracy-coverage.md).
+vgpu_unit_test(test_cvt_spec)
 # Loads and stores of a run of lanes (load_run / store_run, consecutive shared words), bit for bit against the lane loop.
 vgpu_unit_test(test_ptx_mem_runs)
 # The batches of a diverged warp's instructions (one path at a time, while it is the one select_path would pick), against one at a time.
@@ -4813,6 +4815,10 @@ if(Python3_Interpreter_FOUND)
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})
+  # The accuracy-coverage matrix (docs/accuracy-coverage.md) and the replay set (tests/ci/card-replay.tsv) are what tools/accuracy/coverage_matrix.py writes,
+  # and every recorded card dump is listed in tools/accuracy/evidence.tsv with a test that reads it (seconds, no build, no GPU).
+  add_test(NAME lint_accuracy_coverage
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tools/accuracy/coverage_matrix.py check)
   # The block-FMA and Xscope-style tools (#664, #730): their selftests, the family against the cards' recorded vectors, the AMD card-run analysis.
   add_test(NAME numerics_tools
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tests/numerics/check_numerics_tools.py ${CMAKE_SOURCE_DIR})

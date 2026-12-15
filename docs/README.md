@@ -38,6 +38,7 @@ One line per document. Start with the repository [README](../README.md); the des
 
 * [../CONTRIBUTING.md](../CONTRIBUTING.md): how to change the project, tests, new profiles.
 * [ci.md](ci.md): where CI jobs run, how long they take, how they fail.
+* [accuracy-coverage.md](accuracy-coverage.md): which instructions, types and architectures are verified against a card, spec-checked, only modelled or untested (generated; `lint_accuracy_coverage`), and [accuracy-worklist.md](accuracy-worklist.md), the ranked list of what to close next.
 * [fuzzing.md](fuzzing.md): the libFuzzer targets for the PTX parser, the SASS decoder and the driver API, and how to run them.
 * [ci-runners.md](ci-runners.md): which runner a job uses.
 * [ci-merge-conflicts.md](ci-merge-conflicts.md): CI and merge conflicts.

@@ -1,0 +1,328 @@
+key	sm_75	sm_80	sm_86	sm_89	sm_90	sm_100	sm_120	evidence	test source mentions it
+ARRIVES	-	U	U	U	U	U	U		no
+ATOM	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOM.BF16x2	-	-	-	-	M	M	M	atomic-subnormal-rtx3060	yes
+ATOM.F16x2	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOM.F32	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOMG	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOMG.F32	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOMG.F32x2	-	-	-	-	M	M	M	atomic-subnormal-rtx3060	yes
+ATOMG.F64	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+ATOMS	M	M	M	M	M	M	M		yes
+ATOMS.S32	M	M	M	M	M	M	M		yes
+BAR	M	M	M	M	M	M	M		yes
+BGMMA	-	-	-	-	M	-	-		yes
+BMMA	-	M	V	M	M	-	-	bmma-rtx3060	yes
+BMOV	M	M	M	-	M	M	M		yes
+BMSK	U	U	U	U	U	U	U		no
+BPT	U	U	U	U	U	U	U		no
+BRA	M	M	M	M	M	M	M		yes
+BREAK	U	U	U	U	U	U	U		no
+BREV	M	M	M	M	M	M	M		yes
+BRX	U	U	U	U	U	U	U		no
+BSSY	M	M	M	M	M	M	M		yes
+BSYNC	M	M	M	M	M	M	M		yes
+CALL	M	M	M	M	M	M	M		yes
+CCTL	U	U	U	U	U	U	U		no
+CS2R	M	M	M	M	M	M	M		yes
+DADD	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+DEPBAR	M	M	M	M	M	M	M		yes
+DFMA	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+DMMA	-	M	M	M	M	M	M		yes
+DMUL	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+DSETP	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+ELECT	-	-	-	-	M	M	M		yes
+ENDCOLLECTIVE	-	-	-	-	U	U	U		no
+ERRBAR	U	U	U	U	U	U	U		no
+EXIT	M	M	M	M	M	M	M		yes
+F2F.BF16.F32	-	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2F.F16.F32	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2F.F32.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2F.F64.F32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP	-	M	V	-	-	-	-	float-half-h100,float-half-rtx3060	yes
+F2FP.BF16	-	M	V	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.BF16.F32	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.E2M1.F32	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.E2M3.F32	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.E3M2.F32	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.E4M3.F32	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.E5M2.F32	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.E2M1	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.E2M3	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.E3M2	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.E4M3	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.E5M2	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F16.F32	-	-	-	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2FP.F32	-	-	-	-	-	-	M	float-half-h100,float-half-rtx3060	yes
+F2FP.TF32.F32	-	-	-	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.S64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.S64.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.U32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.U32.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.U64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2I.U64.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+F2IP	U	U	U	U	U	U	U		no
+FADD	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+FADD2	-	-	-	-	-	M	-		yes
+FCHK	M	M	M	-	M	M	M		yes
+FFMA	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+FFMA2	-	-	-	-	-	M	-		yes
+FLO.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+FMNMX	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+FMNMX3	-	-	-	-	-	U	-		no
+FMUL	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+FMUL2	-	-	-	-	-	M	-		yes
+FRND	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+FRND.F16	-	-	V	-	-	-	-	float-half-h100,float-half-rtx3060	yes
+FRND.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+FSEL	M	M	M	M	M	M	M		yes
+FSET	U	U	V	-	V	U	U	float-half-h100,float-half-rtx3060	no
+FSETP	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+FSWZADD	-	-	U	-	-	-	-		no
+HADD2	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+HADD2.F32	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+HFMA2	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+HGMMA.F16	-	-	-	-	T	-	-	tcpapers-h100	yes
+HGMMA.F32	-	-	-	-	T	-	-	tcpapers-h100	yes
+HGMMA.F32.BF16	-	-	-	-	T	-	-	tcpapers-h100	yes
+HGMMA.F32.TF32	-	-	-	-	T	-	-	tcpapers-h100	yes
+HMMA.F16	-	T	V	M	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32	V	T	V	M	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32.BF16	-	T	V	M	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32.TF32	-	T	V	M	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMNMX2	-	-	-	-	V	M	-	float-half-h100,float-half-rtx3060	yes
+HMUL2	V	M	V	-	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+HSET2	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+HSETP2	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.BF16	-	-	-	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.S16	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.S64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.S8	-	-	-	-	-	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.U16	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.U32	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.U64	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.F64.U8	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.S16	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.S64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.S8	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.U16	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.U32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.U64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2F.U8	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2FP.F32.S32	-	-	M	M	M	M	M		yes
+I2FP.F32.U32	-	-	M	M	M	M	M		yes
+I2I.S16.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
+I2I.S8.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
+I2I.U16.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
+I2I.U8.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
+I2IP.S8.S32	U	U	U	-	U	U	U		no
+IABS	M	M	M	M	M	M	M		yes
+IADD	-	-	-	-	-	-	M		yes
+IADD3	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IDP.S16.S8	M	M	M	M	M	M	M		yes
+IDP.S16.U8	M	M	M	M	M	M	M		yes
+IDP.S8.S8	M	M	M	-	M	M	M		yes
+IDP.S8.U8	M	M	M	M	M	M	M		yes
+IDP.U16.S8	M	M	M	M	M	M	M		yes
+IDP.U16.U8	M	M	M	M	M	M	M		yes
+IDP.U8.S8	M	M	M	M	M	M	M		yes
+IDP.U8.U8	M	M	M	M	M	M	M		yes
+IGMMA.S8.S8	-	-	-	-	M	-	-		yes
+IGMMA.S8.U8	-	-	-	-	M	-	-		yes
+IGMMA.U8.S8	-	-	-	-	M	-	-		yes
+IGMMA.U8.U8	-	-	-	-	M	-	-		yes
+IMAD	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IMAD.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IMMA.S4.S4	-	M	V	M	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.S4.U4	-	M	V	M	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.S8.S8	-	M	V	M	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.S8.U8	-	M	V	M	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.U4.S4	-	M	V	M	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.U4.U4	-	M	V	M	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.U8.S8	-	M	V	M	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMMA.U8.U8	-	M	V	M	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4	yes
+IMNMX	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IMNMX.S64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IMNMX.U32	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+IMNMX.U64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+ISETP	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+ISETP.S64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+ISETP.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+ISETP.U64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+JMP	U	U	U	U	U	U	U		no
+LD	M	M	M	M	M	M	M		yes
+LD.U16	M	M	M	-	M	M	M		yes
+LD.U8	M	M	M	-	M	M	M		yes
+LDC	M	M	M	M	M	M	M		yes
+LDC.S8	M	M	M	-	M	M	M		yes
+LDC.U16	M	M	M	-	M	M	M		yes
+LDC.U8	M	M	M	M	M	M	M		yes
+LDG	M	M	M	M	M	M	M		yes
+LDG.S16	M	M	M	-	M	M	M		yes
+LDG.S8	M	M	M	-	M	M	M		yes
+LDG.U16	M	M	M	M	M	M	M		yes
+LDG.U8	M	M	M	M	M	M	M		yes
+LDGDEPBAR	-	U	U	U	U	U	U		no
+LDGMC	-	-	-	-	M	M	M		yes
+LDGMC.BF16x2	-	-	-	-	M	M	M		yes
+LDGMC.F32	-	-	-	-	M	M	M		yes
+LDGMC.F32x2	-	-	-	-	M	M	M		yes
+LDGSTS	-	M	M	M	M	M	M		yes
+LDL	M	M	M	M	M	M	M		yes
+LDL.S16	-	M	M	-	M	M	M		yes
+LDL.U16	M	M	M	M	M	-	-		yes
+LDS	M	M	M	M	M	M	M		yes
+LDS.S16	M	M	M	-	M	M	M		yes
+LDS.S8	M	M	M	-	M	M	M		yes
+LDS.U16	M	M	M	M	M	M	M		yes
+LDS.U8	M	M	M	-	M	M	M		yes
+LDSM	M	M	M	M	M	M	M		yes
+LDTM	-	-	-	-	-	U	-		no
+LEA	M	M	M	M	M	M	M		yes
+LOP3	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+MATCH	-	M	M	M	M	M	M		yes
+MEMBAR	M	M	M	M	M	M	M		yes
+MOV	M	M	M	M	M	M	M		yes
+MOVM	-	U	U	U	U	U	U		no
+MUFU	M	V	V	M	V	M	M	float-half-h100,float-half-rtx3060,mufu-a100,mufu-rtx3060	yes
+NANOSLEEP	M	M	M	M	M	M	M		yes
+NOP	M	M	M	M	M	M	M		yes
+P2R	M	M	M	M	M	M	M		yes
+PLOP3	M	M	M	M	M	M	M		yes
+POPC	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+PRMT	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+QGMMA.F16.E4M3.E4M3	-	-	-	-	T	-	-	tcpapers-fp8-wgmma-h100	yes
+QGMMA.F16.E5M2.E4M3	-	-	-	-	T	-	-	tcpapers-fp8-wgmma-h100	yes
+QGMMA.F32.E4M3.E4M3	-	-	-	-	T	-	-	tcpapers-fp8-wgmma-h100	yes
+QGMMA.F32.E4M3.E5M2	-	-	-	-	T	-	-	tcpapers-fp8-wgmma-h100	yes
+QGMMA.F32.E5M2.E4M3	-	-	-	-	T	-	-	tcpapers-fp8-wgmma-h100	yes
+QMMA.F16.E4M3.E4M3	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F16.E5M2.E5M2	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E2M1.E2M1	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E2M1.E3M2	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E2M1.E4M3	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E2M3.E2M1	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E2M3.E4M3	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E3M2.E2M1	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E3M2.E4M3	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E4M3.E2M1	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E4M3.E4M3	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E4M3.E5M2	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E5M2.E2M1	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E5M2.E2M3	-	-	-	-	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E5M2.E4M3	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+QMMA.F32.E5M2.E5M2	-	-	-	T	-	-	V	lowprec-ptx120-rtx-pro-6000,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+R2P	M	M	M	M	M	M	M		yes
+R2UR	M	M	M	M	M	M	M		yes
+RED	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
+RED.F32	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
+RED.F64	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
+RED.S32	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
+REDAS	-	-	-	-	U	U	U		no
+REDAS.S32	-	-	-	-	U	U	U		no
+REDUX	-	M	M	M	M	M	M		yes
+REDUX.S32	-	M	M	M	M	M	M		yes
+RET	M	M	M	M	M	M	M		yes
+RPCMOV	-	-	-	-	M	M	M		yes
+S2R	M	M	M	M	M	M	M		yes
+S2UR	U	U	U	U	U	U	U		no
+SEL	M	M	M	M	M	M	M		yes
+SGXT	-	-	-	-	-	U	U		no
+SGXT.U32	U	U	U	-	U	U	U		no
+SHF.S32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+SHF.S64	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+SHF.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+SHF.U64	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+SHFL	M	M	M	M	M	M	M		yes
+ST	M	M	M	M	M	M	M		yes
+ST.U16	M	M	M	-	M	M	M		yes
+ST.U8	M	M	M	M	M	M	M		yes
+STAS	-	-	-	-	U	U	U		no
+STG	M	M	M	M	M	M	M		yes
+STG.U16	M	M	M	M	M	M	M		yes
+STG.U8	M	M	M	-	M	M	M		yes
+STL	M	M	M	M	M	M	M		yes
+STL.S16	M	M	M	-	M	M	M		yes
+STL.U16	M	M	M	-	M	M	M		yes
+STL.U8	M	M	M	M	M	M	M		yes
+STS	M	M	M	M	M	M	M		yes
+STS.U16	M	M	M	M	M	M	M		yes
+STS.U8	M	M	M	-	M	M	M		yes
+STSM	-	-	-	-	U	U	U		no
+STTM	-	-	-	-	-	U	-		no
+SULD	U	U	U	U	U	U	U		no
+SULD.U8	U	U	U	U	U	U	U		no
+SUST	U	U	U	U	U	U	U		no
+SYNCS	-	-	-	-	M	M	M		yes
+TEX	M	M	M	M	M	M	V	texture-grad-rtx-pro-6000	yes
+TEX.F16	M	M	M	M	-	-	-	texture-grad-rtx-pro-6000	yes
+TLD	M	M	M	M	M	M	M		yes
+TLD4	M	M	M	M	M	M	M		yes
+TXD	M	M	M	M	M	M	V	texture-grad-rtx-pro-6000	yes
+UBLKCP	-	-	-	-	M	M	M		yes
+UBLKRED	-	-	-	-	M	M	M		yes
+UBLKRED.BF16	-	-	-	-	M	M	M		yes
+UBLKRED.F16	-	-	-	-	M	M	M		yes
+UBLKRED.F32	-	-	-	-	M	M	M		yes
+UBLKRED.F64	-	-	-	-	M	M	M		yes
+UBLKRED.S32	-	-	-	-	M	M	M		yes
+UBLKRED.S64	-	-	-	-	M	M	M		yes
+UBLKRED.U64	-	-	-	-	M	M	M		yes
+UCGABAR	U	U	U	U	U	U	U		no
+UFLO.U32	U	U	U	U	U	U	U		no
+UGETNEXTWORKID	-	-	-	-	-	U	U		no
+UIADD3	M	M	M	M	M	M	M		yes
+UIMAD	U	U	U	U	U	U	U		no
+UIMAD.U32	U	U	U	U	U	U	U		no
+UISETP	M	M	M	M	M	M	M		yes
+UISETP.S64	-	-	-	-	-	-	M		yes
+UISETP.U32	M	M	M	M	M	M	M		yes
+UISETP.U64	-	-	-	-	-	-	M		yes
+ULDC	M	M	M	M	M	-	-		yes
+ULDC.S8	M	M	M	M	M	-	-		yes
+ULDC.U16	M	M	M	-	M	-	-		yes
+ULDC.U8	M	M	M	M	M	-	-		yes
+ULEA	U	U	U	U	U	U	U		no
+ULOP3	U	U	U	U	U	U	U		no
+UMOV	M	M	M	M	M	M	M		yes
+UP2UR	-	-	-	-	-	U	U		no
+UPLOP3	U	U	U	U	U	U	U		no
+UPOPC	U	U	U	U	U	U	U		no
+UPRMT	U	U	U	-	U	U	U		no
+USEL	M	M	M	M	M	M	M		yes
+USETMAXREG	-	-	-	-	M	M	M		yes
+USHF.S32	U	U	U	U	U	U	U		no
+USHF.S64	U	U	U	-	U	U	U		no
+USHF.U32	U	U	U	U	U	U	U		no
+USHF.U64	U	U	U	U	U	U	U		no
+UTCATOMSWS	-	-	-	-	-	M	-		yes
+UTCBAR	-	-	-	-	-	U	-		no
+UTCCP	-	-	-	-	-	M	-		yes
+UTCMMA	U	U	U	U	U	U	U		no
+UTCSHIFT	-	-	-	-	-	U	-		no
+UTMALDG	-	-	-	-	M	M	M		yes
+UTMAREDG	-	-	-	-	M	M	M		yes
+UTMASTG	-	-	-	-	M	M	M		yes
+VABSDIFF	-	-	M	-	-	-	-		yes
+VABSDIFF.U32	-	-	M	-	-	-	-		yes
+VABSDIFF4	M	M	M	M	M	M	-		yes
+VABSDIFF4.U8	M	M	M	M	M	M	-		yes
+VHMNMX	-	-	-	-	M	M	-		yes
+VIADD	-	-	-	-	M	M	M		yes
+VIADD.S32	-	-	-	-	-	-	M		yes
+VIADDMNMX	-	-	-	-	M	M	-		yes
+VIADDMNMX.U32	-	-	-	-	M	M	-		yes
+VIMNMX	-	-	-	-	M	M	M		yes
+VIMNMX.S32	-	-	-	-	-	-	M		yes
+VIMNMX.U32	-	-	-	-	M	M	M		yes
+VIMNMX3	-	-	-	-	M	M	-		yes
+VIMNMX3.U32	-	-	-	-	M	-	-		yes
+VOTE	M	M	M	M	M	M	M		yes
+VOTEU	M	M	M	M	M	M	M		yes
+WARPGROUP	-	-	-	-	M	-	-		yes
+WARPSYNC	M	M	M	M	M	M	M		yes
+YIELD	M	M	M	M	M	M	M		yes

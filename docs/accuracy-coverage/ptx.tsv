@@ -1,0 +1,152 @@
+key	sm_75	sm_80	sm_86	sm_89	sm_90	sm_100	sm_120	evidence	test source mentions it
+abs	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+activemask	M	M	M	M	M	M	M		yes
+add	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+addc	M	M	M	M	M	M	M		yes
+alloca	M	M	M	M	M	M	M		yes
+and	M	M	M	M	M	M	M		yes
+applypriority	-	U	U	U	U	U	U		no
+atom	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+bar	M	M	M	M	M	M	M		yes
+barrier	M	M	M	M	M	M	M		yes
+bfe	M	M	M	M	M	M	M		yes
+bfi	M	M	M	M	M	M	M		yes
+bfind	M	M	M	M	M	M	M		yes
+bmsk	M	M	M	M	M	M	M		yes
+bra	M	M	M	M	M	M	M		yes
+brev	M	M	M	M	M	M	M		yes
+brkpt	U	U	U	U	U	U	U		no
+brx	M	M	M	M	M	M	M		yes
+call	M	M	M	M	M	M	M		yes
+clusterlaunchcontrol	-	-	-	-	-	M	M		yes
+clz	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+cnot	M	M	M	M	M	M	M		yes
+copysign	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+cos	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+cp	-	M	M	M	M	M	M		yes
+createpolicy	-	M	M	M	M	M	M		yes
+cvt	M	M	V	v	V	s	v	float-half-h100,float-half-rtx3060,lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server,spec-cvt	yes
+cvta	M	M	M	M	M	M	M		yes
+discard	M	M	M	M	M	M	M		yes
+div	V	M	V	V	M	M	M	mufu-rtx3060,numerics-mathfn	yes
+dp2a	M	M	M	M	M	M	M		yes
+dp4a	M	M	M	M	M	M	M		yes
+elect	-	-	-	-	M	M	M		yes
+ex2	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+exit	U	U	U	U	U	U	U		no
+fabric	M	M	M	M	M	M	M		yes
+fence	M	M	M	M	M	M	M		yes
+fma	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+fns	M	M	M	M	M	M	M		yes
+getctarank	-	-	-	-	M	M	M		yes
+griddepcontrol	-	-	-	-	M	M	M		yes
+isspacep	M	M	M	M	M	M	M		yes
+istypep	M	M	M	M	M	M	M		yes
+ld	M	M	M	M	M	M	M		yes
+ldmatrix	M	M	M	M	M	M	M		yes
+lg2	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+lop3	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+mad	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+mad24	M	M	M	M	M	M	M		yes
+madc	M	M	M	M	M	M	M		yes
+mapa	-	-	-	-	M	M	M		yes
+match	M	M	M	M	M	M	M		yes
+max	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+mbarrier	M	M	M	M	M	M	M		yes
+membar	M	M	M	M	M	M	M		yes
+min	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+mma	V	T	V	T	V	T	V	bmma-rtx3060,cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,lowprec-ptx120-rtx-pro-6000,m8n8k4-a10g,m8n8k4-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100,tcpapers-h100,tcpapers-v100	yes
+mov	M	M	M	M	M	M	M		yes
+movmatrix	M	M	M	M	M	M	M		yes
+mul	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+mul24	M	M	M	M	M	M	M		yes
+nanosleep	M	M	M	M	M	M	M		yes
+neg	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+not	M	M	M	M	M	M	M		yes
+or	M	M	M	M	M	M	M		yes
+pmevent	U	U	U	U	U	U	U		no
+popc	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+prefetch	M	M	M	M	M	M	M		yes
+prefetchu	U	U	U	U	U	U	U		no
+prmt	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+rcp	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+red	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+redux	M	M	M	M	M	M	M		yes
+rem	M	M	M	M	M	M	M		yes
+ret	U	U	U	U	U	U	U		no
+rsqrt	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+sad	M	M	M	M	M	M	M		yes
+selp	M	M	M	M	M	M	M		yes
+set	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+setmaxnreg	-	-	-	-	M	M	M		yes
+setp	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+shf	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+shfl	M	M	M	M	M	M	M		yes
+shl	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+shr	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
+sin	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+slct	M	M	M	M	M	M	M		yes
+spcompress	M	M	M	M	M	M	M		yes
+spdecompress	M	M	M	M	M	M	M		yes
+sqrt	V	V	V	V	M	M	M	mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+st	M	M	M	M	M	M	M		yes
+stackrestore	M	M	M	M	M	M	M		yes
+stacksave	M	M	M	M	M	M	M		yes
+stmatrix	-	-	-	-	M	M	M		yes
+sub	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+subc	M	M	M	M	M	M	M		yes
+suld	M	M	M	M	M	M	M		yes
+sust	M	M	M	M	M	M	M		yes
+szext	M	M	M	M	M	M	M		yes
+tanh	V	V	V	V	V	M	M	float-half-h100,float-half-rtx3060,mufu-a100,mufu-rtx3060,numerics-mathfn	yes
+tcgen05	-	-	-	-	-	M	M		yes
+tensormap	M	M	M	M	M	M	M		yes
+testp	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+tex	M	M	M	M	M	M	V	texture-grad-rtx-pro-6000	yes
+tld4	M	M	M	M	M	M	M		yes
+trace	M	M	M	M	M	M	M		yes
+trap	U	U	U	U	U	U	U		no
+txq	M	M	M	M	M	M	M		yes
+vote	M	M	M	M	M	M	M		yes
+wgmma	-	-	-	-	T	M	M	tcpapers-fp8-wgmma-h100,tcpapers-h100	yes
+wmma	V	M	V	M	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4,float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,tc-vectors-h100,tc-vectors-rtx3060	yes
+xor	M	M	M	M	M	M	M		yes
+mma.b1	M	M	V	M	M	M	M	bmma-rtx3060	yes
+atom.f32.subnormal	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
+tex.grad	M	M	M	M	M	M	V	texture-grad-rtx-pro-6000	yes
+cvt.e4m3x2.f32	M	M	M	V	M	S	V	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server,spec-cvt	yes
+cvt.e5m2x2.f32	M	M	M	V	M	S	V	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server,spec-cvt	yes
+cvt.f16x2.f32	M	M	M	V	M	M	V	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server	yes
+mma.kind::f8f6f4	M	M	M	M	M	M	v	lowprec-ptx120-rtx-pro-6000	yes
+mma.mx	M	M	M	M	M	M	v	lowprec-ptx120-rtx-pro-6000	yes
+mma.f16.f32	M	T	V	M	T	T	M	tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+mma.f16.f16	M	T	V	M	T	T	M	tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+mma.bf16.f32	M	T	V	M	T	T	M	tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100	yes
+mma.tf32.f32	M	T	V	M	T	T	M	tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100	yes
+wgmma.f16.f32	-	-	-	-	T	M	M	tcpapers-h100	yes
+wgmma.bf16.f32	-	-	-	-	T	M	M	tcpapers-h100	yes
+wgmma.tf32.f32	-	-	-	-	T	M	M	tcpapers-h100	yes
+wgmma.e4m3.f32	-	-	-	-	T	M	M	tcpapers-fp8-wgmma-h100	yes
+wgmma.e5m2.f32	-	-	-	-	T	M	M	tcpapers-fp8-wgmma-h100	yes
+mma.e4m3.f32	M	M	M	T	M	T	V	tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000	yes
+mma.e4m3.f16	M	M	M	T	T	T	V	tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+mma.e5m2.f32	M	M	M	T	M	T	V	tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000	yes
+mma.e5m2.f16	M	M	M	T	T	T	V	tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100	yes
+mma.m8n8k4.f32	V	M	V	M	M	M	M	m8n8k4-a10g,m8n8k4-t4	yes
+mma.m8n8k4.f16	V	M	V	M	M	M	M	m8n8k4-a10g,m8n8k4-t4	yes
+mma.sp.f16	M	M	V	M	M	M	M	sparse-a10g	yes
+mma.sp.bf16	M	M	V	M	M	M	M	sparse-a10g	yes
+mma.sp.tf32	M	M	V	M	M	M	M	sparse-a10g	yes
+wmma.f16.f32	M	M	V	M	V	M	M	tc-vectors-h100,tc-vectors-rtx3060	yes
+cvt.f16.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.bf16.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.tf32.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.e2m3x2.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.e3m2x2.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.e2m1x2.f32	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.f32.f16	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.f32.bf16	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.bf16.f16	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.f16.bf16	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.f16x2.e4m3x2	M	M	M	M	M	S	M	spec-cvt	yes
+cvt.f16x2.e5m2x2	M	M	M	M	M	S	M	spec-cvt	yes

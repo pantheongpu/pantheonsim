@@ -254,6 +254,81 @@ jobs:
         if: always()
         uses: ./.github/actions/clean-runner
 
+  card-replay:
+    name: card replay
+    # The recorded card dumps (tests/ci/card-replay.tsv, written from tools/accuracy/evidence.tsv; docs/accuracy-coverage.md) replayed against the
+    # simulator under their own name, so that a regression in a result that was verified against a card is its own failing job. A pull request runs
+    # the cheap subset (tier pr); main, the nightly schedule and a manual run run every replay test, and again with VGPU_TIER=0 and VGPU_SIMD=base:
+    # a verified result has to hold on the slow paths too. The tests are ordinary ctest tests that build-and-test runs as well.
+    needs: changes
+    if: needs.changes.outputs.heavy == 'true'
+    runs-on: ${{ fromJSON(vars.SIM_RUNS_ON || '"ubuntu-24.04"') }}
+    timeout-minutes: 180
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: Install toolchain
+        if: runner.environment == 'github-hosted'
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
+
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: unit-release
+
+      - name: Configure
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_WERROR=ON -DVGPU_CI_TEST_ENV=ON
+
+      - name: Build
+        run: cmake --build build -j"$(ci/jobs.sh -p release)"
+
+      - name: Replay the recorded dumps (pull-request subset)
+        if: github.event_name == 'pull_request'
+        run: |
+          rx="$(python3 -I tools/accuracy/coverage_matrix.py replay pr)"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -R "$rx" --no-tests=error
+
+      - name: Replay the recorded dumps (every replay test)
+        if: github.event_name != 'pull_request'
+        run: |
+          rx="$(python3 -I tools/accuracy/coverage_matrix.py replay nightly)"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -R "$rx" --no-tests=error
+
+      - name: Replay again on the interpreter's slow path (VGPU_TIER=0)
+        if: github.event_name != 'pull_request'
+        env:
+          VGPU_TIER: "0"
+        run: |
+          rx="$(python3 -I tools/accuracy/coverage_matrix.py replay nightly)"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -R "$rx" --no-tests=error
+
+      - name: Replay again with the portable SIMD kernels (VGPU_SIMD=base)
+        if: github.event_name != 'pull_request'
+        env:
+          VGPU_SIMD: base
+        run: |
+          rx="$(python3 -I tools/accuracy/coverage_matrix.py replay nightly)"
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" -R "$rx" --no-tests=error
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: unit-release
+
+      - name: Clean the runner
+        if: always()
+        uses: ./.github/actions/clean-runner
+
   workloads:
     name: pantheon workloads
     # A dispatch with nvidia_only skips this job; pushes and pull requests always run it.
@@ -1226,7 +1301,7 @@ jobs:
   gate:
     name: CI gate
     if: always()
-    needs: [changes, image, lint, build-and-test, workloads, sass, ollama-amd, amd-code-objects, ml, sanitizers, threads]
+    needs: [changes, image, lint, build-and-test, card-replay, workloads, sass, ollama-amd, amd-code-objects, ml, sanitizers, threads]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
