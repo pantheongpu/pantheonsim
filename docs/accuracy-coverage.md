@@ -472,7 +472,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | spec-cvt | spec | full | sm_100 | test_cvt_spec | y | 1M f32 inputs (every upper half, 16 boundary lower halves) per narrowing form in all IEEE rounding modes the form takes, every encoding for the widening forms, against an integer reference written from the formats; run on the b200 profile; no card |
 | tcpapers-v100 | third | full | sm_70 | e2e_tcpapers, test_tc_forms | n | vectors recorded by others on a V100 (sm_70 is not a column of this matrix) |
 | tcpapers-valpey-rtx3060 | card | full | sm_86 | e2e_tcpapers | n | a probe of the tensor core's accumulation run by us on an RTX 3060; family only, no instruction row |
-| cublas-gemm-sm89 | card | full | sm_89 | e2e_sm89_card_data | n | cublasGemmEx pins and sweeps of an L4 and an L40S (g6, g6e, 2026-12-15), replayed twice (PR #825) |
+| cublas-gemm-sm89 | card | full | sm_89 | e2e_sm89_card_data | n | cublasGemmEx pins and sweeps of an L4 and an L40S (g6, g6e, 2026-12-15), replayed twice (PR #825); the TF32 K-sweep lines on the survey's grid are replayed since numerics.cublas_tf32_min_mnk = 2^18 (inferred, upper bound); the off-grid TF32 sweep lines (K = 16..48, 96, 192, 384) and TF32 products of m n k in [2^18, 2^21) are NOT compared |
 | splitk-survey-sm89 | card | full | sm_89 | test_sm89_card_data | y | the 5,604-product split-K survey of each card against the profiles' tables; products of another structure are not in the table (issue #734) |
 | texture-grad-sm89 | card | full | sm_89 | e2e_sm89_card_data | n | both cards printed the RTX 3060's tex.grad hashes byte for byte (issue #753) |
 

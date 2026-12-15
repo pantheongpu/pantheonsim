@@ -7671,6 +7671,19 @@ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v2(int dev
   return model;
 }
 
+// The smallest m*n*k at which the profile's cuBLAS takes its TF32 tensor-core kernel (numerics.cublas_tf32_min_mnk; 2^21 when the key is absent).
+extern "C" __attribute__((visibility("default"))) long long vgpu_cublas_tf32_min_mnk_v1(int device) {
+  long long v = int64_t(1) << 21;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    v = static_cast<long long>(s.rt->device(device).profile().numerics.cublas_tf32_min_mnk);
+  } catch (const std::exception&) {
+  }
+  return v;
+}
+
 // ---- What libcuda reaches by name, to order the driver API's work with the stream lanes (cuLaunchHostFunc, #487) -----------
 // The driver API has no lanes of its own: a host function it queues is a lane item here, and its stream, event and
 // synchronization calls ask these (dlsym, as for capture, driver_capture.inc). None is traced or profiled: they are not

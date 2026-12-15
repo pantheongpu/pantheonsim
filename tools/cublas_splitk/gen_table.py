@@ -18,7 +18,7 @@ for f in files:
         if 'L' not in p or p[-1] != 'ok':   # refused, or "odd": the tree is not slices of chains (see nvidia/docs/cublas.md)
             continue
         i, o, m, n, k, ta, tb = p[0], p[1], int(p[2]), int(p[3]), int(p[4]), int(p[5]), int(p[6])
-        if i == 'tf32' and m * n * k < 1 << 21:   # below cuBLAS's switch to the TF32 kernel (gemm_input_rounding.hpp): a plain FP32 kernel
+        if i == 'tf32' and m * n * k < 1 << 21:   # below the RTX 3060's switch to the TF32 kernel (gemm_input_rounding.hpp): a plain FP32 kernel there. The sm_89 L4 and L40S switch lower (numerics.cublas_tf32_min_mnk = 2^18), so TF32 products of m n k in [2^18, 2^21) were never surveyed and have no row
             continue
         rows[(code[(i, o)], ta, tb, m, n, k)] = int(p[p.index('L') + 1])
 lines = [
@@ -27,6 +27,7 @@ lines = [
     "// from zero, summed in order in f32 (serial: the two-slice epilogue of product_epilogue). type: 0 f16 -> f32, 1 f16 -> f16, 2 bf16 -> f32, 3 bf16 -> f16, 4 tf32 -> f32. Products of the grid m, n in",
     "// 32..1024 and k in 64..8192 that are not listed were measured unsplit, or are of another structure (nvidia/docs/cublas.md); products off the grid are not",
     "// known (the chain is used).",
+    "// TF32 products of m n k in [2^18, 2^21) are not listed: the survey skipped them (tools/cublas_splitk/gen_cases.py), though this card runs its TF32 kernel from 2^18 (numerics.cublas_tf32_min_mnk); their cut is UNVERIFIED (the plain chain is used).",
 ]
 dropped = 0
 for key, L in sorted(rows.items()):

@@ -1450,11 +1450,11 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
       using vgpu::gemmround::Kind;
       const Kind want = md.compute == CUBLAS_COMPUTE_32F_FAST_TF32 ? Kind::Tf32
                         : md.compute == CUBLAS_COMPUTE_32F_FAST_16F ? Kind::Fp16 : Kind::Bf16;
-      Kind rk = vgpu::gemmround::effective(want, true, false, 0, m, n, k);
+      int dev = 0;
+      cudaGetDevice(&dev);
+      Kind rk = vgpu::gemmround::effective(want, true, false, 0, m, n, k, vgpu_cublas_tf32_min_mnk_v1(dev));
       // No TF32 tensor core before Ampere: the plain FP32 product (as in cublas_api.cpp's gemm_round_kind).
       if (rk == Kind::Tf32) {
-        int dev = 0;
-        cudaGetDevice(&dev);
         if (vgpu::gemmtc::model_of(dev).cc < 80) rk = Kind::None;
       }
       auto round_f32 = [rk](Elems& e) {

@@ -322,6 +322,9 @@ struct Numerics {
   FormSum tensor_sum_sparse = FormSum::Sequential;
   // numerics.cublas_splitk (CublasSplitK above). Optional, absent is none.
   CublasSplitK cublas_splitk = CublasSplitK::None;
+  // numerics.cublas_tf32_min_mnk: the smallest m*n*k at which cuBLAS takes its TF32 tensor-core kernel for a FAST_TF32 product (nvidia/src/
+  // gemm_input_rounding.hpp). Optional; absent is 2^21, the RTX 3060's boundary, so every profile that does not name it is unchanged.
+  int64_t cublas_tf32_min_mnk = int64_t(1) << 21;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.

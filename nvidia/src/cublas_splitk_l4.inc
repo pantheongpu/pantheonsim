@@ -3,6 +3,7 @@
 // from zero, summed in order in f32 (serial: the two-slice epilogue of product_epilogue). type: 0 f16 -> f32, 1 f16 -> f16, 2 bf16 -> f32, 3 bf16 -> f16, 4 tf32 -> f32. Products of the grid m, n in
 // 32..1024 and k in 64..8192 that are not listed were measured unsplit, or are of another structure (nvidia/docs/cublas.md); products off the grid are not
 // known (the chain is used).
+// TF32 products of m n k in [2^18, 2^21) are not listed: the survey skipped them (tools/cublas_splitk/gen_cases.py), though this card runs its TF32 kernel from 2^18 (numerics.cublas_tf32_min_mnk); their cut is UNVERIFIED (the plain chain is used).
 // Only products whose slices matched the sum epilogue on random data (tools/cublas_splitk/classify.cu) are listed. Products of the survey whose tree is not slices of chains (status odd) and cut products matching neither epilogue are NOT listed and are UNVERIFIED (the plain chain is used); see numerics.cublas_splitk in nvidia/profiles/l4.yaml.
 {0,0,0,32,32,2048,64,0},
 {0,0,0,32,32,4096,128,0},

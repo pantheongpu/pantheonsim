@@ -120,6 +120,11 @@ VTEST(profiles_carry_their_tables) {
   const vgpu::DeviceProfile l4 = vgpu::load_gpu("nvidia/l4"), l40s = vgpu::load_gpu("nvidia/l40s");
   if (l4.numerics.cublas_splitk != vgpu::CublasSplitK::L4) throw vtest::Failure("nvidia/l4 does not name the l4 table");
   if (l40s.numerics.cublas_splitk != vgpu::CublasSplitK::L40s) throw vtest::Failure("nvidia/l40s does not name the l40s table");
+  // The TF32 boundary of the card (2^18, the card's first sweep point) is a profile value; every other profile keeps the RTX 3060's 2^21.
+  if (l4.numerics.cublas_tf32_min_mnk != (int64_t(1) << 18) || l40s.numerics.cublas_tf32_min_mnk != (int64_t(1) << 18))
+    throw vtest::Failure("the sm_89 profiles do not carry numerics.cublas_tf32_min_mnk = 2^18");
+  for (const char* other : {"nvidia/a10g", "nvidia/rtx3060", "nvidia/h100"})
+    if (vgpu::load_gpu(other).numerics.cublas_tf32_min_mnk != (int64_t(1) << 21)) throw vtest::Failure(std::string(other) + " changed its TF32 boundary");
   if (l4.cc_major != 8 || l4.cc_minor != 9 || l40s.cc_major != 8 || l40s.cc_minor != 9) throw vtest::Failure("the sm_89 profiles are not compute capability 8.9");
 }
 

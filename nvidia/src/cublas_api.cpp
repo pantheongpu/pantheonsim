@@ -742,13 +742,13 @@ struct GemmRoundScope {
 vgpu::gemmround::Kind gemm_round_kind(const Handle* h, int64_t m, int64_t n, int64_t k) {
   int math_mode;   // as an integer: a caller may have set a value the enum does not name
   std::memcpy(&math_mode, &h->math_mode, sizeof math_mode);
+  int dev = 0;
+  cudaGetDevice(&dev);
   auto kind = vgpu::gemmround::effective(t_gemm_round.kind, t_gemm_round.explicit_kind, t_gemm_round.pedantic, math_mode, m,
-                                         n, k);
+                                         n, k, vgpu_cublas_tf32_min_mnk_v1(dev));
   // A card before Ampere has no TF32 tensor core: a Tesla T4's TF32 math mode and FAST_TF32 compute type give the plain FP32
   // product, bit for bit (nvidia/tests/data/cublas_tc_gemm.t4.txt, 2026-11-23). Before this the inputs were rounded to TF32 there.
   if (kind == vgpu::gemmround::Kind::Tf32) {
-    int dev = 0;
-    cudaGetDevice(&dev);
     if (vgpu::gemmtc::model_of(dev).cc < 80) kind = vgpu::gemmround::Kind::None;
   }
   return kind;
