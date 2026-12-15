@@ -2,7 +2,7 @@
 # test	tier (pr: also in the pull-request subset; nightly: every night, with the variant legs)	evidence ids
 e2e_atomic_subnormal	pr	atomic-subnormal-rtx3060
 e2e_bmma_gemm	pr	bmma-rtx3060
-e2e_cublas_tc_gemm	pr	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4
+e2e_cublas_tc_gemm	pr	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4
 e2e_dnn_conv_tf32	pr	dnn-conv-tf32-a10g,dnn-conv-tf32-t4
 e2e_float_half_forms	pr	float-half-h100,float-half-rtx3060
 e2e_lowprec_cvt	pr	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server

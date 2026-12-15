@@ -1,0 +1,30 @@
+A100.bf16.fp32 as bf16: file does not hold whole vectors of 34 tokens
+A100.fp16.fp16 as f16h: file does not hold whole vectors of 34 tokens
+A100.fp16.fp32 as f16: file does not hold whole vectors of 34 tokens
+A100.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=465
+A2.bf16.fp32 as bf16: file does not hold whole vectors of 34 tokens
+A2.fp16.fp16 as f16h: file does not hold whole vectors of 34 tokens
+A2.fp16.fp32 as f16: file does not hold whole vectors of 34 tokens
+A2.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=487
+Ada.bf16.fp32 as bf16: file does not hold whole vectors of 34 tokens
+Ada.fp16.fp16 as f16h: file does not hold whole vectors of 34 tokens
+Ada.fp16.fp32 as f16: file does not hold whole vectors of 34 tokens
+Ada.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=467
+B200.bf16.fp32 as bf16: bf16 vectors=5000 mismatches=0
+B200.fp16.fp16 as f16h: f16h vectors=5000 mismatches=0
+B200.fp16.fp32 as f16: f16 vectors=5000 mismatches=0
+B200.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=0
+H100.bf16.fp32 as bf16: bf16 vectors=5000 mismatches=0
+H100.fp16.fp16 as f16h: f16h vectors=5000 mismatches=0
+H100.fp16.fp32 as f16: f16 vectors=5000 mismatches=0
+H100.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=0
+H200.bf16.fp32 as bf16: bf16 vectors=5000 mismatches=0
+H200.fp16.fp16 as f16h: f16h vectors=5000 mismatches=0
+H200.fp16.fp32 as f16: f16 vectors=5000 mismatches=0
+H200.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=0
+L40S.bf16.fp32 as bf16: file does not hold whole vectors of 34 tokens
+L40S.fp16.fp16 as f16h: file does not hold whole vectors of 34 tokens
+L40S.fp16.fp32 as f16: file does not hold whole vectors of 34 tokens
+L40S.tf32.fp32 as tf32: tf32 vectors=5000 mismatches=467
+V100.fp16.fp16 as f16h: file does not hold whole vectors of 34 tokens
+V100.fp16.fp32 as f16: file does not hold whole vectors of 34 tokens

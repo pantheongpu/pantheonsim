@@ -55,7 +55,7 @@ max	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rt
 mbarrier	M	M	M	M	M	M	M		yes
 membar	M	M	M	M	M	M	M		yes
 min	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
-mma	V	T	V	V	V	T	V	bmma-rtx3060,cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,lowprec-ptx120-rtx-pro-6000,m8n8k4-a10g,m8n8k4-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100,tcpapers-h100,tcpapers-v100	yes
+mma	V	T	V	V	V	T	V	bmma-rtx3060,cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,lowprec-ptx120-rtx-pro-6000,m8n8k4-a10g,m8n8k4-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100,tcpapers-h100,tcpapers-v100	yes
 mov	M	M	M	M	M	M	M		yes
 movmatrix	M	M	M	M	M	M	M		yes
 mul	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
@@ -109,7 +109,7 @@ trap	U	U	U	U	U	U	U		no
 txq	M	M	M	M	M	M	M		yes
 vote	M	M	M	M	M	M	M		yes
 wgmma	-	-	-	-	T	M	M	tcpapers-fp8-wgmma-h100,tcpapers-h100	yes
-wmma	V	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,tc-vectors-h100,tc-vectors-rtx3060	yes
+wmma	V	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,tc-vectors-h100,tc-vectors-rtx3060	yes
 xor	M	M	M	M	M	M	M		yes
 mma.b1	M	M	V	M	M	M	M	bmma-rtx3060	yes
 atom.f32.subnormal	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes

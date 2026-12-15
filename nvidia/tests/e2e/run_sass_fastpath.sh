@@ -20,7 +20,7 @@ if [[ "${1:-}" == --card ]]; then
   trap 'rm -rf "$cwork"' EXIT
   nvcc -std=c++17 -arch=sm_86 -cudart shared -w -Wno-deprecated-gpu-targets "$root/nvidia/tests/e2e/sass_fastpath.cu" -o "$cwork/prog" || { echo "FAIL: does not compile"; exit 1; }
   cuda_root="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
-  LD_LIBRARY_PATH="$cuda_root/lib64" "$cwork/prog" cardforms > "$cwork/card.txt" || { echo "FAIL: the card run failed"; exit 1; }
+  LD_LIBRARY_PATH="$cuda_root/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$cwork/prog" cardforms > "$cwork/card.txt" || { echo "FAIL: the card run failed"; exit 1; }
   if [[ "${2:-}" == --update ]]; then cp "$cwork/card.txt" "$data/conv_forms.rtx3060.txt"; echo "wrote conv_forms.rtx3060.txt"; exit 0; fi
   diff "$data/conv_forms.rtx3060.txt" "$cwork/card.txt" > "$cwork/d.txt" && { echo "PASS (card)"; exit 0; }
   echo "FAIL: the card disagrees with conv_forms.rtx3060.txt"; head -20 "$cwork/d.txt"; exit 1

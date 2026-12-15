@@ -68,7 +68,7 @@ if [[ "${1:-}" == --card ]]; then
   [[ -n "$cap" ]] || cap=86
   build_arch "$cap" "$out/app"
   cuda_root="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
-  LD_LIBRARY_PATH="$cuda_root/lib64" "$out/app" > "$out/card.txt"
+  LD_LIBRARY_PATH="$cuda_root/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out/app" > "$out/card.txt"
   if [[ "${2:-}" == --update ]]; then
     (( cap == 86 )) || { echo "--update rewrites the RTX 3060's file: run it on an sm_86 card (this one is sm_$cap)"; exit 1; }
     cp "$out/card.txt" "$data/simd_lane_forms.rtx3060.txt"; echo "wrote simd_lane_forms.rtx3060.txt"; exit 0

@@ -20,7 +20,7 @@ build() { nvcc -std=c++17 -cudart shared -arch=sm_86 -Wno-deprecated-gpu-targets
 if [[ "${1:-}" == --card ]]; then
   build
   cuda_root="$(dirname "$(dirname "$(readlink -f "$(command -v nvcc)")")")"
-  LD_LIBRARY_PATH="$cuda_root/lib64" "$out/app" > "$out/card.txt"
+  LD_LIBRARY_PATH="$cuda_root/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" "$out/app" > "$out/card.txt"
   if [[ "${2:-}" == --update ]]; then cp "$out/card.txt" "$data/launch_refusals.rtx3060.txt"; echo "wrote launch_refusals.rtx3060.txt"; exit 0; fi
   diff "$data/launch_refusals.rtx3060.txt" "$out/card.txt" && { echo "PASS (card)"; exit 0; }
   echo "FAIL: the card disagrees with launch_refusals.rtx3060.txt"; exit 1

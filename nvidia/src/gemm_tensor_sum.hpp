@@ -43,7 +43,7 @@ struct Model {
     // slices of 4, K = 32 and 64 slices of 32: cuBLAS cuts them, and no table of the cuts exists), so they stay on the host sum.
     // sm_90 (H100 PCIe, Lambda gpu_1x_h100_pcie, driver 570.148.08 with the CUDA 13.0.88 toolkit and cuBLAS through cuda-compat-13-0, 2026-12-04, each file run twice,
     // the same both times; nvidia/tests/data/cublas_tc_gemm.h100-pcie{,.sweep}.txt): its FP16 and BF16 lines are byte for byte the sm_120 card's, outside the six products
-    // cuBLAS cuts over K, and so is the K sweep. TF32 differs from sm_120 on the cut products only and is left on the host sum, as there. sm_100 (tcgen05) is not
+    // cuBLAS cuts over K, and so is the K sweep. TF32 differs from sm_120 on the cut products only and is left on the host sum, as there. The H100 SXM5 (Lambda gpu_1x_h100_sxm5, 2026-12-15; nvidia/tests/data/cublas_tc_gemm.h100{,.sweep}.txt) prints the same FP16 and BF16 bytes as the PCIe card. sm_100 (tcgen05) is not
     // measured and stays on the host sum.
     if (kind == 2) return (cc == 90 || cc == 120) && f != Format::Tf32;
     if (kind != 1) return false;

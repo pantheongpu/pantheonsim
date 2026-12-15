@@ -138,6 +138,8 @@ FP16 and BF16 products take the Hopper rule's chain (chunks of 16, grid 26, `Mod
 `wgmma` reproduces the Khattak H100 and B200 vectors for f16, f16-into-f16, bf16 and tf32 (5,000 each, no mismatch:
 `nvidia/tests/data/card/h100-pcie/native/wgmma_counts.txt`). Files: `nvidia/tests/data/cublas_tc_gemm.h100-pcie{,.sweep}.txt`, held by `e2e_cublas_tc_gemm`.
 
+**sm_90 (H100 SXM5, Lambda gpu_1x_h100_sxm5, 2026-12-15).** Same driver (570.148.08) and toolkit route (CUDA 13.0.88 through cuda-compat-13-0). Its FP16 and BF16 lines, the six cut products among them, and its K sweep are byte for byte the H100 PCIe's (132 multiprocessors against 114 changed no byte of those); its TF32 lines differ from the PCIe's and stay on the host sum. Files: `nvidia/tests/data/cublas_tc_gemm.h100{,.sweep}.txt`, held by `e2e_cublas_tc_gemm` through the `h100` profile.
+
 **sm_120 (RTX PRO 6000 Blackwell Server Edition, 188 multiprocessors; AWS g7e.2xlarge, us-east-2, driver 620.70.06, CUDA 13.0.88 cuBLAS, 2026-11-29; #733).**
 cuBLAS does not run Blackwell kernels there: `nsys` names `cutlass_80_wmma_tensorop_s161616gemm_{f16,bf16}_16x16_128x2_*` and
 `cutlass_80_tensorop_s1688gemm_64x64_16x6_*` (TF32), i.e. `mma.sync` code, plus `cublasLt::splitKreduce_kernel` for the products it cuts over K. The FP16 and BF16

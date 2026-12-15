@@ -1,0 +1,2 @@
+	libcublas.so.13 => /usr/local/cuda-13.0/lib64/libcublas.so.13 (0x00007d4762400000)
+	libcublasLt.so.13 => /usr/local/cuda-13.0/lib64/libcublasLt.so.13 (0x00007d473b800000)

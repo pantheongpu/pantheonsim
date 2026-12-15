@@ -76,4 +76,9 @@ run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), rtx-pro-6000-server profile 
 # products cuBLAS cuts over K, TF32 is left out whole (cut by cuBLAS, host sum).
 run_sm120 "cuBLAS FP16 and BF16 GEMMs, h100-pcie profile = the H100 PCIe (sm_90)" "$data/cublas_tc_gemm.h100-pcie.txt" "" h100-pcie
 run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), h100-pcie profile = the H100 PCIe" "$data/cublas_tc_gemm.h100-pcie.sweep.txt" --sweep h100-pcie
+# The H100 SXM5 (sm_90; Lambda gpu_1x_h100_sxm5, 2026-12-15, driver 570.148.08, CUDA 13.0.88 cuBLAS through cuda-compat-13-0, each file run twice, the same both times). Its FP16 and BF16
+# lines, the six cut products among them, and its K sweep are byte for byte the H100 PCIe's (132 multiprocessors against 114 made no difference there); its TF32 lines differ from the
+# PCIe's, and stay out as there (the host sum).
+run_sm120 "cuBLAS FP16 and BF16 GEMMs, h100 profile = the H100 SXM5 (sm_90)" "$data/cublas_tc_gemm.h100.txt" "" h100
+run_sm120 "cuBLAS FP16 and BF16 K sweep (16..1024), h100 profile = the H100 SXM5" "$data/cublas_tc_gemm.h100.sweep.txt" --sweep h100
 (( fails == 0 ))

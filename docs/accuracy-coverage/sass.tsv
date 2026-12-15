@@ -88,10 +88,10 @@ HGMMA.F16	-	-	-	-	T	-	-	tcpapers-h100	yes
 HGMMA.F32	-	-	-	-	T	-	-	tcpapers-h100	yes
 HGMMA.F32.BF16	-	-	-	-	T	-	-	tcpapers-h100	yes
 HGMMA.F32.TF32	-	-	-	-	T	-	-	tcpapers-h100	yes
-HMMA.F16	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
-HMMA.F32	V	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
-HMMA.F32.BF16	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
-HMMA.F32.TF32	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F16	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32	V	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32.BF16	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
+HMMA.F32.TF32	-	T	V	V	V	T	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,m8n8k4-a10g,m8n8k4-t4,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-h100,tcpapers-v100	yes
 HMNMX2	-	-	-	-	V	M	-	float-half-h100,float-half-rtx3060	yes
 HMUL2	V	M	V	-	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 HSET2	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
@@ -137,14 +137,14 @@ IGMMA.U8.S8	-	-	-	-	M	-	-		yes
 IGMMA.U8.U8	-	-	-	-	M	-	-		yes
 IMAD	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMAD.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
-IMMA.S4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.S4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.S4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.S8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.S8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.U4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.U4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.U8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.U8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
 IMNMX	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMNMX.S64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMNMX.U32	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
