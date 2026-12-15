@@ -10,7 +10,7 @@
 // T4 256x256x4096 into slices of 448). So the rule here is a table: the products of the grid that was measured (nvidia/tests/data/
 // cublas_splitk/README in nvidia/docs/cublas.md), and anything off the grid is the plain chain, which is only a guess.
 //
-// A profile names the table it takes in numerics.cublas_splitk: `t4`, `a10g` or `none`; the table belongs to a (compute capability,
+// A profile names the table it takes in numerics.cublas_splitk: `t4`, `a10g`, `l4`, `l40s` or `none`; the table belongs to a (compute capability,
 // multiprocessor count) pair, so a profile of another card of the same architecture does not carry it (see nvidia/docs/profiles.md).
 #pragma once
 
@@ -22,7 +22,7 @@
 
 namespace vgpu::gemmtc {
 
-enum class SplitTable : int { None = 0, T4 = 1, A10g = 2 };
+enum class SplitTable : int { None = 0, T4 = 1, A10g = 2, L4 = 3, L40s = 4 };
 
 namespace splitk_detail {
 struct Row {
@@ -38,8 +38,14 @@ inline const std::vector<Row>& rows(SplitTable t) {
   static const std::vector<Row> t4 = {
 #include "cublas_splitk_t4.inc"
   };
+  static const std::vector<Row> l4 = {
+#include "cublas_splitk_l4.inc"
+  };
+  static const std::vector<Row> l40s = {
+#include "cublas_splitk_l40s.inc"
+  };
   static const std::vector<Row> none;
-  return t == SplitTable::A10g ? a10g : t == SplitTable::T4 ? t4 : none;
+  return t == SplitTable::A10g ? a10g : t == SplitTable::T4 ? t4 : t == SplitTable::L4 ? l4 : t == SplitTable::L40s ? l40s : none;
 }
 inline bool less(const Row& a, const Row& b) {
   return std::tie(a.type, a.ta, a.tb, a.m, a.n, a.k) < std::tie(b.type, b.ta, b.tb, b.m, b.n, b.k);

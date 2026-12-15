@@ -225,12 +225,12 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
   if (n.map.count("cublas_splitk")) {
     const std::string name = get_str(n, "cublas_splitk", origin);
     bool known = false;
-    for (CublasSplitK m : {CublasSplitK::None, CublasSplitK::T4, CublasSplitK::A10g})
+    for (CublasSplitK m : {CublasSplitK::None, CublasSplitK::T4, CublasSplitK::A10g, CublasSplitK::L4, CublasSplitK::L40s})
       if (name == cublas_splitk_name(m)) {
         p.numerics.cublas_splitk = m;
         known = true;
       }
-    if (!known) fail(origin, "numerics.cublas_splitk must be none, t4 or a10g, got: " + name);
+    if (!known) fail(origin, "numerics.cublas_splitk must be none, t4, a10g, l4 or l40s, got: " + name);
     if (p.numerics.cublas_splitk != CublasSplitK::None && !tensor_sum_rule(p.numerics.tensor_sum))
       fail(origin, "numerics.cublas_splitk cuts a chain of tensor-core chunks into slices, so it needs a tensor_sum that is not sequential");
   }

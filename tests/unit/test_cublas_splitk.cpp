@@ -139,6 +139,8 @@ VTEST(profiles_name_their_split_table) {
   struct Want { const char* id; CublasSplitK table; vgpu::Provenance cls; };
   const Want wants[] = {{"nvidia/a10g", CublasSplitK::A10g, vgpu::Provenance::Measured},
                         {"nvidia/t4", CublasSplitK::T4, vgpu::Provenance::Measured},
+                        {"nvidia/l4", CublasSplitK::L4, vgpu::Provenance::Measured},
+                        {"nvidia/l40s", CublasSplitK::L40s, vgpu::Provenance::Measured},
                         {"nvidia/rtx3080ti", CublasSplitK::A10g, vgpu::Provenance::Inferred}};
   for (const Want& w : wants) {
     const vgpu::DeviceProfile p = vgpu::load_gpu(w.id);
@@ -150,8 +152,11 @@ VTEST(profiles_name_their_split_table) {
   for (const std::string& id : vgpu::available_gpus()) {
     const vgpu::DeviceProfile p = vgpu::load_gpu(id);
     if (p.numerics.cublas_splitk == CublasSplitK::None) continue;
-    const bool t4 = p.numerics.cublas_splitk == CublasSplitK::T4;
-    if (p.cc_major != (t4 ? 7 : 8) || p.cc_minor != (t4 ? 5 : 6) || p.limits.multiprocessors != (t4 ? 40u : 80u))
+    const CublasSplitK t = p.numerics.cublas_splitk;
+    const int cc_major = t == CublasSplitK::T4 ? 7 : 8;
+    const int cc_minor = t == CublasSplitK::T4 ? 5 : (t == CublasSplitK::L4 || t == CublasSplitK::L40s) ? 9 : 6;
+    const unsigned sms = t == CublasSplitK::T4 ? 40 : t == CublasSplitK::L4 ? 58 : t == CublasSplitK::L40s ? 142 : 80;
+    if (p.cc_major != cc_major || p.cc_minor != cc_minor || p.limits.multiprocessors != sms)
       throw vtest::Failure(id + ": carries a split-K table of a different compute capability or multiprocessor count");
   }
 }

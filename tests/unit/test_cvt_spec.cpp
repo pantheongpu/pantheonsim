@@ -45,8 +45,6 @@ constexpr Fmt kF16{5, 10, 15, true, false, false}, kBF16{8, 7, 127, true, false,
 
 enum class Mode { RN, RNA, RZ, RM, RP };
 
-int total_bits(const Fmt& f) { return 1 + f.eb + f.mb; }
-
 uint32_t pack(const Fmt& f, uint32_t sign, uint32_t expf, uint32_t mant) {
   if (f.container32) return (sign << 31) | (expf << 23) | (mant << 13);
   return (sign << (f.eb + f.mb)) | (expf << f.mb) | mant;

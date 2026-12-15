@@ -283,8 +283,11 @@ inline constexpr const char* form_sum_name(FormSum m) {
 // numerics.cublas_splitk: which cuBLAS split-K table a card's tensor-core GEMMs follow (nvidia/src/cublas_splitk.hpp). cuBLAS cuts some products over K
 // and the cut is its heuristic's, a function of the shape and the card's multiprocessor count (issue #734); the tables are those measured on a Tesla T4
 // (40 multiprocessors) and an A10G (80). None: no table, the plain chain of chunks for every product.
-enum class CublasSplitK : uint8_t { None, T4, A10g };
-inline constexpr const char* cublas_splitk_name(CublasSplitK m) { return m == CublasSplitK::T4 ? "t4" : m == CublasSplitK::A10g ? "a10g" : "none"; }
+// The L4 (58 multiprocessors) and L40S (142), both sm_89, were measured on 2026-12-15: their cuts differ from each other and from the A10G's.
+enum class CublasSplitK : uint8_t { None, T4, A10g, L4, L40s };
+inline constexpr const char* cublas_splitk_name(CublasSplitK m) {
+  return m == CublasSplitK::T4 ? "t4" : m == CublasSplitK::A10g ? "a10g" : m == CublasSplitK::L4 ? "l4" : m == CublasSplitK::L40s ? "l40s" : "none";
+}
 
 // A profile's `numerics:` section. Absent (present == false): the sequential sum and no published model, which is what an AMD or
 // Intel profile has -- their engines do not read this.
