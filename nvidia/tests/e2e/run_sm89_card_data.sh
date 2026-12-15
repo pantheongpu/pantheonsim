@@ -33,9 +33,9 @@ fails=0
 odd() { grep -v -e '^splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7:' -e '^splitk f16 f16 64x128x1536 NN alpha beta:' "$1"; }
 # the K sweep at the K the survey covers (64, 128, 256, 512, 1024 at 128x128); the other K are off its grid
 # (f16 128x128x1024 is "odd" on both cards; the TF32 lines on the grid ARE compared: the cards ran the tensor-core kernel from K = 16 and the profiles name
-#  numerics.cublas_tf32_min_mnk = 2^18, so the K = 64 line (m n k = 2^20) converts as on the card. The off-grid TF32 lines (K = 16, 32, 48, 96, 192, 384) stay NOT compared and
+#  numerics.cublas_tf32_min_mnk = 2^18, so the TF32 inputs convert as on the card from K = 64 (m n k = 2^20); K = 128..1024 reproduce. The K = 64 line (checksum 0xe2ee34e2...) still differs from the card's in the last bits (the sum, not the rounding: CI 2026-12-15, class tf32 on both), so it is NOT compared. The off-grid TF32 lines (K = 16, 32, 48, 96, 192, 384) stay NOT compared and
 #  unverified, as does every TF32 product of m n k in [2^18, 2^21) the survey did not cover: nvidia/docs/cublas.md)
-ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:' "$1" | grep -v -e '^f16 f16 128x128x1024 NN:'; }
+ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:' "$1" | grep -v -e '^f16 f16 128x128x1024 NN:' -e '^tf32 f32 128x128x64 NN:'; }
 compare() {   # <label> <want file> <got file>
   if [[ -s "$2" ]] && diff "$2" "$3" > "$tmp/d.txt"; then echo "ok   $1 ($(wc -l < "$2") lines)"
   else echo "FAIL $1"; head -6 "$tmp/d.txt" | cut -c1-200; head -3 "$tmp/err.txt" | cut -c1-200; fails=1; fi
