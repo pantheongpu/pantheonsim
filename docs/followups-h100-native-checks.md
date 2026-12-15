@@ -1,0 +1,89 @@
+# The H100 session's failed native checks (2026-12-15), analysed from the recorded files
+
+An H100 80GB HBM3 (Lambda, driver 570.148.08, nvcc 13.0.88, torch 2.10+cu130) ran `nvidia/tools/card-session-remote.sh`. The data is on main under
+`nvidia/tests/data/card/h100/` and `nvidia/tests/data/tcpapers/fp8-card/h100.*`. Several native checks failed and were never looked at. This file
+sorts them. No card, no simulator run, no build was used: only the recorded files, the sources, and Python ports (`python3 -I`).
+
+Marks: **measured** = read from a recorded file or reproduced by a script in this repository that anyone can run; **inferred** = an argument from
+other cards' files or from the code, not seen for this card; **unknown** = no file says.
+
+## What was and was not kept (the main limit)
+
+`card/h100/summary.txt` holds one line a check: the exit code and the last line of output. The per-check logs (`native/<prog>.txt`,
+`cudnn-*.log`, `dnn-fp8-attention*.log`, `lowprec-*.log`, the `lowprec/*.h100.txt` transcripts the summary says were written) are **not in the
+repository**. The two other recent Blackwell/Ada sessions kept them (`card/rtx-pro-6000-server/`, `card/l40s/`), so they are the nearest evidence and are
+used below, marked inferred when applied to the H100. Nothing in `card/h100/` names which form or which check failed. **Next time, commit every
+`$out/native/*.txt` and `$out/*.log`**; without them the rows below stop at "inferred".
+
+Environment check (b): everything that needs the 13.0 runtime on the 570 driver worked in the same session (native programs, `wgmma`, TMA, cuDNN's
+`dnn_hopper_engines` and `dnn_sdpa_mask` PASS, torch cu130 in `native/sdpa_backends.txt`), so no failing check is explained by a missing
+`cuda-compat-13-0` or a missing library: those would fail at load or at the first call, not in one check after another passed. **Measured** (that
+those worked), **inferred** (that compat was therefore in place).
+
+## The table
+
+| Check | Result on the card | Class | Evidence | Next step | Needs a card |
+|---|---|---|---|---|---|
+| `mma_forms` | 122 of 123 forms match the RTX 3060; which one is not recorded | **(a) card behaviour**, inferred for H100 to be the same form as on sm_120 | **Measured (sm_120):** the RTX PRO 6000 fails exactly 1 of 123, `s8_m16n8k32_satfinite` (card 78eaef8c79913f66, RTX 3060 4168a5c5ce5afb48), the L40S (sm_89) passes 123 of 123. **Measured (script):** `tools/tcpapers/h100_card_replicas.py` re-implements that form's inputs and hash: clamping after every 16 products of K (the simulator's rule, `interpreter.cpp` near lines 10400 and 10747, not gated by profile) gives 4168a5c5ce5afb48, **one clamp after the whole K gives the sm_120 card's 78eaef8c79913f66.** **Inferred:** the H100 fails the same form (same count, same shape of failure as the only other Hopper-or-later card; not seen) | Make the clamp placement a profile key (3060 and sm_89: every 128 bits of K; sm_120: once); decide sm_90 only after the H100 log | sm_120: no (rule fitted, would be `measured` there). H100: yes, one run of `mma_forms s8_m16n8k32` on any H100, keep the output |
+| `lt_paths` | `FAIL: 1 cuBLASLt checks` | **(a) card behaviour the simulator does not model** (inferred to be the same line as sm_120's) | **Measured (sm_120 log):** the one failure is `cublasLtMatmulAlgoGetHeuristic(...) returned 15` (NOT_SUPPORTED) in `fp8_scaled()` (E4M3, m=4 n=6 k=8, leading dimension 8 bytes); all other checks `ok`. **Measured (code):** the simulator's `narrow_kernel_check` returns success early for every compute capability above 8.9 except 12.0 ("documentation-derived, not checked against a card", `nvidia/src/cublaslt_api.cpp`), so the h100 profile never reaches the 16-byte alignment rule that the L4 and the RTX PRO 6000 follow; CI runs this test on `nvidia/h100` and passes. **Inferred:** a real H100 refuses too (same count). cuBLAS version in use (toolkit 13.0 or the 13.3 wheel) is not recorded | After the H100 line is confirmed: apply the alignment rule to cc 9.0, and change the test's FP8 shape (it can pass on no card as written) | Yes, to confirm the line (4 s) |
+| `lt_blockscaled_paths` | `FAIL: 5 block-scaled cuBLASLt checks` (sm_120: 4) | Mostly **(b) a test run against the wrong architecture** (inferred), 1 unknown | **Measured (code):** the test's expectations are Blackwell's: CI runs it on `nvidia/b200` and the simulator itself says MXFP8 (`VEC32_UE8M0`), NVFP4 and FP4 are Blackwell-only (`narrow_kernel_check`: `blackwell = cc >= 100`). `card-session-remote.sh` runs it on cc 90 as on cc 120. **Inferred:** the four checks MXFP8, MXFP8 D, NVFP4, NVFP4 D cannot pass on Hopper, and a fifth fails for a reason not recorded. The Hopper-only checks (`VEC128_32F`, `BLK128x128_32F`) fail on the RTX PRO 6000 (not Hopper) and may pass on the H100: that would be the first Hopper measurement of those modes | Make the card run skip or invert the Blackwell-only checks on cc 90, then keep the log; the 128-element modes are the part worth reading | Yes (2 s) |
+| `sparselt_paths` | `FAIL (25 failures)` (sm_120: 7) | **(a) card behaviour**, in part; the split is **unknown** | **Measured:** the program is written for sm_86 ("types and layouts sm_86 takes"). The RTX PRO 6000's 7 failures (`algorithm defaults`, `algorithm attribute 0/3/5`, `type 0 64x64 compressed ... layout`, `tf32 operand rounding`) are library- or sm_120-level, not the H100's list. The H100 has 18 more, names not recorded. Not a library problem: the program ran to the end (the RTX PRO 6000's first try, rc=127, was a missing `libcusparseLt.so.0`, a (b) of that host, not seen on the H100) | Read the H100 log against the sm_120 one; the compressed-layout and product checks are where a Hopper rule would show | Yes (3 s) |
+| `lowprec-lt` (not in the ask, same session) | rc 134 (abort) after 6 s; no `lt.h100.txt` | **(c) unknown** | **Measured:** same probe passes on sm_120 (rc 0, 23 s). The libraries load on the H100 (`lt_paths` and `lt_epilogue_paths` ran in the same session). No probe line survived (`run_lowprec.sh` deletes its temporary transcript on exit). Cannot tell a cuBLASLt abort on a Hopper descriptor from a probe assumption | Rerun by `--group` with stderr kept, `gdb -batch -ex bt` | Yes |
+| `lowprec-sparselt` (not in the ask) | rc 139 (segfault) after 5 s | **(c) unknown** | **Measured:** passes on sm_120 (2 s); native `sparselt_paths` ran to its end on the H100 with the same library directory, so the library loads. Same lack of output | Same as above | Yes |
+| `dnn-fp8-attention` (backend graph) | `FAIL` (3 s); the probe (`dnn_fp8_attention_probe`) rc 0 but its output was not kept | **(a) card behaviour, inferred**: cuDNN's `scale_O` quantization is not the documented formula | **Measured (sm_120 log):** same two failures, `O, quantized to E4M3 with scale_O, is the documented attention within one FP8 step (4.7619)` while both amax checks are `ok`; `nvidia/docs/lowprec.md` reads that as a factor of two or a flush, not rounding. **Inferred:** the H100 fails the same line (same last line, similar run time). CI runs it on `nvidia/h100` and passes because the simulator implements the documented formula | Read the H100 probe's raw O8 bytes against the nine formula variants (the probe prints them); that is what the probe was written for | Yes (4 s), **and the output must be kept** |
+| `dnn-fp8-attention-frontend` | `FAIL` (26 s) | same as above | **Measured (sm_120 log):** `O is the documented FP8 attention within one FP8 step (29)`, amax of S and O `ok`; the planner (`sdpa_fp8`) and the run succeed. Same inference for the H100 | Same | Yes |
+| `cudnn-dnn_frontend_ops` | `FAIL` (33 s) | **(b) or (a), unknown which** | **Measured:** cuDNN itself works (`dnn_hopper_engines` and `dnn_sdpa_mask` pass in the same session). **Measured (source header):** the program asserts that graphs "cuDNN's engines on an RTX 3060 (sm_86) do not run" are refused (rotary embedding outside a matmul graph, MoE backward, attention with a block mask, resampling) and says "the refusals above are checked on both" cards: on a Hopper those engines may exist, which would fail the refusal checks. **Inferred**, no line recorded | Gate the refusal checks on compute capability (< 9.0), then read what fails on the H100 | Yes (33 s) |
+| `cudnn-dnn_attention` | `FAIL` (44 s) | **(b) or (a), unknown which** | **Measured (source header):** compares against a double reference and says a configuration with no engine is skipped, so a failure is a wrong answer or a heuristic that offered an engine and then failed. `dnn_sdpa_mask` (block mask, same family) passes on the same card, so it is not the SDPA path as a whole | Run with the log kept; the first failing configuration names it | Yes (44 s) |
+
+Not failures, for completeness: `dsmem_cluster`, `cooperative_cluster`, `setmaxnreg`, `stmatrix`, `vector_atomics`, `wgmma_cute`, `tma_gemm_cute`,
+`tma_im2col`, `tma_reduce_cute`, `mma_fragment_layout`, `wmma_gemm`, `wmma_types`, `uldc_narrow`, `lt_epilogue_paths`, `dnn_hopper_engines`,
+`dnn_sdpa_mask`, `cluster-occupancy` all passed on the H100 (`wmma_types` did not compile on the RTX PRO 6000's CUDA 13.2/13.5, an environment gap not seen here).
+
+## What is held to a test now (no card, no simulator run needed to read it)
+
+- `tcpapers_h100_card_replicas` (`tools/tcpapers/h100_card_replicas.py`): the two `s8_m16n8k32_satfinite` hashes above, and the first 200 vectors of each H100
+  `mma.sync` file through `khattak_fp8_model.py`'s `via_f16` rule and each `wgmma` file through its `h100` rule. **Measured**; the full 5,000 per file also match (below).
+- `test_tc_fp8_h100_card` (unit): all 10,000 recorded H100 `wgmma` e4m3 and e5m2 vectors (zero accumulator) through `kHopperWgmmaFp8Rule` (`fp8_dot`), bit for bit, and
+  four neighbouring rules (grid one more or less, chunks of 16, a 23-bit result) must each miss some. Until now this rule stood on vectors others recorded; these are our own.
+  **Written without being run** (only `g++ -fsyntax-only`): its first run is in CI.
+- `e2e_fp8_h100_card` (`nvidia/tests/e2e/run_fp8_h100_card.sh`): the 10,000 recorded H100 `mma.sync` vectors with an f32 accumulator through a real `mma.sync` on the
+  `h100` profile, SASS and PTX engines, must give 0 mismatches. The two f16-accumulator files are **reported, not enforced** (see below). **Written without being run.**
+
+**Where the simulator is known to disagree and nothing is held to it, on purpose:** the `s8_m16n8k32_satfinite` clamp (the simulator gives the RTX 3060's hash on every
+profile, the sm_120 card gives another; a test holding it to the card would fail until the rule is profile-gated), the FP8 `lt_paths` alignment on cc 9.0, and the
+FP8 attention `scale_O` formula. These are findings, not fixed here.
+
+## The FP8 `mma.sync` vectors: H100 against sm_120
+
+Same inputs in both (`fp8_gen_inputs.py`, seed 20261208, 5,000 vectors a file); only the results differ. **Measured** counts, from
+`h100.mma.*` against `rtx-pro-6000-server.mma.*`:
+
+| File | Vectors that differ | Of which |
+|---|---|---|
+| e4m3, f32 accumulator | 1,493 | 1,299 have C != 0 (34% of the 3,824 vectors with C != 0), 194 have C = 0 (16.5% of 1,176) |
+| e5m2, f32 accumulator | 1,291 | 1,141 with C != 0 (31% of 3,733), 150 with C = 0 (12% of 1,267) |
+| e4m3, f16 accumulator | 720 | 144 H100 NaN where sm_120 has an infinity; 138 H100 infinity where sm_120 is finite; 87 both infinite but different (sign); 351 finite both |
+| e5m2, f16 accumulator | 982 | 344 H100 NaN where sm_120 has an infinity; 19 H100 infinity where sm_120 is finite; 497 both infinite but different; 122 finite both |
+
+Size of the f32 differences (distance in float units): e4m3 1,106 of 1,493 are one unit, 160 two or three, 125 four to fifteen, 79 sixteen to 255, 23 more; e5m2 869, 74, 91, 112
+and 145. The large ones are the cancellation vectors (result far below the sum of the absolute terms: relative difference up to 8e-4 for e4m3 and 0.32 for e5m2).
+Differences occur in every operand class: wide-range products (max/min above 2^20) 1,188 of 3,449 (34%) against 305 of 1,551 narrow (20%) for e4m3; 1,117 of 3,750 and 174 of 1,250
+for e5m2.
+
+**Each card is explained by one rule, measured:** the H100's `mma.sync` by `via_f16`: both f32 files 5,000 of 5,000 and the finite vectors of both f16 files (2,720 of 2,720 e4m3, 1,164 of 1,164 e5m2),
+by the Python port in `tools/tcpapers/khattak_fp8_model.py`. Until these vectors the simulator's f32 form on sm_90 was inferred from B200 data and the SASS only; the port says it holds on an
+H100 (the simulator itself has not been run on these files). The RTX PRO 6000 is one chunk of 32 products and C, terms cut at 2^(top-26), result cut toward zero (`fp8-vectors.md`). The H100 `wgmma` files:
+`khattak_fp8_model.py h100` (one chunk of 32, 13 fraction bits), 5,000 of 5,000 each; `fit_fp8.py --zero-c` over the first 1,500: L=32 F=13 rz13, 1,500 of 1,500, the next best 1,341 (e4m3) and 1,411 (e5m2).
+
+What differs, **inferred** from the two rules (not a separate fit): (1) the H100 sums 16 products per HMMA twice (K split 0 1 4 5 .. then 2 3 6 7 ..) and adds C afterwards by an f32 add rounded to nearest even;
+sm_120 puts C in the one chunk and cuts toward zero once. That fits what the data show: most differences are one float unit, more with C != 0, and the zero-C differences are the
+two-halves split. (2) With an f16 accumulator the H100 rounds each half to binary16: a half that overflows gives an infinity that the other half's opposite infinity turns into NaN (144 and 344 vectors,
+where sm_120's single chunk gives an infinity), and an intermediate overflow gives an infinity where the single chunk comes back finite (138 and 19). A model for sm_120 therefore needs no change from
+this; **do not fit anything to the f16 NaN cases until the simulator's own result on them is known** (the Python port skips non-finite vectors, the e2e test reports them).
+
+## Order of work
+
+1. One short card session (any H100, about 3 minutes, keep every log): `mma_forms`, `lt_paths`, `lt_blockscaled_paths`, `sparselt_paths`, `dnn_frontend_ops`, `dnn_attention`,
+   `dnn_fp8_attention_probe` and the two `lowprec` probes with `--group` one at a time. This turns every "inferred" above into measured or wrong.
+2. No card: gate the `s8` `.satfinite` clamp on the profile (sm_120: once; keep 3060 and sm_89), apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
+3. After CI has run the two new tests: if `e2e_fp8_h100_card` passes, `numerics.tensor_sum_fp8: via_f16` on the h100 profile can be `measured` (profile files are another agent's, not touched here).

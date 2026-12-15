@@ -1726,6 +1726,10 @@ vgpu_unit_test(test_tc_fp8)
 # the neighbouring rules that miss them, and which profiles carry the rule.
 vgpu_unit_test(test_tc_fp8_sm120)
 target_compile_definitions(test_tc_fp8_sm120 PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# The e4m3 / e5m2 sum of wgmma on a Hopper device (kHopperWgmmaFp8Rule): the 10,000 vectors recorded on our own H100 80GB HBM3 on 2026-12-15 (read with gzip -dc)
+# and the neighbouring rules that miss them.
+vgpu_unit_test(test_tc_fp8_h100_card)
+target_compile_definitions(test_tc_fp8_h100_card PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # IMMA.16816 / 16832 (8-bit operands) straight from the registers (include/vgpu/exec/imma_frag.hpp) against the definition, every sign combination.
 vgpu_unit_test(test_imma_frag)
 # LDSM's data movement (include/vgpu/exec/ldsm.hpp) against the element-at-a-time form it replaced, rows anywhere in the array and at a page's end.
@@ -5180,6 +5184,12 @@ if(TARGET vgpucudart)
     DEPENDS vgpucudart
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     TIMEOUT 600)
+  # The plain e4m3 / e5m2 mma.sync of an H100 profile against 20,000 vectors recorded on our own H100 (f32 accumulator enforced, f16 reported), SASS and PTX engines.
+  add_test(NAME e2e_fp8_h100_card COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_fp8_h100_card.sh)
+  set_tests_properties(e2e_fp8_h100_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    TIMEOUT 900)
   # The f16, bf16 and tf32 sum of wgmma on an H100 profile: recorded H100 mma.sync vectors through a real wgmma with a non-zero accumulator, SASS and PTX engines (tc_forms.hpp).
   add_test(NAME e2e_wgmma_vectors COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_wgmma_vectors.sh)
   set_tests_properties(e2e_wgmma_vectors PROPERTIES
@@ -5677,6 +5687,10 @@ add_test(NAME pantheon_workload_matrix
 # The e4m3 / e5m2 FP8 sums against the 24-vector samples, by an independent exact Python port (tools/tcpapers/khattak_fp8_model.py); needs no GPU.
 add_test(NAME tcpapers_khattak_fp8_model
          COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/khattak_fp8_model.py --check ${CMAKE_SOURCE_DIR})
+# The H100 session of 2026-12-15 held to rules by a Python port, no GPU (tools/tcpapers/h100_card_replicas.py): the int8 m16n8k32 .satfinite hashes of the RTX 3060 and of the
+# RTX PRO 6000 (clamp every 16 products against one clamp), and the first vectors of the H100 mma.sync and wgmma FP8 files against via_f16 and the Hopper wgmma rule.
+add_test(NAME tcpapers_h100_card_replicas
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/h100_card_replicas.py ${CMAKE_SOURCE_DIR})
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES
