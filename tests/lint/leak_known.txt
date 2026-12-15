@@ -127,6 +127,7 @@ e2e_texture_anisotropy device_allocs=2,device_bytes=36  # found by the sweep aft
 e2e_texture_filtering device_allocs=8,device_bytes=230472  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_texture_gather device_allocs=5,device_bytes=12800  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_texture_grad device_allocs=1,device_bytes=12  # found by the sweep after #714 and #720; the program does not free it before it exits
+e2e_sm89_card_data device_allocs=1,device_bytes=12  # the same texture_grad program (texgrad) run on both sm_89 profiles; it does not free it before it exits
 e2e_texture_int_coords device_allocs=3,device_bytes=416  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_texture_layers device_allocs=9,device_bytes=133292  # found by the sweep after #714 and #720; the program does not free it before it exits
 e2e_texture_mip_layers device_allocs=3,device_bytes=18520  # found by the sweep after #714 and #720; the program does not free it before it exits
