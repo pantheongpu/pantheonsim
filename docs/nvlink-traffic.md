@@ -26,15 +26,31 @@ The owner's choices of the first version of this note, taken as recommended and 
 - Spread rule: even, so the sum over links is exact and one link's figure is `modelled`, not a card's (a real card spreads
   by address hash).
 - Data versus raw: RAW equals DATA until a card run measures the overhead.
-- Peer kernel accesses: not counted. A copy-heavy workload reads right; a workload whose kernels read a peer's memory
-  reads zero for that traffic. Counting needs a per-launch tally from the resolver that must not change a result or a trace
-  (same-bits and trace digests are tests); it is a separate change.
+- Peer kernel accesses: COUNTED (the owner's decision of 2026-12-14, below).
 
 Tested by `test_nvlink_traffic` (the spread, a two- and a four-GPU table, the PCIe, blocked and unlisted pairs, the
 publisher, the segment version) and by `nvml_topology` (a 12 MiB peer copy over an NV12 pair read back through NVML).
 
-Not counted: kernel loads, stores and atomics through a peer pointer; the driver's 2D and 3D peer copies
-(`cuMemcpy3DPeer` goes through `cuMemcpy3D`).
+Not counted: the driver's 2D and 3D peer copies (`cuMemcpy3DPeer` goes through `cuMemcpy3D`) and bulk-copy instructions of a kernel
+wider than 16 bytes (cp.async.bulk, TMA).
+
+### Kernel accesses through a peer pointer (counted)
+
+A kernel's loads, stores and atomics through a pointer into another device's memory are NVLink traffic in the same counters,
+spread over the links by the same rule (B bytes over N links, B / N each, the first B mod N links one byte more; the sum is exact).
+A load moves its bytes from the owner to the kernel's device (owner TX, kernel device RX), a store the other way, and an atomic is a
+load and a store of its word, because that is what the simulator does; whether a card's NVLink moves an atomic as one 4-byte
+request and one reply is not known and is a calibration item (step 5).
+
+How, and what it costs. The resolver's own path is untouched: `MemoryManager::resolve_scalar` and `resolve_bulk` call
+`note_peer_access` only after they missed the thread's memory of this device's own allocations, which is the only way a peer's
+address gets there. `note_peer_access` returns at once for an address in the device's own window, so a program without peer
+access adds one compare to a path that was already the slow one; with peer access, a relaxed atomic add per access in a per-window
+tally. `runtime::Device::launch` hands the tally to telemetry in a destructor when the launch ends (one relaxed load when no kernel
+touched a peer). No result, trace or digest depends on it; the launch cache already refuses a launch on a peer-linked device.
+Measured cost: see the PR (bench A/B on one machine). Tested by `test_nvlink_traffic` (a kernel that loads, stores and adds
+atomically through peer pointers on four and on two devices, with topology files) and by `nvml_topology` (a PTX kernel through the
+driver API, read back through NVML).
 
 ## Step 4: what NCCL says under a topology (decided, tested)
 

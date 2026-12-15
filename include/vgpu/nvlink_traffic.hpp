@@ -17,9 +17,15 @@
 // RAW is DATA. A real card's raw counters include protocol overhead (header flits), which is not known without a
 // measurement on an NVLink machine, so the raw figures are the data figures, and say so here and in docs/telemetry.md.
 //
-// Not counted: the loads, stores and atomics of a kernel through a peer pointer (the resolver does not count them);
-// 2D and 3D peer copies of the driver API (cuMemcpy3DPeer goes through cuMemcpy3D); copies through the host (peer access
-// not enabled), which are PCIe traffic. A pair that is not NVLink adds nothing here.
+// Kernel accesses. A kernel's load, store or atomic through a pointer into another device's memory (peer access enabled, or
+// a cuMemSetAccess grant) is counted when the kernel's launch ends (runtime::Device::flush_peer_access, from the resolver's
+// count in MemoryManager::take_peer_access): a load moves its bytes from the owner to the kernel's device, a store the other
+// way, and an atomic is a load and a store of its word (what the simulator does). Then they are spread as the copies are.
+// Counted: scalar accesses and 16-byte vector accesses. Not counted: a bulk-copy instruction wider than 16 bytes (cp.async.bulk,
+// TMA), which reaches memory through the host-side path.
+//
+// Not counted: 2D and 3D peer copies of the driver API (cuMemcpy3DPeer goes through cuMemcpy3D); copies through the host (peer
+// access not enabled), which are PCIe traffic. A pair that is not NVLink adds nothing here.
 #pragma once
 
 #include <cstdint>

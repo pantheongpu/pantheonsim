@@ -137,6 +137,12 @@ class MemoryManager {
   // nothing else of it) whether or not peer access is enabled, as on a card. Idempotent.
   void link_vmm_owner(MemoryManager& owner);
   bool peer_linked() const { return peers_->links.load(std::memory_order_relaxed) != 0; }
+  // The bytes this device's kernels have loaded from and stored to each other device's window (a load, store or atomic through a peer
+  // pointer: unified addressing makes it one pointer), per window, since the last call. Counted where a kernel's access resolves in
+  // another device's window (resolve_scalar and, for a 16-byte vector access, resolve_bulk): an access of the device's own window never
+  // reaches the count, so a program without peer access pays nothing. The runtime hands the counts to telemetry when a launch ends
+  // (Device::flush_peer_access). False (and the arrays untouched) when nothing was counted.
+  bool take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t written[kDeviceVaWindows]);
 
   // Allocates `size` bytes of virtual device memory. size == 0 is invalid.
   // `align` (a power of two) starts the allocation on a multiple of it if that
@@ -898,6 +904,8 @@ class MemoryManager {
   const Allocation& resolve_scalar(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
                                    bool writing, bool page_slack) const;
   const Allocation& resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out, bool writing) const;
+  // Adds a kernel's access of [addr, addr + len) to the peer counts when it lies in another device's window (take_peer_access).
+  void note_peer_access(uint64_t addr, uint64_t len, bool writing) const;
   // The mapped-memory half of resolve: a hit returns the handle's allocation,
   // a miss returns null so the caller can carry on with its own diagnostics.
   // `accessor` is the device manager whose kernel reached this one's window (null: this device itself, or a host-side call): a
@@ -1064,6 +1072,10 @@ class MemoryManager {
     // (the grant itself makes it reachable, without cuCtxEnablePeerAccess), and never for the owner's ordinary allocations.
     std::atomic<const MemoryManager*> vmm_owner[kDeviceVaWindows] = {};
     std::atomic<int> links{0};
+    // Kernel accesses through a peer pointer, in bytes per window of the owner (take_peer_access); `dirty` says there is something to take.
+    std::atomic<uint64_t> read_bytes[kDeviceVaWindows] = {};
+    std::atomic<uint64_t> written_bytes[kDeviceVaWindows] = {};
+    std::atomic<bool> dirty{false};
   };
   std::unique_ptr<Peers> peers_ = std::make_unique<Peers>();
   const HostMap* find_host_map_locked(uint64_t addr, uint64_t len) const;

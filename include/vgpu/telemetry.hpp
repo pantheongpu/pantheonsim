@@ -101,8 +101,9 @@ struct DeviceSample {
   // total, and not in what is free or used. ECC and page tables, as on a card.
   uint64_t vram_reserved_bytes;
 
-  // Peer copies (a copy between two devices with peer access enabled between them), by the other device's ordinal
-  // on the machine: the bytes this device sent to it and received from it. REAL counts of the bytes copied; whether a
+  // Peer traffic (a copy between two devices with peer access enabled between them, and the loads, stores and atomics a
+  // kernel makes through a peer pointer), by the other device's ordinal on the machine: the bytes this device sent to it
+  // and received from it. REAL counts of the bytes moved; whether a
   // pair's copies went over NVLink, and over which links, is decided where they are read (vgpu/nvlink_traffic.hpp).
   uint64_t peer_tx_bytes[kMaxDevices];
   uint64_t peer_rx_bytes[kMaxDevices];
