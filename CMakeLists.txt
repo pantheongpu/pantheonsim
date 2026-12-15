@@ -1743,6 +1743,10 @@ target_compile_definitions(test_tc_forms PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE
 # cuBLAS's split-K table, the slices' sums and the epilogue forms (nvidia/src/cublas_splitk.hpp, gemm_tensor_sum.hpp), and which profile carries which table.
 vgpu_unit_test(test_cublas_splitk)
 target_include_directories(test_cublas_splitk PRIVATE nvidia/src)
+# The L4 and L40S split-K tables product by product against the 5,604-product surveys of the two cards, the profiles that name them, and tex.grad's recorded hashes.
+vgpu_unit_test(test_sm89_card_data)
+target_include_directories(test_sm89_card_data PRIVATE nvidia/src)
+target_compile_definitions(test_sm89_card_data PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # tcgen05.mma reading its operands whole from shared memory against the element reads, bit for bit.
 vgpu_unit_test(test_tcgen05_fast)
 # tcgen05.mma through the tile kernels for the forms the whole-operand route leaves to the row loop (f16 D, layouts F, B, G, A in Tensor Memory, sparse A,
@@ -3455,6 +3459,16 @@ if(TARGET vgpucublas)
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 600)
+
+  # The L4 and L40S profiles (sm_89) against what the two cards printed: cuBLAS tensor-core GEMMs with each card's own split-K table, and tex.grad
+  # (nvidia/tests/e2e/run_sm89_card_data.sh, nvidia/tests/data/card/sm89-{l4,l40s}/).
+  add_test(NAME e2e_sm89_card_data
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_sm89_card_data.sh)
+  set_tests_properties(e2e_sm89_card_data PROPERTIES
+    DEPENDS "vgpucudart;vgpucublas"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 900)
 
   # PyTorch's default FP32 convolution on an Ampere or newer card is TF32 (cuDNN's engines that note TENSOR_CORE come first, torch.backends.cudnn.allow_tf32);
   # a Turing card has none: the error class of cudnnConvolutionForward and of every backend-API engine, against a Tesla T4 and an A10G

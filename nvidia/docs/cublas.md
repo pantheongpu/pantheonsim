@@ -113,8 +113,16 @@ the simulator's answer for every tensor-core GemmEx with a non-power-of-two alph
 
 **Inferred, or not known:**
 * The A10G's table on an RTX 3080 Ti profile (same compute capability and 80 multiprocessors): `inferred` in its `provenance`. Every
-  other Ampere or Ada profile (A100, L4, L40S, RTX 3060, 3090, 4090 ...), which has other multiprocessor counts, keeps the plain chain:
+  other Ampere or Ada profile (A100, RTX 3060, 3090, 4090 ...), which has other multiprocessor counts, keeps the plain chain:
   cuBLAS cuts those products there too, and the cut is not known (a card of each count is wanted; issue #734 stays open for them).
+* The L4 (58 multiprocessors) and L40S (142), both sm_89, were surveyed on 2026-12-15 (5,604 products each, CUDA 13.0.88 cuBLAS, driver 595.112.13;
+  `nvidia/tests/data/cublas_splitk_sm89_{l4,l40s}/`) and their tables are `nvidia/src/cublas_splitk_{l4,l40s}.inc` (1,828 and 2,011 rows, each a cut
+  product whose slices matched the sum epilogue on random data; the serial two-slice epilogue was not seen on either card). The cuts differ from each
+  other and from the A10G's, and the tensor-core sums of the products that are not cut are the A10G's bytes. **Unverified, plain chain:** the survey's
+  "odd" products (859 on the L4, 555 on the L40S: not slices of chains, e.g. `f16 -> f16 128x128x1024 NN`), 50 and 46 cut products whose epilogue matched
+  neither form or could not be checked (more than 2^25 products with two slices), and everything off the grid. `e2e_sm89_card_data` holds the simulator
+  to every line of each card's `cublas_tc_gemm.txt` except the three "odd" products among them, and to the K sweep at the lengths the survey covers;
+  `test_sm89_card_data` checks every one of the 5,604 surveyed products of each card against its table.
 * Off the grid (a shape not in the table) the chain is used, which is a guess: the table was measured on the grid only.
 * About a third of the grid's A10G rows and 40% of the T4's are of another kind and are not in the table: a K-parallel accumulator
   interleaved over 16-wide blocks and reduced pairwise (seen at 128x512x256 f16 on a T4), partial sums rounded to half precision
