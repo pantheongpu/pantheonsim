@@ -77,6 +77,18 @@ class Device {
       telemetry_->note_peer_copy(static_cast<uint32_t>(physical_), static_cast<uint32_t>(dst_physical), bytes);
   }
 
+  // Hands the bytes this device's kernels loaded from and stored to other devices' memory through peer pointers since the last call to
+  // telemetry as peer traffic (MemoryManager::take_peer_access): a load moves bytes from the owner to this device, a store the other
+  // way. Called when a launch ends; one relaxed load when no kernel touched a peer.
+  void flush_peer_access() {
+    uint64_t rd[kDeviceVaWindows], wr[kDeviceVaWindows];
+    if (!telemetry_ || !mem_.take_peer_access(rd, wr)) return;
+    for (uint32_t w = 0; w < kDeviceVaWindows; ++w) {
+      if (rd[w]) telemetry_->note_peer_copy(w, static_cast<uint32_t>(physical_), rd[w]);
+      if (wr[w]) telemetry_->note_peer_copy(static_cast<uint32_t>(physical_), w, wr[w]);
+    }
+  }
+
   // Destroys everything this device holds -- loaded modules and their globals,
   // texture objects, every allocation -- as cudaDeviceReset documents. Handles
   // issued before the reset are invalid afterwards; the device itself stays

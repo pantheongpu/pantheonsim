@@ -13,7 +13,9 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <vector>
 
+#include "vgpu/exec/launch.hpp"
 #include "vgpu/registry.hpp"
 #include "vgpu/runtime/runtime.hpp"
 #include "vtest.hpp"
@@ -199,6 +201,186 @@ VTEST(the_segment_version_is_eight_and_another_version_is_refused) {
   VCHECK_EQ(snap.device_count, 1u);
   ::unlink(file.c_str());
   ::rmdir(dir.c_str());
+}
+
+// ---- kernel accesses through a peer pointer (pantheonsim #787, the owner's decision of 2026-12-14: count them) ----
+//
+// A kernel on device 0 loads from device 1's memory, stores to device 2's (or device 1's), and adds atomically to device 3's
+// (an atomic is a load and a store of its word), and loads and stores its own memory too. 32 threads of 4 bytes: 128 bytes each.
+// What the kernel moves is counted as the peer copies are: a load moves bytes from the owner to the kernel's device, a store the
+// other way, and the links spread them by the same rule.
+namespace {
+const char* kPeerPtx = R"(
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry peer_k(.param .u64 src, .param .u64 dst, .param .u64 ctr, .param .u64 own)
+{
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<12>;
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [dst];
+  ld.param.u64 %rd3, [ctr];
+  ld.param.u64 %rd4, [own];
+  mov.u32 %r1, %tid.x;
+  mul.wide.u32 %rd5, %r1, 4;
+  add.u64 %rd6, %rd1, %rd5;
+  add.u64 %rd7, %rd2, %rd5;
+  add.u64 %rd8, %rd4, %rd5;
+  ld.global.u32 %r2, [%rd6];
+  st.global.u32 [%rd7], %r2;
+  atom.global.add.u32 %r3, [%rd3], 1;
+  ld.global.u32 %r4, [%rd8];
+  st.global.u32 [%rd8], %r4;
+  ret;
+}
+)";
+
+std::vector<uint8_t> u64_arg(uint64_t v) {
+  std::vector<uint8_t> b(8);
+  std::memcpy(b.data(), &v, 8);
+  return b;
+}
+
+struct PeerRun {
+  std::string dir;
+  explicit PeerRun(const char* tag) : dir(std::string("/tmp/vgpu-telemetry-test-nvlink-") + tag + "-" + std::to_string(getpid()) + ".d") {
+    setenv("VGPU_TELEMETRY_PATH", dir.c_str(), 1);
+  }
+  ~PeerRun() {
+    ::rmdir(dir.c_str());
+    unsetenv("VGPU_TELEMETRY_PATH");
+  }
+  PeerRun(const PeerRun&) = delete;
+  PeerRun& operator=(const PeerRun&) = delete;
+};
+
+// One launch of peer_k on device 0 of `rt`: src on device `s`, dst on `d`, the counter on `c`, `own` on device 0. Peer access from
+// device 0 to each of those that is not 0 is enabled first (enabling twice is counted, not an error).
+void launch_peer_kernel(runtime::Runtime& rt, int s, int d, int c, bool enable_peers) {
+  const int n = rt.device_count();
+  if (enable_peers)
+    for (int k = 1; k < n; ++k) rt.device(0).memory().set_peer(rt.device(k).memory(), true);
+  auto buffer = [&](int dev) {
+    const uint64_t p = rt.device(dev).memory().alloc(4096);
+    for (uint32_t i = 0; i < 64; ++i) rt.device(dev).memory().store_scalar(p + i * 4, 4, i);
+    return p;
+  };
+  const uint64_t src = buffer(s), dst = buffer(d), ctr = buffer(c), own = buffer(0);
+  runtime::Device& dev = rt.device(0);
+  const uint64_t mod = dev.load_module(kPeerPtx);
+  const ptx::EntryFn* fn = dev.get_function(mod, "peer_k");
+  VCHECK(fn != nullptr);
+  exec::LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  dev.launch(*fn, cfg, {u64_arg(src), u64_arg(dst), u64_arg(ctr), u64_arg(own)}, dev.symbols(mod));
+  VCHECK_EQ(rt.device(c).memory().load_scalar(ctr, 4), 32ull);   // 0 + 32 adds of 1, and the counter's initial word is 0
+  dev.unload_module(mod);
+}
+}  // namespace
+
+VTEST(a_kernel_through_a_peer_pointer_counts_its_loads_and_stores_in_the_peer_matrix) {
+  PeerRun run("kernel4");
+  runtime::Runtime rt(load_gpu("nvidia/h100"), 4);
+  // Peer access is not enabled: a kernel that reaches no peer counts nothing (own-memory accesses are not peer traffic).
+  {
+    runtime::Device& dev = rt.device(0);
+    const uint64_t mod = dev.load_module(kPeerPtx);
+    const uint64_t own = dev.memory().alloc(4096), o2 = dev.memory().alloc(4096);
+    for (uint32_t i = 0; i < 64; ++i) dev.memory().store_scalar(own + i * 4, 4, i);
+    exec::LaunchConfig cfg;
+    cfg.block = {32, 1, 1};
+    dev.launch(*dev.get_function(mod, "peer_k"), cfg, {u64_arg(own), u64_arg(o2), u64_arg(o2 + 256), u64_arg(own + 512)},
+               dev.symbols(mod));
+    telemetry::Shared snap{};
+    VCHECK(telemetry::read_snapshot(&snap, run.dir));
+    for (uint32_t a = 0; a < 4; ++a)
+      for (uint32_t b = 0; b < 4; ++b) {
+        VCHECK_EQ(snap.devices[a].peer_tx_bytes[b], 0ull);
+        VCHECK_EQ(snap.devices[a].peer_rx_bytes[b], 0ull);
+      }
+  }
+  launch_peer_kernel(rt, /*src*/ 1, /*dst*/ 2, /*ctr*/ 3, true);
+  telemetry::Shared snap{};
+  VCHECK(telemetry::read_snapshot(&snap, run.dir));
+  // The load of 128 bytes from device 1: device 1 sent, device 0 received.
+  VCHECK_EQ(snap.devices[1].peer_tx_bytes[0], 128ull);
+  VCHECK_EQ(snap.devices[0].peer_rx_bytes[1], 128ull);
+  // The store of 128 bytes to device 2: device 0 sent, device 2 received.
+  VCHECK_EQ(snap.devices[0].peer_tx_bytes[2], 128ull);
+  VCHECK_EQ(snap.devices[2].peer_rx_bytes[0], 128ull);
+  VCHECK_EQ(snap.devices[2].peer_tx_bytes[0], 0ull);
+  VCHECK_EQ(snap.devices[0].peer_rx_bytes[2], 0ull);
+  // 32 atomics of 4 bytes on device 3: each a load (device 3 to 0) and a store (0 to 3).
+  VCHECK_EQ(snap.devices[3].peer_tx_bytes[0], 128ull);
+  VCHECK_EQ(snap.devices[0].peer_rx_bytes[3], 128ull);
+  VCHECK_EQ(snap.devices[0].peer_tx_bytes[3], 128ull);
+  VCHECK_EQ(snap.devices[3].peer_rx_bytes[0], 128ull);
+  // Nothing between devices that did not touch each other, and nothing for the kernel's own memory.
+  VCHECK_EQ(snap.devices[1].peer_tx_bytes[2], 0ull);
+  VCHECK_EQ(snap.devices[2].peer_tx_bytes[1], 0ull);
+  VCHECK_EQ(snap.devices[0].peer_tx_bytes[0], 0ull);
+  VCHECK_EQ(snap.devices[0].peer_rx_bytes[0], 0ull);
+  uint64_t total_tx = 0, total_rx = 0;
+  for (uint32_t a = 0; a < 4; ++a)
+    for (uint32_t b = 0; b < 4; ++b) {
+      total_tx += snap.devices[a].peer_tx_bytes[b];
+      total_rx += snap.devices[a].peer_rx_bytes[b];
+    }
+  VCHECK_EQ(total_tx, 512ull);
+  VCHECK_EQ(total_rx, 512ull);   // every byte sent is a byte received
+
+  // Over a four-GPU topology file the bytes are spread as the copies are: B over N links, the first B mod N one byte more.
+  const topology::Table t = table(
+      "link 0 1 NV4\n"
+      "link 0 2 NV2\n"
+      "link 0 3 NV6\n");
+  VCHECK_EQ(tx(snap, 0, kAll, &t), 256ull);   // 128 to device 2 and 128 to device 3
+  VCHECK_EQ(rx(snap, 0, kAll, &t), 256ull);   // 128 from device 1 and 128 from device 3
+  VCHECK_EQ(rx(snap, 0, 0, &t), 32ull + 22ull);   // 128 / 4 from device 1; 128 over 6 links is 22 22 21 21 21 21
+  VCHECK_EQ(rx(snap, 0, 3, &t), 32ull + 21ull);
+  VCHECK_EQ(rx(snap, 0, 5, &t), 21ull);           // only the NV6 pair has a link 5
+  VCHECK_EQ(tx(snap, 0, 0, &t), 64ull + 22ull);   // 128 / 2 to device 2; 22 of the 128 to device 3
+  VCHECK_EQ(tx(snap, 0, 2, &t), 21ull);
+  for (uint32_t dev = 0; dev < 4; ++dev) {
+    uint64_t sum_tx = 0, sum_rx = 0;
+    for (uint32_t k = 0; k < 18; ++k) {
+      sum_tx += tx(snap, dev, k, &t);
+      sum_rx += rx(snap, dev, k, &t);
+    }
+    VCHECK_EQ(sum_tx, tx(snap, dev, kAll, &t));
+    VCHECK_EQ(sum_rx, rx(snap, dev, kAll, &t));
+  }
+  // A second launch adds to the first.
+  launch_peer_kernel(rt, 1, 2, 3, false);
+  VCHECK(telemetry::read_snapshot(&snap, run.dir));
+  VCHECK_EQ(snap.devices[1].peer_tx_bytes[0], 256ull);
+  VCHECK_EQ(snap.devices[0].peer_tx_bytes[3], 256ull);
+}
+
+VTEST(a_kernel_through_a_peer_pointer_over_a_two_gpu_file) {
+  PeerRun run("kernel2");
+  runtime::Runtime rt(load_gpu("nvidia/a100"), 2);
+  launch_peer_kernel(rt, 1, 1, 1, true);
+  telemetry::Shared snap{};
+  VCHECK(telemetry::read_snapshot(&snap, run.dir));
+  // 128 loaded, 128 stored and 128 + 128 for the atomics, all against device 1's memory.
+  VCHECK_EQ(snap.devices[0].peer_rx_bytes[1], 256ull);
+  VCHECK_EQ(snap.devices[1].peer_tx_bytes[0], 256ull);
+  VCHECK_EQ(snap.devices[0].peer_tx_bytes[1], 256ull);
+  VCHECK_EQ(snap.devices[1].peer_rx_bytes[0], 256ull);
+  const topology::Table t = table("link 0 1 NV4\n");
+  for (uint32_t k = 0; k < 4; ++k) {
+    VCHECK_EQ(tx(snap, 0, k, &t), 64ull);
+    VCHECK_EQ(rx(snap, 0, k, &t), 64ull);
+    VCHECK_EQ(tx(snap, 1, k, &t), 64ull);
+    VCHECK_EQ(rx(snap, 1, k, &t), 64ull);
+  }
+  VCHECK_EQ(tx(snap, 0, 4, &t), 0ull);
+  // The same bytes over a PCIe pair are not NVLink traffic.
+  const topology::Table pcie = table("link 0 1 PIX\n");
+  VCHECK_EQ(tx(snap, 0, kAll, &pcie), 0ull);
+  VCHECK_EQ(rx(snap, 0, kAll, &pcie), 0ull);
 }
 
 VTEST_MAIN

@@ -32,8 +32,9 @@ for i in range(2 if NOLINKS else 4):
 
 
 # NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
-# or UINT_MAX for all of them. They count the bytes of peer copies; RAW is DATA (the overhead of a real link is not
-# measured); a pair's copy is spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
+# or UINT_MAX for all of them. They count the bytes of peer copies and of a kernel's loads and stores through a peer
+# pointer (an atomic is a load and a store); RAW is DATA unless the calibration of docs/nvlink-traffic.md says otherwise; a
+# pair's bytes are spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
 class FieldValue(ctypes.Structure):
     _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
                 ("latencyUsec", ctypes.c_longlong), ("valueType", ctypes.c_int), ("nvmlReturn", ctypes.c_int),
@@ -129,4 +130,85 @@ for link in (0, 5, 11):
     check(f"device 0 sent 1024 KiB over link {link}", field(0, DATA_TX, link) == (SUCCESS, SUCCESS, 1024), field(0, DATA_TX, link))
     check(f"device 1 received 1024 KiB over link {link}", field(1, DATA_RX, link) == (SUCCESS, SUCCESS, 1024), field(1, DATA_RX, link))
 check("link 12 is still INVALID_ARGUMENT", field(0, DATA_TX, 12)[:2] == (SUCCESS, INVALID_ARGUMENT), field(0, DATA_TX, 12))
+
+# Kernel accesses through a peer pointer (the owner's decision of 2026-12-14): a kernel on device 0 loads 192 KiB of device 1's
+# buffer and stores 192 KiB back into it, and a kernel on device 3 (a pair the file leaves out: the profile's 12 links) loads
+# 192 KiB of device 1's. 192 KiB over 12 links is 16 KiB on each. Written in PTX through the driver API, so it needs no nvcc.
+PTX = b"""
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry copy_k(.param .u64 src, .param .u64 dst)
+{
+  .reg .b32 %r<6>;
+  .reg .b64 %rd<8>;
+  ld.param.u64 %rd1, [src];
+  ld.param.u64 %rd2, [dst];
+  mov.u32 %r1, %ctaid.x;
+  mov.u32 %r2, %ntid.x;
+  mov.u32 %r3, %tid.x;
+  mad.lo.u32 %r4, %r1, %r2, %r3;
+  mul.wide.u32 %rd3, %r4, 4;
+  add.u64 %rd4, %rd1, %rd3;
+  add.u64 %rd5, %rd2, %rd3;
+  ld.global.u32 %r5, [%rd4];
+  st.global.u32 [%rd5], %r5;
+  ret;
+}
+"""
+cuda = ctypes.CDLL(sorted(glob.glob(os.path.join(shim, "libcuda.so.[0-9]*")))[0])
+assert cuda.cuInit(0) == 0
+KIB192 = 192 * 1024
+NTHREADS = KIB192 // 4   # one 4-byte word per thread
+
+
+def run_copy(dev, src, dst):
+    """cuLaunchKernel of copy_k on `dev`, reading `src` and writing `dst` (device pointers, either device's)."""
+    cu_dev, ctx, mod, fn = ctypes.c_int(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    assert cuda.cuDeviceGet(ctypes.byref(cu_dev), dev) == 0
+    assert cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctx), cu_dev) == 0
+    assert cuda.cuCtxSetCurrent(ctx) == 0
+    assert cuda.cuModuleLoadData(ctypes.byref(mod), PTX) == 0
+    assert cuda.cuModuleGetFunction(ctypes.byref(fn), mod, b"copy_k") == 0
+    a, b = ctypes.c_uint64(src), ctypes.c_uint64(dst)
+    params = (ctypes.c_void_p * 2)(ctypes.addressof(a), ctypes.addressof(b))
+    rc = cuda.cuLaunchKernel(fn, NTHREADS // 1024, 1, 1, 1024, 1, 1, 0, None, params, None)
+    rc2 = cuda.cuCtxSynchronize()
+    return rc, rc2
+
+
+assert cudart.cudaSetDevice(3) == 0
+rc = cudart.cudaDeviceEnablePeerAccess(1, 0)
+check("peer access from device 3 to device 1 is enabled", rc == 0, rc)
+assert cudart.cudaSetDevice(0) == 0
+check("a kernel on device 0 loads 192 KiB from device 1 and stores 192 KiB there",
+      run_copy(0, ptr[1].value, ptr[1].value + KIB192) == (0, 0), "launch failed")
+
+# Totals in KiB: device 0 sent the 12 MiB copy and the 192 KiB store, and received the 192 KiB load; device 1 the other way round.
+for fid_tx, fid_rx in ((DATA_TX, DATA_RX), (RAW_TX, RAW_RX)):
+    check(f"device 0 sent 12480 KiB (field {fid_tx})", field(0, fid_tx, ALL) == (SUCCESS, SUCCESS, 12288 + 192), field(0, fid_tx, ALL))
+    check(f"device 0 received 192 KiB (field {fid_rx})", field(0, fid_rx, ALL) == (SUCCESS, SUCCESS, 192), field(0, fid_rx, ALL))
+    check(f"device 1 sent 192 KiB (field {fid_tx})", field(1, fid_tx, ALL) == (SUCCESS, SUCCESS, 192), field(1, fid_tx, ALL))
+    check(f"device 1 received 12480 KiB (field {fid_rx})", field(1, fid_rx, ALL) == (SUCCESS, SUCCESS, 12288 + 192), field(1, fid_rx, ALL))
+for link in (0, 7, 11):
+    check(f"device 0 sent 1040 KiB over link {link} (1024 of the copy, 16 of the store)", field(0, DATA_TX, link) == (SUCCESS, SUCCESS, 1040),
+          field(0, DATA_TX, link))
+    check(f"device 0 received 16 KiB over link {link}", field(0, DATA_RX, link) == (SUCCESS, SUCCESS, 16), field(0, DATA_RX, link))
+check("a pair that is not NVLink (device 0 and 2) carries nothing", field(2, DATA_RX, ALL) == (SUCCESS, SUCCESS, 0), field(2, DATA_RX, ALL))
+
+# Device 3 loads 192 KiB of device 1's buffer into a buffer of its own: the pair 1-3 is not in the file, so the profile's 12 links.
+assert cudart.cudaSetDevice(3) == 0
+own3 = ctypes.c_void_p()
+assert cudart.cudaMalloc(ctypes.byref(own3), 1024 * 1024) == 0
+check("a kernel on device 3 loads 192 KiB from device 1", run_copy(3, ptr[1].value, own3.value) == (0, 0), "launch failed")
+check("device 3 received 192 KiB", field(3, DATA_RX, ALL) == (SUCCESS, SUCCESS, 192), field(3, DATA_RX, ALL))
+check("device 3 received 16 KiB over link 4", field(3, DATA_RX, 4) == (SUCCESS, SUCCESS, 16), field(3, DATA_RX, 4))
+check("device 3 sent nothing (its own store is local)", field(3, DATA_TX, ALL) == (SUCCESS, SUCCESS, 0), field(3, DATA_TX, ALL))
+# Device 1 sent 192 KiB to device 0 and 192 KiB to device 3: 32 KiB on each of its links in all.
+check("device 1 sent 384 KiB in all", field(1, DATA_TX, ALL) == (SUCCESS, SUCCESS, 384), field(1, DATA_TX, ALL))
+check("device 1 sent 32 KiB over link 3", field(1, DATA_TX, 3) == (SUCCESS, SUCCESS, 32), field(1, DATA_TX, 3))
+# A kernel that touches only its own memory adds nothing.
+assert cudart.cudaSetDevice(3) == 0
+check("a kernel on device 3 over its own memory", run_copy(3, own3.value, own3.value + KIB192) == (0, 0), "launch failed")
+check("...adds no traffic", field(3, DATA_RX, ALL) == (SUCCESS, SUCCESS, 192), field(3, DATA_RX, ALL))
 sys.exit(1 if fails else 0)

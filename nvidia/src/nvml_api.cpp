@@ -1162,7 +1162,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count
         v.value.ullVal = pcie_count(v.fieldId);
         v.nvmlReturn = NVML_SUCCESS;
         break;
-      // NVLink traffic (#787): the bytes of peer copies over the card's links, in KiB, a count that only grows.
+      // NVLink traffic (#787): the bytes of peer copies and of kernel accesses through a peer pointer over the card's links, in KiB, a count that only grows.
       // scopeId names the link, or is UINT_MAX for all of them. RAW is DATA (the protocol overhead is not
       // measured) and the spread over a pair's links is even (modelled); vgpu/nvlink_traffic.hpp has the rules.
       // A card without NVLinks has no such counter.

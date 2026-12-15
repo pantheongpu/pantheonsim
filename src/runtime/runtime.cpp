@@ -1185,6 +1185,11 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
   exec::LaunchConfig cfg = in_cfg;
   cfg.device_ordinal = ordinal_;
   cfg.device_count = device_count_;
+  // Peer accesses of the kernel (loads and stores through a peer pointer) become NVLink traffic when the launch ends, however it ends.
+  struct PeerFlush {
+    Device* d;
+    ~PeerFlush() { d->flush_peer_access(); }
+  } peer_flush{this};
   if (!cfg.textures && !textures_.empty()) cfg.textures = &textures_;
   // Every kernel loaded on the device, for the child grids a kernel launches.
   std::shared_ptr<const exec::KernelTable> kernels;

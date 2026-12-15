@@ -626,7 +626,28 @@ const MemoryManager::Allocation& MemoryManager::resolve_scalar(uint64_t addr, ui
                                                                uint64_t* base_out, bool writing,
                                                                bool page_slack) const {
   if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
-  return resolve(addr, len, op, base_out, writing, page_slack);
+  const Allocation& a = resolve(addr, len, op, base_out, writing, page_slack);
+  note_peer_access(addr, len, writing);   // a miss only: the thread's memory holds this device's own allocations, never a peer's
+  return a;
+}
+
+void MemoryManager::note_peer_access(uint64_t addr, uint64_t len, bool writing) const {
+  if (!is_device_va(addr) || (addr >= va_base_ && addr - va_base_ < kDeviceVaStride)) return;
+  const size_t w = (addr - kDeviceVaBase) / kDeviceVaStride;
+  (writing ? peers_->written_bytes : peers_->read_bytes)[w].fetch_add(len, std::memory_order_relaxed);
+  if (!peers_->dirty.load(std::memory_order_relaxed)) peers_->dirty.store(true, std::memory_order_relaxed);
+}
+
+bool MemoryManager::take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t written[kDeviceVaWindows]) {
+  if (!peers_->dirty.load(std::memory_order_relaxed)) return false;
+  peers_->dirty.store(false, std::memory_order_relaxed);
+  bool any = false;
+  for (size_t w = 0; w < kDeviceVaWindows; ++w) {
+    read[w] = peers_->read_bytes[w].exchange(0, std::memory_order_relaxed);
+    written[w] = peers_->written_bytes[w].exchange(0, std::memory_order_relaxed);
+    any |= (read[w] | written[w]) != 0;
+  }
+  return any;
 }
 
 // The allocation a read() or write() of `len` bytes at `addr` lies in. A kernel's 16-byte access (LDG.128, STG.128, and an unaligned
@@ -637,7 +658,10 @@ const MemoryManager::Allocation& MemoryManager::resolve_scalar(uint64_t addr, ui
 const MemoryManager::Allocation& MemoryManager::resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
                                                              bool writing) const {
   if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
-  return resolve(addr, len, op, base_out, writing);
+  const Allocation& a = resolve(addr, len, op, base_out, writing);
+  // A kernel's 16-byte vector access comes here per lane; a longer one is a host copy (or a bulk instruction), which is not counted.
+  if (len <= 16) note_peer_access(addr, len, writing);
+  return a;
 }
 
 bool MemoryManager::batch_faults_clear(bool store) const {
