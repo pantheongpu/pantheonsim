@@ -37,7 +37,7 @@ t4 = {k: v for k, v in t4_s.items() if good(t4_s, t4_t, k)}
 cands = {}
 for key, (L, st) in a10g.items():
     i, o, m, n, k, ta, tb = key
-    if st != 'ok' or m < 64 or n < 64 or m * n * k > 1 << 24 or (i == 'tf32' and m * n * k < 1 << 21):
+    if st != 'ok' or m < 64 or n < 64 or m * n * k > 1 << 24 or (i == 'tf32' and m * n * k < 1 << 21):   # 2^21: the RTX 3060's boundary (see gen_table.py: the sm_89 cards switch at 2^18, so [2^18, 2^21) is not covered)
         continue
     if i in ('f16',):
         if key not in t4 or t4[key][1] != 'ok':

@@ -26,12 +26,19 @@
 //     (for m, n >= 256 with a small k, and a few (m, n) pairs, the card keeps the FP32 kernel up to 2^22-2^24).
 //     That is the rule used here; it follows the card's choice of kernel for the sizes real programs use
 //     and is the one thing this file does not take from a measurement of every size.
+//   * That boundary is a property of the card's model, not of cuBLAS: on the sm_89 L4 and L40S (AWS g6, g6e, 2026-12-15, nvidia/tests/data/card/sm89-*/
+//     cublas_tc_gemm.sweep.txt) the card ran the TF32 kernel from the sweep's first point, 128x128x16 (m n k = 2^18), where the RTX 3060 prints FP32. The
+//     profile key numerics.cublas_tf32_min_mnk carries it (absent: 2^21). On those two profiles 2^18 is the lowest MEASURED point, an upper bound of the
+//     card's true boundary (nothing smaller than 128x128x16 was run), used as the value.
 #pragma once
 
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+
+// Defined by the runtime (nvidia/src/runtime_api.cpp): the profile's numerics.cublas_tf32_min_mnk for a device. Only the cuBLAS shims call it.
+extern "C" long long vgpu_cublas_tf32_min_mnk_v1(int device);
 
 namespace vgpu::gemmround {
 
@@ -106,19 +113,22 @@ inline bool tf32_overridden_off() {
 }
 
 // Whether the card's heuristic picks a tensor-core kernel for an m x n x k product (see the top of this file).
-inline bool tensor_core_shape(int64_t m, int64_t n, int64_t k) {
-  return m >= 4 && n >= 2 && k >= 1 && m * n * k >= (int64_t(1) << 21);
+// `min_mnk` is the profile's numerics.cublas_tf32_min_mnk: 2^21 by default (the RTX 3060's boundary, measured), the sm_89 L4 and L40S have a lower one.
+inline constexpr int64_t kDefaultMinMnk = int64_t(1) << 21;
+inline bool tensor_core_shape(int64_t m, int64_t n, int64_t k, int64_t min_mnk = kDefaultMinMnk) {
+  return m >= 4 && n >= 2 && k >= 1 && m * n * k >= min_mnk;
 }
 
 // The rounding in force for one product, given the format its compute type asks for (Kind::None with
 // `explicit_kind` false: the handle's math mode decides).
 inline Kind effective(Kind requested, bool explicit_kind, bool pedantic_compute, int math_mode, int64_t m, int64_t n,
-                      int64_t k) {
+                      int64_t k, int64_t min_mnk = kDefaultMinMnk) {
   Kind kind = Kind::None;
   if (explicit_kind) kind = requested;
   else if (!pedantic_compute) kind = (math_mode & 3) == 3 ? Kind::Tf32 : (math_mode & 3) == 1 ? Kind::Fp16 : Kind::None;
   if (kind == Kind::Tf32 && tf32_overridden_off()) kind = Kind::None;
-  if (kind != Kind::None && !tensor_core_shape(m, n, k)) kind = Kind::None;
+  // (only the TF32 boundary is a profile value: FP16 and BF16 keep the RTX 3060's)
+  if (kind != Kind::None && !tensor_core_shape(m, n, k, kind == Kind::Tf32 ? min_mnk : kDefaultMinMnk)) kind = Kind::None;
   return kind;
 }
 
