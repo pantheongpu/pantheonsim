@@ -308,9 +308,22 @@ void amd_cndmask() {
 #endif
 }
 
+// The SASS check below is about the tier's store path (h_global's run buffer, tier_put). The nightly "SASS and PTX" workflow runs this suite
+// again with VGPU_TIER=0, which sends a SASS kernel through the plain interpreter instead, whose stores still make the fortified calls; so
+// the test sets the tier on for itself (whatever the environment said) and puts the variable back afterwards. The tier reads the variable once, at
+// the first SASS launch of the process, which is in the SASS test below: nothing before it launches SASS.
 struct Scoped {
-  Scoped() { ::setenv("VGPU_THREADS", "1", 1); }
-  ~Scoped() { ::unsetenv("VGPU_THREADS"); }
+  std::string tier_;
+  bool had_tier_ = false;
+  Scoped() {
+    ::setenv("VGPU_THREADS", "1", 1);
+    if (const char* t = ::getenv("VGPU_TIER")) { had_tier_ = true; tier_ = t; }
+    ::unsetenv("VGPU_TIER");
+  }
+  ~Scoped() {
+    ::unsetenv("VGPU_THREADS");
+    if (had_tier_) ::setenv("VGPU_TIER", tier_.c_str(), 1);
+  }
 };
 
 }  // namespace
