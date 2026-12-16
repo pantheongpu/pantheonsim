@@ -447,7 +447,7 @@ not bit-reproducible: this decoder's is an exact one with the mismatch control, 
 level in a few percent of the samples of an intra picture and the differences carry into the pictures predicted from
 it. The tests therefore compare each frame with the card's pixels (`nvidia/tests/data/nvdec/mpeg2`, 48 streams)
 within 6 levels in at most a quarter of the samples, while every callback
-of 100 streams in 155 runs (16 648 lines, `nvcuvid_mpeg2.rtx3060.txt`) is the card's exactly: frame pictures
+of 100 streams in 155 runs (16 648 lines, `nvcuvid_mpeg2.rtx3060.txt.gz`) is the card's exactly: frame pictures
 (I, P and B), field pictures with second fields, dual prime, pulldown, sequence changes, damaged and truncated streams.
 Not reproduced: MPEG-1 (the card decodes it and reports it as codec MPEG-1; here it is not decoded and its
 capabilities are reported unsupported), 4:2:2 and 4:4:4 (refused as on the card), the scalable extensions,

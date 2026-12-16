@@ -6,7 +6,7 @@
 # parameters, display order, timestamps) and whether every displayed frame is within bounds of the
 # card's (the pixel files in nvidia/tests/data/nvdec/mpeg2: MPEG-2 leaves the inverse DCT to the
 # decoder, so VirtualGPU's frames differ from the card's by a level in a few percent of the samples);
-# nvcuvid_mpeg2.rtx3060.txt is what the card printed.
+# nvcuvid_mpeg2.rtx3060.txt.gz is what the card printed.
 #
 # Not reproduced, and left out of the comparison here (the card's transcript has them):
 #   - MPEG-1 (the card decodes it; VirtualGPU's NVDEC reports it unsupported): the "caps MPEG1"
@@ -27,7 +27,7 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 . "$root/tests/shim_guard.sh"
 shim="${VGPU_BUILD_DIR:-$root/build}/shim"
 here="$root/nvidia/tests/e2e"
-golden="$here/nvcuvid_mpeg2.rtx3060.txt"
+golden="$here/nvcuvid_mpeg2.rtx3060.txt.gz"  # gzip -9n of what the card printed; read with gzip -dc
 data="$root/nvidia/tests/data"
 inc="$root/nvidia/third_party/nvdec_include"
 out="${TMPDIR:-/tmp}/vgpu_e2e_nvcuvid_mpeg2_$$"
@@ -78,7 +78,7 @@ if [[ $mode == sim ]] && ! require_shim_libs "$shim" "$out"; then exit 0; fi
 status=0
 "${env_prefix[@]}" "$out" "${args[@]}" "$data" >"$out.txt" 2>"$out.err" || status=$?
 if [[ $mode == card && $update == 1 ]]; then
-  cp "$out.txt" "$golden"; echo "wrote $golden"; exit 0
+  gzip -9nc "$out.txt" >"$golden"; echo "wrote $golden"; exit 0
 fi
 # Leave the skipped streams' sections out of the golden file, and in a simulator run what it does not reproduce.
 filter() {
@@ -88,12 +88,12 @@ filter() {
     sim == 1 && (delay || /^caps MPEG1 /) { next }
     !drop { print }' "$1"
 }
-filter "$golden" >"$out.want"
+gzip -dc "$golden" | filter /dev/stdin >"$out.want"
 filter "$out.txt" >"$out.got"
 if diff -u "$out.want" "$out.got"; then
   echo "PASS nvcuvid_mpeg2: $(wc -l <"$out.got") lines identical to the RTX 3060's"
 else
-  echo "FAIL nvcuvid_mpeg2: output differs from nvcuvid_mpeg2.rtx3060.txt"; cat "$out.err"; exit 1
+  echo "FAIL nvcuvid_mpeg2: output differs from nvcuvid_mpeg2.rtx3060.txt.gz"; cat "$out.err"; exit 1
 fi
 cat "$out.err"
 [[ $status == 0 ]] && echo PASS

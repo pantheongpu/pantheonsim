@@ -6,7 +6,7 @@
 // inverse DCT to the decoder within a tolerance: the frames of a decoder other than the card's
 // are compared with the card's pixel files (nvidia/tests/data/nvdec/mpeg2) within bounds.
 //
-// One line per fact. nvcuvid_mpeg2.rtx3060.txt is what the card printed;
+// One line per fact. nvcuvid_mpeg2.rtx3060.txt.gz is what the card printed;
 // run_nvcuvid_mpeg2.sh compares this program's output with it.
 //
 //   nvcuvid_mpeg2 [--dump DIR] [--golden DIR [--update]] [--only NAME] [--file PATH] [--skip NAME,NAME] [--extra] DATA_DIR
