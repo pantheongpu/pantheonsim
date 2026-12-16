@@ -879,6 +879,9 @@ static void raw_sdpa_backward(cudnnHandle_t handle) {
   cudnnBackendFinalize(vp);
   const cudnnStatus_t st = cudnnBackendExecute(handle, plan, vp);
   cudaDeviceSynchronize();
+  if (st != CUDNN_STATUS_SUCCESS)   // the card's refusal, kept in the log (the H100 failed this check and the reason was not printed)
+    std::printf("     %s: cudnnBackendExecute returned %d (%s), cudaDeviceSynchronize %s\n", c.name.c_str(), (int)st, cudnnGetErrorString(st),
+                cudaGetErrorString(cudaGetLastError()));
   expect(c.name + " runs", st == CUDNN_STATUS_SUCCESS);
   if (st == CUDNN_STATUS_SUCCESS) {
     Ref fref = ref;

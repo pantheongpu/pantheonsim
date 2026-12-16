@@ -5705,6 +5705,10 @@ add_test(NAME tcpapers_khattak_fp8_model
 # RTX PRO 6000 (clamp every 16 products against one clamp), and the first vectors of the H100 mma.sync and wgmma FP8 files against via_f16 and the Hopper wgmma rule.
 add_test(NAME tcpapers_h100_card_replicas
          COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/h100_card_replicas.py ${CMAKE_SOURCE_DIR})
+# cuDNN's FP8 attention on an H100 (raw O8 dumps of 13 fixed and the sweep configurations, nvidia/tests/data/card/h100): the formula that reproduces every byte
+# (tools/tcpapers/fp8_attention_fit.py --check; P is not normalized before its E4M3 rounding); needs no GPU.
+add_test(NAME tcpapers_fp8_attention_fit
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_attention_fit.py ${CMAKE_SOURCE_DIR} --check)
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES
