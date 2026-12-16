@@ -36,6 +36,26 @@ profile key (`profile.hpp`, `profile.cpp`, `memo.cpp` digest, `main.cpp`, the SI
 build or run, so it is not in this change. **Done in the numerics-2026-12-17 change (written without a build; first run in CI):** key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
 h100 and rtx-pro-6000), digests of every other profile unchanged, hold the hash to the committed log.
 
+## Offline fit of the FP8 attention P quantization (2026-12-16)
+
+`tools/tcpapers/fp8_attention_fit.py` searches 972 variants of the formula against the 13 committed raw O8 dumps (3,328 bytes). **Measured fit, 100%:** one
+variant reproduces **every byte of all 13 dumps** (the documented formula reproduces 2,533 of 3,328 and 6 dumps): P is **not normalized before it is quantized**.
+`e_j = exp(S_j - rowmax)` is multiplied by `scale_S` and rounded to E4M3 (nearest even, saturating); the second GEMM runs on those values; the result is multiplied by
+`descale_S` and `descale_V` and **divided by the row sum of the unquantized `e_j`** at the end; then `scale_O` and E4M3 again. This is flash-attention's
+unnormalized-P form (the earlier nine variants all normalized first, which is why none fitted). Limits, stated plainly: **all 13 dumps have Skv = 8 (one softmax block), D = 16
+and 2 heads**; variants that differ only in the precision of the sum (exact or float32) or of the intermediate P (f64, f32, f16) fit equally, so the data do not choose between them; a
+longer sequence may add a running-max rescale (several blocks) that these dumps cannot show. The probe now has a `PROBE_SWEEP=1` mode (random inputs, other
+sizes, other scale combinations, `PROBE_DUMP` also writes Q, K, V and O as text) to test the fit out of sample: **it has not been run on a card** (the 2026-12-16 attempt got no H100: Lambda
+had no `gpu_1x_h100_sxm5` capacity for 60 minutes, one instance never left `booting`; nothing was billed that is known, ledger `lambda-h100-ledger3.md`). `tcpapers_fp8_attention_fit` holds the fit to the 13 dumps. The simulator
+is **not changed**: its documented formula (`cudnn_backend.cpp`, normalized softmax then `round_to(E4M3, p * scale_S)`) disagrees with the card on 6 of 13 configurations, and a rule keyed to the h100
+profile needs a build and the sweep first.
+
+Also added, still **unrun on a card** (the same missing session): `nvidia/tools/h100_probes/lt_rowwise_sweep.cu` (324 cells of m, n, k and leading dimensions, tensor-wise control and
+outer-vector scales, status per cell: separates the 8-byte leading dimension from the outer-vector mode), the `raw SDPA backward ... sink` check now prints the status and error text
+of `cudnnBackendExecute` when it fails, `nvidia/tools/h100_probes/remote.sh` (the whole session: toolkit + `cuda-compat-13-0` on the loader path, the standard session, the sweeps, `gdb -batch` backtraces of
+`lowprec-lt` and `lowprec-sparselt`, every `mma_forms` hash with `MMA_FORMS_RECORD=1`). The `lt_blockscaled_paths` n = 3 status is already printed by the current test on a cc 9 card. Items 1 to 4 and 6 of the
+list stay **unknown** until that session runs.
+
 ## What was and was not kept (the main limit)
 
 `card/h100/summary.txt` holds one line a check: the exit code and the last line of output. The per-check logs (`native/<prog>.txt`,
