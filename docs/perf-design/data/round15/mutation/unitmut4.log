@@ -1,5 +1,0 @@
-test_jit_resid none: rc=0 failed_tests=0 3/3 tests passed 
-test_jit_resid ctl_budget: rc=1 failed_tests=1 2/3 tests passed [ FAIL ] jit_graph_regions_equal_the_model_of_the_run_loop
-test_jit_resid ctl_budget_dec: rc=1 failed_tests=1 2/3 tests passed [ FAIL ] jit_graph_regions_equal_the_model_of_the_run_loop
-test_jit_resid ctl_cont_nogate: rc=1 failed_tests=1 2/3 tests passed [ FAIL ] jit_graph_regions_equal_the_model_of_the_run_loop
-=== done 10:28:08

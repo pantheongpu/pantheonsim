@@ -114,8 +114,8 @@ f16 vectors, 63 percent of bf16 ones); it is not MMA-Sim's own `exact_sum`.
 A second published model per AMD card, opt-in `VGPU_MFMA_MODEL=khattak` ([../matrix-numerics.md](../matrix-numerics.md)), run as one more column of
 `mmasim_xcheck` (`g++ -std=c++20 -O2 -I include -I amd/src tools/mmasim/mmasim_xcheck.cpp`, then `run --n 40000 --seed S --filter CDNA --show 3`;
 on the pantheonsim.com host, 2 cores, no network). 40,000 vectors a form; the E_FDPA transcription handles only part of the vectors (the "exact
-window"). "Finite" is the mismatches in which neither result is an infinity or a NaN. Full output: [mmasim/khattak-run-seed1.txt](mmasim/khattak-run-seed1.txt),
-[seed 2](mmasim/khattak-run-seed2.txt). Neither side is a card: this is two published models against each other, as read by us.
+window"). "Finite" is the mismatches in which neither result is an infinity or a NaN. Full output: [mmasim/khattak-run-before-step13-seed1.txt](mmasim/khattak-run-before-step13-seed1.txt),
+[seed 2](mmasim/khattak-run-before-step13-seed2.txt). Neither side is a card: this is two published models against each other, as read by us.
 
 | Form | MMA-Sim model | Mismatches, seed 1 (finite) | Seed 2 (finite) |
 |---|---|---|---|

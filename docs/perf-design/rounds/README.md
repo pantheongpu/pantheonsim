@@ -3,6 +3,8 @@ This directory holds the complete, unedited measurement log that used to be `doc
 [../../performance.md](../../performance.md) first: it is the overview (how fast, which knobs, what did not pay off). Come here for the evidence
 behind a number: the machine, the commands, the A/B tables, the mutation checks and the dead ends.
 
+Note (2026-12 cleanup): the raw machine-readable dumps under `../data/` (every `*.json` and `*.log` file, and the `*.txt` dumps over 12 KB, 1.58 MB in all) were removed. Names in the rounds that cite them, such as `ab.json` or `same-bits.log`, no longer exist; the result tables and numbers are stated in the round text, and the scripts that produced them are kept in `../data/<round>/` (history has the dumps).
+
 Note: the rounds that built and measured the host-GPU modes (sp14, sp15, sp42 to sp45, sp59 to sp69, sp75, sp76) were removed from this log on 2026-11-18 together with the feature; released versions keep it.
 
 The text of the eleven files, concatenated in order, is the old page (plus the sections *Round sp40* and *Round sp41*, which were written on
