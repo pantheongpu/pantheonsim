@@ -56,6 +56,26 @@ for inc, name in (("tc86_card_vectors.inc", "Ampere"), ("tc90_card_vectors.inc",
     check(want is not None and len(vecs) >= 8 and got == {(want[0], want[1], "rz")},
           "%s: %d recorded card results leave %s; the simulator's %s rule is chunk %s, %s extra bit(s), toward zero" % (inc, len(vecs), sorted(got), name, want[0] if want else "?", want[1] if want else "?"))
 
+# 2b. the corners of the subnormal range as each card printed them (tools/fttn/tc_corners.cu), held to the rule the card's profile names
+corner_want = {"ampere": {"S1": 0x0000, "S2": 0x41, "R1": 0x006b1f35, "R2": 0, "R3": 0x00411fcd, "R4": 0},
+               "hopper": {"S1": 0x0001, "S2": 0x42, "R1": 0x006b1f35, "R2": 0, "R3": 0x00411fcc, "R4": 0},
+               "volta": {"S1": 0x0000, "R4": 0}}
+cdir = os.path.join(root, "nvidia", "tests", "data", "card")
+seen = 0
+for card_name in sorted(os.listdir(cdir)):
+    cf = os.path.join(cdir, card_name, "corners.txt")
+    pf = os.path.join(root, "nvidia", "profiles", card_name + ".yaml")
+    if not (os.path.exists(cf) and os.path.exists(pf)):
+        continue
+    ts = re.search(r"^\s*tensor_sum:\s*(\w+)", open(pf).read(), re.M)
+    rule_name = ts.group(1) if ts else None
+    got = {m.group(1): int(m.group(2), 16) for m in re.finditer(r"^(S[12]|R[1-4]) \S+ -> \S+\s+0x([0-9a-f]+)", open(cf).read(), re.M)}
+    want = corner_want.get(rule_name)
+    seen += 1
+    check(want is not None and len(got) >= 2 and all(want[k] == v for k, v in got.items()),
+          "%s: the card's %d recorded corner(s) %s are the %s rule's (profile tensor_sum: %s)" % (card_name, len(got), ",".join(sorted(got)), rule_name, rule_name))
+check(seen >= 5, "%d cards have a corners.txt next to a profile" % seen)
+
 # 3. the AMD card-run analysis on synthetic cards
 vecs_all = None
 with tempfile.TemporaryDirectory() as tmp:

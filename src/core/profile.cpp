@@ -107,7 +107,8 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
         key != "tensor_sum_published" && key != "tensor_sum_fp8" && key != "tensor_sum_fp8_chunk" && key != "tensor_sum_fp8_grid" &&
         key != "tensor_sum_fp8_out_bits" && key != "tensor_sum_wgmma_fp8" && key != "tensor_sum_wgmma_fp8_chunk" &&
         key != "tensor_sum_wgmma_fp8_grid" && key != "tensor_sum_wgmma_fp8_out_bits" && key != "tensor_sum_wgmma" &&
-        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "cublas_splitk" && key != "cublas_tf32_min_mnk")
+        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_tf32_min_mnk" &&
+        key != "cudnn_rope_alone")
       fail(origin, "numerics: unknown key '" + key + "'");
   }
   // The tensor-core sum is read by the NVIDIA engines only. On another vendor's profile it would be a property nothing consults.
@@ -221,11 +222,17 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
   form_sum("tensor_sum_tcgen05", {FormSum::Hopper}, p.numerics.tensor_sum_tcgen05);
   form_sum("tensor_sum_m8n8k4", {FormSum::Volta, FormSum::ChainCLast}, p.numerics.tensor_sum_m8n8k4);
   form_sum("tensor_sum_sparse", {FormSum::Ampere}, p.numerics.tensor_sum_sparse);
+  if (n.map.count("tensor_int_sat_blocks")) {
+    const std::string name = get_str(n, "tensor_int_sat_blocks", origin);
+    if (name != "block" && name != "once") fail(origin, "numerics.tensor_int_sat_blocks must be block or once, got: " + name);
+    p.numerics.tensor_int_sat_once = name == "once";
+  }
   if (n.map.count("cublas_tf32_min_mnk")) {
     const int64_t v = get_int(n, "cublas_tf32_min_mnk", origin);
     if (v < 1 || v > (int64_t(1) << 40)) fail(origin, "numerics.cublas_tf32_min_mnk must be between 1 and 2^40");
     p.numerics.cublas_tf32_min_mnk = v;
   }
+  if (n.map.count("cudnn_rope_alone")) p.numerics.cudnn_rope_alone = get_bool(n, "cudnn_rope_alone", origin);
   // The cuBLAS split-K table: optional; none, or the table measured on a T4 or an A10G.
   if (n.map.count("cublas_splitk")) {
     const std::string name = get_str(n, "cublas_splitk", origin);

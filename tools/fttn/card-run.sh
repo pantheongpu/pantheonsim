@@ -21,7 +21,8 @@
 #   (done 2026-11-17: an RTX PRO 6000 Blackwell Server Edition, g7e.2xlarge, sm_120: the Hopper rule, measured; a Tesla T4, g4dn.xlarge:
 #    float_half_forms -DNO80 prints the RTX 3060's lines, half_form_30 among them)
 #   (done 2026-12-07: a Tesla V100-SXM2, AWS p3dn.24xlarge (p3.2xlarge no longer exists), sm_70, nvcc 12.3; an 8-GPU host needs the `awk 'NR==1'` of the compute_cap lines, a `head -1` there ends in SIGPIPE under pipefail)
-#   any Ampere / Ada / Hopper card                step 4 (R1, R3, R4 have no card run; S1, S2 only on the RTX 3060)
+#   (done 2026-12-16: A10G g5.xlarge (sm_86), L40S g6e.xlarge (sm_89), Tesla T4 g4dn.xlarge, RTX PRO 6000 Server g7e.2xlarge: the whole script; the Ampere rule reproduces 100% of the A10G, L40S and T4 dumps, the Hopper rule of the RTX PRO 6000's)
+#   nothing else is wanted of FTTN on NVIDIA but a B200 (above) and an H100 PCIe / NVL, L4, RTX 4090 of their own models (inferred from their architecture's rule today)
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 out="$(mkdir -p "${1:?usage: $0 <out-dir> [fttn-dir]}" && cd "$1" && pwd)"

@@ -27,13 +27,13 @@ Hopper engine dumps) were not kept: the findings drawn from them are stated belo
 | `lowprec-lt` | rc 134 (SIGABRT) in group `scalemix`, after `RUN scalemix/outer_b128_e4m3` (the last line); no backtrace, no stderr message beyond the shell's `Aborted`; the transcript was deleted by the runner | consistent with the `lt_paths` finding that outer-vector scales are not supported at small shapes on Hopper; the abort itself (the probe not checking a status) is the probe's, not the card's. **Inferred**, not shown |
 | `lowprec-sparselt` | rc 139 (SIGSEGV) in group `alphabeta`, after `RUN alphabeta/e4m3_f16_alphavec`; consistent with `sparselt_paths` failing the alpha-vector attribute and plan | the probe goes on with a plan the library refused; probe bug, **inferred** |
 | `dnn-fp8-attention` / `-frontend` | both FAIL as on sm_120, same two lines, with both amax checks `ok`. The 13-configuration probe (`dnn-fp8-attention-probe.log`, raw bytes in `fp8attn/`): with unit scales or a uniform input every one of 256 bytes matches the documented formula (scale_O 1 and 4, descale_V 1 and 2 included), so **`scale_O` is honoured and is not a factor of two or a flush**; with random data 145 of 256 bytes match (132 at scale_S 100, 140 at scale_O 3), the best variant is `no_quant_P` at 177 of 256 and no variant of the nine reaches 256 | the earlier reading ("scale_O is not the documented formula") is **wrong for the H100**: the difference is in how the softmax P is quantized, which none of the nine variants reproduces. Not implemented: no rule is determined |
-| `cudnn-dnn_frontend_ops` | the only fails are `rotary embedding alone` and `rotary embedding backward alone`: cuDNN **plans** both on cc 9.0 (no engine on the RTX 3060). Every other refusal (MoE, upsampling, block mask, resampling) holds on the H100 | the test no longer asserts that refusal from cc 9.0; the simulator still refuses these graphs for the h100 profile, which disagrees with the card: **finding**, not changed |
+| `cudnn-dnn_frontend_ops` | the only fails are `rotary embedding alone` and `rotary embedding backward alone`: cuDNN **plans** both on cc 9.0 (no engine on the RTX 3060). Every other refusal (MoE, upsampling, block mask, resampling) holds on the H100 | the test no longer asserts that refusal from cc 9.0; the h100 profile now plans these graphs as the card does (`numerics.cudnn_rope_alone: true`, measured on this card; other cc 9.0 profiles keep the refusal), held by `e2e_dnn_rope_alone` |
 | `cudnn-dnn_attention` | one fail: `raw SDPA backward operation, half, sink runs` (the unified-engine sink forward and backward checks before it pass); the log is full of `ARCH_MISMATCH` warnings for the SDPA engines that do not run on cc 9.0, which are normal | the raw backward descriptor for a sink on a Hopper is refused or fails in `finalize`; the reason is not in the log. **Finding**, not changed |
 
 What this changes in the plan under "Order of work": step 1 is done except the two probes (n=16 row-wise scales; n=3 status); step 2's alignment-on-cc-9.0 item is
 dropped (the H100 does not show it), and the clamp item is now **measured for sm_90 and sm_120** and **held back on purpose**: the rule would be a new
 profile key (`profile.hpp`, `profile.cpp`, `memo.cpp` digest, `main.cpp`, the SIMD `tile_i32` call and the interpreter's second integer path) that this session could not
-build or run, so it is not in this change. Next change, with a build: key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
+build or run, so it is not in this change. **Done in the numerics-2026-12-17 change (written without a build; first run in CI):** key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
 h100 and rtx-pro-6000), digests of every other profile unchanged, hold the hash to the committed log.
 
 ## What was and was not kept (the main limit)
@@ -78,8 +78,7 @@ Not failures, for completeness: `dsmem_cluster`, `cooperative_cluster`, `setmaxn
 - `e2e_fp8_h100_card` (`nvidia/tests/e2e/run_fp8_h100_card.sh`): the 10,000 recorded H100 `mma.sync` vectors with an f32 accumulator through a real `mma.sync` on the
   `h100` profile, SASS and PTX engines, must give 0 mismatches. The two f16-accumulator files are **reported, not enforced** (see below). **Written without being run.**
 
-**Where the simulator is known to disagree and nothing is held to it, on purpose:** the `s8_m16n8k32_satfinite` clamp (the simulator gives the RTX 3060's hash on every
-profile, the sm_120 card gives another; a test holding it to the card would fail until the rule is profile-gated), the FP8 `lt_paths` alignment on cc 9.0, and the
+**The `s8_m16n8k32_satfinite` clamp is now profile-gated** (`numerics.tensor_int_sat_blocks: once` on `nvidia/h100` and `nvidia/rtx-pro-6000-server`, **measured** on one card of each; `e2e_mma_forms` holds both to the card hash 78eaef8c79913f66 and every other profile to the 3060's; the h100-pcie, h100-nvl, rtx-pro-6000, -max-q and other sm_100/sm_120 profiles keep `block`, UNVERIFIED). **Where the simulator is known to disagree and nothing is held to it, on purpose:** the FP8 `lt_paths` alignment on cc 9.0, and the
 FP8 attention `scale_O` formula. These are findings, not fixed here.
 
 ## The FP8 `mma.sync` vectors: H100 against sm_120
@@ -114,5 +113,5 @@ this; **do not fit anything to the f16 NaN cases until the simulator's own resul
 
 1. One short card session (any H100, about 3 minutes, keep every log): `mma_forms`, `lt_paths`, `lt_blockscaled_paths`, `sparselt_paths`, `dnn_frontend_ops`, `dnn_attention`,
    `dnn_fp8_attention_probe` and the two `lowprec` probes with `--group` one at a time. This turns every "inferred" above into measured or wrong.
-2. No card: gate the `s8` `.satfinite` clamp on the profile (sm_120: once; keep 3060 and sm_89), apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
+2. No card: (the `s8` `.satfinite` clamp is gated, above) apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
 3. After CI has run the two new tests: if `e2e_fp8_h100_card` passes, `numerics.tensor_sum_fp8: via_f16` on the h100 profile can be `measured` (profile files are another agent's, not touched here).
