@@ -31,11 +31,12 @@ if ! require_shim_libs "$shim" "$tmp/gemm"; then exit 0; fi
 fails=0
 # the products the survey found of another structure: not in the tables, so not compared
 odd() { grep -v -e '^splitk bf16 f32 64x64x4096 NT alpha beta 1.3 0.7:' -e '^splitk f16 f16 64x128x1536 NN alpha beta:' "$1"; }
-# the K sweep at the K the survey covers (64, 128, 256, 512, 1024 at 128x128); the other K are off its grid
-# (f16 128x128x1024 is "odd" on both cards; the TF32 lines on the grid ARE compared: the cards ran the tensor-core kernel from K = 16 and the profiles name
-#  numerics.cublas_tf32_min_mnk = 2^18, so the TF32 inputs convert as on the card from K = 64 (m n k = 2^20); K = 128..1024 reproduce. The K = 64 line (checksum 0xe2ee34e2...) still differs from the card's in the last bits (the sum, not the rounding: CI 2026-12-15, class tf32 on both), so it is NOT compared. The off-grid TF32 lines (K = 16, 32, 48, 96, 192, 384) stay NOT compared and
-#  unverified, as does every TF32 product of m n k in [2^18, 2^21) the survey did not cover: nvidia/docs/cublas.md)
-ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:' "$1" | grep -v -e '^f16 f16 128x128x1024 NN:' -e '^tf32 f32 128x128x64 NN:'; }
+# the K sweep: the f16 and bf16 lines at the K the survey covers (64, 128, 256, 512, 1024 at 128x128; the other K are off its grid, and f16 128x128x1024 is "odd" on both
+# cards), and EVERY TF32 line (K = 16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 1024): the cards ran the tensor-core kernel from K = 16, the profiles name
+# numerics.cublas_tf32_min_mnk = 2^18, and the slices the card cuts K into are table rows (nvidia/src/cublas_splitk_l{4,l40s}.inc; K = 64 is two slices of 32, which is why its
+# sum differed from the plain chain's: tools/cublas_splitk/tf32_sweep.cu fitted every line bit for bit, nvidia/tests/data/card/sm89-l4/tf32/). Still NOT compared and
+# unverified: the f16/bf16 lines off the grid, and every TF32 product of m n k in [2^18, 2^21) other than the rows of the tables (nvidia/docs/cublas.md)
+ongrid() { grep -E ' 128x128x(64|128|256|512|1024) NN:|^tf32 f32 128x128x[0-9]+ NN:' "$1" | grep -v -e '^f16 f16 128x128x1024 NN:'; }
 compare() {   # <label> <want file> <got file>
   if [[ -s "$2" ]] && diff "$2" "$3" > "$tmp/d.txt"; then echo "ok   $1 ($(wc -l < "$2") lines)"
   else echo "FAIL $1"; head -6 "$tmp/d.txt" | cut -c1-200; head -3 "$tmp/err.txt" | cut -c1-200; fails=1; fi

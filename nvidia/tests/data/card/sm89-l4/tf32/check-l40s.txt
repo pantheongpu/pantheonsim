@@ -1,0 +1,11 @@
+check 128x128x16 checksum 0x32ead6dea5a4c6d3 L: 4
+check 128x128x32 checksum 0x16468ab31c39dbb0 L: 32
+check 128x128x48 checksum 0xf749fe808e1d27a3 L: 4
+check 128x128x64 checksum 0xe2ee34e289704c08 L: 32
+check 128x128x96 checksum 0x837e3a0da9c303a1 L: 32
+check 128x128x128 checksum 0x2a8fbbd226bc8a29 L: 128
+check 128x128x192 checksum 0x74542c2121217e2d L: 192
+check 128x128x256 checksum 0xeb3b91c117320559 L: 64
+check 128x128x384 checksum 0xdafab2d9f8167a99 L: 64
+check 128x128x512 checksum 0x29019f09bf4aeb99 L: 64
+check 128x128x1024 checksum 0xb708f28a9b6937da L: 128

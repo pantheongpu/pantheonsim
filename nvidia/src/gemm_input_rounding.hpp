@@ -29,7 +29,7 @@
 //   * That boundary is a property of the card's model, not of cuBLAS: on the sm_89 L4 and L40S (AWS g6, g6e, 2026-12-15, nvidia/tests/data/card/sm89-*/
 //     cublas_tc_gemm.sweep.txt) the card ran the TF32 kernel from the sweep's first point, 128x128x16 (m n k = 2^18), where the RTX 3060 prints FP32. The
 //     profile key numerics.cublas_tf32_min_mnk carries it (absent: 2^21). On those two profiles 2^18 is the lowest MEASURED point, an upper bound of the
-//     card's true boundary (nothing smaller than 128x128x16 was run), used as the value.
+//     card's true boundary; the L4 itself was later run lower (2026-12-16, tools/cublas_splitk/tf32_sweep.cu): its TF32 kernel runs aligned shapes (m and k multiples of 4) down to 4x2x4 and is plain for k = 1, so its real rule is not an m n k threshold (nvidia/docs/cublas.md); 2^18 stays the value.
 #pragma once
 
 #include <cmath>
