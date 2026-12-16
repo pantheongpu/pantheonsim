@@ -1425,8 +1425,14 @@ int main(int argc, char** argv) {
       h *= 1099511628211ull;
     }
     if (record) { printf("%s %016llx\n", f.name, (unsigned long long)h); continue; }
-    if (h != f.want) {
-      printf("FAIL %s: %016llx, the RTX 3060 gives %016llx\n", f.name, (unsigned long long)h, f.want);
+    // MMA_FORMS_WANT=<form>=<hex>: the hash a card of another model recorded for that form (run_mma_forms.sh: the H100's and the RTX PRO 6000's s8 clamp).
+    unsigned long long want = f.want;
+    if (const char* w = getenv("MMA_FORMS_WANT")) {
+      const size_t n = strlen(f.name);
+      if (!strncmp(w, f.name, n) && w[n] == '=') want = strtoull(w + n + 1, nullptr, 16);
+    }
+    if (h != want) {
+      printf("FAIL %s: %016llx, the RTX 3060 gives %016llx\n", f.name, (unsigned long long)h, want);
       ++fails;
     }
   }

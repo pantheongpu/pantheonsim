@@ -10398,7 +10398,7 @@ class Interpreter {
       if (M == 16) wgmma_acc_to_tile_i32(rc, kN, Ci);
       else mma_acc8_to_tile_i32(rc, Ci);
       // (.satfinite clamps after every 128 bits of K, not once at the end.)
-      simd::kernels().tile_i32(M, kN, K, Ai, Bi, Ci, kN, op.satfinite ? 128 / bits : K, op.satfinite, Di, kN);
+      simd::kernels().tile_i32(M, kN, K, Ai, Bi, Ci, kN, op.satfinite && !(profile_.numerics.tensor_int_sat_once && !op.sparse) ? 128 / bits : K, op.satfinite, Di, kN);
       if (M == 16) wgmma_tile_to_acc_i32(Di, kN, rd);
       else mma_tile_to_acc8_i32(Di, rd);
       scatter(rd, op.d.size(), 32, nullptr);
@@ -10748,7 +10748,7 @@ class Interpreter {
           // int4 elements -- not once at the end: an RTX 3060 (sm_86) gives
           // sat(sat(C + first half) + second half) for m16n8k32 int8 and
           // m16n8k64 int4, and one clamp for the 128-bit shapes.
-          const uint32_t block = op.satfinite ? 128 / bits : K;
+          const uint32_t block = op.satfinite && !(profile_.numerics.tensor_int_sat_once && !op.sparse) ? 128 / bits : K;
           int64_t acc = static_cast<int64_t>(C[i * kN + j]);
           for (uint32_t k0 = 0; k0 < K; k0 += block) {
             for (uint32_t k = k0; k < k0 + block && k < K; ++k)

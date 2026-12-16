@@ -220,7 +220,8 @@ side with `LOWPREC_KEEP=<dir>`).
   `dsmem_cluster`, `cooperative_cluster`, `stmatrix`, `vector_atomics`, `mma_fragment_layout`, `wmma_gemm`,
   `uldc_narrow`, `lt_epilogue_paths` pass on the card. `mma_forms` fails one form of 123
   (`s8_m16n8k32_satfinite`: the card gives 78eaef8c79913f66, the RTX 3060 4168a5c5ce5afb48 that the test
-  expects), `wmma_types` does not compile for sm_120a (the CUDA 13.2 headers: unsupported operation), and the two
+  expects; one clamp after the whole K reproduces the card, so `nvidia/rtx-pro-6000-server` names
+  `numerics.tensor_int_sat_blocks: once`, and `e2e_mma_forms` holds it to the card's hash), `wmma_types` does not compile for sm_120a (the CUDA 13.2 headers: unsupported operation), and the two
   FP8 attention tests fail on the card's cuDNN 9.27: the output quantized to E4M3 is 4.76 FP8 steps from the
   documented formula in the backend test and 29 in the frontend's (S's amax and O's amax are as documented), so
   the documented formula for `scale_O` quantization is not what cuDNN computes on sm_120.

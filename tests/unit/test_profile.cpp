@@ -113,6 +113,15 @@ VTEST(h100_profile_values) {
   VCHECK(p.features.at("bf16"));
 }
 
+// numerics.tensor_int_sat_blocks: `once` only where a card measured it (an H100 SXM5 and an RTX PRO 6000 Server: the s8 .satfinite hash 78eaef8c79913f66,
+// nvidia/tests/e2e/run_mma_forms.sh replays it); every other profile keeps the RTX 3060's clamp after every 128 bits of K, and a bad value is refused.
+VTEST(int_sat_blocks_is_named_only_by_the_cards_that_measured_it) {
+  for (const auto& id : vgpu::available_gpus()) {
+    const bool want = id == "nvidia/h100" || id == "nvidia/rtx-pro-6000-server";
+    if (vgpu::load_gpu(id).numerics.tensor_int_sat_once != want) throw vtest::Failure(id + ": numerics.tensor_int_sat_blocks is not what the card evidence allows");
+  }
+}
+
 VTEST(gpu_id_is_case_insensitive) {
   DeviceProfile p = vgpu::load_gpu("NVIDIA/H200");
   VCHECK_EQ(p.id, "nvidia/h200");

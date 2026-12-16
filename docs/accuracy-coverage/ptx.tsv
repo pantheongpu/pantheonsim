@@ -55,7 +55,7 @@ max	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rt
 mbarrier	M	M	M	M	M	M	M		yes
 membar	M	M	M	M	M	M	M		yes
 min	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
-mma	V	T	V	V	V	T	V	bmma-rtx3060,cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,lowprec-ptx120-rtx-pro-6000,m8n8k4-a10g,m8n8k4-t4,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100,tcpapers-h100,tcpapers-v100	yes
+mma	V	T	V	V	V	T	V	bmma-rtx3060,cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,float-half-h100,float-half-rtx3060,lowprec-ptx120-rtx-pro-6000,m8n8k4-a10g,m8n8k4-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060,sparse-a10g,tc-vectors-h100,tc-vectors-rtx3060,tcpapers-a100,tcpapers-b200,tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-card-rtxpro6000,tcpapers-fp8-h100,tcpapers-h100,tcpapers-v100	yes
 mov	M	M	M	M	M	M	M		yes
 movmatrix	M	M	M	M	M	M	M		yes
 mul	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
@@ -150,3 +150,4 @@ cvt.bf16.f16	M	M	M	M	M	S	M	spec-cvt	yes
 cvt.f16.bf16	M	M	M	M	M	S	M	spec-cvt	yes
 cvt.f16x2.e4m3x2	M	M	M	M	M	S	M	spec-cvt	yes
 cvt.f16x2.e5m2x2	M	M	M	M	M	S	M	spec-cvt	yes
+mma.s8.satfinite	M	M	V	M	v	M	v	mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
