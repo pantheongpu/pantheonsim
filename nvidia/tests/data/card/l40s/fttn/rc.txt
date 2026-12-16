@@ -1,0 +1,17 @@
+sm_75 fp16in rc=0
+sm_75 motivating rc=0
+sm_80 fp16in rc=0
+sm_80 bf16in rc=0
+sm_80 tf-fp32in rc=0
+sm_80 fp64in rc=0
+sm_80 motivating rc=0
+sm_86 fp16in rc=0
+sm_86 bf16in rc=0
+sm_86 tf-fp32in rc=0
+sm_86 fp64in rc=0
+sm_86 motivating rc=0
+sm_89 fp16in rc=0
+sm_89 bf16in rc=0
+sm_89 tf-fp32in rc=0
+sm_89 fp64in rc=0
+sm_89 motivating rc=0
