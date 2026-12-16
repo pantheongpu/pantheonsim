@@ -313,7 +313,7 @@ static void hopper() {
   {
     int major = 0;
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
-    const cublasStatus_t st = matmul(desc, kE4M3, CUDA_R_32F, m, 3, k, dA, dB, dD);
+    const int st = matmul(desc, kE4M3, CUDA_R_32F, m, 3, k, dA, dB, dD);
     if (!std::getenv("VGPU_GPU") && major == 9)  // measured: a real H100 does not answer INVALID_VALUE here (its answer was not recorded)
       std::printf("note: n = 3 with the 128-element modes returned status %d on this card (the simulator answers INVALID_VALUE)\n", (int)st);
     else
