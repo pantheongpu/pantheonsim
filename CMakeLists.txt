@@ -2993,6 +2993,8 @@ set_tests_properties(info_cli PROPERTIES DEPENDS vgpu_cli
 add_test(NAME lint_makefile COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_makefile.sh)
 add_test(NAME lint_tracked_junk COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_tracked_junk.sh)
 set_tests_properties(lint_tracked_junk PROPERTIES TIMEOUT 60)
+add_test(NAME lint_repo_lean COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_repo_lean.py)
+set_tests_properties(lint_repo_lean PROPERTIES TIMEOUT 60)
 # No shim but the driver looks a driver function up in the global scope only: under `vgpu run --preload` the driver is private.
 add_test(NAME lint_driver_lookups COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_driver_lookups.sh)
 set_tests_properties(lint_driver_lookups PROPERTIES TIMEOUT 60)
