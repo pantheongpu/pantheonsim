@@ -1,4 +1,4 @@
-# Prefill regression in Simple mode between v0.2.1 and v0.2.2 (INFERRED, NOT MEASURED)
+# Prefill regression in Simple mode between v0.2.1 and v0.2.2 (Step 0 MEASURED 2026-12-16, candidate 1 CONFIRMED)
 
 Status: written by reading the diffs and the benchmark results only. Nothing was built or run for this note. Every cause below is a
 hypothesis ranked by how well it fits the data; the section "Measurements that confirm or kill each" says how to settle it.
@@ -23,6 +23,54 @@ What the shape says:
   which also runs GEMMs. Same direction as prefill.
 * smollm2:135m is the F16 model (270 MB for 135 M parameters), so almost all its prefill GEMMs are cuBLAS F16 calls: it loses 30%.
   granite (quantized, MoE) loses 11%: most of its work is custom quantized kernels, a smaller share is cuBLAS. Consistent.
+
+## Step 0 result (measured 2026-12-16, one g5.xlarge A10G, us-east-1, Ollama 0.21.0, smollm2:135m, Simple mode, 3 runs per variant, rotated)
+
+Both builds are the tagged public trees (Release, Ninja), built on the rig. Prompt 181 tokens, 4 decoded tokens (so decode tok/s here is
+short-run and higher than the 16-token figure in the first table; compare rows with each other only). Raw records: `docs/data/prefill-step0-2026-12-16.jsonl`. Run spread is under 1% except all0 (11.65 to 12.18).
+
+| variant | runs | prefill tok/s (median) | range | decode tok/s | load_s | short ttft_s |
+|---|---:|---:|---|---:|---:|---:|
+| v0.2.1 default | 3 | 11.83 | 11.82-11.88 | 0.167 | 8.0 | 5.16 |
+| v0.2.2 default | 3 | 8.31 | 8.31-8.32 | 0.164 | 10.3 | 6.77 |
+| v0.2.2 `VGPU_PTX_EXACT=0` | 3 | 8.90 | 8.89-8.91 | 0.167 | 9.8 | 6.54 |
+| v0.2.2 `VGPU_MUFU_EXACT=0` | 3 | 8.41 | 8.39-8.42 | 0.165 | 10.2 | 6.76 |
+| v0.2.2 `VGPU_TC_EXACT=0` | 3 | 10.95 | 10.91-10.95 | 0.165 | 8.5 | 5.41 |
+| v0.2.2 all three `=0` | 3 | 12.14 | 11.65-12.18 | 0.166 | 8.0 | 5.16 |
+
+Before trusting the TC result the source was read: `vgpu_tensor_sum_v1` (`nvidia/src/runtime_api.cpp`) returns `tc86::sum_model(profile)`, which
+follows `VGPU_TC_EXACT` (`include/vgpu/exec/tc_ampere.hpp`, `parse_mode(getenv("VGPU_TC_EXACT"))`); with `=0` it returns model 0 (sequential),
+and `vgpu_tensor_sum_v2` then also returns split-K 0, so GemmEx takes the old single-pass path. The variable reaches the Ollama runner (the
+runner inherits the environment, and the load time and prefill moved). So the null results for PTX and MUFU are real nulls, not an ignored switch.
+
+### Verdicts
+
+* Candidate 1 (#743/#764, cuBLAS F16 float copies + Ampere tensor sum + a10g split-K table): CONFIRMED, the main cause.
+  `VGPU_TC_EXACT=0` recovers prefill from 8.31 to 10.95 tok/s (+32%), which is 75% of the 3.5 tok/s gap, and load from 10.3 to 8.5 s.
+  The stop rule (about 11 tok/s) is met, so the bisect was NOT run.
+* Candidate 2 (#796 `VGPU_PTX_EXACT` trial): CONFIRMED, small. `=0` gives +0.59 tok/s (+7.1%), matching the PR's own 7% measurement; decode flat.
+* Candidate 3 (MUFU model): essentially KILLED for this model. `=0` gives +0.10 tok/s (+1.2%). The #720 SASS bookkeeping was not separable
+  with switches; it is bounded by what is left: 12.14 (all off) against 11.83 (v0.2.1) leaves nothing to explain, so it costs about 0 here.
+* Sum check: 8.31 + 2.64 (TC) + 0.59 (PTX) + 0.10 (MUFU) = 11.64, within noise of the all-off 11.65 to 12.18 and of v0.2.1 (11.83): the
+  three switches account for the whole regression, and nothing else on the default path needs bisecting.
+* Decode did not move in any variant (0.164 to 0.167), as predicted.
+
+### Exact next fix (not implemented)
+
+Work only in `nvidia/src/cublas_api.cpp`, `nvidia/src/gemm_tensor_sum.hpp` (and `include/vgpu/exec/gemm_tensor_sum` kernels if shared):
+
+1. In the F16/BF16 branch of `cublasGemmEx` (the `m >= 4 && n >= 2` path), do not build `std::vector<float>` copies of all of A and B per call.
+   Either feed the half loaders straight to `product_epilogue`, or convert once and cache by (pointer, byte size, a generation counter bumped on
+   cudaMemcpy/memset/free into that range). Weights are reused for every ubatch, so a cache removes most of the conversion and the heap churn.
+2. Cache `plan_of` (the split-K `lower_bound`) per (m, n, k, dtype) in a small hash map: prefill repeats the same shapes for 30 layers.
+3. Send every f16-accumulator tile that cannot reach a subnormal to the AVX2 kernel instead of the scalar chunk code (`tiny_products()` should
+   stop scanning A and B on every call: remember it with the weight cache).
+4. Keep the bits identical: gate with the existing `e2e_cublas_tc_gemm` vectors, then re-run this Step 0 table (target: default v0.2.2 >= 11 tok/s).
+5. Separately, for #796: the per-trial setup (`spec_begin`/`spec_end`, page-state clearing) is the part to shrink; it is worth about 7% and is a second PR.
+6. Until then, tell speed-minded users in the README next to the speed numbers that `VGPU_TC_EXACT=0` recovers about 30% prefill on A10G models
+   (and `VGPU_PTX_EXACT=0` another 7%), at the cost of the card-exact tensor sums.
+
+Rig: g5.xlarge i-007db17aa66fc3003, ~74 min, about $1.3, terminated; ledger `~/tools/pantheon/prefill-ledger.md`.
 
 ## Is it just the removal of host-GPU offload (#702)?
 
