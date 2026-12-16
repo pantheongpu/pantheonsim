@@ -3371,6 +3371,16 @@ if(TARGET vgpucublas)
   set_tests_properties(test_cublas_gemmex_mixed PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/b200;VGPU_QUIET=1;VGPU_THREADS=2" TIMEOUT 600)
 endif()
 
+# cublasGemmEx F16/BF16 on the A10G profile (Ampere tensor-core sum, split-K table) against checksums recorded from the tree before the operands were
+# read in place; VGPU_RECORD=1 prints the table.
+if(TARGET vgpucublas)
+  add_executable(test_cublas_tc_same_bits nvidia/tests/unit/test_cublas_tc_same_bits.cpp)
+  target_link_libraries(test_cublas_tc_same_bits PRIVATE vgpucublas vgpucudart)
+  target_include_directories(test_cublas_tc_same_bits PRIVATE tests/framework include nvidia/src nvidia/tests/unit ${CUDA_ABI_INCLUDE})
+  add_test(NAME test_cublas_tc_same_bits COMMAND test_cublas_tc_same_bits)
+  set_tests_properties(test_cublas_tc_same_bits PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/a10g;VGPU_QUIET=1;VGPU_THREADS=2" TIMEOUT 600)
+endif()
+
 # A cuBLAS call captured into a CUDA graph. The library computes on the host,
 # which is invisible to a program until it captures a graph: the call has to be
 # recorded and run at launch, over what the graph's own kernels produced, not

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -51,6 +52,24 @@ struct Model {
   }
 };
 
+// An operand read in place: a float array, or (Half16Src below) the raw 16-bit bytes of a half or bfloat16 matrix widened per element, so that
+// the product need not first be given a float copy of a matrix. `src + i` and `src[i]` are the pointer forms; the floats are the same ones.
+struct Half16Src {
+  const uint8_t* raw;
+  const float* table;   // half -> float, 65536 entries; null for bfloat16
+  float operator[](size_t i) const {
+    uint16_t u;
+    std::memcpy(&u, raw + i * 2, 2);
+    if (table) return table[u];
+    const uint32_t w = static_cast<uint32_t>(u) << 16;   // bfloat16 -> float is the high half of the float (what __bfloat162float does, NaNs included)
+    float f;
+    std::memcpy(&f, &w, 4);
+    return f;
+  }
+  Half16Src operator+(size_t i) const { return {raw + i * 2, table}; }
+  Half16Src operator+(int i) const { return {raw + static_cast<int64_t>(i) * 2, table}; }
+};
+
 inline Model model_of(int device) {
   Model m;
   m.kind = vgpu_tensor_sum_v2(device, &m.chunk, &m.chunk_tf32, &m.cc, &m.splitk);
@@ -60,7 +79,8 @@ inline Model model_of(int device) {
 
 // product() without slices: the tiles, for an output whose columns are the vector lanes (product() turns the product round first when its rows
 // make better lanes).
-inline void product_tiles(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, const float* A, int lda, const float* B, int ldb,
+template <class SA, class SB>
+inline void product_tiles(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, SA A, int lda, SB B, int ldb,
                           std::vector<float>& P) {
   using namespace vgpu::exec::tc86;
   const vgpu::TensorSumRule rule{"", md.chunk, md.chunk_tf32, md.grid};
@@ -122,15 +142,16 @@ inline void product_tiles(const Model& md, Format f, bool ta, bool tb, int m, in
 // values exactly representable in the format (inputs already rounded to it), column-major with leading dimensions lda and ldb.
 // `slice` > 0 (and < k): cuBLAS cut the product over K into slices of that many products (cublas_splitk.hpp): each is a chain from a
 // zero accumulator and the slice results are added one after the other in f32.
-inline void product(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, const float* A, int lda, const float* B, int ldb,
+template <class SA, class SB>
+inline void product(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, SA A, int lda, SB B, int ldb,
                     std::vector<float>& P, int slice = 0) {
   using namespace vgpu::exec::tc86;
   if (slice > 0 && slice < k) {
     std::vector<float> part;
     for (int k0 = 0; k0 < k; k0 += slice) {
       const int len = std::min(slice, k - k0);
-      const float* As = ta ? A + k0 : A + static_cast<size_t>(k0) * static_cast<size_t>(lda);
-      const float* Bs = tb ? B + static_cast<size_t>(k0) * static_cast<size_t>(ldb) : B + k0;
+      const SA As = ta ? A + k0 : A + static_cast<size_t>(k0) * static_cast<size_t>(lda);
+      const SB Bs = tb ? B + static_cast<size_t>(k0) * static_cast<size_t>(ldb) : B + k0;
       product(md, f, ta, tb, m, n, len, As, lda, Bs, ldb, part, 0);
       if (k0 == 0) { P = part; continue; }
       for (size_t i = 0; i < P.size(); ++i) P[i] = P[i] + part[i];
@@ -169,15 +190,16 @@ inline float rmul(float a, float b) {
 //   * two slices, `serial2` (a row of the table that was measured to do so; the other two-slice rows are the sum form of the next line):    FP16 and BF16:  r = fma(beta, c, alpha * P0) (alpha * P0 for beta = 0), then r + alpha * P1
 //                             TF32:           r = fma(alpha, P0, beta * c) (alpha * P0 for beta = 0), then fma(alpha, P1, r)
 //   * the sum form (three slices or more, and two where serial2 is false):   fma(beta, c, alpha * (P0 + P1 + ...)), the slices summed in order first (alpha * sum for beta = 0)
-inline void product_epilogue(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, const float* A, int lda, const float* B, int ldb,
+template <class SA, class SB>
+inline void product_epilogue(const Model& md, Format f, bool ta, bool tb, int m, int n, int k, SA A, int lda, SB B, int ldb,
                              int slice, bool serial2, float alpha, float beta, const float* Cold, std::vector<float>& R) {
   const size_t cnt = static_cast<size_t>(m) * static_cast<size_t>(n);
   const bool split = slice > 0 && slice < k;
   if (split && serial2 && (k + slice - 1) / slice == 2) {
     std::vector<float> p0, p1;
     product(md, f, ta, tb, m, n, slice, A, lda, B, ldb, p0, 0);
-    const float* As = ta ? A + slice : A + static_cast<size_t>(slice) * static_cast<size_t>(lda);
-    const float* Bs = tb ? B + static_cast<size_t>(slice) * static_cast<size_t>(ldb) : B + slice;
+    const SA As = ta ? A + slice : A + static_cast<size_t>(slice) * static_cast<size_t>(lda);
+    const SB Bs = tb ? B + static_cast<size_t>(slice) * static_cast<size_t>(ldb) : B + slice;
     product(md, f, ta, tb, m, n, k - slice, As, lda, Bs, ldb, p1, 0);
     R.resize(cnt);
     for (size_t i = 0; i < cnt; ++i) {
