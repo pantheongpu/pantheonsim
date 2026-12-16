@@ -1,3 +1,0 @@
-ring: 0 of 512 wrong
-histogram: 0 of 1024 bins wrong
-PASS

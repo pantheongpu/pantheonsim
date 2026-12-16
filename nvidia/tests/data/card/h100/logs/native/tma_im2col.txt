@@ -1,6 +1,0 @@
-2D 3x3, padding 1, stride 2: 0 of 9216 elements wrong
-2D 3x3, padding 2, dilation 2: 0 of 13824 elements wrong
-2D 2x3, padding 0/1, stride 1/2: 0 of 6144 elements wrong
-1D 5-tap, padding 2, stride 3: 0 of 2560 elements wrong
-store 2x5x7, im2col_no_offs: 0 of 1120 elements wrong
-PASS

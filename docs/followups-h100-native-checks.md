@@ -11,8 +11,10 @@ other cards' files or from the code, not seen for this card; **unknown** = no fi
 ## Settled by the H100's own logs (2026-12-15)
 
 The per-check logs of the session do exist: run 3 of the Lambda H100 session (Lambda H100 80GB HBM3, driver 570.148.08, `cuda-compat-13-0` on the loader path,
-toolkit 13.0.88) kept them on the launching machine and they were never committed. They are now under `nvidia/tests/data/card/h100/logs/` (stdout and stderr
-of every check merged as the session script wrote them, exit codes in `summary.txt`, the 13 cuDNN FP8-attention raw O8 dumps in `fp8attn/`; large ones gzipped).
+toolkit 13.0.88) kept them on the launching machine and they were never committed. The logs that back a finding are under `nvidia/tests/data/card/h100/logs/`: `summary.txt` (exit codes), `environment.txt`, `native/` for the failing checks
+(`mma_forms`, `lt_paths`, `lt_blockscaled_paths`, `cudnn-dnn_attention`, `cudnn-dnn_frontend_ops`), the two crash logs (`lowprec-lt`, `lowprec-sparselt`), the FP8-attention probe
+log and its 13 raw O8 dumps in `fp8attn/`. The rest (build and pip logs, duplicate copies, checks that passed, and the large `sparselt_paths`, `lt_epilogue_paths` and
+Hopper engine dumps) were not kept: the findings drawn from them are stated below and are marked as such.
 **No new card was rented for this triage**: the logs answer the "needs a card" column already; what they cannot answer is marked unknown. Everything below is
 **measured** from those files unless it says inferred. The tables further down were written before the logs and are superseded where this section says so.
 

@@ -1,5 +1,0 @@
-sparselt_lib=/tmp/wheels/nvidia/cu13/lib
-sparselt_inc=/tmp/wheels/nvidia/cu13/include
-cudnn_lib=/tmp/wheels/nvidia/cudnn/lib
-cudnn_inc=/tmp/wheels/nvidia/cudnn/include
-cublas_lib=/tmp/wheels/cublas133/nvidia/cu13/lib
