@@ -3,3 +3,4 @@
 amd/src/rdna2_exp_data.inc	recorded RDNA2 v_exp table (card measurement), compiled into the library
 amd/tests/hipcc/prim.all	hipcc test fixture read by the amd_hipcc tests
 nvidia/tests/e2e/nvcuvid_hevc.rtx3060.txt	expected output recorded on an RTX 3060 for the nvcuvid HEVC e2e
+nvidia/tests/data/card/sm89-l4/tf32/raw-outputs.tar.gz	raw L4 TF32 sweep outputs (1.1 MB, already gzipped) that the slice-length fits and e2e_sm89_card_data rest on
