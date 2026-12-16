@@ -110,6 +110,17 @@ def check_vectors(root):
     return bad
 
 
+def check_h100_log(root):
+    """The H100's own recorded mma_forms output (nvidia/tests/data/card/h100/logs/native/mma_forms.txt.gz, 2026-12-15): the one failing form
+    and its card hash must be the one-clamp rule's hash, and the one-clamp replica must give it. Measured on an H100 80GB HBM3 (sm_90)."""
+    with gzip.open(os.path.join(root, "nvidia/tests/data/card/h100/logs/native/mma_forms.txt.gz"), "rt", errors="replace") as f:
+        lines = [l for l in f.read().splitlines() if l.startswith("FAIL")]
+    want = ["FAIL s8_m16n8k32_satfinite: 78eaef8c79913f66, the RTX 3060 gives 4168a5c5ce5afb48", "FAIL: 122 of 123 mma forms match the RTX 3060"]
+    ok = lines == want and run(one_clamp) == 0x78eaef8c79913f66
+    print("%s: H100 mma_forms log: exactly one form fails (s8_m16n8k32_satfinite, card 78eaef8c79913f66 = one clamp after the whole K)" % ("ok" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
 if __name__ == "__main__":
     root = sys.argv[1] if len(sys.argv) > 1 else "."
-    sys.exit(1 if check_s8() + check_vectors(root) else 0)
+    sys.exit(1 if check_s8() + check_vectors(root) + check_h100_log(root) else 0)

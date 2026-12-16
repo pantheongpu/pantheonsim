@@ -7,6 +7,33 @@ sorts them. No card, no simulator run, no build was used: only the recorded file
 Marks: **measured** = read from a recorded file or reproduced by a script in this repository that anyone can run; **inferred** = an argument from
 other cards' files or from the code, not seen for this card; **unknown** = no file says.
 
+
+## Settled by the H100's own logs (2026-12-15)
+
+The per-check logs of the session do exist: run 3 of the Lambda H100 session (Lambda H100 80GB HBM3, driver 570.148.08, `cuda-compat-13-0` on the loader path,
+toolkit 13.0.88) kept them on the launching machine and they were never committed. They are now under `nvidia/tests/data/card/h100/logs/` (stdout and stderr
+of every check merged as the session script wrote them, exit codes in `summary.txt`, the 13 cuDNN FP8-attention raw O8 dumps in `fp8attn/`; large ones gzipped).
+**No new card was rented for this triage**: the logs answer the "needs a card" column already; what they cannot answer is marked unknown. Everything below is
+**measured** from those files unless it says inferred. The tables further down were written before the logs and are superseded where this section says so.
+
+| Check | Measured on the H100 | Settles |
+|---|---|---|
+| `mma_forms` | exactly 1 of 123 fails: `s8_m16n8k32_satfinite`, card hash `78eaef8c79913f66` (RTX 3060 `4168a5c5ce5afb48`) | the sm_90 card clamps **once after the whole K**, like sm_120, not every 128 bits of K as the simulator does for every profile. `h100_card_replicas.py` now also reads the committed log and holds the hash to the one-clamp replica |
+| `lt_paths` | the one failure is the **row-wise (outer-vector) scales** matmul at m 4 n 6 k 8, `cublasLtMatmul` returns 15 (NOT_SUPPORTED); the tensor-wise FP8 matmul at the same shape passes. (sm_120 failed at `AlgoGetHeuristic` instead: a different call, so the two cards are not the same line) | the earlier "16-byte alignment on cc 9.0" was **not** what the H100 showed; whether the refusal is the 8-byte leading dimension or the outer-vector mode on cc 9.0 is **unknown** (one more probe: same call with n=16, k=16) |
+| `lt_blockscaled_paths` | 4 fails are MXFP8, MXFP8 D, NVFP4, NVFP4 D (Blackwell-only modes, as inferred); `FP8 with VEC128_32F A scales and BLK128x128_32F B scales` and 6 refusal checks **pass on Hopper** (first Hopper measurement of the 128-element modes); the fifth fail is `the 128-element modes need M and N multiples of 4` (n=3 does not give INVALID_VALUE; the status it gave was not printed) | the test now skips the Blackwell-only checks on a real card below cc 10 and prints (not asserts) the n=3 status on a real cc 9 card |
+| `sparselt_paths` | 25 fails: algorithm defaults and attributes 0/3/5 (as sm_120), compressed size of type 3 for six shapes (got 2560/512 where 4096/1024 expected, and so on), compressed layout of types 0, 2, 3 at 64x64 (0 values differ, 787 to 896 metadata codes differ), fp16 alpha and alpha/beta vectors, tf32 rounding and transposed-A products, int8 into types 2 and 14 with a float bias, graph re-capture | all are sm_86-written expectations meeting the Hopper library: **card behaviour, not fixed here** (the compressed sizes and metadata layout need their own fit; nothing in the data is yet enough for a rule). The library loads and runs to the end |
+| `lowprec-lt` | rc 134 (SIGABRT) in group `scalemix`, after `RUN scalemix/outer_b128_e4m3` (the last line); no backtrace, no stderr message beyond the shell's `Aborted`; the transcript was deleted by the runner | consistent with the `lt_paths` finding that outer-vector scales are not supported at small shapes on Hopper; the abort itself (the probe not checking a status) is the probe's, not the card's. **Inferred**, not shown |
+| `lowprec-sparselt` | rc 139 (SIGSEGV) in group `alphabeta`, after `RUN alphabeta/e4m3_f16_alphavec`; consistent with `sparselt_paths` failing the alpha-vector attribute and plan | the probe goes on with a plan the library refused; probe bug, **inferred** |
+| `dnn-fp8-attention` / `-frontend` | both FAIL as on sm_120, same two lines, with both amax checks `ok`. The 13-configuration probe (`dnn-fp8-attention-probe.log`, raw bytes in `fp8attn/`): with unit scales or a uniform input every one of 256 bytes matches the documented formula (scale_O 1 and 4, descale_V 1 and 2 included), so **`scale_O` is honoured and is not a factor of two or a flush**; with random data 145 of 256 bytes match (132 at scale_S 100, 140 at scale_O 3), the best variant is `no_quant_P` at 177 of 256 and no variant of the nine reaches 256 | the earlier reading ("scale_O is not the documented formula") is **wrong for the H100**: the difference is in how the softmax P is quantized, which none of the nine variants reproduces. Not implemented: no rule is determined |
+| `cudnn-dnn_frontend_ops` | the only fails are `rotary embedding alone` and `rotary embedding backward alone`: cuDNN **plans** both on cc 9.0 (no engine on the RTX 3060). Every other refusal (MoE, upsampling, block mask, resampling) holds on the H100 | the test no longer asserts that refusal from cc 9.0; the simulator still refuses these graphs for the h100 profile, which disagrees with the card: **finding**, not changed |
+| `cudnn-dnn_attention` | one fail: `raw SDPA backward operation, half, sink runs` (the unified-engine sink forward and backward checks before it pass); the log is full of `ARCH_MISMATCH` warnings for the SDPA engines that do not run on cc 9.0, which are normal | the raw backward descriptor for a sink on a Hopper is refused or fails in `finalize`; the reason is not in the log. **Finding**, not changed |
+
+What this changes in the plan under "Order of work": step 1 is done except the two probes (n=16 row-wise scales; n=3 status); step 2's alignment-on-cc-9.0 item is
+dropped (the H100 does not show it), and the clamp item is now **measured for sm_90 and sm_120** and **held back on purpose**: the rule would be a new
+profile key (`profile.hpp`, `profile.cpp`, `memo.cpp` digest, `main.cpp`, the SIMD `tile_i32` call and the interpreter's second integer path) that this session could not
+build or run, so it is not in this change. Next change, with a build: key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
+h100 and rtx-pro-6000), digests of every other profile unchanged, hold the hash to the committed log.
+
 ## What was and was not kept (the main limit)
 
 `card/h100/summary.txt` holds one line a check: the exit code and the last line of output. The per-check logs (`native/<prog>.txt`,

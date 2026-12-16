@@ -1,0 +1,4 @@
+ok   TN f16 SW128
+ok   NT f16 SW128
+ok   TN bf16 SW64 n128
+PASS

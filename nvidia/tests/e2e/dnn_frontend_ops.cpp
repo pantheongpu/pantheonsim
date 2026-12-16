@@ -479,7 +479,11 @@ static void refusals(cudnnHandle_t h) {
     return g.tensor(TA().set_name(n).set_dim({B, H, S, D}).set_stride(st).set_data_type(t).set_uid(uid));
   };
   const fe::DataType_t bf = fe::DataType_t::BFLOAT16, fl = fe::DataType_t::FLOAT;
-  {  // Rotary embeddings alone: cuDNN runs them only inside a graph with a matrix multiplication or attention.
+  int cc_major = 0;
+  cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
+  // Measured on an H100 80GB HBM3 (2026-12-15, nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt): cuDNN PLANS both rotary
+  // graphs below on cc 9.0 ("planned at (code 0)"); the refusal holds on an RTX 3060 (sm_86) and is not asserted from cc 9.0.
+  if (cc_major < 9) {  // Rotary embeddings alone: below cc 9 cuDNN runs them only inside a graph with a matrix multiplication or attention.
     fe::graph::Graph g;
     g.set_intermediate_data_type(fl).set_compute_data_type(fl);
     auto x = tensor(g, "x", 1, bf);
@@ -488,7 +492,7 @@ static void refusals(cudnnHandle_t h) {
     y->set_output(true).set_data_type(bf).set_dim({B, H, S, D}).set_stride(st).set_uid(3);
     expect_no_engine("rotary embedding alone", g, h);
   }
-  {
+  if (cc_major < 9) {
     fe::graph::Graph g;
     g.set_intermediate_data_type(fl).set_compute_data_type(fl);
     auto x = tensor(g, "dy", 1, bf);
