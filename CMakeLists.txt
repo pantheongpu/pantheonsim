@@ -3584,7 +3584,7 @@ if(TARGET vgpucublas)
                           "sparse_tridiag_paths:cusparse" "sparse_vector_paths:cusparse"
                           "sparse_helper_paths:cusparse" "sparselt_paths:cusparseLt" "dnn_backward:cudnn"
                           "dnn_graph:cudnn" "dnn_int8x32:cudnn" "dnn_fp8_attention:cudnn" "dnn_fp8_attention_probe:cudnn" "dnn_fp8_attention_frontend:cudnn"
-                          "dnn_attention:cudnn" "dnn_frontend_ops:cudnn" "dnn_dropout:cudnn" "dnn_host_ops:cudnn" "dnn_rnn_dropout:cudnn"
+                          "dnn_attention:cudnn" "dnn_frontend_ops:cudnn" "dnn_rope_alone:cudnn" "dnn_dropout:cudnn" "dnn_host_ops:cudnn" "dnn_rnn_dropout:cudnn"
                           "dnn_attn_dropout:cudnn" "dnn_sdpa_mask:cudnn" "cutensor_paths:cutensor"
                           "cutensornet_paths:cutensornet" "cutensornet_state_paths:cutensornet" "cutensornet_state_gradient:cutensornet" "cutensornet_decomp_paths:cutensornet"
                           "solver_metis_paths:cusolver:cusparse"
@@ -3600,6 +3600,8 @@ if(TARGET vgpucublas)
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")
     elseif(_name STREQUAL "lt_blockscaled_paths")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/b200")
+    elseif(_name STREQUAL "dnn_rope_alone")
+      list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # an H100's cuDNN plans a rotary embedding alone (numerics.cudnn_rope_alone)
     elseif(_name STREQUAL "dnn_fp8_attention" OR _name STREQUAL "dnn_fp8_attention_probe" OR _name STREQUAL "dnn_fp8_attention_frontend")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # cuDNN's FP8 attention is Hopper's and Blackwell's
     endif()

@@ -325,6 +325,9 @@ struct Numerics {
   // numerics.cublas_tf32_min_mnk: the smallest m*n*k at which cuBLAS takes its TF32 tensor-core kernel for a FAST_TF32 product (nvidia/src/
   // gemm_input_rounding.hpp). Optional; absent is 2^21, the RTX 3060's boundary, so every profile that does not name it is unchanged.
   int64_t cublas_tf32_min_mnk = int64_t(1) << 21;
+  // numerics.cudnn_rope_alone: cuDNN has an engine for a rotary embedding (forward or backward) that stands alone in its graph, not inside a matrix multiplication
+  // or attention graph (nvidia/src/cudnn_backend.cpp engine_gap). Optional; absent is false, the RTX 3060's refusal, so every profile that does not name it is unchanged.
+  bool cudnn_rope_alone = false;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.
