@@ -1,5 +1,7 @@
 # Simulator speed: design studies (round 7, r7-design)
 
+> **Note (2026-12 cleanup):** the raw `*.json`/`*.log`/large `*.txt` dumps under `data/` that the round documents here cite by name were removed from the tree to keep the repository lean. The result tables and numbers are in the document text, the scripts that produced them stay in `data/<round>/`, and the dumps are in git history (commit e5c6fb93 and earlier).
+
 > **Status (round 8):** route (a) of study 1 is built, opt-in: `VGPU_TIER=1`, `src/sass/tier*`; measurements and the tests that hold it to
 > the interpreter are in [the rounds log](rounds/02-sass-tier-rounds-8-9.md#the-pre-decoded-tier-round-8-vgpu_tier1). Routes (b) and (c) are not built.
 
