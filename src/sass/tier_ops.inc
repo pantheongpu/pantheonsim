@@ -1808,7 +1808,7 @@ TIER_HANDLER(h_ldsm) {
   exec::mma_frag_b(tb, K, xb, nullptr, ib);
   if (M == 16) exec::wgmma_acc_to_tile_i32(xc, 8, ic);
   else exec::mma_acc8_to_tile_i32(xc, ic);
-  c.sk->tile_i32(M, 8, K, ia, ib, ic, 8, sat ? 128 / (four ? 4 : 8) : K, sat, id, 8);   // (.SAT clamps after every 128 bits of K)
+  c.sk->tile_i32(M, 8, K, ia, ib, ic, 8, sat && !c.r->tier_int_sat_once() ? 128 / (four ? 4 : 8) : K, sat, id, 8);   // (.SAT clamps after every 128 bits of K, or once: numerics.tensor_int_sat_blocks)
   if (M == 16) exec::wgmma_tile_to_acc_i32(id, 8, xd);
   else exec::mma_tile_to_acc8_i32(id, xd);
   for (unsigned s = 0; s < c_regs; ++s) tier_store(c, static_cast<uint16_t>(op.dst + s), ex, xd + s * 32);   // (the executing lanes: a row copy, or a blend, not a store a lane)

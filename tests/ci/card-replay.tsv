@@ -9,6 +9,7 @@ e2e_lowprec_cvt	pr	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-serv
 e2e_lowprec_lt	nightly	lowprec-lt-l4,lowprec-lt-l40s,lowprec-lt-rtx-pro-6000-server,lowprec-lt-rtx3060
 e2e_lowprec_ptx120	pr	lowprec-ptx120-rtx-pro-6000
 e2e_lowprec_sparselt	pr	lowprec-sparselt-l4,lowprec-sparselt-l40s,lowprec-sparselt-rtx-pro-6000-server,lowprec-sparselt-rtx3060
+e2e_mma_forms	pr	mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060
 e2e_numerics_mathfn	pr	numerics-mathfn
 e2e_sass_fastpath	pr	conv-forms-rtx3060
 e2e_simd_lane_forms	pr	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4

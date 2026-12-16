@@ -201,6 +201,7 @@ int cmd_info(const std::string& gpu, bool json) {
         std::printf(",\n    \"tensor_sum_m8n8k4\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_m8n8k4));
       if (p.numerics.tensor_sum_sparse != vgpu::FormSum::Sequential)
         std::printf(",\n    \"tensor_sum_sparse\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_sparse));
+      if (p.numerics.tensor_int_sat_once) std::printf(",\n    \"tensor_int_sat_blocks\": \"once\"");
       std::printf("\n  ");
     }
     std::printf("},\n  \"provenance\": {");
@@ -287,6 +288,7 @@ int cmd_info(const std::string& gpu, bool json) {
         std::printf("    tensor_sum_m8n8k4:     %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_m8n8k4), tag_of("numerics.tensor_sum_m8n8k4"));
       if (p.numerics.tensor_sum_sparse != vgpu::FormSum::Sequential)
         std::printf("    tensor_sum_sparse:     %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_sparse), tag_of("numerics.tensor_sum_sparse"));
+      if (p.numerics.tensor_int_sat_once) std::printf("    tensor_int_sat_blocks: %-10s [%s]\n", "once", tag_of("numerics.tensor_int_sat_blocks"));
     }
     bool other = false;
     for (auto& [k, c] : p.provenance) {
