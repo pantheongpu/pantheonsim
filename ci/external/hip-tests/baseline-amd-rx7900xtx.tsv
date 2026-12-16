@@ -12,6 +12,14 @@ Unit_hiprtcDisabledSlpVectorizeComplrOptnTst	fail	RTC	/work/hip-tests/catch/unit
 Unit_hipMultiStream_sameDevice	timeout	StreamTest	/work/hip-tests/catch/unit/stream/hipMultiStream.cc:39: FAILED:
 Unit_hipStreamCreateWithPriority_ValidateWithEvents	fail	StreamTest	/work/hip-tests/catch/unit/stream/hipStreamCreateWithPriority.cc:463: FAILED:
 Unit_hipStreamCreate_MultistreamBasicFunctionalities	timeout	StreamTest	/work/hip-tests/catch/unit/stream/hipAPIStreamDisable.cc:46: FAILED:
+# Added 2026-12-16 (nightly triage, run 49713583320): hip-tests 1D texture kernels have no bounds guard,
+# width 255 with 16-thread blocks launches 256 threads and thread 255 stores 16 bytes at the end of the
+# 4080-byte buffer (test bug: ROCm hip-tests rocm-7.1.0 hipTextureObj1DCheckSRGBModes.cc tex1DRGBAKernel);
+# real HW hides it in allocation padding, the simulator reports it. Same rows as the rx6900xt/rx9070xt baselines.
+Unit_hipTextureObj1DCheckRGBAModes - array	crash	TextureTest	/work/hip-tests/catch/unit/texture/hipTextureObj1DCheckSRGBModes.cc:123: FAILED:
+Unit_hipTextureObj1DCheckRGBAModes - buffer	crash	TextureTest	/work/hip-tests/catch/unit/texture/hipTextureObj1DCheckSRGBModes.cc:123: FAILED:
+Unit_hipTextureObj1DCheckSRGBAModes - array	crash	TextureTest	/work/hip-tests/catch/unit/texture/hipTextureObj1DCheckSRGBModes.cc:123: FAILED:
+Unit_hipTextureObj1DCheckSRGBAModes - buffer	crash	TextureTest	/work/hip-tests/catch/unit/texture/hipTextureObj1DCheckSRGBModes.cc:104: FAILED:
 Unit_Coalesced_Group_Shfl_Down_Positive_Basic - double	timeout	coopGrpTest	/work/hip-tests/catch/unit/cooperativeGrps/coalesced_group.cc:504: FAILED:
 Unit_Coalesced_Group_Shfl_Down_Positive_Basic - float	timeout	coopGrpTest	/work/hip-tests/catch/unit/cooperativeGrps/coalesced_group.cc:504: FAILED:
 Unit_Coalesced_Group_Shfl_Down_Positive_Basic - long long	timeout	coopGrpTest	/work/hip-tests/catch/unit/cooperativeGrps/coalesced_group.cc:504: FAILED:
