@@ -134,6 +134,7 @@ VTEST(the_cdna3_model_gives_the_mi300x_word_on_the_fp8_and_bf8_forms) {
 }
 VTEST(the_mi300x_binary32_mfma_is_a_chain_of_fused_multiply_adds) {
   VCHECK_EQ(f32_chain_form(21, 2), size_t{720});   // v_mfma_f32_32x32x2_f32
+  VCHECK_EQ(f32_chain_form(20, 4), size_t{720});   // v_mfma_f32_16x16x4_f32
 }
 
 VTEST(the_cdna3_cards_default_is_the_model_and_the_environment_can_switch_it_off) {

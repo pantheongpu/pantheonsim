@@ -720,10 +720,10 @@ struct Machine {
   // there. bfloat16 and the other shapes are unmeasured and keep the double sum unless VGPU_MFMA_MODEL=khattak asks.
   // VGPU_MFMA_MODEL=double turns the default off.
   const bool khattak_on = khattak_matrix_model();
-  // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2; the 16x16x4 form, k = 4, is not measured yet): one fused multiply-add after another in order of k, each rounded to binary32
+  // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2, and v_mfma_f32_16x16x4_f32, k = 4: 660 of 660 finite recorded vectors each): one fused multiply-add after another in order of k, each rounded to binary32
   // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
   bool f32_chain_for(char in, char out, uint32_t k) const {
-    return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && k == 2;
+    return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && (k == 2 || k == 4);
   }
   static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
     float acc = static_cast<float>(c);
