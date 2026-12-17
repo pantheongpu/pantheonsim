@@ -1006,7 +1006,7 @@ VTEST(compute_capability_12_0_blackwell_sums_by_the_hopper_rule_measured_on_the_
     if (p.numerics.tensor_sum != vgpu::TensorSum::Hopper) throw vtest::Failure(std::string(gpu) + ": numerics.tensor_sum is not hopper");
     VCHECK(p.numerics.tensor_sum_chunk == 16 && p.numerics.tensor_sum_chunk_tf32 == 8 && p.numerics.tensor_sum_grid == 26);
     VCHECK(p.numerics.tensor_sum_published == vgpu::TensorSum::Sequential);   // nothing is left to opt in to
-    const bool card = std::string(gpu) == "nvidia/rtx-pro-6000-server";      // this model's card was run; the others are its compute capability
+    const bool card = std::string(gpu) == "nvidia/rtx-pro-6000-server" || std::string(gpu) == "nvidia/rtx5090";   // this model's card was run (the RTX PRO 6000 Server; the RTX 5090 on 2026-12-17, nvidia/tests/data/card/rtx5090/fttn/fit.txt); the others are its compute capability
     VCHECK(p.provenance_of("numerics.tensor_sum") == (card ? vgpu::Provenance::Measured : vgpu::Provenance::Inferred));
     VCHECK(sum_model(p) == SumModel::Hopper && sum_rule(p) == &kHopperRule);
     for (const char* mode : {"published", "force", "1"}) { refresh_exact(mode); VCHECK(sum_model(p) == SumModel::Hopper); }

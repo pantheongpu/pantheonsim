@@ -725,7 +725,8 @@ struct Machine {
   bool f32_chain_for(char in, char out, uint32_t k) const {
     return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && (k == 2 || k == 4);
   }
-  static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
+  // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
+  __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
     float acc = static_cast<float>(c);
     for (uint32_t t = 0; t < k; ++t) acc = std::fmaf(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
     return acc;
@@ -12467,6 +12468,12 @@ struct Machine {
       }
     }
     if (seq32) cdna2_flush_inputs(plan.fc.data(), plan.fc.size(), 0x1p-126);   // (and a subnormal accumulator)
+    // A NaN in an operand of the binary32 chain goes to the reference, which picks the payload one product at a time (the tile loop's
+    // order of the fused operands is the compiler's to choose).
+    if (f32c) {
+      const auto has_nan = [](const auto& v) { return std::any_of(v.begin(), v.end(), [](double x) { return x != x; }); };
+      if (has_nan(plan.fa) || has_nan(plan.fbk) || has_nan(plan.fc)) return false;
+    }
     for (uint32_t ob = 0; ob < s.blocks; ++ob) {
       const double* const a = plan.fa.data() + size_t{ob} * s.m * s.k;
       const double* const b = plan.fbk.data() + size_t{ob} * s.k * s.n;

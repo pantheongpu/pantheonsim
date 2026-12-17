@@ -633,13 +633,13 @@ VTEST(every_builtin_profile_tags_its_numerics) {
   const Row rows[] = {
       {"nvidia/rtx3060", M}, {"nvidia/a10g", M}, {"nvidia/t4", M}, {"nvidia/l4", M}, {"nvidia/l40s", M}, {"nvidia/a100-sxm4-40gb", M}, {"nvidia/h100-pcie", M},
       {"nvidia/v100", M},                                                                                                         // 7.0 (a Tesla V100-SXM2-32GB, 2026-12-08)
-      {"nvidia/rtx2080ti", I},                                                                                                    // 7.5
+      {"nvidia/rtx2080ti", M},                                                                                                    // 7.5
       {"nvidia/a100", I}, {"nvidia/a100-80gb-pcie", I}, {"nvidia/a30", I},                                                        // 8.0
-      {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", I}, {"nvidia/rtx3070", I}, {"nvidia/rtx3080ti", M}, {"nvidia/rtx3090", I},   // 8.6
-      {"nvidia/l40", I}, {"nvidia/rtx4080", I}, {"nvidia/rtx4090", I}, {"nvidia/rtx6000-ada", I},                                 // 8.9
+      {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", M}, {"nvidia/rtx3070", M}, {"nvidia/rtx3080ti", M}, {"nvidia/rtx3090", M},   // 8.6
+      {"nvidia/l40", I}, {"nvidia/rtx4080", M}, {"nvidia/rtx4090", M}, {"nvidia/rtx6000-ada", I},                                 // 8.9
       {"nvidia/h100", M}, {"nvidia/h100-nvl", I}, {"nvidia/h200", I}, {"nvidia/h200-nvl", I}, {"nvidia/gh200-480gb", I},          // 9.0
       {"nvidia/b200", I}, {"nvidia/gb200", I}, {"nvidia/b300", U}, {"nvidia/vr200", U}, {"nvidia/thor", U},                       // 10.x, 11.0
-      {"nvidia/rtx5090", I}, {"nvidia/rtx-pro-4500", I}, {"nvidia/rtx-pro-6000", I}, {"nvidia/rtx-pro-6000-server", M}, {"nvidia/rtx-pro-6000-max-q", I}, {"nvidia/gb10", U}};   // 12.x
+      {"nvidia/rtx5090", M}, {"nvidia/rtx-pro-4500", I}, {"nvidia/rtx-pro-6000", I}, {"nvidia/rtx-pro-6000-server", M}, {"nvidia/rtx-pro-6000-max-q", I}, {"nvidia/gb10", U}};   // 12.x
   int nvidia = 0, measured = 0, inferred = 0, unknown = 0;
   auto ids = vgpu::available_gpus();
   for (const auto& id : vgpu::available_engine_gpus()) ids.push_back(id);
@@ -685,8 +685,8 @@ VTEST(every_builtin_profile_tags_its_numerics) {
   }
   VCHECK_EQ(nvidia, 39);
   VCHECK_EQ(static_cast<int>(std::size(rows)), 39);
-  VCHECK_EQ(measured, 11);
-  VCHECK_EQ(inferred, 24);
+  VCHECK_EQ(measured, 18);   // 11 + seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn/fit.txt): rtx-a6000, rtx3070, rtx3090, rtx4080, rtx4090, rtx5090, rtx2080ti
+  VCHECK_EQ(inferred, 17);
   VCHECK_EQ(unknown, 4);
   // A Turing card has no tf32 form, so the T4's tf32 chunk is the model's number and not its own measurement.
   VCHECK(vgpu::load_gpu("nvidia/t4").provenance_of("numerics.tensor_sum_chunk_tf32") == Provenance::Inferred);

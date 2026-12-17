@@ -227,10 +227,14 @@ VTEST(an_mi250x_sums_binary16_and_bfloat16_as_the_fttn_paper_reports) { check("g
 
 VTEST(the_switch_restores_the_double_sum_on_gfx90a) { check("gfx90a", 0, false); }
 
-// gfx942 (MI300X, MI325X) is not the paper's card and nobody has measured one: it keeps the double sum whatever the switch says.
+// gfx942 (MI300X, MI325X) is not the paper's card: the CDNA2 switch does not touch it. Its binary16 shapes, fp8/bf8 and k = 2/4 binary32
+// forms sum by the measured CDNA3 models by default (an MI300X card, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns
+// that off); with the measured models off (set_khattak_matrix_model(0)) it keeps the plain double sum, whatever the CDNA2 switch says.
 VTEST(gfx942_keeps_the_double_sum) {
+  amd::set_khattak_matrix_model(0);
   check("gfx942", 1, false);
   check("gfx942", 0, false);
+  amd::set_khattak_matrix_model(-1);
 }
 
 // And the two answers differ where the paper's MI250X differs from an exact block: the subnormals, the blocks, the order.
@@ -248,8 +252,15 @@ VTEST(the_motivating_example_is_0_on_an_mi250x_as_the_paper_reports) {
   for (const bool fast : {true, false}) {
     VCHECK_EQ(motivating("gfx90a", 1, fast), 0u);                     // the paper: 0 on an MI250X
     VCHECK_EQ(motivating("gfx90a", 0, fast), bits(192.0f));           // the double sum of 16 products: 192, on no card of the paper
-    VCHECK_EQ(motivating("gfx942", 1, fast), bits(192.0f));           // not measured: unchanged
   }
+  // gfx942: the plain double sum (192) with the measured models off; with them on (the default) the MI300X's CDNA3 model, which is not 192,
+  // and the same on the tile path and the reference path.
+  amd::set_khattak_matrix_model(0);
+  for (const bool fast : {true, false}) VCHECK_EQ(motivating("gfx942", 1, fast), bits(192.0f));
+  amd::set_khattak_matrix_model(-1);
+  const uint32_t tile = motivating("gfx942", 1, true), ref = motivating("gfx942", 1, false);
+  VCHECK_EQ(tile, ref);
+  VCHECK(tile != bits(192.0f));
 }
 
 // The rule is off unless VGPU_MFMA_CDNA2=fttn is in the environment (ctest runs this binary a second time with it set).

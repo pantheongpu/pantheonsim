@@ -52,7 +52,7 @@ expect "h100-pcie is the measured one" "tensor_sum: hopper [measured]" "$("$vgpu
 
 # ---- Blackwell: b200 and gb200 sum by the Hopper rule, inferred from data others recorded on a B200 (RE-RECORDED 2026-11-16; before: ------
 # ---- sequential, unknown, with the published model named as not in force); the other Blackwell profiles stay sequential, unknown ---------
-for gpu in b200 gb200 rtx5090 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
+for gpu in b200 gb200 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
   out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
   expect "$gpu: hopper, inferred" "tensor_sum: hopper [inferred]" "$(line 'tensor_sum:' <<<"$out")"
   expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [inferred]" "$(line 'tensor_sum_chunk:' <<<"$out")"
@@ -70,8 +70,14 @@ expect "rtx-pro-6000-server: hopper, measured" "tensor_sum: hopper [measured]" "
 expect "rtx-pro-6000-server: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
 lacks "rtx-pro-6000-server: nothing left to opt in to" "tensor_sum_published" "$out"
 contains "rtx-pro-6000-server: the card, the driver and the date" "driver: 595.112.07" "$out"
+out=$("$vgpu" info --gpu nvidia/rtx-pro-4500 2>&1)
+contains "rtx-pro-4500: inferred from the card that was run" "Inferred from the same compute capability (12.0)" "$out"
+# The RTX 5090's own card was run (2026-12-17, nvidia/tests/data/card/rtx5090/fttn/fit.txt): measured, the Hopper rule.
 out=$("$vgpu" info --gpu nvidia/rtx5090 2>&1)
-contains "rtx5090: inferred from the card that was run" "Inferred from the same compute capability (12.0)" "$out"
+expect "rtx5090: hopper, measured" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"
+expect "rtx5090: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
+expect "rtx5090: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [measured]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
+expect "rtx5090: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid:' <<<"$out")"
 for gpu in b300 vr200 thor gb10; do
   out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
   expect "$gpu: sequential, unknown" "tensor_sum: sequential [unknown]" "$(line 'tensor_sum:' <<<"$out")"
