@@ -1,0 +1,4 @@
+gfx gfx950
+  GPU: AMD Instinct MI350X (gfx950); the first "Marketing Name" rocminfo prints is the host CPU (EPYC 9755)
+HIP version: 7.2.53211-97f5574fe2
+2026-12-17

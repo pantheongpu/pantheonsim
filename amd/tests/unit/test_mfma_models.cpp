@@ -346,7 +346,7 @@ VTEST(the_switch_changes_the_sum_and_nothing_else) {
   }
 }
 
-// Off unless the environment asks (ctest runs this binary a second time with VGPU_MFMA_MODEL=khattak).
+// Off unless the environment asks, but for the form a card was measured on (ctest runs this binary a second time with VGPU_MFMA_MODEL=khattak).
 VTEST(the_model_is_off_unless_the_environment_asks_for_it) {
   Guard g;
   const char* e = std::getenv("VGPU_MFMA_MODEL");
@@ -355,7 +355,11 @@ VTEST(the_model_is_off_unless_the_environment_asks_for_it) {
   VCHECK_EQ(amd::khattak_matrix_model(), on);
   std::vector<uint32_t> ac(16, 0), bc(16, 0);
   ac[0] = 0x3f00, bc[0] = 0x0001, ac[1] = 0x3c00, bc[1] = 0x3c00;
-  VCHECK_EQ(d00(object("gfx942"), 'h', ac, bc, 0), on ? bits(1.0f) : bits(1.0f + 0x1p-23f));
+  // gfx942's binary16 K = 16 form is the exception: an MI300X was measured and gave the model's word (test_amd_cdna3_card_matrix), so the
+  // model is its default; VGPU_MFMA_MODEL=double gives back the double sum.
+  const bool dbl = e && e[0] == 'd';
+  VCHECK_EQ(d00(object("gfx942"), 'h', ac, bc, 0), dbl ? bits(1.0f + 0x1p-23f) : bits(1.0f));
+  (void)on;
 }
 
 // 4. The paper's directed vectors. Every one whose status is "ok" gives the paper's d; every "known-diff" one still differs from it

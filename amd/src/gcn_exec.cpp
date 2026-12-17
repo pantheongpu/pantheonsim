@@ -714,13 +714,35 @@ struct Machine {
     return cdna2_seq && out == 'f' && (in == 'h' || in == 'b') && (in_b == 0 || in_b == in) && target() == gcn::Target::Gfx90a;
   }
   // Whether the Khattak, Mikaitis and Graziani model of this target's matrix cores sums the form (khattak_matrix_model; mfma_models.hpp):
-  // opt-in. It takes precedence over the FTTN rule on gfx90a. gfx950 has no model.
+  // opt-in, and it takes precedence over the FTTN rule on gfx90a. The exception is what a card was measured on (#730): an MI300X's
+  // (gfx942) and an MI350X's (gfx950) v_mfma_f32_16x16x16_f16 give the CDNA3 model's word on every recorded vector
+  // (amd/tests/data/card/mi300x|mi350x/matrix; test_amd_cdna3_card_matrix), so that form (binary16 inputs, K = 16) uses the model by default
+  // there. bfloat16 and the other shapes are unmeasured and keep the double sum unless VGPU_MFMA_MODEL=khattak asks.
+  // VGPU_MFMA_MODEL=double turns the default off.
   const bool khattak_on = khattak_matrix_model();
-  bool khattak_for(char in, char in_b, char out, khattak::Model& m) const {
-    if (!khattak_on || out != 'f') return false;
+  // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2, and v_mfma_f32_16x16x4_f32, k = 4: 660 of 660 finite recorded vectors each): one fused multiply-add after another in order of k, each rounded to binary32
+  // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
+  bool f32_chain_for(char in, char out, uint32_t k) const {
+    return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && (k == 2 || k == 4);
+  }
+  static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
+    float acc = static_cast<float>(c);
+    for (uint32_t t = 0; t < k; ++t) acc = std::fmaf(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
+    return acc;
+  }
+  bool khattak_for(char in, char in_b, char out, khattak::Model& m, uint32_t k = 0) const {
+    if (out != 'f') return false;
+    // every binary16 shape of the ISA (k = 4, 8, 16; gfx950 also 32), 720 recorded vectors each on an MI300X and an MI350X (amd/tests/data/card/mi300x|mi350x/matrix/forms)
+    const bool shape = k == 4 || k == 8 || k == 16 || (target() == gcn::Target::Gfx950 && k == 32);
+    // gfx942's fp8 and bf8 forms (FNUZ codes, both operands the same format, k = 16 and 32): 720 of 720 recorded vectors each (amd/tests/data/card/mi300x/matrix/forms)
+    const bool f8 = target() == gcn::Target::Gfx942 && (in == 'e' || in == 'g') && (in_b == 0 || in_b == in) && (k == 16 || k == 32);
+    const bool measured = cdna3_card_model() && ((in == 'h' && (in_b == 0 || in_b == 'h') && shape) || f8);
     switch (target()) {
-      case gcn::Target::Gfx90a: m = khattak::Model::Cdna2; break;
-      case gcn::Target::Gfx942: m = khattak::Model::Cdna3; break;
+      case gcn::Target::Gfx90a: if (!khattak_on) return false; m = khattak::Model::Cdna2; break;
+      case gcn::Target::Gfx942: case gcn::Target::Gfx950:
+        if (!khattak_on && !measured) return false;
+        m = khattak::Model::Cdna3;
+        break;
       default: return false;
     }
     return khattak::supports(m, in) && khattak::supports(m, in_b ? in_b : in);
@@ -12410,7 +12432,8 @@ struct Machine {
       if (tb == 'f' && std::any_of(plan.fbk.begin(), plan.fbk.end(), denormal)) return false;
     }
     khattak::Model km = khattak::Model::Cdna2;
-    const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km);
+    const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km, s.k);
+    const bool f32c = !sparse && !in.scaled && f32_chain_for(s.in, s.out, s.k);
     const bool seq32 = !kh && !sparse && !in.scaled && cdna2_sum(s.in, s.in_b, s.out);
     if (seq32) {   // (an MI250X reads a subnormal binary16 or bfloat16 as zero)
       const double min_normal = s.in == 'h' ? 0x1p-14 : 0x1p-126;
@@ -12451,6 +12474,10 @@ struct Machine {
       double* const o = plan.fo.data() + size_t{ob} * s.m * s.n;
       if (s.out == 'd') mfma_tile_fma(s.m, s.n, s.k, a, b, c, o);
       else if (kh) khattak::tile(km, s.in, s.in_b ? s.in_b : s.in, s.m, s.n, s.k, a, b, c, o);
+      else if (f32c) {
+        for (uint32_t i = 0; i < s.m; ++i)
+          for (uint32_t j = 0; j < s.n; ++j) o[i * s.n + j] = f32_chain(a + size_t{i} * s.k, b + j, s.n, s.k, c[i * s.n + j]);
+      }
       else if (seq32) cdna2_tile_seq32<kMfmaOrder>(s.m, s.n, s.k, a, b, c, o);
       else mfma_tile_f(s.m, s.n, s.k, a, b, c, o);
     }
@@ -12674,7 +12701,8 @@ struct Machine {
     // gfx90a's binary16 and bfloat16 forms as the FTTN paper reports of an MI250X (mfma_math.hpp): subnormals read as zero, then
     // one binary32 rounding a product.
     khattak::Model km = khattak::Model::Cdna2;
-    const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km);
+    const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km, s.k);
+    const bool f32c = !sparse && !in.scaled && f32_chain_for(s.in, s.out, s.k);
     const bool seq32 = !kh && !sparse && !in.scaled && cdna2_sum(s.in, s.in_b, s.out);
     if (seq32) {
       const double min_normal = s.in == 'h' ? 0x1p-14 : 0x1p-126;
@@ -12690,6 +12718,9 @@ struct Machine {
       if (kh) {
         for (; r < outs; ++r)
           set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(khattak::dot(km, s.in, s.in_b ? s.in_b : s.in, ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));
+      }
+      if (f32c) {
+        for (; r < outs; ++r) set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(f32_chain(ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));
       }
       if (seq32) {
         for (; r < outs; ++r) {
@@ -14619,6 +14650,15 @@ bool khattak_matrix_model() {
   return from_env;
 }
 void set_khattak_matrix_model(int on) { g_khattak_model.store(on); }
+// gfx942's and gfx950's measured binary16 K = 16 form sums as the CDNA3 model by default (an MI300X and an MI350X card, #730); VGPU_MFMA_MODEL=double switches that off.
+bool cdna3_card_model() {
+  if (g_khattak_model.load(std::memory_order_relaxed) == 0) return false;   // a test that switched the models off
+  static const bool on = [] {
+    const char* e = std::getenv("VGPU_MFMA_MODEL");
+    return !(e && (e[0] == 'd' || e[0] == 'D'));
+  }();
+  return on;
+}
 
 void abandon_dispatches() { g_abandoned.store(true); }
 bool dispatches_abandoned() { return g_abandoned.load(); }

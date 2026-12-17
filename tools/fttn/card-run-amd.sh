@@ -10,7 +10,7 @@
 # that reproduce the card's results (tools/fttn/amd_card_report.py): <out>/matrix-sum.json and matrix-sum.md. Copy the directory back.
 #
 # Cards still wanted (nothing here launches them):
-#   MI210 or MI250X (gfx90a), MI300X (gfx942), MI350X (gfx950), RX 7900 XTX (gfx1100), RX 9070 XT (gfx1201), MI100 (gfx908, CDNA1; no profile yet)
+#   MI210 or MI250X (gfx90a), RX 7900 XTX (gfx1100), RX 9070 XT (gfx1201), MI100 (gfx908, CDNA1; no profile yet). Run 2026-12-17: MI300X and MI350X, f16 only (docs/matrix-numerics.md)
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ "${1:-}" == "--analyze" ]]; then

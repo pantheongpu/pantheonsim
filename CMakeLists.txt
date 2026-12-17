@@ -2600,6 +2600,11 @@ target_compile_definitions(test_amd_mfma_models PRIVATE VGPU_SOURCE_DIR="${CMAKE
 target_include_directories(test_amd_mfma_models PRIVATE amd/src)
 add_test(NAME test_amd_mfma_models_switched_on COMMAND test_amd_mfma_models)
 set_tests_properties(test_amd_mfma_models_switched_on PROPERTIES ENVIRONMENT "VGPU_MFMA_MODEL=khattak")
+# An MI350X's v_mfma_f32_16x16x16_f16 as recorded on a card (#730; amd/tests/data/card/mi350x/matrix): the CDNA3 model gives the card's word on every vector,
+# which is why gfx950's binary16 K = 16 form sums as that model by default (VGPU_MFMA_MODEL=double turns it off).
+vgpu_unit_test(test_amd_cdna3_card_matrix amd/tests/unit/test_cdna3_card_matrix.cpp)
+target_compile_definitions(test_amd_cdna3_card_matrix PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_include_directories(test_amd_cdna3_card_matrix PRIVATE amd/src)
 
 vgpu_unit_test(test_amd_gcn_globals amd/tests/unit/test_gcn_globals.cpp)
 target_compile_definitions(test_amd_gcn_globals PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
