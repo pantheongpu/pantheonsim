@@ -3577,7 +3577,7 @@ if(TARGET vgpucublas)
   foreach(_check IN ITEMS "fft_layouts:cufft" "fft_callbacks:cufft" "solver_paths:cusolver:cublas"
                           "solver_sytrf_paths:cusolver" "solver_sparse_paths:cusolver:cusparse"
                           "sparse_paths:cusparse" "sparse_host_products:cusparse" "graph_cg_capture:cublas:cusparse" "sparse_complex_paths:cusparse" "sparse_bsr_paths:cusparse"
-                          "lt_paths:cublasLt" "lt_epilogue_paths:cublasLt" "lt_blockscaled_paths:cublasLt"
+                          "lt_paths:cublasLt" "lt_h100_rules:cublasLt" "lt_epilogue_paths:cublasLt" "lt_blockscaled_paths:cublasLt"
                           "blas_lt_together:cublas:cublasLt" "blas_ex_paths:cublas" "blas_rot_paths:cublas"
                           "blas_level23_paths:cublas" "blas_host_sums:cublas" "blas_grouped:cublas" "blas_packed_paths:cublas"
                           "blas_batched_paths:cublas" "blas_64_paths:cublas" "blas_legacy_paths:cublas"
@@ -3605,6 +3605,8 @@ if(TARGET vgpucublas)
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")
     elseif(_name STREQUAL "lt_blockscaled_paths")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/b200")
+    elseif(_name STREQUAL "lt_h100_rules")
+      list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # the H100's cuBLASLt statuses (numerics.cublaslt_outer_vector_align, cublaslt_hopper_scale_n_any)
     elseif(_name STREQUAL "dnn_rope_alone")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # an H100's cuDNN plans a rotary embedding alone (numerics.cudnn_rope_alone)
     elseif(_name STREQUAL "dnn_fp8_attention" OR _name STREQUAL "dnn_fp8_attention_probe" OR _name STREQUAL "dnn_fp8_attention_frontend")
@@ -3615,6 +3617,14 @@ if(TARGET vgpucublas)
       SKIP_REGULAR_EXPRESSION "^SKIP:"
       TIMEOUT 300)
   endforeach()
+
+  # The same program on a profile that does not name the two H100 cuBLASLt rules: every outer-vector row accepted, n = 3 INVALID_VALUE.
+  add_test(NAME e2e_lt_h100_rules_other
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_lib_check.sh lt_h100_rules cublasLt)
+  set_tests_properties(e2e_lt_h100_rules_other PROPERTIES
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_E2E_GPU=nvidia/b200;VGPU_E2E_ARGS=other"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 300)
 
   # A sanitizer build runs the cuDNN-frontend FP8 attention test's nvcc compile and its shim calls on instrumented code with a
   # whole shard's tests beside it. It took 21.8 s in a ThreadSanitizer run on main (49156489523) and hit the 300 s default in

@@ -483,6 +483,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | mma-s8-satfinite-rtx3060 | card | full | sm_86 | e2e_mma_forms | y | int8 m16n8k32 .satfinite, hash 4168a5c5ce5afb48 recorded on an RTX 3060: clamped after every 16 products of K (the default numerics.tensor_int_sat_blocks: block) |
 | mma-s8-satfinite-h100 | card | partial | sm_90 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on an H100 SXM5 (2026-12-15): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/h100); the h100 profile is held to it by e2e_mma_forms. Only this form, dense; int4 m16n8k64 by analogy (inferred), sparse not measured; nvidia/h100-pcie and h100-nvl keep block (no card of those models) |
 | mma-s8-satfinite-rtx-pro-6000-server | card | partial | sm_120 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on an RTX PRO 6000 Server (2026-11-17): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/rtx-pro-6000-server); held to it by e2e_mma_forms. Only this form, dense; nvidia/rtx-pro-6000, -max-q, rtx5090 and the other sm_120 and sm_100 profiles keep block (UNVERIFIED: no card of those models) |
+| cublaslt-h100-rules | card | partial | sm_90 | e2e_lt_h100_rules, e2e_lt_h100_rules_other | y | cuBLASLt statuses on an H100 SXM5 (2026-12-15/17): all 576 rows of the FP8 outer-vector sweep replayed (refused iff m % 8 != 0 or lda % 16 != 0; numerics.cublaslt_outer_vector_align) and the block-scaled n = 3 point (status 0; numerics.cublaslt_hopper_scale_n_any, N half only). Heuristic statuses only, no products; lda != ldb, FP8 outputs, E5M2, mixed scale modes and other n not measured; other profiles keep the old behaviour (e2e_lt_h100_rules_other) |
 
 ### Recorded files that are not replayed as dumps
 
@@ -501,5 +502,5 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 
 ## The replay set
 
-`tests/ci/card-replay.tsv` lists the 35 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
+`tests/ci/card-replay.tsv` lists the 37 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
 

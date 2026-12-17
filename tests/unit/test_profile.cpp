@@ -122,6 +122,15 @@ VTEST(int_sat_blocks_is_named_only_by_the_cards_that_measured_it) {
   }
 }
 
+VTEST(only_the_h100_profile_names_the_cublaslt_hopper_rules) {
+  // numerics.cublaslt_outer_vector_align and numerics.cublaslt_hopper_scale_n_any: measured on the H100 SXM5 card only
+  // (nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt, session-lt_blockscaled_paths.txt.gz); every other profile keeps the old behaviour.
+  for (const auto& id : vgpu::available_gpus()) {
+    VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_outer_vector_align, id == "nvidia/h100");
+    VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_hopper_scale_n_any, id == "nvidia/h100");
+  }
+}
+
 VTEST(only_the_h100_profile_lifts_cudnns_rope_alone_refusal) {
   // numerics.cudnn_rope_alone: cuDNN plans a rotary embedding alone on the H100 card (nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt.gz) and
   // refuses it on an RTX 3060. Only the profile whose card was run names it; every other profile keeps the refusal.

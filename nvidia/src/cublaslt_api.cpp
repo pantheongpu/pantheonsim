@@ -27,6 +27,7 @@
 // Anything not implemented returns CUBLAS_STATUS_NOT_SUPPORTED so a caller
 // falls back rather than receiving a plausible wrong answer.
 #include <cublasLt.h>
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1026,6 +1027,17 @@ int device_cc() {
   return major * 10 + minor;
 }
 
+// The cuBLASLt rules the current device's profile carries (numerics.cublaslt_outer_vector_align = bit 1,
+// numerics.cublaslt_hopper_scale_n_any = bit 2; the runtime shim exports them, absent means none).
+int profile_lt_rules() {
+  using Fn = int (*)(int);
+  static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cublaslt_rules_v1"));
+  if (!fn) return 0;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return fn(dev);
+}
+
 // The scale-mode families the card keeps apart: modes of different families cannot be A's and B's.
 // -1: a mode the library does not know.
 int scale_family(int mode, int cc) {
@@ -1097,6 +1109,14 @@ cublasStatus_t narrow_kernel_check(const MatmulDesc& md, const MatrixLayout& la,
     // UE4M3 block scales (MXFP8, NVFP4, and cuBLAS 13.8's packed forms) and FP4 are Blackwell's (cc 10.0 and up).
     const int fa = scale_family(md.a_scale_mode, cc);
     const bool blackwell = cc >= 100;
+    // Measured on an H100 (nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt, 576 rows, 0 violations): an E4M3 x E4M3 matmul with
+    // outer-vector scales for both A and B is refused (NOT_SUPPORTED, no algorithm) exactly when m % 8 != 0 or an operand's leading dimension
+    // is not a multiple of 16 elements; the tensor-wise control was accepted in all 576. Only profiles that name it
+    // (numerics.cublaslt_outer_vector_align) refuse; the others keep accepting every shape. The sweep had A and B share one leading
+    // dimension, so refusing on either one is inferred, and its D was BF16, so the rule is held to that.
+    if (md.a_scale_mode == kScaleOuterVec && md.b_scale_mode == kScaleOuterVec && is_fp8(la.type) && is_fp8(lb.type) && ld.type == CUDA_R_16BF &&
+        (profile_lt_rules() & 1) && (ld.rows % 8 || la.ld % 16 || lb.ld % 16))
+      return CUBLAS_STATUS_NOT_SUPPORTED;
     if ((fa == 1 || fa == 2 || fa == 5 || fa == 6) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;
     if ((is_fp4(la.type) || is_fp4(lb.type) || is_fp4(ld.type)) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;
     return CUBLAS_STATUS_SUCCESS;
@@ -1241,7 +1261,8 @@ cublasStatus_t validate(const MatmulDesc& md, const MatrixLayout& la, const Matr
     if (!hopper_mode(am) || !hopper_mode(bm) || (am == kScaleBlk128x128 && bm == kScaleBlk128x128) ||
         !is_fp8(la.type) || !is_fp8(lb.type) || narrow(ld.type))
       return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (m % 4 || n % 4) return CUBLAS_STATUS_INVALID_VALUE;
+    // An H100 answered status 0 at m 8, n 3 (session-lt_blockscaled_paths.txt.gz): numerics.cublaslt_hopper_scale_n_any lifts the N half only.
+    if (m % 4 || (n % 4 && !(profile_lt_rules() & 2))) return CUBLAS_STATUS_INVALID_VALUE;
   } else if (is_fp4(la.type) || is_fp4(lb.type)) {
     return CUBLAS_STATUS_NOT_SUPPORTED;   // FP4 operands come only with their block scales
   }

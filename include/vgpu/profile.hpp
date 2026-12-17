@@ -332,6 +332,14 @@ struct Numerics {
   // numerics.cudnn_rope_alone: cuDNN has an engine for a rotary embedding (forward or backward) that stands alone in its graph, not inside a matrix multiplication
   // or attention graph (nvidia/src/cudnn_backend.cpp engine_gap). Optional; absent is false, the RTX 3060's refusal, so every profile that does not name it is unchanged.
   bool cudnn_rope_alone = false;
+  // numerics.cublaslt_outer_vector_align: cuBLASLt's FP8 matmul with outer-vector (row-wise) scales for both A and B (E4M3 operands, scale mode
+  // CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F) is refused with CUBLAS_STATUS_NOT_SUPPORTED unless m is a multiple of 8 and every operand's leading
+  // dimension a multiple of 16 elements (nvidia/src/cublaslt_api.cpp narrow_kernel_check). Optional; absent is false (accepted at any shape: the
+  // documentation-derived behaviour every other Hopper-or-later profile keeps).
+  bool cublaslt_outer_vector_align = false;
+  // numerics.cublaslt_hopper_scale_n_any: the 128-element scale modes (VEC128_32F for A with BLK128x128_32F for B) accept an N that is not a multiple of
+  // 4 (an H100 answered status 0 at n = 3); M must still be a multiple of 4. Optional; absent is false (INVALID_VALUE unless M and N are multiples of 4).
+  bool cublaslt_hopper_scale_n_any = false;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.

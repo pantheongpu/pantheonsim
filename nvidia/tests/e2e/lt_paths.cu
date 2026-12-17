@@ -220,6 +220,46 @@ static void fp8_scaled() {
     // shape (m 4, n 6, k 8) and THIS call returns CUBLAS_STATUS_NOT_SUPPORTED (15). Which condition refuses (the 8-byte leading dimension or
     // the outer-vector mode on cc 9.0) is not known, so the check is not run on a real Hopper.
     std::printf("skip E4M3 A^T B with row-wise (outer-vector) scales: NOT_SUPPORTED at this shape on an H100\n");
+  } else if (cc_major == 9) {
+    // The simulator's H100 profile names numerics.cublaslt_outer_vector_align: the card refuses outer-vector scales unless m % 8 == 0 and the leading
+    // dimensions are multiples of 16 (nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt; replayed whole by e2e_lt_h100_rules). m 4 is refused;
+    // the numbers are then checked at a shape the card accepts (m 8, n 6, k 16, leading dimension 16).
+    check(cublasLtMatmul(lt, desc, &alpha, da, L.a, db, L.b, &beta, dd, L.c, dd, L.d, nullptr, nullptr, 0, 0) == CUBLAS_STATUS_NOT_SUPPORTED,
+          "row-wise (outer-vector) scales at m 4 are refused on an H100 profile", 0);
+    const int m8 = 8, n8 = 6, k8 = 16;
+    std::vector<__nv_fp8_e4m3> a8((size_t)k8 * m8), b8((size_t)k8 * n8);
+    for (int i = 0; i < k8 * m8; ++i) a8[i] = __nv_fp8_e4m3((float)val(i % k8, i / k8, 6) * 3);
+    for (int i = 0; i < k8 * n8; ++i) b8[i] = __nv_fp8_e4m3((float)val(i % k8, i / k8, 7) * 3);
+    auto *da8 = upload(a8), *db8 = upload(b8);
+    std::vector<float> sa8(m8), sb8(n8);
+    for (int i = 0; i < m8; ++i) sa8[i] = 0.25f * (i + 1);
+    for (int j = 0; j < n8; ++j) sb8[j] = 1.0f + 0.5f * j;
+    float *dsa8 = upload(sa8), *dsb8 = upload(sb8);
+    CK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dsa8, sizeof dsa8));
+    CK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dsb8, sizeof dsb8));
+    Layouts L8r;
+    CK(cublasLtMatrixLayoutCreate(&L8r.a, CUDA_R_8F_E4M3, k8, m8, k8));
+    CK(cublasLtMatrixLayoutCreate(&L8r.b, CUDA_R_8F_E4M3, k8, n8, k8));
+    CK(cublasLtMatrixLayoutCreate(&L8r.c, CUDA_R_16BF, m8, n8, m8));
+    CK(cublasLtMatrixLayoutCreate(&L8r.d, CUDA_R_16BF, m8, n8, m8));
+    auto* dd8 = upload(std::vector<__nv_bfloat16>((size_t)m8 * n8));
+    CK(cublasLtMatmul(lt, desc, &alpha, da8, L8r.a, db8, L8r.b, &beta, dd8, L8r.c, dd8, L8r.d, nullptr, nullptr, 0, 0));
+    const auto out8 = download(dd8, (size_t)m8 * n8);
+    ref.clear();
+    got.clear();
+    for (int j = 0; j < n8; ++j)
+      for (int i = 0; i < m8; ++i) {
+        double s = 0;
+        for (int p = 0; p < k8; ++p) s += (double)f(a8[(size_t)i * k8 + p]) * f(b8[(size_t)j * k8 + p]);
+        ref.push_back(sa8[i] * sb8[j] * s);
+        got.push_back(f(out8[(size_t)j * m8 + i]));
+      }
+    e = max_rel(ref, got);
+    check(e < 1e-2, "E4M3 A^T B with row-wise (outer-vector) scales at m 8, leading dimension 16", e);
+    for (void* q : {(void*)da8, (void*)db8, (void*)dsa8, (void*)dsb8, (void*)dd8}) cudaFree(q);
+    // Put the m 4 scales back for the mixed-mode refusal below.
+    CK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &dsar, sizeof dsar));
+    CK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dsbr, sizeof dsbr));
   } else {
     CK(cublasLtMatmul(lt, desc, &alpha, da, L.a, db, L.b, &beta, dd, L.c, dd, L.d, nullptr, nullptr, 0, 0));
     out = download(dd, (size_t)m * n);
