@@ -23,7 +23,7 @@ e2e_texture_grad	pr	texture-grad-rtx-pro-6000
 e2e_wgmma_fp8_vectors	pr	tcpapers-fp8-wgmma-h100
 e2e_wgmma_vectors	pr	tcpapers-h100
 tcpapers_khattak_fp8_model	pr	tcpapers-fp8-ada,tcpapers-fp8-b200,tcpapers-fp8-h100,tcpapers-fp8-wgmma-h100
-test_amd_cdna3_card_matrix	pr	amd-mfma-cdna3-card,amd-mfma-cdna3-gfx942-forms,amd-mfma-cdna3-gfx950-shapes,amd-mfma-f32-chain-gfx942
+test_amd_cdna3_card_matrix	pr	amd-cvt-pk-f8-f32-gfx950,amd-cvt-rpi-gfx950,amd-mfma-bf16-gfx950,amd-mfma-bf16-xf32-gfx942,amd-mfma-cdna3-card,amd-mfma-cdna3-gfx942-forms,amd-mfma-cdna3-gfx950-shapes,amd-mfma-f32-chain-gfx942,amd-mfma-f32-k1-gfx950,amd-mfma-f64-4b-layout-gfx950
 test_amd_gcn_hi16	pr	amd-hi16-gfx1030
 test_amd_gcn_nan	pr	amd-nan-gfx1030
 test_amd_gcn_nan2	pr	amd-nan-gfx1030

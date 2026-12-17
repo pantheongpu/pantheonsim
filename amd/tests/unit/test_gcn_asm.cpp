@@ -396,7 +396,10 @@ VTEST(xf32_matrix_instructions_cut_a_floats_mantissa_to_ten_bits) {
   const uint64_t ina = mem.alloc(128 * 4), inb = mem.alloc(128 * 4), out = mem.alloc(1280 * 4);
   mem.write(ina, a.data(), 128 * 4);
   mem.write(inb, b.data(), 128 * 4);
+  // (This holds the plain sum of the truncated inputs; the measured CDNA3 model is the default on gfx942 now, so it is switched off here and back after.)
+  amd::set_khattak_matrix_model(0);
   const std::vector<uint32_t> r = run(o, "xf32", mem, out, 1280, {ina, inb, out});
+  amd::set_khattak_matrix_model(-1);
   const auto trunc = [](float x) {
     uint32_t bits;
     std::memcpy(&bits, &x, 4);

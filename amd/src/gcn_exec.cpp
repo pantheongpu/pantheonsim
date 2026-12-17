@@ -35,6 +35,7 @@
 #include "vgpu/amd_debug.hpp"
 #include "vgpu/amd_decode_cache.hpp"
 #include "vgpu/amd_gcn.hpp"
+#include "card_scalar.hpp"
 #include "vgpu/amd_hostcall.hpp"
 #include "vgpu/amd_memtraffic.hpp"
 #include "gcn_divide.hpp"
@@ -723,7 +724,7 @@ struct Machine {
   // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2, and v_mfma_f32_16x16x4_f32, k = 4: 660 of 660 finite recorded vectors each): one fused multiply-add after another in order of k, each rounded to binary32
   // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
   bool f32_chain_for(char in, char out, uint32_t k) const {
-    return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && (k == 2 || k == 4);
+    return cdna3_card_model() && in == 'f' && out == 'f' && ((target() == gcn::Target::Gfx942 && (k == 2 || k == 4)) || (target() == gcn::Target::Gfx950 && k == 1));
   }
   // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
   __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
@@ -737,7 +738,11 @@ struct Machine {
     const bool shape = k == 4 || k == 8 || k == 16 || (target() == gcn::Target::Gfx950 && k == 32);
     // gfx942's fp8 and bf8 forms (FNUZ codes, both operands the same format, k = 16 and 32): 720 of 720 recorded vectors each (amd/tests/data/card/mi300x/matrix/forms)
     const bool f8 = target() == gcn::Target::Gfx942 && (in == 'e' || in == 'g') && (in_b == 0 || in_b == in) && (k == 16 || k == 32);
-    const bool measured = cdna3_card_model() && ((in == 'h' && (in_b == 0 || in_b == 'h') && shape) || f8);
+    // bfloat16 (every shape, k = 4, 8, 16 and gfx950's 32; MI300X and MI350X, 720 of 720 vectors each, with the two card rules of mfma_models.hpp: an infinity of the
+    // sign of an overflowing product over the whole row, NaN for both signs, and +0 for a sum that underflows) and gfx942's xf32 (k = 4, 8; 720 of 720)
+    const bool bf16 = in == 'b' && (in_b == 0 || in_b == 'b') && shape;
+    const bool xf32 = target() == gcn::Target::Gfx942 && in == 'F' && (in_b == 0 || in_b == 'F') && (k == 4 || k == 8);
+    const bool measured = cdna3_card_model() && ((in == 'h' && (in_b == 0 || in_b == 'h') && shape) || f8 || bf16 || xf32);
     switch (target()) {
       case gcn::Target::Gfx90a: if (!khattak_on) return false; m = khattak::Model::Cdna2; break;
       case gcn::Target::Gfx942: case gcn::Target::Gfx950:
@@ -1274,7 +1279,9 @@ struct Machine {
   // or with saturate the largest value. An infinity becomes the NaN, but
   // stays one in E5M2.
   // With `ovfl` (gfx1250's MODE.FP16_OVFL), the largest value stands in for every overflow and for an infinity, in both formats.
-  static uint32_t float_to_f8(double x, const F8& t, bool saturate, const uint32_t* random, bool ovfl = false) {
+  // `card950`: the instruction is gfx950's v_cvt_pk_fp8_f32 / v_cvt_pk_bf8_f32 (an MI350X's words, amd/src/card_scalar.hpp: the overflow test comes after the rounding, a NaN is 0xff / 0xfe).
+  static uint32_t float_to_f8(double x, const F8& t, bool saturate, const uint32_t* random, bool ovfl = false, bool card950 = false) {
+    if (card950 && !random && (t.style == F8::OcpE4M3 || t.style == F8::OcpE5M2)) return card::f32_to_ocp8(x, t.style == F8::OcpE4M3, saturate, ovfl);
     const uint32_t sign_bit = 1u << (t.bits - 1), sign = std::signbit(x) ? sign_bit : 0;
     const uint32_t top = sign_bit - 1;                                // the largest magnitude's code
     const uint32_t nan = t.style == F8::Fnuz ? sign_bit : sign | 0x7F;
@@ -5351,12 +5358,10 @@ struct Machine {
     }
     if (name == "v_cvt_rpi_i32_f32") {
       // Round to nearest (halves up) to a signed integer: floor(x + 0.5), saturating, a NaN zero (the same conversion as
-      // v_cvt_i32_f32 after the rounding).
+      // v_cvt_i32_f32 after the rounding) -- except on gfx950, whose card gives a NaN the saturated value of its sign.
       for (uint32_t lane = 0; lane < kLanes; ++lane) {
         if (!(w.exec >> lane & 1)) continue;
-        const double x = static_cast<double>(lane_float(w, in.src[0], lane));
-        const double r = std::floor(x + 0.5);
-        write_lane(w, in.dst[0], lane, std::isnan(x) ? 0u : r >= 2147483647.0 ? 0x7FFFFFFFu : r <= -2147483648.0 ? 0x80000000u : static_cast<uint32_t>(static_cast<int32_t>(r)));
+        write_lane(w, in.dst[0], lane, card::cvt_rpi_i32_f32(lane_float(w, in.src[0], lane), target() == gcn::Target::Gfx950));   // (a NaN: gfx950's card gives the saturated value of its sign; amd/src/card_scalar.hpp)
       }
       return true;
     }
@@ -6709,8 +6714,8 @@ struct Machine {
       // bit 3 says the high one), the other half kept.
       const F8& t = op == "v_cvt_pk_fp8_f32"_op ? fp8() : bf8();
       each([&](uint32_t lane) {
-        const uint32_t two = float_to_f8(lane_float(w, in.src[0], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in)) |
-                             float_to_f8(lane_float(w, in.src[1], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in)) << 8;
+        const uint32_t two = float_to_f8(lane_float(w, in.src[0], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950()) |
+                             float_to_f8(lane_float(w, in.src[1], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950()) << 8;
         const uint32_t was = w.vgpr[in.dst[0].index][lane];
         write_lane(w, in.dst[0], lane, in.op_sel & 8 ? (was & 0xFFFFu) | two << 16 : (was & 0xFFFF0000u) | two);
       });
@@ -11402,7 +11407,13 @@ struct Machine {
     char in, out;   // 'h' a half, 'b' a bfloat16, 'c' a signed byte, 'e' an fp8, 'g' a bf8,
                     // 'f' a float, 'F' an xf32 (a float with a 10-bit mantissa), 'd' a double, 'i' an int32
     char in_b = 0;  // B's type, where it is not A's
+    char lay = 0;   // 1: gfx950's v_mfma_f64_4x4x4_4b_f64 output layout (an MI350X: D[b,i,j] is in lane j + 4 * b + 16 * i, not j + 4 * i + 16 * b)
   };
+  // The shape for this target (the one form whose layout differs between the cards measured is gfx950's f64 4x4x4_4b).
+  const MatrixShape* for_target(const MatrixShape* s) const {
+    static const MatrixShape f64_4x4x4_4b_gfx950{4, 4, 4, 4, 'd', 'd', 0, 1};
+    return s && s->out == 'd' && s->m == 4 && target() == gcn::Target::Gfx950 ? &f64_4x4x4_4b_gfx950 : s;
+  }
   static const MatrixShape* matrix_shape(const OpName& op) {
     static const MatrixShape f16_16x16x16{16, 16, 16, 1, 'h', 'f'}, f32_16x16x4{16, 16, 4, 1, 'f', 'f'},
         f32_32x32x2{32, 32, 2, 1, 'f', 'f'}, f32_16x16x1_4b{16, 16, 1, 4, 'f', 'f'},
@@ -11775,7 +11786,10 @@ struct Machine {
   // one row a lane group, the next four rows on: the vector width rocWMMA
   // gives a double accumulator on this architecture is 1, a float's 4.
   static void out_place(const MatrixShape& s, uint32_t lane, uint32_t r, uint32_t* block, uint32_t* row) {
-    if (s.out == 'd' && s.m == 4) {   // four 4x4 blocks of doubles, one item a lane (CDNA3 guide, 7.1.4.2, H = 1, B_I = 4, M_I = 4):
+    if (s.out == 'd' && s.m == 4 && s.lay == 1) {   // gfx950 (an MI350X, 2026-12-17, tools/amd-session fit/f64layout.py): D[b,i,j] is in lane j + 4 * b + 16 * i
+      uint32_t col = 0;
+      khattak::f64_4x4x4_4b_gfx950_d_position(lane, block, row, &col);
+    } else if (s.out == 'd' && s.m == 4) {   // four 4x4 blocks of doubles, one item a lane (CDNA3 guide, 7.1.4.2, H = 1, B_I = 4, M_I = 4):
       *block = lane / 16;             // D[b,i,j] is in lane j + 4 * (i + 4 * b)
       *row = lane / 4 % 4;
     } else if (s.out == 'd') {        // one 16x16 block of doubles
@@ -12525,6 +12539,7 @@ struct Machine {
       } else {
         shape = matrix_shape(OpName(in.name));
       }
+      shape = for_target(shape);
       if (shape && !(in.a_bcast_size && (1u << in.a_bcast_size) > shape->blocks) &&
           matrix_multiply_fast(w, in, *shape, in.name.rfind("v_smfmac", 0) == 0)) {
         ++g_matrix_tiles;
@@ -12535,7 +12550,7 @@ struct Machine {
   }
   void matrix_multiply_reference(Wave& w, const Inst& in) {
     const MatrixShape* shape =
-        matrix_shape(OpName(in.scaled ? "v_mfma_" + in.name.substr(std::string("v_mfma_scale_").size()) : in.name));
+        for_target(matrix_shape(OpName(in.scaled ? "v_mfma_" + in.name.substr(std::string("v_mfma_scale_").size()) : in.name)));
     if (!shape) throw Error::make(Err::Unsupported, in.name, " is decoded but not implemented");
     const MatrixShape& s = *shape;
     // The sparse forms: the destination is the accumulator too, and the

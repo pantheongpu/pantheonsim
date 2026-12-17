@@ -54,7 +54,8 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | class | gfx90a | gfx942 | gfx950 | gfx1030 | gfx1100 | gfx1201 | gfx1250 |
 |---|---|---|---|---|---|---|---|
 | `V` verified against a card | 0 | 0 | 0 | 139 | 0 | 0 | 0 |
-| `M` modelled only | 563 | 317 | 590 | 461 | 464 | 505 | 579 |
+| `v` partly verified against a card | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
+| `M` modelled only | 563 | 317 | 587 | 461 | 464 | 505 | 579 |
 | `U` untested | 326 | 254 | 327 | 422 | 591 | 660 | 748 |
 | `-` not on this architecture | 1089 | 1407 | 1061 | 956 | 923 | 813 | 651 |
 
@@ -310,7 +311,10 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `v_cvt_i32_f64` | M | M | M | V | M | M | M | amd-nan-gfx1030 |
 | `v_cvt_norm_i16_f16` | M | M | M | V | M | M | M | amd-hi16-gfx1030 |
 | `v_cvt_norm_u16_f16` | M | M | M | V | M | M | M | amd-hi16-gfx1030 |
+| `v_cvt_pk_bf8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx950 |
+| `v_cvt_pk_fp8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx950 |
 | `v_cvt_pkrtz_f16_f32` | M | M | M | V | - | - | - | amd-nan-gfx1030 |
+| `v_cvt_rpi_i32_f32` | M | - | v | M | - | - | - | amd-cvt-rpi-gfx950 |
 | `v_cvt_u16_f16` | M | - | M | V | M | M | M | amd-hi16-gfx1030 |
 | `v_cvt_u32_f64` | M | M | M | V | M | M | M | amd-nan-gfx1030 |
 | `v_div_fixup_f16` | M | - | M | V | M | M | M | amd-hi16-gfx1030, amd-nan-gfx1030 |
@@ -488,6 +492,12 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | fp8-card-b200 | card | full | sm_100 | e2e_fp8_b200_card | y | FP8 mma.sync m16n8k32 vectors run by us on a B200 (2026-12-17, 5,000 per form, e4m3 and e5m2, f32 and f16 accumulators); the f32 files are held bit for bit through a real mma.sync on nvidia/b200 (numerics.tensor_sum_fp8: via_f16), SASS and PTX engines; the f16 files are reported, not enforced (the card gives NaN where the two HMMA halves overflow to opposite infinities) |
 | mma-s8-satfinite-b200 | card | partial | sm_100 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on a B200 (2026-12-17): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/b200), the H100 and RTX PRO 6000 Server value; held by e2e_mma_forms. Only this form, dense; the other 122 forms match the RTX 3060 on the card (hashes in the file) and are not separately replayed on the b200 profile; other sm_100 profiles keep block (UNVERIFIED) |
 | cublaslt-b200-rules | card | partial | sm_100 | e2e_lt_h100_rules_other | y | cuBLASLt statuses on a B200 (2026-12-17, cuBLAS 13.0): all 576 rows of the FP8 outer-vector sweep replayed (outer-vector refused in every row, tensor-wise control accepted in every row; numerics.cublaslt_outer_vector_refused); heuristic statuses only; other types, E5M2, block scales and batches not measured; the 13.0 library, not 13.3 |
+| amd-mfma-bf16-xf32-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): D[0][0] of every bfloat16 shape (K 4, 8, 16) and both xf32 shapes, 720 inputs each; the CDNA3 model with two card rules (an overflowing product is an infinity of its own sign over the whole row, both signs a NaN, 0xffc00000; a sum that underflows to zero is +0) gives the card word on every vector, default on gfx942 |
+| amd-mfma-bf16-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): the same model and rules on every bfloat16 shape (K 4, 8, 16, 32), 720 random and directed inputs each plus 720 targeted ones (products at +-2^127..2^129, overflow only in the accumulation, infinities, NaN payloads) for K 8, 16, 16, 32; every card NaN word is 0xffc00000 |
+| amd-mfma-f32-k1-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): the three binary32 K = 1 multi-block forms, 720 inputs each: one fused multiply-add (the product rounded first: 522, 521, 548 of 720); gfx942 not measured, so only gfx950 takes the chain (f32_chain_for) |
+| amd-mfma-f64-4b-layout-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): one-hot A and B lanes of v_mfma_f64_4x4x4_4b_f64: D[b,i,j] is in lane j + 4b + 16i (the guide: j + 4i + 16b); the arithmetic is a fused multiply-add chain in order of k on 38,400 random and 7,680 special outputs of this form and 153,856 + 30,464 of v_mfma_f64_16x16x4_f64 (raw words in tools/amd-session, not in the tree); gfx942 not measured |
+| amd-cvt-pk-f8-f32-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): 48,011 inputs each, no saturation, rounding to nearest even: the overflow test is on the rounded value (448 < x < 464 gives 0x7e) and a NaN is 0xff (fp8) / 0xfe (bf8) whatever its sign; the replay file keeps the boundary values, the specials and a random sample (11,371 lines) |
+| amd-cvt-rpi-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): 2,022 inputs: floor(x + 0.5) saturating; a NaN is 0x7fffffff (positive) or 0x80000000 (negative), not 0; gfx942 not measured |
 
 ### Recorded files that are not replayed as dumps
 

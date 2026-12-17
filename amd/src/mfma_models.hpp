@@ -290,7 +290,8 @@ inline double block(Model m, char ta, char tb, const double* a, const double* b,
   }
   const Part cp = c_part(c, neab);
   const Part r = add_two(prod, cp, 8, 0, neab, fp8, &total, true);
-  return round32(total < 0, r.mag, r.exp - 23 - neab);
+  const double out = round32(total < 0, r.mag, r.exp - 23 - neab);
+  return out == 0 ? 0.0 : out;   // (a sum that underflows to zero is +0 on the cards, bfloat16 and xf32; the model's -0 is not)
 }
 
 // One output: c and k products a[t] * b[t * bstride], in blocks, each block's result the next block's c. NaN and infinity are settled
@@ -303,6 +304,12 @@ inline double dot(Model m, char ta, char tb, const double* a, const double* b, s
     nan = nan || p != p;
     pinf = pinf || p == kInf;
     ninf = ninf || p == -kInf;
+    // CDNA3 cards (an MI300X's and an MI350X's bfloat16 and xf32 forms, 720 of 720 vectors each, with the 2 fixes here): a product of 2^128 or more is an
+    // infinity of its own sign over the whole row (not per block), and a row of both signs is a NaN.
+    if (m == Model::Cdna3) {
+      pinf = pinf || p >= 0x1p128;
+      ninf = ninf || p <= -0x1p128;
+    }
   }
   if (nan || (pinf && ninf)) return nan_();
   if (pinf) return kInf;
@@ -322,6 +329,12 @@ inline double dot(Model m, char ta, char tb, const double* a, const double* b, s
 inline void tile(Model m, char ta, char tb, uint32_t rows, uint32_t cols, uint32_t k, const double* a, const double* bk, const double* c, double* out) {
   for (uint32_t i = 0; i < rows; ++i)
     for (uint32_t j = 0; j < cols; ++j) out[size_t{i} * cols + j] = dot(m, ta, tb, a + size_t{i} * k, bk + j, cols, k, c[size_t{i} * cols + j]);
+}
+
+// v_mfma_f64_4x4x4_4b_f64 on gfx950 (an MI350X, 2026-12-17; amd/tests/data/card/mi350x/scalar/f64_4x4x4_4b_layout.txt): A and B are where the guide puts them
+// (A[b,i,k] in lane i + 4 * (b + 4 * k), B[b,k,j] in lane j + 4 * (b + 4 * k)), but D[b,i,j] is in lane j + 4 * b + 16 * i, where the guide has j + 4 * i + 16 * b.
+inline void f64_4x4x4_4b_gfx950_d_position(uint32_t lane, uint32_t* block, uint32_t* row, uint32_t* col) {
+  *col = lane % 4, *block = lane / 4 % 4, *row = lane / 16;
 }
 
 }  // namespace vgpu::amd::khattak

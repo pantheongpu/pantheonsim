@@ -95,6 +95,24 @@ typedef uint32_t ET; typedef float VT; typedef f4 AT; enum { KPER = 1, KG = 4, G
 #elif FORM == 21
 typedef uint32_t ET; typedef float VT; typedef f16v AT; enum { KPER = 1, KG = 2, GL = 32 };
 #define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_32x32x2f32(x, y, c, CALL3)
+#elif FORM == 22
+typedef uint32_t ET; typedef float VT; typedef f4 AT; enum { KPER = 1, KG = 1, GL = 4 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_4x4x1f32(x, y, c, CALL3)
+#elif FORM == 23
+typedef uint32_t ET; typedef float VT; typedef f16v AT; enum { KPER = 1, KG = 1, GL = 4 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_16x16x1f32(x, y, c, CALL3)
+#elif FORM == 24
+typedef uint32_t ET; typedef float VT; typedef f32v AT; enum { KPER = 1, KG = 1, GL = 4 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_32x32x1f32(x, y, c, CALL3)
+#elif FORM == 25
+typedef uint8_t ET; typedef long VT; typedef f4 AT; enum { KPER = 8, KG = 4, GL = 16 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_16x16x32_fp8_bf8(x, y, c, CALL3)
+#elif FORM == 26
+typedef uint8_t ET; typedef long VT; typedef f4 AT; enum { KPER = 8, KG = 4, GL = 16 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_16x16x32_bf8_fp8(x, y, c, CALL3)
+#elif FORM == 27
+typedef uint8_t ET; typedef long VT; typedef f16v AT; enum { KPER = 8, KG = 2, GL = 32 };
+#define MFMA(x, y, c) __builtin_amdgcn_mfma_f32_32x32x16_bf8_bf8(x, y, c, CALL3)
 #else
 #error "unknown FORM"
 #endif
