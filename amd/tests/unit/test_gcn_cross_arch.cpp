@@ -491,13 +491,14 @@ VTEST(wave_wide_instructions_follow_the_width_of_the_wave_on_every_target) {
   }
 }
 
-// ---- issue #730: no card says what any AMD matrix core sums; the simulator's default is one rule for gfx90a, gfx942 and gfx950. This
-// records that, so changing one target's rule (when a card says) changes this test with it.
-VTEST(the_default_matrix_rule_is_one_unmeasured_rule_for_the_cdna_targets) {
+// ---- issue #730: an MI300X and an MI350X say what their binary16 K = 16 matrix form sums (the CDNA3 model, the default on gfx942 and gfx950
+// for that form); no card says it for gfx90a, so it keeps the unmeasured rule. k_mfma_f16 is that form: gfx942 and gfx950 agree, and
+// both differ from gfx90a's. Changing one target's rule (when a card says) changes this test with it.
+VTEST(the_default_matrix_rule_is_the_measured_one_on_gfx942_and_gfx950_and_unmeasured_on_gfx90a) {
   const Inputs in = inputs();
   const Results a = run_target("gfx90a", in, {"k_mfma_f16"}), b = run_target("gfx942", in, {"k_mfma_f16"}), c = run_target("gfx950", in, {"k_mfma_f16"});
-  VCHECK(a.at("k_mfma_f16") == b.at("k_mfma_f16"));
-  VCHECK(a.at("k_mfma_f16") == c.at("k_mfma_f16"));
+  VCHECK(b.at("k_mfma_f16") == c.at("k_mfma_f16"));
+  VCHECK(a.at("k_mfma_f16") != b.at("k_mfma_f16"));
 }
 
 VTEST(dump_the_census) {

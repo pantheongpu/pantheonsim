@@ -1,0 +1,11 @@
+[07:15:43] start
+[07:19:59] toolkit ready
+[07:25:35] session rc=0
+[07:25:37] rowwise rc=0
+[07:25:43] fp8sweep rc=1
+[07:25:50] gdb lt rc=0
+[07:25:54] gdb sparselt rc=0
+[07:25:55] lt scalemix plain rc=134
+[07:25:55] sparselt alphabeta plain rc=139
+[07:26:03] mma_forms hashes rc=0 123 lines
+[07:26:03] done

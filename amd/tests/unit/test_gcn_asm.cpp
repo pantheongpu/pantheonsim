@@ -245,6 +245,12 @@ VTEST(matrix_instructions_sum_their_products_in_order_from_the_accumulator) {
   // the exponent range, with a non-zero accumulator, so that the order the products are added in (K ascending, in
   // double, from the accumulator) and every place a value comes from and goes to shows in the bits. Checked against
   // the same arithmetic written out from the layouts, a lane at a time.
+  // (The CDNA3 card model (#730) is the default for the binary16 K = 16 form on gfx942; this test is of the plain
+  // double sum the other forms and the VGPU_MFMA_MODEL=double setting give, so the models are switched off here.)
+  struct ModelsOff {
+    ModelsOff() { vgpu::amd::set_khattak_matrix_model(0); }
+    ~ModelsOff() { vgpu::amd::set_khattak_matrix_model(-1); }
+  } models_off;
   const amd::CodeObject o = object("asm_mfma_order");
   uint64_t seed = 88172645463325252ull;
   const auto rnd = [&]() { return seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17; };
