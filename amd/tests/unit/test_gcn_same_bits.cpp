@@ -189,7 +189,7 @@ VTEST(every_instruction_of_the_isa_corpora_gives_the_recorded_bits) {
       std::snprintf(buf, sizeof buf, "%08x", digests[i]);
       ++checked;
       nonzero += digests[i] != 0;
-      if (golden[at] != buf && golden[at] != "ffffffff" && digests[i] != 0xFFFFFFFFu && ++wrong <= (std::getenv("VGPU_SAME_BITS_ALL") ? 100000u : 64u)) report += std::string("\n  ") + c.file + ": " + texts[i] + ": got " + buf + ", recorded " + golden[at];
+      if (golden[at] != buf && golden[at] != "ffffffff" && digests[i] != 0xFFFFFFFFu && ++wrong <= 100000u) report += std::string("\n  L") + std::to_string(at + 1) + " " + c.file + ": " + texts[i] + ": got " + buf + ", recorded " + golden[at];
     }
     wrong_total += wrong;
   }
