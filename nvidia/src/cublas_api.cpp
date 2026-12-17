@@ -469,10 +469,11 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
     const auto md = vgpu::gemmtc::model_of(dev);
     if (md.takes(fmt)) {
       const size_t at = Atype == CUDA_R_16F ? 0 : 1;
-      // A and B are read in place and widened per element as the product packs its panels (no float copy of either matrix).
-      std::vector<float> P;
-      const float* const tbl = at == 0 ? half_table() : nullptr;
-      const vgpu::gemmtc::Half16Src fa{rawA.data(), tbl}, fb{rawB.data(), tbl};
+      std::vector<float> fa(rawA.size() / 2), fb(rawB.size() / 2), P;
+      for (size_t i = 0; i < fa.size(); ++i)
+        fa[i] = at == 0 ? HalfLoader{rawA.data(), half_table()}(static_cast<int64_t>(i), 0, 0) : Bf16Loader{rawA.data()}(static_cast<int64_t>(i), 0, 0);
+      for (size_t i = 0; i < fb.size(); ++i)
+        fb[i] = at == 0 ? HalfLoader{rawB.data(), half_table()}(static_cast<int64_t>(i), 0, 0) : Bf16Loader{rawB.data()}(static_cast<int64_t>(i), 0, 0);
       // Cold: C as floats (read when beta != 0), column-major with leading dimension m.
       std::vector<float> Cold;
       if (beta != 0.0f) {
@@ -481,7 +482,7 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
           for (int i = 0; i < m; ++i) Cold[static_cast<size_t>(i) + static_cast<size_t>(j) * m] = c_get(c0, idx(i, j, ldc), Ctype);
       }
       const auto plan = vgpu::gemmtc::plan_of(static_cast<vgpu::gemmtc::SplitTable>(md.splitk), fmt, Ctype == CUDA_R_16F || Ctype == CUDA_R_16BF, ta, tb, m, n, k);
-      vgpu::gemmtc::product_epilogue(md, fmt, ta, tb, m, n, k, fa, lda, fb, ldb, plan.len, plan.serial, alpha, beta, Cold.data(), P);
+      vgpu::gemmtc::product_epilogue(md, fmt, ta, tb, m, n, k, fa.data(), lda, fb.data(), ldb, plan.len, plan.serial, alpha, beta, Cold.data(), P);
       for (int j = 0; j < n; ++j)
         for (int i = 0; i < m; ++i) c_put(c0, idx(i, j, ldc), Ctype, P[static_cast<size_t>(i) + static_cast<size_t>(j) * m]);
       tc_done = true;

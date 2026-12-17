@@ -165,14 +165,12 @@ counter), and take the vector kernel for all f16-accumulator tiles that cannot r
 `e2e_cublas_tc_gemm` vectors check. If the numerics-faithful path is a deliberate default, an opt-out for people who want speed
 (`VGPU_TC_EXACT=0` already is one) should be named in the README next to the speed numbers.
 
-## Step 3: GemmEx reads A and B in place (MEASURED 2026-12-17, speed-up below 10%, not claimed)
+## Step 3: GemmEx reads A and B in place (REVERTED 2026-12-17, speed-up below 10%, not claimed)
 
-Change (same bits, no arithmetic touched): the F16/BF16 branch of `cublasGemmEx` no longer widens whole A and B into float vectors; `gemm_tensor_sum.hpp`
-now takes the operands as a source type (`Half16Src` reads the raw 16-bit bytes and widens per element while the product packs its panels, the float
-array form is unchanged). Same chunked tensor-core sum, same split-K table, same summation order. New test `test_cublas_tc_same_bits` (A10G profile, 79
-cases: every 29th row of the A10G split-K table, a K sweep 1..4096 for F16 and BF16, small-model prefill shapes, both output types, beta 0 and not 0):
-the FNV checksums in `nvidia/tests/unit/test_cublas_tc_same_bits.inc` were recorded from the pre-change tree (main a0d86ae5) on the rig and the new tree
-reproduces all 79 bit for bit. No existing digest changed.
+Tried: the F16/BF16 branch of `cublasGemmEx` read A and B in place (a `Half16Src` source type widening per element while the product packs its panels) instead of
+widening both matrices into float vectors. The same-bits test written for it (79 cases, FNV checksums recorded on the pre-change tree on a rig) failed in CI on
+`f16_o16_TT_1536x181x576_a1_b0` (every case before it matched), on two different CI machines. The cause was not found without a build, and the change gave +2.3%
+prefill (below), so the code and its test were removed; the measurement is kept below as a record. A retry must reproduce that case first.
 
 One g5.xlarge A10G, Ollama 0.21.0, smollm2:135m, Simple mode, Release/Ninja builds of each tree on the rig, 3 runs each, 8 decoded tokens. Raw:
 `docs/data/prefill-step3-2026-12-17.jsonl`.

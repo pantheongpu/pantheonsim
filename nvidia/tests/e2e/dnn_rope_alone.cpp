@@ -29,7 +29,7 @@ static void expect(const std::string& what, bool ok) {
 
 // Does the graph plan, and if not at which stage and with what?
 static bool plans(fe::graph::Graph& g, cudnnHandle_t h, std::string* why) {
-  auto bad = [&](const char* at, const fe::error_t& st) { *why = std::string(at) + ": " + st.get_message().substr(0, 100); return false; };
+  auto bad = [&](const char* at, fe::error_t& st) { *why = std::string(at) + ": " + st.get_message().substr(0, 100); return false; };
   fe::error_t st = g.validate();
   if (!st.is_good()) return bad("validate", st);
   st = g.build_operation_graph(h);
