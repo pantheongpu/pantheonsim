@@ -678,8 +678,13 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "date: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "driver: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "toolkit: ");
-      // (verified: true means the card's limits were read too. The Tesla V100 was run for its tensor-core sum only: nvidia/profiles/v100.yaml.)
-      VCHECK(p.verified || id == "nvidia/v100");
+      // (verified: true means the card's limits were read too. The Tesla V100 and the seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn)
+      // were run for their tensor-core sum only: their other values are public, unmeasured ones.)
+      static const char* const sum_only[] = {"nvidia/v100", "nvidia/rtx-a6000", "nvidia/rtx2080ti", "nvidia/rtx3070", "nvidia/rtx3090",
+                                             "nvidia/rtx4080", "nvidia/rtx4090", "nvidia/rtx5090"};
+      bool sum_only_card = false;
+      for (const char* s : sum_only) sum_only_card = sum_only_card || id == s;
+      VCHECK(p.verified || sum_only_card);
     }
     measured += *sum == Provenance::Measured, inferred += *sum == Provenance::Inferred, unknown += *sum == Provenance::Unknown;
   }
