@@ -1,0 +1,2 @@
+RUN alphabeta/e4m3_f16_a05_b1
+RUN alphabeta/e4m3_f16_alphavec

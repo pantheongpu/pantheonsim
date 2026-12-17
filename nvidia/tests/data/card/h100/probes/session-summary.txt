@@ -1,0 +1,33 @@
+[07:19:59] slug=h100 compute_cap=90 arch=sm_90a toolkit=/usr/local/cuda-13.0
+[07:20:30] lowprec-lt rc=1 0s: /home/ubuntu/repo/nvidia/tests/e2e/run_lowprec.sh: line 31: /home/ubuntu/repo/tests/shim_guard.sh: No such file or direc
+[07:20:30] lowprec-sparselt rc=1 0s: /home/ubuntu/repo/nvidia/tests/e2e/run_lowprec.sh: line 31: /home/ubuntu/repo/tests/shim_guard.sh: No such file or direc
+[07:20:30] lowprec-cvt rc=1 0s: /home/ubuntu/repo/nvidia/tests/e2e/run_lowprec.sh: line 31: /home/ubuntu/repo/tests/shim_guard.sh: No such file or direc
+[07:20:36] dnn-fp8-attention rc=1 3s: FAIL
+[07:20:41] dnn-fp8-attention-probe rc=0 5s: PASS
+[07:21:06] dnn-fp8-attention-frontend rc=1 25s: FAIL
+[07:21:14] native dsmem_cluster rc=0 4s: PASS
+[07:21:18] native cooperative_cluster rc=0 4s: PASS
+[07:21:20] native setmaxnreg rc=0 2s: PASS
+[07:21:21] native stmatrix rc=0 1s: PASS
+[07:21:25] native vector_atomics rc=0 4s: PASS
+[07:22:08] native wgmma_cute rc=0 43s: PASS
+[07:22:37] native tma_gemm_cute rc=0 29s: PASS
+[07:22:38] native tma_im2col rc=0 1s: PASS
+[07:22:52] native tma_reduce_cute rc=0 14s: PASS
+[07:23:00] native mma_forms rc=0 8s: PASS: 123 of 123 mma forms match the RTX 3060
+[07:23:01] native mma_fragment_layout rc=0 1s: PASS
+[07:23:03] native wmma_gemm rc=0 2s: PASS
+[07:23:07] native wmma_types rc=0 4s: PASS
+[07:23:08] native uldc_narrow rc=0 1s: PASS: every narrow constant read
+[07:23:11] native lt_paths rc=1 3s: FAIL: 1 cuBLASLt checks
+[07:23:15] native lt_epilogue_paths rc=0 4s: PASS: every cuBLASLt epilogue check
+[07:23:18] native lt_blockscaled_paths rc=0 3s: PASS: every block-scaled cuBLASLt check
+[07:23:21] native sparselt_paths rc=1 3s: FAIL (25 failures)
+[07:23:22] cluster-occupancy rc=0 1s: wrote /home/ubuntu/repo/nvidia/tests/data/cluster_occupancy.h100.expected
+[07:23:44] cudnn-dnn_hopper_engines rc=0 22s: PASS
+[07:24:16] cudnn-dnn_frontend_ops rc=0 32s: PASS
+[07:24:59] cudnn-dnn_attention rc=1 43s: FAIL
+[07:25:30] cudnn-dnn_sdpa_mask rc=0 31s: PASS
+[07:25:33] characterize: 41 lines of profile
+[07:25:34] device_attributes --dump: 409 lines
+[07:25:35] done

@@ -181,7 +181,10 @@ void run(const Spec& s) {
   const void* opA = s.sparseB ? dA.p : comp.p;
   const void* opB = s.sparseB ? comp.p : dB.p;
   int mm;
-  if (s.search) mm = cusparseLtMatmulSearch(&g_h, &plan, alpha_arg, opA, opB, &beta, dC.p, dD.p, ws.p, nullptr, 0);
+  // Measured on an H100 (2026-12-17, probes/gdb-lowprec-sparselt.txt): after a refused alpha-vector attribute the call segfaults inside
+  // cusparseLtMatmul (it reads the device vector as a host scalar), so a refused attribute skips the call.
+  if (s.alpha_vec && !bad.empty()) mm = -999;
+  else if (s.search) mm = cusparseLtMatmulSearch(&g_h, &plan, alpha_arg, opA, opB, &beta, dC.p, dD.p, ws.p, nullptr, 0);
   else mm = cusparseLtMatmul(&g_h, &plan, alpha_arg, opA, opB, &beta, dC.p, dD.p, ws.p, nullptr, 0);
   const cudaError_t sync = cudaDeviceSynchronize();
   line += " mm=" + num(mm);
