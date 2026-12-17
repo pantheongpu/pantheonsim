@@ -1,0 +1,125 @@
+// The cuBLASLt rules measured on an H100 SXM5 (2026-12-15 and 2026-12-17), held to the card's recorded statuses.
+//
+//   lt_h100_rules           run on nvidia/h100: replays every row of nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt (576 rows: m, n, k, lda, ldb, ldc,
+//                           and the status cublasLtMatmulAlgoGetHeuristic gave for the tensor-wise control and for outer-vector scales) and holds the simulator
+//                           to each status; then the block-scaled n = 3 point (status 0 on the card, lt_blockscaled_paths).
+//   lt_h100_rules other     run on another profile (nvidia/b200): the rules are not named there, so every outer-vector row is accepted and n = 3 is INVALID_VALUE
+//                           (the behaviour before the h100 profile named numerics.cublaslt_outer_vector_align and numerics.cublaslt_hopper_scale_n_any).
+//
+// Heuristic calls only: nothing is run, the card's data is the status. The rows are the card's, the descriptors are those of
+// nvidia/tools/h100_probes/lt_rowwise_sweep.cu (E4M3 x E4M3 into BF16, A transposed, FAST_ACCUM).
+// VGPU_E2E_EXPECTS_REFUSALS: the simulator logs every refusal it answers.
+#include <cublasLt.h>
+#include <cuda_runtime.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+static int fails = 0;
+static void expect(bool ok, const char* what) {
+  if (!ok) { std::printf("FAIL %s\n", what); ++fails; }
+}
+
+static int heuristic(cublasLtHandle_t lt, bool outer, int m, int n, int k, int lda, int ldb, int ldc, float* s1, float* sa, float* sb) {
+  cublasLtMatmulDesc_t desc;
+  cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  const cublasOperation_t T = CUBLAS_OP_T;
+  const int8_t fast = 1;
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof T);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast, sizeof fast);
+  if (outer) {
+    const int32_t mode = 3;   // CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
+    cublasLtMatmulDescSetAttribute(desc, (cublasLtMatmulDescAttributes_t)31, &mode, sizeof mode);
+    cublasLtMatmulDescSetAttribute(desc, (cublasLtMatmulDescAttributes_t)32, &mode, sizeof mode);
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa, sizeof sa);
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sb, sizeof sb);
+  } else {
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &s1, sizeof s1);
+    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &s1, sizeof s1);
+  }
+  cublasLtMatrixLayout_t a, b, c;
+  cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, k, m, lda);
+  cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, k, n, ldb);
+  cublasLtMatrixLayoutCreate(&c, CUDA_R_16BF, m, n, ldc);
+  cublasLtMatmulPreference_t pref;
+  cublasLtMatmulPreferenceCreate(&pref);
+  cublasLtMatmulHeuristicResult_t hr;
+  int found = 0;
+  const int st = (int)cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, 1, &hr, &found);
+  cublasLtMatmulPreferenceDestroy(pref);
+  for (auto l : {a, b, c}) cublasLtMatrixLayoutDestroy(l);
+  cublasLtMatmulDescDestroy(desc);
+  return st;
+}
+
+// FP8 with VEC128_32F A scales and BLK128x128_32F B scales at m, n, k = 256 (lt_blockscaled_paths.cu's hopper form); the heuristic's status.
+static int vec128(cublasLtHandle_t lt, int m, int n, float* s) {
+  const int k = 256;
+  cublasLtMatmulDesc_t desc;
+  cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  const cublasOperation_t T = CUBLAS_OP_T;
+  const int32_t am = 4, bm = 5;   // VEC128_32F, BLK128x128_32F
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof T);
+  cublasLtMatmulDescSetAttribute(desc, (cublasLtMatmulDescAttributes_t)31, &am, sizeof am);
+  cublasLtMatmulDescSetAttribute(desc, (cublasLtMatmulDescAttributes_t)32, &bm, sizeof bm);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &s, sizeof s);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &s, sizeof s);
+  cublasLtMatrixLayout_t a, b, d;
+  cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, k, m, k);
+  cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, k, n, k);
+  cublasLtMatrixLayoutCreate(&d, CUDA_R_32F, m, n, m);
+  cublasLtMatmulPreference_t pref;
+  cublasLtMatmulPreferenceCreate(&pref);
+  cublasLtMatmulHeuristicResult_t hr;
+  int found = 0;
+  const int st = (int)cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, d, d, pref, 1, &hr, &found);
+  cublasLtMatmulPreferenceDestroy(pref);
+  for (auto l : {a, b, d}) cublasLtMatrixLayoutDestroy(l);
+  cublasLtMatmulDescDestroy(desc);
+  return st;
+}
+
+int main(int argc, char** argv) {
+  const bool h100 = !(argc > 1 && std::strcmp(argv[1], "other") == 0);
+  const char* data = std::getenv("VGPU_E2E_DATA");
+  if (!data) { std::printf("SKIP: VGPU_E2E_DATA is not set\n"); return 0; }
+  cublasLtHandle_t lt;
+  if (cublasLtCreate(&lt) != CUBLAS_STATUS_SUCCESS) { std::printf("FAIL cublasLtCreate\n"); return 1; }
+  float *s1 = nullptr, *sa = nullptr, *sb = nullptr;
+  cudaMalloc((void**)&s1, 4);
+  cudaMalloc((void**)&sa, 1024);
+  cudaMalloc((void**)&sb, 1024);
+  const std::string path = std::string(data) + "/card/h100/probes/lt_rowwise_sweep.txt";
+  std::FILE* f = std::fopen(path.c_str(), "r");
+  if (!f) { std::printf("FAIL cannot open %s\n", path.c_str()); return 1; }
+  char line[512];
+  int rows = 0, refused = 0, accepted = 0;
+  while (std::fgets(line, sizeof line, f)) {
+    int m, n, k, lda, ldb, ldc, th, tf, tm, oh, of, om;
+    if (std::sscanf(line, "m %d n %d k %d lda %d ldb %d ldc %d | tensor: heur %d found %d mm %d | outer: heur %d found %d mm %d", &m, &n, &k, &lda, &ldb,
+                    &ldc, &th, &tf, &tm, &oh, &of, &om) != 12)
+      continue;
+    ++rows;
+    char what[128];
+    std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d tensor-wise control", m, n, k, lda, ldc);
+    expect(heuristic(lt, false, m, n, k, lda, ldb, ldc, s1, sa, sb) == th, what);   // the card accepted all 576 (th == 0)
+    std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d outer-vector (card heuristic status %d)", m, n, k, lda, ldc, oh);
+    const int want = h100 ? oh : 0;
+    expect(heuristic(lt, true, m, n, k, lda, ldb, ldc, s1, sa, sb) == want, what);
+    (oh ? refused : accepted)++;
+  }
+  std::fclose(f);
+  expect(rows == 576 && refused == 336 && accepted == 240, "the sweep file holds 576 rows, 336 refused and 240 accepted by the card");
+  std::printf("%d rows replayed: the card refused %d, accepted %d\n", rows, refused, accepted);
+
+  // Block-scaled n = 3: the card gave status 0 at m 8, n 3 (session-lt_blockscaled_paths.txt.gz). The simulator's m % 4 rule stays (not measured).
+  expect(vec128(lt, 8, 4, s1) == 0, "VEC128/BLK128 at m 8, n 4 is accepted");
+  expect(vec128(lt, 8, 3, s1) == (h100 ? 0 : (int)CUBLAS_STATUS_INVALID_VALUE), h100 ? "n = 3 is accepted (the card's status 0)" : "n = 3 is INVALID_VALUE");
+  expect(vec128(lt, 6, 4, s1) == (int)CUBLAS_STATUS_INVALID_VALUE, "m = 6 stays INVALID_VALUE (no card data)");
+  cublasLtDestroy(lt);
+  std::printf("%s\n", fails ? "FAIL" : "PASS");
+  return fails ? 1 : 0;
+}
