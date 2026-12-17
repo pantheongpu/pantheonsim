@@ -724,7 +724,7 @@ struct Machine {
   // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2, and v_mfma_f32_16x16x4_f32, k = 4: 660 of 660 finite recorded vectors each): one fused multiply-add after another in order of k, each rounded to binary32
   // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
   bool f32_chain_for(char in, char out, uint32_t k) const {
-    return cdna3_card_model() && in == 'f' && out == 'f' && ((target() == gcn::Target::Gfx942 && (k == 2 || k == 4)) || (target() == gcn::Target::Gfx950 && k == 1));
+    return cdna3_card_model() && in == 'f' && out == 'f' && ((target() == gcn::Target::Gfx942 && (k == 2 || k == 4)) || (target() == gcn::Target::Gfx950 && (k == 1 || k == 2 || k == 4)));
   }
   // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
   __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
@@ -2474,7 +2474,7 @@ struct Machine {
     if (!(op == "s_max_u32"_op)) goto L_ladder_24;
     {
       const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
-      w.scc = in.arch == gcn::Target::Gfx1250 || is_guide_arch(in) ? x >= y : x > y;   // (SCC = S0 >= S1, so a tie sets it)
+      w.scc = in.arch == gcn::Target::Gfx1250 || in.arch == gcn::Target::Gfx942 ? x >= y : x > y;   // (SCC = S0 >= S1, so a tie sets it)
       write_scalar(w, in.dst[0], w.scc ? x : y);
     }
     break;
@@ -2705,7 +2705,7 @@ struct Machine {
     {
       // SCC says whether the first source was the one kept.
       const int32_t x = static_cast<int32_t>(a), y = static_cast<int32_t>(b);
-      w.scc = op == "s_min_i32"_op ? x < y : in.arch == gcn::Target::Gfx1250 || is_guide_arch(in) ? x >= y : x > y;
+      w.scc = op == "s_min_i32"_op ? x < y : in.arch == gcn::Target::Gfx1250 || in.arch == gcn::Target::Gfx942 ? x >= y : x > y;
       write_scalar(w, in.dst[0], static_cast<uint32_t>(w.scc ? x : y));
     }
     break;
