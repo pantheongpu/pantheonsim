@@ -46,7 +46,7 @@ xarch_groups[minmax_forms@native]="a10g l4 h100 h200 | b200 rtx5090"   # a100 la
 xarch_groups[packed_f32x2@native]="b200 | rtx5090"   # two NaN-payload slots (171, 172) differ between the sm_100 and the sm_120 build: other SASS for the same PTX; the program says NaN payloads are unchecked on hardware, and the PTX engine agrees on both profiles
 
 # --- test programs whose output depends on host threads or on the order of host callbacks: their memory digests are not comparable.
-xarch_nodigest=" sched_pool "
+xarch_nodigest=" sched_pool async_event_rerecord "   # (async_event_rerecord: kernels of streams that wait on each other run in host-thread order, so the order of its digest lines varies from run to run and profile to profile; its checks print the result)
 
 # --- known defects, each tracked: the profile listed last differs and should not. Delete the entry when its issue is fixed.
 # #752: from sm_90 ptxas lowers %reserved_smem_offset_begin to 0, _cap to 0x400 and _0 to 0 (sm_90) or 0x40 (sm_100, sm_120) as constants (the reserved 1 KiB is
