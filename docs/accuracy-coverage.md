@@ -470,6 +470,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | amd-nan-gfx1030 | card | full | gfx1030 | test_amd_gcn_nan, test_amd_gcn_nan2 | y | NaN results of every instruction in asm_nan.s and asm_nan2.s on an RX 6800 (RX 6700 XT digests equal) |
 | amd-hi16-gfx1030 | card | full | gfx1030 | test_amd_gcn_hi16 | y | 16-bit high-half forms on an RX 6800 |
 | amd-mfma-paper | third | partial | gfx90a, gfx942 | test_amd_mfma_models | y | directed vectors Khattak and Mikaitis recorded on MI100/MI210/MI250/MI300A/MI300X (arXiv 2609.14845); directed cases only, not exhaustive |
+| amd-mfma-cdna3-card | card | partial | gfx942, gfx950 | test_amd_cdna3_card_matrix, amd_matrix_probe | y | MI300X and MI350X (RunPod, 2026-12-17): D[0][0] of one 16x16x16 f16 MFMA with f32 C, 16 block_fma inputs on both and 3,300 random/directed inputs on the MI300X; the CDNA3 model reproduces every word and the double sum does not; f16 K=16 only (bf16, other shapes unmeasured) |
 | spec-cvt | spec | full | sm_100 | test_cvt_spec | y | 1M f32 inputs (every upper half, 16 boundary lower halves) per narrowing form in all IEEE rounding modes the form takes, every encoding for the widening forms, against an integer reference written from the formats; run on the b200 profile; no card |
 | tcpapers-v100 | third | full | sm_70 | e2e_tcpapers, test_tc_forms | n | vectors recorded by others on a V100 (sm_70 is not a column of this matrix) |
 | tcpapers-valpey-rtx3060 | card | full | sm_86 | e2e_tcpapers | n | a probe of the tensor core's accumulation run by us on an RTX 3060; family only, no instruction row |
@@ -496,5 +497,5 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 
 ## The replay set
 
-`tests/ci/card-replay.tsv` lists the 33 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
+`tests/ci/card-replay.tsv` lists the 35 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
 

@@ -1,0 +1,19 @@
+/opt/rocm/bin/hipcc
+gfx gfx942
+  Marketing Name:          AMD EPYC 9474F 48-Core Processor
+HIP version: 7.0.51831-a3e329ad8
+2026-12-17
+16 inputs; 140 rules in 140 classes the pool cannot tell apart (largest 1)
+ (gfx942:sramecc+:xnack-), wave 64, 16 inputs
+# Matrix-core sum on gfx gfx942
+
+16 inputs (tools/numerics/block_fma.py gen). The simulator's rule today (double sum, rounded once: block 16, every bit kept, round to nearest) gives a different word than the card on 8 of them.
+
+No rule of the family (block width x extra bits x rounding x subnormals) reproduces the card: the unit is outside it (a tree of f32 roundings? a different alignment?). Take tools/fttn/gen_card_vectors.py's route with this run's results.
+
+done: /root/out
+3300 inputs
+ (gfx942:sramecc+:xnack-), wave 64, 3300 inputs
+  Marketing Name:          AMD EPYC 9474F 48-Core Processor
+  Marketing Name:          AMD EPYC 9474F 48-Core Processor
+  Name:                    gfx942

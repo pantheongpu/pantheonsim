@@ -299,6 +299,8 @@ void set_cdna2_matrix_model(int on);
 // VGPU_MFMA_CDNA2=fttn. Read as a machine is made (a dispatch). set_khattak_matrix_model(1 / 0) overrides the environment for the tests, -1 gives it back.
 bool khattak_matrix_model();
 void set_khattak_matrix_model(int on);
+// gfx942 and gfx950: the binary16 K = 16 matrix form sums as the CDNA3 model by default, as an MI300X and an MI350X were measured (#730); VGPU_MFMA_MODEL=double turns that off.
+bool cdna3_card_model();
 // How many matrix instructions the tile path has done on the calling thread since it began (those it does not do go to the reference path).
 uint64_t matrix_tile_count();
 // How many vector register files (64 KB each) the process has made new -- allocated and zeroed whole -- rather than taken from a

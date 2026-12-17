@@ -46,7 +46,8 @@ the matrix core yet, so a run's `matrix-sum.json` is the evidence a later change
 
 The probe runs on the simulator too (`amd_matrix_probe`, on a ROCm install with hipcc): on the simulated MI300X, MI250X, MI350X, RX 7900 XTX
 and RX 9070 XT it must come out `agrees`, which checks the probe's lane layout against the simulator and the simulator against the
-family. It does not check the layout against a card: that is the first card run's job.
+family. It does not check the layout against a card: that is the first card run's job. That run was made on 2026-12-17 on an MI300X and an MI350X: both gave words the CDNA3 model reproduces on every input, which a wrong lane layout would not
+(docs/matrix-numerics.md, "What an MI300X and an MI350X gave").
 
-Cards still wanted, all of them for this one command: MI210 or MI250X (gfx90a), MI300X (gfx942), MI350X (gfx950), RX 7900 XTX (gfx1100),
+Cards still wanted, all of them for this one command: MI210 or MI250X (gfx90a), RX 7900 XTX (gfx1100),
 RX 9070 XT (gfx1201), MI100 (gfx908; it has no profile yet).
