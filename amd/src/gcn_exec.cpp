@@ -9403,11 +9403,14 @@ struct Machine {
       return lds;
     }
     const Narrow n = narrow_of(mf);
-    const bool part = mf.narrow_bytes != 0, storing = mf.body_store;
-    if (!part && !mf.load_dword && !mf.store_dword)
+    // The half-register forms (flat_store_short_d16_hi, flat_load_ubyte_d16_hi, ...) too: one byte or short of one half
+    // of a register, as global_access does for the device's memory.
+    const Half h = half_of(mf);
+    const bool part = mf.narrow_bytes != 0, half = mf.half_bytes != 0, storing = mf.body_store;
+    if (!part && !half && !mf.load_dword && !mf.store_dword)
       throw Error::make(Err::Unsupported, in.name, " reaching LDS or private memory is not implemented");
-    const uint32_t words = part ? 0 : storing ? in.src[1].width : in.dst[0].width;
-    const uint32_t bytes = part ? n.bytes : 4 * words;
+    const uint32_t words = part || half ? 0 : storing ? in.src[1].width : in.dst[0].width;
+    const uint32_t bytes = half ? h.bytes : part ? n.bytes : 4 * words;
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
       if (!(w.exec >> lane & 1)) continue;
       const uint64_t addr = flat_address(w, in, lane, bytes_per_lane);
@@ -9422,7 +9425,16 @@ struct Machine {
       } else if (uint32_t owner; private_flat(lane, addr, &owner, &where_in_private)) {
         host = scratch_at(g, w, owner, where_in_private, bytes);
       }
-      if (part && storing) {
+      if (half && storing) {
+        const uint32_t v = half_store(lane_src(w, in.src[1], lane), h);
+        if (host) std::memcpy(host, &v, h.bytes);
+        else store(addr, h.bytes, v);
+      } else if (half) {
+        uint64_t raw = 0;
+        if (host) std::memcpy(&raw, host, h.bytes);
+        else raw = load(addr, h.bytes);
+        write_half_load(w, in, in.dst[0], lane, half_load(raw, h), h);
+      } else if (part && storing) {
         const uint32_t v = lane_src(w, in.src[1], lane);
         if (host) std::memcpy(host, &v, n.bytes);
         else store(addr, n.bytes, v);
