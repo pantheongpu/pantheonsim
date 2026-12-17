@@ -199,7 +199,7 @@ none carries a class for its matrix arithmetic. The cards' own words are in `amd
 |---|---|---|---|---|---|
 | gfx90a (CDNA2) | mi250x | default: the K products and C summed in double, in order, rounded once. Opt-in `VGPU_MFMA_CDNA2=fttn`, or `VGPU_MFMA_MODEL=khattak`: see below | double sum of the instruction's K, rounded once | fused multiply-add chain | unmeasured; the two opt-in rules are from papers alone, and disagree |
 | gfx942 (CDNA3) | mi300x, mi325x | **16x16x16 f16: the CDNA3 model below, by default (measured)**; other shapes and bf16: double sum, rounded once. Opt-in `VGPU_MFMA_MODEL=khattak` (f16, bf16, xf32, fp8) | same | chain | **f16 16x16x16 measured on an MI300X: 3,316 of 3,316 recorded words**; the rest unmeasured (the model is from one paper) |
-| gfx950, gfx1250 | mi350x, mi455x | gfx950 **16x16x16 f16: the CDNA3 model, by default (measured)**; other forms: double sum, rounded once | same | chain | gfx950 f16 16x16x16 measured on an MI350X: 16 of 16 recorded words (the 3,300 random inputs were not run there); the rest unmeasured; no published model for gfx950 |
+| gfx950, gfx1250 | mi350x, mi455x | gfx950 **16x16x16 f16: the CDNA3 model, by default (measured)**; other forms: double sum, rounded once | same | chain | every binary16 shape measured on an MI350X (below): the CDNA3 model by default; bfloat16 and fp8 do not fit it there and stay the double sum; no published model for gfx950 |
 | gfx1100, gfx1201 (RDNA3, RDNA4) | rx7900xtx, rx9070xt | WMMA: double sum, rounded once | - | - | unmeasured |
 
 The published bit-level models (MMA-Sim; Khattak, Mikaitis and Graziani) give CDNA1, CDNA2 and CDNA3 three different sums, none of
@@ -217,12 +217,24 @@ either, and a paper-only model does not become a default here.
 - **The CDNA3 model of Khattak, Mikaitis and Graziani (`amd/src/mfma_models.hpp`, `tools/mfma-models/model_ref.py`; block of 8 products,
   aligned to the largest exponent, cut, summed as integers, then added to C) gives the card's word on every recorded vector**: MI300X
   16 of 16 and 3,300 of 3,300 (the random and directed inputs of `tools/fttn/gen_amd_model_vectors.py`, eleven classes: subnormal, tiny, huge,
-  cancelling and C-dominated among them); MI350X 16 of 16 (the 3,300 were not run on it). The CDNA1 and CDNA2 models give 7 and 8 of the 16, and 1,864 and 1,444 of the 3,300.
+  cancelling and C-dominated among them); MI350X 16 of 16 and 3,300 of 3,300 (the same inputs; its words are byte for byte the MI300X's). The CDNA1 and CDNA2 models give 7 and 8 of the 16, and 1,864 and 1,444 of the 3,300.
 - So the model is the default for the binary16 K = 16 form on gfx942 and gfx950 (`VGPU_MFMA_MODEL=double` gives the old sum back). Test
   `test_amd_cdna3_card_matrix` holds the model function to every recorded word; `amd_matrix_probe` (needs ROCm hipcc) runs the probe itself on the simulated cards
   and compares it with the recorded words.
 
-Not known: bfloat16, xf32, fp8, f32, f64 and the other binary16 shapes (32x32x8, 16x16x32 on gfx950, 4x4x4) on either card; gfx950's behaviour on
+**The other binary16 shapes, MI350X, second session (2026-12-17, `tools/fttn/amd_mfma_probe.cpp`, one build per form, ROCm 7.2.4, vectors `amd/tests/data/card/matrix-forms`, words `amd/tests/data/card/mi350x/matrix/forms`).**
+- binary16: 4x4x4 (16 blocks), 16x16x4, 32x32x4, 16x16x16, 32x32x8, 16x16x32 and 32x32x16: the CDNA3 model gives the card's word on **720 of 720** inputs of each
+  (random, subnormal, cancelling, zero, infinity and NaN classes; a NaN word is any NaN), CDNA1 gives 365-545 and CDNA2 301-476. Every gfx950 binary16 shape (k = 4, 8, 16, 32) now sums as the model by default; gfx942's other shapes stay unmeasured.
+- bfloat16 (16x16x16, 32x32x8, 4x4x4, 16x16x4, 32x32x4 `_1k`, and 16x16x32, 32x32x16): the CDNA3 model gives 690-708 of 720, CDNA1 and CDNA2 far fewer. The misses are two kinds only: a result the card gives as +0 where the model has -0 (bfloat16 subnormal products that sum below the binary32 range; 3-5 a form), and products that overflow the exponent range, where the card gives -infinity or a NaN and the model +infinity (6-20 a form). Not 100 percent, so no rule is claimed and bfloat16 keeps the double sum.
+- fp8 and bf8 (16x16x32, 32x32x16 on gfx950, OCP encodings): neither the FNUZ-coded CDNA3 model nor the same model with OCP decoding fits (332-420 of 720); unchanged. xf32 does not exist on gfx950.
+
+**MI300X, same session (`amd/tests/data/card/mi300x/matrix/forms`, same vectors).**
+- binary16 4x4x4, 16x16x4, 32x32x4, 16x16x16, 32x32x8: the CDNA3 model, 720 of 720 each, and the card's words are identical to the MI350X's on the same inputs. The model is now the default for these on gfx942 (as on gfx950).
+- fp8 and bf8 (FNUZ codes; 16x16x32, 32x32x16, same format on both operands): the CDNA3 model, 720 of 720 each (CDNA1 and CDNA2: 230-509). Default on gfx942 (the mixed fp8 x bf8 forms were not run and keep the double sum). gfx950's fp8 is OCP-coded and not the same model (332-420 of 720).
+- bfloat16 and xf32 (gfx942): 696-708 and 703 of 720 by the model as published. Two differences explain every miss of the K <= 8 forms: the card's infinity on a product of 2^128 or more has the sign of that product (the published MATLAB takes the sign of the largest product), and a sum that underflows to zero is +0 (the model gives -0). With both, bfloat16 4x4x4, 16x16x4, 32x32x4 and 32x32x8 and xf32 32x32x4 reproduce 720 of 720; the K = 16 and K = 32 forms (two or more blocks) still miss 8-20 vectors, all with an overflowing product, where the card gives a NaN or an infinity in a pattern that did not follow the visible inputs. No rule is claimed and bfloat16 and xf32 keep the double sum.
+- binary32 (v_mfma_f32_32x32x2_f32): one fused multiply-add after another in order of k, each rounded to binary32, 660 of 660 finite inputs (the double sum rounded once: 512). Default on gfx942 for the K = 2 and K = 4 forms (VGPU_MFMA_MODEL=double gives the old sum back).
+
+Not known: bfloat16 (as above), xf32, f64 and the OCP fp8 forms of gfx950; f32 on gfx950; the binary16 shapes of gfx942 beyond those listed; gfx950's behaviour on
 inputs the probe does not reach (one element row and column, K = 16); the probe's NaN and infinity cases; MI325X (the same architecture as the MI300X, not run).
 
 ### The opt-in MI250X rule and what the two papers say

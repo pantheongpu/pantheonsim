@@ -39,7 +39,8 @@ for p in mi300x:gfx942 mi250x:gfx90a mi350x:gfx950 rx7900xtx:gfx1100 rx9070xt:gf
   sets="$tmp/vectors.txt:$d/results.txt"
   if [[ -r "$rec/results.txt" ]]; then
     recorded=1; sets="$rec/vectors.txt:$d/results.txt:$rec/results.txt"
-    [[ -r "$rec/model-results.txt" ]] && sets="$sets $rec/model-vectors.txt:$d/model-results.txt:$rec/model-results.txt"
+    mv="$rec/model-vectors.txt"; [[ -r "$mv" ]] || mv="$root/amd/tests/data/card/mi300x/matrix/model-vectors.txt"   # (the MI350X's words are on the MI300X's inputs)
+    [[ -r "$rec/model-results.txt" ]] && sets="$sets $mv:$d/model-results.txt:$rec/model-results.txt"
   fi
   rc=0
   for set in $sets; do

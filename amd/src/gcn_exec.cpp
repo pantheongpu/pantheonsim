@@ -720,9 +720,23 @@ struct Machine {
   // there. bfloat16 and the other shapes are unmeasured and keep the double sum unless VGPU_MFMA_MODEL=khattak asks.
   // VGPU_MFMA_MODEL=double turns the default off.
   const bool khattak_on = khattak_matrix_model();
+  // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2; the 16x16x4 form, k = 4, is not measured yet): one fused multiply-add after another in order of k, each rounded to binary32
+  // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
+  bool f32_chain_for(char in, char out, uint32_t k) const {
+    return cdna3_card_model() && in == 'f' && out == 'f' && target() == gcn::Target::Gfx942 && k == 2;
+  }
+  static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
+    float acc = static_cast<float>(c);
+    for (uint32_t t = 0; t < k; ++t) acc = std::fmaf(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
+    return acc;
+  }
   bool khattak_for(char in, char in_b, char out, khattak::Model& m, uint32_t k = 0) const {
     if (out != 'f') return false;
-    const bool measured = cdna3_card_model() && in == 'h' && (in_b == 0 || in_b == 'h') && k == 16;
+    // every binary16 shape of the ISA (k = 4, 8, 16; gfx950 also 32), 720 recorded vectors each on an MI300X and an MI350X (amd/tests/data/card/mi300x|mi350x/matrix/forms)
+    const bool shape = k == 4 || k == 8 || k == 16 || (target() == gcn::Target::Gfx950 && k == 32);
+    // gfx942's fp8 and bf8 forms (FNUZ codes, both operands the same format, k = 16 and 32): 720 of 720 recorded vectors each (amd/tests/data/card/mi300x/matrix/forms)
+    const bool f8 = target() == gcn::Target::Gfx942 && (in == 'e' || in == 'g') && (in_b == 0 || in_b == in) && (k == 16 || k == 32);
+    const bool measured = cdna3_card_model() && ((in == 'h' && (in_b == 0 || in_b == 'h') && shape) || f8);
     switch (target()) {
       case gcn::Target::Gfx90a: if (!khattak_on) return false; m = khattak::Model::Cdna2; break;
       case gcn::Target::Gfx942: case gcn::Target::Gfx950:
@@ -12419,6 +12433,7 @@ struct Machine {
     }
     khattak::Model km = khattak::Model::Cdna2;
     const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km, s.k);
+    const bool f32c = !sparse && !in.scaled && f32_chain_for(s.in, s.out, s.k);
     const bool seq32 = !kh && !sparse && !in.scaled && cdna2_sum(s.in, s.in_b, s.out);
     if (seq32) {   // (an MI250X reads a subnormal binary16 or bfloat16 as zero)
       const double min_normal = s.in == 'h' ? 0x1p-14 : 0x1p-126;
@@ -12459,6 +12474,10 @@ struct Machine {
       double* const o = plan.fo.data() + size_t{ob} * s.m * s.n;
       if (s.out == 'd') mfma_tile_fma(s.m, s.n, s.k, a, b, c, o);
       else if (kh) khattak::tile(km, s.in, s.in_b ? s.in_b : s.in, s.m, s.n, s.k, a, b, c, o);
+      else if (f32c) {
+        for (uint32_t i = 0; i < s.m; ++i)
+          for (uint32_t j = 0; j < s.n; ++j) o[i * s.n + j] = f32_chain(a + size_t{i} * s.k, b + j, s.n, s.k, c[i * s.n + j]);
+      }
       else if (seq32) cdna2_tile_seq32<kMfmaOrder>(s.m, s.n, s.k, a, b, c, o);
       else mfma_tile_f(s.m, s.n, s.k, a, b, c, o);
     }
@@ -12683,6 +12702,7 @@ struct Machine {
     // one binary32 rounding a product.
     khattak::Model km = khattak::Model::Cdna2;
     const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km, s.k);
+    const bool f32c = !sparse && !in.scaled && f32_chain_for(s.in, s.out, s.k);
     const bool seq32 = !kh && !sparse && !in.scaled && cdna2_sum(s.in, s.in_b, s.out);
     if (seq32) {
       const double min_normal = s.in == 'h' ? 0x1p-14 : 0x1p-126;
@@ -12698,6 +12718,9 @@ struct Machine {
       if (kh) {
         for (; r < outs; ++r)
           set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(khattak::dot(km, s.in, s.in_b ? s.in_b : s.in, ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));
+      }
+      if (f32c) {
+        for (; r < outs; ++r) set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(f32_chain(ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));
       }
       if (seq32) {
         for (; r < outs; ++r) {
