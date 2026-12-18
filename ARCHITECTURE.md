@@ -199,7 +199,7 @@ memcpy semantics).
 Profiles hold only functionally visible properties (limits, capabilities,
 sizes) — no timing-model inputs such as bandwidths or cache sizes. A profile
 carries `verified: false` until the hardware-characterization suite (physical
-GPUs as oracles) confirms each value; 14 NVIDIA and 3 AMD profiles are
+GPUs as oracles) confirms each value; 15 NVIDIA and 3 AMD profiles are
 verified today ([docs/status.md](docs/status.md)). The CLI prints the caveat for the
 rest, whose values come from public vendor documentation only. The restricted-YAML subset is documented in
 `include/vgpu/yamlish.hpp`.

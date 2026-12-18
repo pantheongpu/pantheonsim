@@ -19,8 +19,8 @@ on that runner, a test that skips without a stated reason fails its job. CUDA
 12.4, 12.8 and 12.9 run in a toolkit matrix beside the main CUDA 13 jobs, as do
 nightly runs of rocBLAS's quick suite, PyTorch model checks, vLLM, and public
 suites (cuda-samples, Rodinia, PolyBench, HeCBench) on simulated GPUs. Expected
-outputs and the 17 "verified" GPU profiles were recorded by hand on physical
-cards (14 NVIDIA profiles, among them the T4, RTX 3060, A10G, A100, H100 and
+outputs and the 18 "verified" GPU profiles were recorded by hand on physical
+cards (15 NVIDIA profiles, among them the T4, RTX 3060, A10G, A100, H100, B200 and
 GH200, and 3 AMD ones, the MI325X, RX 6800 and RX 6700 XT; the full list is in
 [docs/status.md](docs/status.md#gpu-profiles)); that comparison is not yet
 repeated automatically. What does not work is listed in

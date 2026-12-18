@@ -61,7 +61,7 @@ want("nvidia/profiles/gb200.yaml", "vram_bytes", 189471 * MiB, "[GB] upper bound
 # --- B200 conflicts, pinned: the profile keeps NVIDIA's own documents ---
 b = "nvidia/profiles/b200.yaml"
 want(b, "multiprocessors", 148, "CONFLICT: [MOD] table II says 176 SMs 'datasheet'; NVIDIA's GB100 die has 160 SMs and a B200 shows 148")
-want(b, "l2_cache_bytes", 126 * MiB, "CONFLICT: [MOD] table II says 64 MB; NVIDIA's Blackwell Tuning Guide says 126 MB for the two-die part")
+want(b, "l2_cache_bytes", 132644864, "CONFLICT: [MOD] table II says 64 MB; NVIDIA's Blackwell Tuning Guide says 126 MB for the two-die part; a B200 reads 132644864 (126.5 MiB, cudaDevAttrL2CacheSize, 2026-12-17: nvidia/tests/data/card/b200/session)")
 want(b, "shared_mem_per_block_optin_bytes", 227 * KiB, "sm_100, as sm_90")
 
 # --- Tensor Memory: [MOD] 256 KB/SM = 128 lanes x 512 32-bit columns; Hopper's largest cluster is 16 [HOP] section 7.1 ---

@@ -14,12 +14,12 @@ This is what runs today and what does not. [TODO.md](../TODO.md) has the long li
 
 ## GPU profiles
 
-There are 49 (`vgpu list-gpus`): 39 NVIDIA and 10 AMD. Fourteen NVIDIA profiles and three AMD profiles were read from a physical card (`verified: true`). The other 32 come from public documents and nothing in them was measured, but for the V100's tensor-core sum (`nvidia/v100` is `verified: false`: a Tesla V100 was run for its wmma numerics only). Rubin (`vr200`) and Thor carry placeholder PCI ids because NVIDIA has published none. Each profile's header says where its values came from.
+There are 49 (`vgpu list-gpus`): 39 NVIDIA and 10 AMD. Fifteen NVIDIA profiles and three AMD profiles were read from a physical card (`verified: true`). The other 31 come from public documents and nothing in them was measured, but for the V100's tensor-core sum (`nvidia/v100` is `verified: false`: a Tesla V100 was run for its wmma numerics only). Rubin (`vr200`) and Thor carry placeholder PCI ids because NVIDIA has published none. Each profile's header says where its values came from.
 
 - Verified NVIDIA: T4, A10, A10G, A100 (`a100` and `a100-sxm4-40gb`), H100, H100 PCIe, L4, L40S, RTX 3060, RTX 3080 Ti, GH200, RTX PRO 6000 Server Edition, RTX PRO 4500.
 - Verified AMD: MI325X, RX 6800, RX 6700 XT.
 - **"512 conformance values"** means 256 values printed by `nvidia/tests/conformance/ptx_semantics.cu` plus 256 by `control_flow.cu`, run on a card and on the simulator and diffed (`nvidia/tools/verify-profile.sh`). It is a per-card check of NVIDIA profiles only. The card references committed to the tree are `nvidia/tests/data/card/l40s/` and `nvidia/tests/data/card/rtx-pro-6000-server/`; for the earlier cards the result is recorded in [nvidia/docs/profiles.md](../nvidia/docs/profiles.md) and [docs/history/TODO-done.md](history/TODO-done.md) and the reference files were not kept. The other docs link here instead of restating the list. `tests/lint/check_profile_counts.py` checks the counts on this page against the profile files.
-- Not verified: the rest, including H200, B200, B300, GB200, RTX 4090, RTX 5090, MI250X, MI300X, MI350X, MI455X, RX 6900 XT, RX 7900 XTX and RX 9070 XT.
+- Not verified: the rest, including H200, B300, GB200, RTX 4090, RTX 5090, MI250X, MI300X, MI350X, MI455X, RX 6900 XT, RX 7900 XTX and RX 9070 XT.
 
 Details: [nvidia/docs/profiles.md](../nvidia/docs/profiles.md), [amd/README.md](../amd/README.md).
 
