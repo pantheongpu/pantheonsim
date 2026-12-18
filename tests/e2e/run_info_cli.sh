@@ -71,6 +71,7 @@ expect "b200: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid
 lacks "b200: nothing left to opt in to" "tensor_sum_published" "$out"
 contains "b200: the card, the driver and the date" "driver: 595.112.07" "$out"
 contains "b200: the evidence names the card that was run" "card: NVIDIA B200 (this model)" "$out"
+lacks "b200: its limits were read from the card, so no unverified note" "not confirmed by hardware characterization" "$out"
 # The compute capability 12.0 profiles (2026-11-17): the server edition's card was run, the rest are inferred from it.
 out=$("$vgpu" info --gpu nvidia/rtx-pro-6000-server 2>&1)
 expect "rtx-pro-6000-server: hopper, measured" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"

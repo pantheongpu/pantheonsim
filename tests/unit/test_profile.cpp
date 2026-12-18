@@ -51,7 +51,7 @@ VTEST(all_builtin_profiles_parse) {
                           p.id == "nvidia/h100" || p.id == "nvidia/gh200-480gb" ||
                           p.id == "nvidia/h100-pcie" || p.id == "nvidia/t4" ||
                           p.id == "nvidia/a10g" || p.id == "nvidia/l4" ||
-                          p.id == "nvidia/l40s" || p.id == "nvidia/rtx-pro-6000-server" || p.id == "nvidia/rtx-pro-4500" ||
+                          p.id == "nvidia/l40s" || p.id == "nvidia/rtx-pro-6000-server" || p.id == "nvidia/rtx-pro-4500" || p.id == "nvidia/b200" ||
                           p.id == "amd/mi325x" || p.id == "amd/rx6800" || p.id == "amd/rx6700xt");
     // AMD parts have no compute capability, and the profile that carried a
     // plausible "9.4" was inventing one. Each vendor is asked for the thing it
@@ -694,10 +694,10 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "date: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "driver: ");
       VCHECK_CONTAINS(p.evidence_of("numerics.tensor_sum"), "toolkit: ");
-      // (verified: true means the card's limits were read too. The Tesla V100 and the seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn)
+      // (verified: true means the card's limits were read too. The Tesla V100 and the seven cards run 2026-12-17 (the B200's limits were read too, so it is verified) (nvidia/tests/data/card/<gpu>/fttn)
       // were run for their tensor-core sum only: their other values are public, unmeasured ones.)
       static const char* const sum_only[] = {"nvidia/v100", "nvidia/rtx-a6000", "nvidia/rtx2080ti", "nvidia/rtx3070", "nvidia/rtx3090",
-                                             "nvidia/rtx4080", "nvidia/rtx4090", "nvidia/rtx5090", "nvidia/b200"};
+                                             "nvidia/rtx4080", "nvidia/rtx4090", "nvidia/rtx5090"};
       bool sum_only_card = false;
       for (const char* s : sum_only) sum_only_card = sum_only_card || id == s;
       VCHECK(p.verified || sum_only_card);
