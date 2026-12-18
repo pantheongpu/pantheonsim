@@ -7684,6 +7684,19 @@ extern "C" __attribute__((visibility("default"))) long long vgpu_cublas_tf32_min
   return v;
 }
 
+// Does the profile's cuDNN have an engine for a rotary embedding alone in its graph (numerics.cudnn_rope_alone; false when the key is absent)? 1 or 0.
+extern "C" __attribute__((visibility("default"))) int vgpu_cudnn_rope_alone_v1(int device) {
+  int v = 0;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    v = s.rt->device(device).profile().numerics.cudnn_rope_alone ? 1 : 0;
+  } catch (const std::exception&) {
+  }
+  return v;
+}
+
 // ---- What libcuda reaches by name, to order the driver API's work with the stream lanes (cuLaunchHostFunc, #487) -----------
 // The driver API has no lanes of its own: a host function it queues is a lane item here, and its stream, event and
 // synchronization calls ask these (dlsym, as for capture, driver_capture.inc). None is traced or profiled: they are not

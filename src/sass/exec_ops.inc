@@ -5319,7 +5319,7 @@ void Runner::exec_mma(Block&, Warp& w, const Instr& ins, Mask ex) {
           if (M == 16) exec::wgmma_acc_to_tile_i32(xc, kN, ic);
           else exec::mma_acc8_to_tile_i32(xc, ic);
           // (.SAT clamps after every 128 bits of K, not once at the end.)
-          simd::kernels().tile_i32(M, kN, K, ia, ib, ic, kN, sat ? 128 / bits : K, sat, id, kN);
+          simd::kernels().tile_i32(M, kN, K, ia, ib, ic, kN, sat && !(profile_.numerics.tensor_int_sat_once && !is_sparse) ? 128 / bits : K, sat, id, kN);
           if (M == 16) exec::wgmma_tile_to_acc_i32(id, kN, xd);
           else exec::mma_tile_to_acc8_i32(id, xd);
           store(c_n);

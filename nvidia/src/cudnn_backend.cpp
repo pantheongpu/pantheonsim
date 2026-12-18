@@ -1641,11 +1641,23 @@ bool runnable(const Desc* graph, std::string* why) {
   return schedule(graph, &order, why);
 }
 
+// Does the current device's cuDNN have an engine for a rotary embedding alone? An H100 (cc 9.0) plans both the forward and the backward graph
+// (nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt.gz, 2026-12-15); the RTX 3060 refuses them. The profile says which
+// (numerics.cudnn_rope_alone, absent: refuse); the runtime shim exports the answer.
+bool rope_alone_engine() {
+  using Fn = int (*)(int);
+  static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cudnn_rope_alone_v1"));
+  if (!fn) return false;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return fn(dev) != 0;
+}
+
 // Why no cuDNN engine on the RTX 3060 this follows offers one for a graph
 // that is otherwise valid (empty: one does). An operation's own reason, or:
 // rotary embedding alone -- cuDNN runs it only inside a graph with a matrix
 // multiplication or attention (the kernel-generation engine's "no MMA node"
-// refusal, measured).
+// refusal, measured on an RTX 3060; an H100's profile lifts it, see rope_alone_engine).
 std::string engine_gap(const Desc* graph) {
   const Attr* ops = graph->get(CUDNN_ATTR_OPERATIONGRAPH_OPS);
   bool rope = false, mma = false;
@@ -1659,7 +1671,7 @@ std::string engine_gap(const Desc* graph) {
     mma |= o.kind == Kind::Matmul || o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter ||
            o.kind == Kind::SdpaFwd || o.kind == Kind::SdpaBwd || o.kind == Kind::MoeFwd;
   }
-  if (rope && !mma)
+  if (rope && !mma && !rope_alone_engine())
     return "CUDNN_STATUS_NOT_SUPPORTED; Reason: (mmaNodeCount == 0) && !is_pointwise_fusion && (resampleNodeCount == 0)";
   return "";
 }

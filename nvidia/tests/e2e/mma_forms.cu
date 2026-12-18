@@ -1410,6 +1410,9 @@ int main(int argc, char** argv) {
   const char* only = argc > 1 ? argv[1] : nullptr;
   const bool record = getenv("MMA_FORMS_RECORD") != nullptr;
   int fails = 0, ran = 0;
+  cudaDeviceProp dprop{};
+  cudaGetDeviceProperties(&dprop, 0);
+  const char* const devname = dprop.name;
   for (const Form& f : kForms) {
     if (only && !strstr(f.name, only)) continue;
     ++ran;
@@ -1425,8 +1428,17 @@ int main(int argc, char** argv) {
       h *= 1099511628211ull;
     }
     if (record) { printf("%s %016llx\n", f.name, (unsigned long long)h); continue; }
-    if (h != f.want) {
-      printf("FAIL %s: %016llx, the RTX 3060 gives %016llx\n", f.name, (unsigned long long)h, f.want);
+    // MMA_FORMS_WANT=<form>=<hex>: the hash a card of another model recorded for that form (run_mma_forms.sh: the H100's and the RTX PRO 6000's s8 clamp).
+    unsigned long long want = f.want;
+    // The two cards that measured the int8 .satfinite form (numerics.tensor_int_sat_blocks: once) clamp once after the whole K: the card's hash.
+    if (!strcmp(f.name, "s8_m16n8k32_satfinite") && (strstr(devname, "H100 80GB HBM3") || strstr(devname, "RTX PRO 6000 Blackwell Server")))
+      want = 0x78eaef8c79913f66ull;
+    if (const char* w = getenv("MMA_FORMS_WANT")) {
+      const size_t n = strlen(f.name);
+      if (!strncmp(w, f.name, n) && w[n] == '=') want = strtoull(w + n + 1, nullptr, 16);
+    }
+    if (h != want) {
+      printf("FAIL %s: %016llx, the RTX 3060 gives %016llx\n", f.name, (unsigned long long)h, want);
       ++fails;
     }
   }

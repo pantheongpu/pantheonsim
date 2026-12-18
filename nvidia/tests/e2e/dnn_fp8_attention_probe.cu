@@ -39,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -145,13 +146,17 @@ template <class T> static T* up(const std::vector<T>& h) {
   return d;
 }
 
-static const int B = 1, Hh = 2, Sq = 8, Skv = 8, D = 16;
+// the dimensions of the configuration being run (the sweep changes them)
+static int B = 1, Hh = 2, Sq = 8, Skv = 8, D = 16;
 
 struct Cfg {
   const char* name;
   float dq, dk, dv, ds, scale_s, scale_o, attn;
   bool zero_q;       // Q = 0 (S = 0, uniform P)
   bool v_const;      // V constant along the sequence: V[h][j][d] = pattern(h, d)
+  // PROBE_SWEEP configurations: random inputs of magnitude `mag` (seed != 0), sizes sq/skv/d (0 = 8/8/16)
+  int seed = 0, sq = 0, skv = 0, d = 0;
+  float mag = 1.0f;
 };
 
 enum Variant { DOCUMENTED, NO_QUANT_P, P8_UNSCALED, NO_DESCALE_S, NO_SCALE_O, SCALE_O_TWICE, RZ_O8, FP16_O, ROWMAX_P, N_VARIANTS };
@@ -201,9 +206,16 @@ static std::vector<uint8_t> reference(const Cfg& c, const std::vector<uint8_t>& 
 static int g_fails = 0;
 
 static void one_config(const Cfg& c) {
+  Sq = c.sq ? c.sq : 8, Skv = c.skv ? c.skv : 8, D = c.d ? c.d : 16;
   const float vals[8] = {1, -1, 0.5f, -0.5f, 2, -2, 0.25f, 3};
+  uint32_t lcg = 12345u + 7919u * (uint32_t)c.seed;
+  auto rnd = [&]() { lcg = lcg * 1664525u + 1013904223u; return (float)(lcg >> 8) / 16777216.0f; };
   auto gen = [&](size_t n, int salt) {
     std::vector<uint8_t> v(n);
+    if (c.seed) {   // roughly normal (sum of four uniforms), scaled by mag
+      for (size_t i = 0; i < n; ++i) v[i] = e4m3((rnd() + rnd() + rnd() + rnd() - 2.0f) * 1.7f * c.mag);
+      return v;
+    }
     for (size_t i = 0; i < n; ++i) v[i] = e4m3(vals[(i * 7 + salt * 3 + i / 5) % 8]);
     return v;
   };
@@ -285,6 +297,20 @@ static void one_config(const Cfg& c) {
       std::printf("   %-14s %3zu of %zu bytes match\n", "hdsd", hdsd, got.size());
     }
     if (const char* dir = std::getenv("PROBE_DUMP")) {
+      if (c.seed) {   // a sweep configuration: the inputs are random, so the dump holds them (Q, K, V, O as hex bytes) and the parameters
+        const std::string tp = std::string(dir) + "/fp8attn_" + c.name + ".txt";
+        if (FILE* f = std::fopen(tp.c_str(), "w")) {
+          std::fprintf(f, "name %s\nB %d H %d Sq %d Skv %d D %d\ndq %.9g dk %.9g dv %.9g ds %.9g scale_s %.9g scale_o %.9g attn %.9g\namax_S %.9g amax_O %.9g\n",
+                       c.name, B, Hh, Sq, Skv, D, c.dq, c.dk, c.dv, c.ds, c.scale_s, c.scale_o, c.attn, am_s, am_o);
+          auto hex = [&](const char* tag, const std::vector<uint8_t>& v) {
+            std::fprintf(f, "%s ", tag);
+            for (uint8_t b : v) std::fprintf(f, "%02x", b);
+            std::fprintf(f, "\n");
+          };
+          hex("Q", hq); hex("K", hk); hex("V", hv); hex("O", got);
+          std::fclose(f);
+        }
+      }
       const std::string path = std::string(dir) + "/fp8attn_" + c.name + ".bin";
       if (FILE* f = std::fopen(path.c_str(), "wb")) { std::fwrite(got.data(), 1, got.size(), f); std::fclose(f); }
     }
@@ -340,6 +366,25 @@ int main() {
       {"uniform_dv1_so2_ss1", 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 2.0f, attn, true, true},
   };
   for (const Cfg& c : cfgs) one_config(c);
+  if (std::getenv("PROBE_SWEEP")) {   // targeted configurations, one factor changed at a time from the base
+    static std::deque<std::string> names;
+    int seed = 0;
+    auto add = [&](const std::string& tag, float dq, float dk, float dv, float ds, float ss, float so, float at, float mag, int sq, int skv, int d) {
+      names.push_back("sw_" + tag);
+      one_config(Cfg{names.back().c_str(), dq, dk, dv, ds, ss, so, at, false, false, ++seed, sq, skv, d, mag});
+    };
+    const float base_ss = 256.0f;
+    for (float at : {0.05f, 0.25f, 1.0f, 4.0f, 16.0f})
+      for (int rep = 0; rep < 2; ++rep) add("attn" + std::to_string(at) + "_r" + std::to_string(rep), 1, 1, 1, 1 / base_ss, base_ss, 1, at, 1, 0, 0, 0);
+    for (float ss : {1.0f, 16.0f, 64.0f, 448.0f}) add("ss" + std::to_string((int)ss), 1, 1, 1, 1 / ss, ss, 1, 1.0f, 1, 0, 0, 0);
+    for (float ds : {1.0f, 1.0f / 16, 1.0f / 128, 1.0f / 512}) add("ds" + std::to_string(ds), 1, 1, 1, ds, base_ss, 1, 1.0f, 1, 0, 0, 0);
+    for (float so : {0.5f, 1.0f, 4.0f, 16.0f, 100.0f}) add("so" + std::to_string(so), 1, 1, 1, 1 / base_ss, base_ss, so, 1.0f, 1, 0, 0, 0);
+    for (float dv : {0.5f, 1.0f, 2.0f, 3.0f}) add("dv" + std::to_string(dv), 1, 1, dv, 1 / base_ss, base_ss, 1, 1.0f, 1, 0, 0, 0);
+    for (float dqk : {0.5f, 2.0f}) add("dqk" + std::to_string(dqk), dqk, dqk, 1, 1 / base_ss, base_ss, 1, 1.0f, 1, 0, 0, 0);
+    for (float mag : {0.25f, 1.0f, 4.0f}) add("mag" + std::to_string(mag), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, mag, 0, 0, 0);
+    const int sizes[][3] = {{8, 8, 64}, {16, 32, 16}, {4, 64, 32}, {32, 32, 64}, {1, 16, 16}};
+    for (const auto& z : sizes) add("size" + std::to_string(z[0]) + "x" + std::to_string(z[1]) + "x" + std::to_string(z[2]), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, 1, z[0], z[1], z[2]);
+  }
   cudnnDestroy(H);
   std::printf("%s\n", g_fails ? "FAIL" : "PASS");
   return g_fails ? 1 : 0;

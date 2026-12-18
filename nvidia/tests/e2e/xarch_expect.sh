@@ -11,9 +11,12 @@ xarch_groups[simd_lane_forms]="$tc"       # nvidia/tests/data/simd_lane_forms.{t
 xarch_groups[round9_probe@ptx]="$tc"
 xarch_groups[round9_probe@native]="a100 a10g l4 | h100 h200 | b200 rtx5090"   # the probe builds other f64 and NaN forms for sm_100 and sm_120 (__CUDA_ARCH__); the PTX engine agrees across them
 
+# The int8 .satfinite clamp (numerics.tensor_int_sat_blocks: once) is measured on an H100 SXM5 card: the h100 profile gives its hash (78eaef8c79913f66), every other profile the RTX 3060's.
+xarch_groups[mma_forms@ptx]="t4 a100 a10g l4 h200 b200 rtx5090 | h100"
+
 # --- real hardware: what the architecture has.
 xarch_groups[mma_accumulate_probe]="t4 a100 a10g l4 h100 h200 b200"   # block-scaled mma.sync exists on compute capability 12 only (it SKIPs on b200)
-xarch_groups[mma_forms@native]="a100 a10g l4 h100 h200 b200"          # the same: sm_120's block-scaled forms are built there only
+xarch_groups[mma_forms@native]="a100 a10g l4 h200 b200 | h100"          # the same: sm_120's block-scaled forms are built there only
 xarch_groups[vector_atomics]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"   # red/atom .v2/.v4 need sm_90 (the program says SKIP below it)
 xarch_groups[smem_size_regs@native]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"   # %aggr_smem_size is from sm_90 (PTX ISA 7.8)
 xarch_groups[launch_refusals]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"          # clusters are from sm_90: cudaErrorInvalidClusterSize below
@@ -43,7 +46,7 @@ xarch_groups[minmax_forms@native]="a10g l4 h100 h200 | b200 rtx5090"   # a100 la
 xarch_groups[packed_f32x2@native]="b200 | rtx5090"   # two NaN-payload slots (171, 172) differ between the sm_100 and the sm_120 build: other SASS for the same PTX; the program says NaN payloads are unchecked on hardware, and the PTX engine agrees on both profiles
 
 # --- test programs whose output depends on host threads or on the order of host callbacks: their memory digests are not comparable.
-xarch_nodigest=" sched_pool "
+xarch_nodigest=" sched_pool async_event_rerecord "   # (async_event_rerecord: kernels of streams that wait on each other run in host-thread order, so the order of its digest lines varies from run to run and profile to profile; its checks print the result)
 
 # --- known defects, each tracked: the profile listed last differs and should not. Delete the entry when its issue is fixed.
 # #752: from sm_90 ptxas lowers %reserved_smem_offset_begin to 0, _cap to 0x400 and _0 to 0 (sm_90) or 0x40 (sm_100, sm_120) as constants (the reserved 1 KiB is

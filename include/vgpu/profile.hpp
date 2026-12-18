@@ -320,11 +320,18 @@ struct Numerics {
   FormSum tensor_sum_tcgen05 = FormSum::Sequential;
   FormSum tensor_sum_m8n8k4 = FormSum::Sequential;
   FormSum tensor_sum_sparse = FormSum::Sequential;
+  // numerics.tensor_int_sat_blocks: where a dense integer mma.sync .satfinite (IMMA .SAT) clamps to the s32 range: `block` (absent: after every 128 bits of
+  // K, the RTX 3060's rule) or `once` (one clamp after the whole K: an H100 SXM5 and an RTX PRO 6000, measured). Only the K = 32 int8 and K = 64 int4 shapes
+  // have more than one block; the sparse forms keep `block` (not measured). wgmma's .satfinite always clamps once.
+  bool tensor_int_sat_once = false;
   // numerics.cublas_splitk (CublasSplitK above). Optional, absent is none.
   CublasSplitK cublas_splitk = CublasSplitK::None;
   // numerics.cublas_tf32_min_mnk: the smallest m*n*k at which cuBLAS takes its TF32 tensor-core kernel for a FAST_TF32 product (nvidia/src/
   // gemm_input_rounding.hpp). Optional; absent is 2^21, the RTX 3060's boundary, so every profile that does not name it is unchanged.
   int64_t cublas_tf32_min_mnk = int64_t(1) << 21;
+  // numerics.cudnn_rope_alone: cuDNN has an engine for a rotary embedding (forward or backward) that stands alone in its graph, not inside a matrix multiplication
+  // or attention graph (nvidia/src/cudnn_backend.cpp engine_gap). Optional; absent is false, the RTX 3060's refusal, so every profile that does not name it is unchanged.
+  bool cudnn_rope_alone = false;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.

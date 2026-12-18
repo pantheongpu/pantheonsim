@@ -128,6 +128,26 @@ VTEST(profiles_carry_their_tables) {
   if (l4.cc_major != 8 || l4.cc_minor != 9 || l40s.cc_major != 8 || l40s.cc_minor != 9) throw vtest::Failure("the sm_89 profiles are not compute capability 8.9");
 }
 
+// The TF32 K sweep at 128x128 NN (K = 16 .. 1024, alpha 1, beta 0): the slice length whose chain-of-chunks sum has the card's checksum
+// (tools/cublas_splitk/tf32_sweep.cu --check, run on the L4 rig 2026-12-16 against both cards' sweep files: check-l4.txt, check-l40s.txt), as the table gives it.
+// A slice as long as K is one chain, which the table does not list.
+VTEST(the_tf32_k_sweep_follows_the_fitted_slices) {
+  for (const auto& [card, table] : {std::pair<const char*, SplitTable>{"l4", SplitTable::L4}, {"l40s", SplitTable::L40s}}) {
+    std::istringstream in(slurp(std::string("nvidia/tests/data/card/sm89-l4/tf32/check-") + card + ".txt"));
+    std::string line;
+    int seen = 0;
+    while (std::getline(in, line)) {
+      int K = 0, L = 0;
+      unsigned long long sum = 0;
+      if (std::sscanf(line.c_str(), "check 128x128x%d checksum 0x%llx L: %d", &K, &sum, &L) != 3) throw vtest::Failure(std::string(card) + ": no slice length found for " + line);
+      const int got = slice_len(table, Format::Tf32, false, false, false, 128, 128, K);
+      if (L >= K ? got != 0 && got < K : got != L) throw vtest::Failure(std::string(card) + " K = " + std::to_string(K) + ": table slice " + std::to_string(got) + ", fitted " + std::to_string(L));
+      ++seen;
+    }
+    if (seen != 11) throw vtest::Failure(std::string(card) + ": the sweep file holds " + std::to_string(seen) + " TF32 lines, not 11");
+  }
+}
+
 VTEST(tex_grad_of_both_cards_is_the_rtx3060s) {
   // Issue #753: the 3D tex.grad rule on sm_89. Each card's `texture_grad --print` equals the RTX 3060's expected hashes, byte for byte.
   const std::string want = slurp("nvidia/tests/e2e/texture_grad_expected.inc");

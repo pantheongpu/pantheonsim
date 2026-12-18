@@ -1,0 +1,277 @@
+boundary 32 32 32 mnk 2^15.00 fast tf32 default plain
+boundary 32 32 64 mnk 2^16.00 fast tf32 default plain
+boundary 32 32 128 mnk 2^17.00 fast tf32 default plain
+boundary 32 32 256 mnk 2^18.00 fast tf32 default plain
+boundary 32 32 512 mnk 2^19.00 fast tf32 default plain
+boundary 32 32 1024 mnk 2^20.00 fast tf32 default plain
+boundary 32 32 2048 mnk 2^21.00 fast tf32 default plain
+boundary 32 32 4096 mnk 2^22.00 fast tf32 default plain
+boundary 32 32 8192 mnk 2^23.00 fast tf32 default plain
+boundary 64 64 8 mnk 2^15.00 fast tf32 default plain
+boundary 64 64 16 mnk 2^16.00 fast tf32 default plain
+boundary 64 64 32 mnk 2^17.00 fast tf32 default plain
+boundary 64 64 64 mnk 2^18.00 fast tf32 default plain
+boundary 64 64 128 mnk 2^19.00 fast tf32 default plain
+boundary 64 64 256 mnk 2^20.00 fast tf32 default plain
+boundary 64 64 512 mnk 2^21.00 fast tf32 default plain
+boundary 64 64 1024 mnk 2^22.00 fast tf32 default plain
+boundary 64 64 2048 mnk 2^23.00 fast tf32 default plain
+boundary 128 128 8 mnk 2^17.00 fast tf32 default plain
+boundary 128 128 16 mnk 2^18.00 fast tf32 default plain
+boundary 128 128 32 mnk 2^19.00 fast tf32 default plain
+boundary 128 128 64 mnk 2^20.00 fast tf32 default plain
+boundary 128 128 128 mnk 2^21.00 fast tf32 default plain
+boundary 128 128 256 mnk 2^22.00 fast tf32 default plain
+boundary 128 128 512 mnk 2^23.00 fast tf32 default plain
+boundary 256 256 8 mnk 2^19.00 fast tf32 default plain
+boundary 256 256 16 mnk 2^20.00 fast tf32 default plain
+boundary 256 256 32 mnk 2^21.00 fast tf32 default plain
+boundary 256 256 64 mnk 2^22.00 fast tf32 default plain
+boundary 256 256 128 mnk 2^23.00 fast tf32 default plain
+boundary 512 512 8 mnk 2^21.00 fast tf32 default plain
+boundary 512 512 16 mnk 2^22.00 fast tf32 default plain
+boundary 512 512 32 mnk 2^23.00 fast tf32 default plain
+boundary 64 128 8 mnk 2^16.00 fast tf32 default plain
+boundary 64 128 16 mnk 2^17.00 fast tf32 default plain
+boundary 64 128 32 mnk 2^18.00 fast tf32 default plain
+boundary 64 128 64 mnk 2^19.00 fast tf32 default plain
+boundary 64 128 128 mnk 2^20.00 fast tf32 default plain
+boundary 64 128 256 mnk 2^21.00 fast tf32 default plain
+boundary 64 128 512 mnk 2^22.00 fast tf32 default plain
+boundary 64 128 1024 mnk 2^23.00 fast tf32 default plain
+boundary 128 64 8 mnk 2^16.00 fast tf32 default plain
+boundary 128 64 16 mnk 2^17.00 fast tf32 default plain
+boundary 128 64 32 mnk 2^18.00 fast tf32 default plain
+boundary 128 64 64 mnk 2^19.00 fast tf32 default plain
+boundary 128 64 128 mnk 2^20.00 fast tf32 default plain
+boundary 128 64 256 mnk 2^21.00 fast tf32 default plain
+boundary 128 64 512 mnk 2^22.00 fast tf32 default plain
+boundary 128 64 1024 mnk 2^23.00 fast tf32 default plain
+boundary 256 128 8 mnk 2^18.00 fast tf32 default plain
+boundary 256 128 16 mnk 2^19.00 fast tf32 default plain
+boundary 256 128 32 mnk 2^20.00 fast tf32 default plain
+boundary 256 128 64 mnk 2^21.00 fast tf32 default plain
+boundary 256 128 128 mnk 2^22.00 fast tf32 default plain
+boundary 256 128 256 mnk 2^23.00 fast tf32 default plain
+boundary 128 256 8 mnk 2^18.00 fast tf32 default plain
+boundary 128 256 16 mnk 2^19.00 fast tf32 default plain
+boundary 128 256 32 mnk 2^20.00 fast tf32 default plain
+boundary 128 256 64 mnk 2^21.00 fast tf32 default plain
+boundary 128 256 128 mnk 2^22.00 fast tf32 default plain
+boundary 128 256 256 mnk 2^23.00 fast tf32 default plain
+boundary 1024 64 8 mnk 2^19.00 fast tf32 default plain
+boundary 1024 64 16 mnk 2^20.00 fast tf32 default plain
+boundary 1024 64 32 mnk 2^21.00 fast tf32 default plain
+boundary 1024 64 64 mnk 2^22.00 fast tf32 default plain
+boundary 1024 64 128 mnk 2^23.00 fast tf32 default plain
+boundary 64 1024 8 mnk 2^19.00 fast tf32 default plain
+boundary 64 1024 16 mnk 2^20.00 fast tf32 default plain
+boundary 64 1024 32 mnk 2^21.00 fast tf32 default plain
+boundary 64 1024 64 mnk 2^22.00 fast tf32 default plain
+boundary 64 1024 128 mnk 2^23.00 fast tf32 default plain
+boundary 32 256 8 mnk 2^16.00 fast tf32 default plain
+boundary 32 256 16 mnk 2^17.00 fast tf32 default plain
+boundary 32 256 32 mnk 2^18.00 fast tf32 default plain
+boundary 32 256 64 mnk 2^19.00 fast tf32 default plain
+boundary 32 256 128 mnk 2^20.00 fast tf32 default plain
+boundary 32 256 256 mnk 2^21.00 fast tf32 default plain
+boundary 32 256 512 mnk 2^22.00 fast tf32 default plain
+boundary 32 256 1024 mnk 2^23.00 fast tf32 default plain
+boundary 256 32 8 mnk 2^16.00 fast tf32 default plain
+boundary 256 32 16 mnk 2^17.00 fast tf32 default plain
+boundary 256 32 32 mnk 2^18.00 fast tf32 default plain
+boundary 256 32 64 mnk 2^19.00 fast tf32 default plain
+boundary 256 32 128 mnk 2^20.00 fast tf32 default plain
+boundary 256 32 256 mnk 2^21.00 fast tf32 default plain
+boundary 256 32 512 mnk 2^22.00 fast tf32 default plain
+boundary 256 32 1024 mnk 2^23.00 fast tf32 default plain
+boundary 128 128 4 mnk 2^16.00 fast tf32 default -
+boundary 128 128 8 mnk 2^17.00 fast tf32 default -
+boundary 128 128 12 mnk 2^17.58 fast tf32 default -
+boundary 128 128 16 mnk 2^18.00 fast tf32 default -
+boundary 128 128 20 mnk 2^18.32 fast tf32 default -
+boundary 128 128 24 mnk 2^18.58 fast tf32 default -
+boundary 128 128 28 mnk 2^18.81 fast tf32 default -
+boundary 128 128 32 mnk 2^19.00 fast tf32 default -
+boundary 128 128 36 mnk 2^19.17 fast tf32 default -
+boundary 128 128 40 mnk 2^19.32 fast tf32 default -
+boundary 128 128 44 mnk 2^19.46 fast tf32 default -
+boundary 128 128 48 mnk 2^19.58 fast tf32 default -
+boundary 128 128 52 mnk 2^19.70 fast tf32 default -
+boundary 128 128 56 mnk 2^19.81 fast tf32 default -
+boundary 128 128 60 mnk 2^19.91 fast tf32 default -
+boundary 128 128 64 mnk 2^20.00 fast tf32 default -
+boundary 128 128 68 mnk 2^20.09 fast tf32 default -
+boundary 128 128 72 mnk 2^20.17 fast tf32 default -
+boundary 128 128 76 mnk 2^20.25 fast tf32 default -
+boundary 128 128 80 mnk 2^20.32 fast tf32 default -
+boundary 128 128 84 mnk 2^20.39 fast tf32 default -
+boundary 128 128 88 mnk 2^20.46 fast tf32 default -
+boundary 128 128 92 mnk 2^20.52 fast tf32 default -
+boundary 128 128 96 mnk 2^20.58 fast tf32 default -
+boundary 128 128 100 mnk 2^20.64 fast tf32 default -
+boundary 128 128 104 mnk 2^20.70 fast tf32 default -
+boundary 128 128 108 mnk 2^20.75 fast tf32 default -
+boundary 128 128 112 mnk 2^20.81 fast tf32 default -
+boundary 128 128 116 mnk 2^20.86 fast tf32 default -
+boundary 128 128 120 mnk 2^20.91 fast tf32 default -
+boundary 128 128 124 mnk 2^20.95 fast tf32 default -
+boundary 128 128 128 mnk 2^21.00 fast tf32 default -
+fit 128x128x16 NN card class tf32 checksum 0x32ead6dea5a4c6d3
+fit 128x128x16 FULL chunk=4 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x16 FULL chunk=8 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x16 best1 chunk=4 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x16 best2 chunk=8 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x16 best3 chunk=8 grid=26 L=4 input=rna match=15819/16384
+row {4,0,0,128,128,16,4,0}
+fit 128x128x32 NN card class tf32 checksum 0x16468ab31c39dbb0
+fit 128x128x32 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x32 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x32 best2 chunk=4 grid=25 L=28 input=rna match=12301/16384
+fit 128x128x32 best3 chunk=4 grid=25 L=24 input=rna match=8925/16384
+row {4,0,0,128,128,32,32,0}
+fit 128x128x48 NN card class tf32 checksum 0xf749fe808e1d27a3
+fit 128x128x48 FULL chunk=4 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x48 FULL chunk=8 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x48 best1 chunk=4 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x48 best2 chunk=8 grid=25 L=4 input=rna match=16384/16384
+fit 128x128x48 best3 chunk=16 grid=26 L=4 input=rna match=15617/16384
+row {4,0,0,128,128,48,4,0}
+fit 128x128x64 NN card class tf32 checksum 0xe2ee34e289704c08
+fit 128x128x64 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best2 chunk=8 grid=25 L=32 input=rna match=7813/16384
+fit 128x128x64 best3 chunk=8 grid=26 L=32 input=rna match=7753/16384
+row {4,0,0,128,128,64,32,0}
+fit 128x128x96 NN card class tf32 checksum 0x837e3a0da9c303a1
+fit 128x128x96 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x96 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x96 best2 chunk=8 grid=26 L=32 input=rna match=7204/16384
+fit 128x128x96 best3 chunk=8 grid=25 L=32 input=rna match=7145/16384
+row {4,0,0,128,128,96,32,0}
+fit 128x128x128 NN card class tf32 checksum 0x2a8fbbd226bc8a29
+fit 128x128x128 FULL chunk=4 grid=25 L=128 input=rna match=16384/16384
+fit 128x128x128 best1 chunk=4 grid=25 L=128 input=rna match=16384/16384
+fit 128x128x128 best2 chunk=4 grid=25 L=124 input=rna match=11465/16384
+fit 128x128x128 best3 chunk=4 grid=25 L=120 input=rna match=8034/16384
+row {4,0,0,128,128,128,128,0}
+fit 128x128x192 NN card class tf32 checksum 0x74542c2121217e2d
+fit 128x128x192 FULL chunk=4 grid=25 L=192 input=rna match=16384/16384
+fit 128x128x192 best1 chunk=4 grid=25 L=192 input=rna match=16384/16384
+fit 128x128x192 best2 chunk=8 grid=26 L=192 input=rna match=2492/16384
+fit 128x128x192 best3 chunk=4 grid=25 L=160 input=rna match=2465/16384
+row {4,0,0,128,128,192,192,0}
+fit 128x128x256 NN card class tf32 checksum 0xeb3b91c117320559
+fit 128x128x256 FULL chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x256 best1 chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x256 best2 chunk=8 grid=26 L=64 input=rna match=4677/16384
+fit 128x128x256 best3 chunk=8 grid=25 L=64 input=rna match=3991/16384
+row {4,0,0,128,128,256,64,0}
+fit 128x128x384 NN card class tf32 checksum 0xdafab2d9f8167a99
+fit 128x128x384 FULL chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x384 best1 chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x384 best2 chunk=8 grid=26 L=64 input=rna match=4180/16384
+fit 128x128x384 best3 chunk=8 grid=25 L=64 input=rna match=3856/16384
+row {4,0,0,128,128,384,64,0}
+fit 128x128x512 NN card class tf32 checksum 0x29019f09bf4aeb99
+fit 128x128x512 FULL chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x512 best1 chunk=4 grid=25 L=64 input=rna match=16384/16384
+fit 128x128x512 best2 chunk=8 grid=26 L=64 input=rna match=4025/16384
+fit 128x128x512 best3 chunk=8 grid=25 L=64 input=rna match=3559/16384
+row {4,0,0,128,128,512,64,0}
+fit 128x128x1024 NN card class tf32 checksum 0x20c1bd34b08edea2
+fit 128x128x1024 FULL chunk=4 grid=25 L=96 input=rna match=16384/16384
+fit 128x128x1024 best1 chunk=4 grid=25 L=96 input=rna match=16384/16384
+fit 128x128x1024 best2 chunk=8 grid=26 L=96 input=rna match=3084/16384
+fit 128x128x1024 best3 chunk=4 grid=25 L=64 input=rna match=2436/16384
+row {4,0,0,128,128,1024,96,0}
+fit 64x64x64 NN card class tf32 checksum 0x062496f22c828dcd
+fit 64x64x64 FULL chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x64 best1 chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x64 best2 chunk=8 grid=25 L=32 input=rna match=1992/4096
+fit 64x64x64 best3 chunk=8 grid=26 L=32 input=rna match=1929/4096
+row {4,0,0,64,64,64,32,0}
+fit 64x64x128 NN card class tf32 checksum 0xb373f25638ea3be3
+fit 64x64x128 FULL chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x128 best1 chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x128 best2 chunk=8 grid=26 L=32 input=rna match=1705/4096
+fit 64x64x128 best3 chunk=8 grid=25 L=32 input=rna match=1663/4096
+row {4,0,0,64,64,128,32,0}
+fit 64x64x256 NN card class tf32 checksum 0xdc042810324ccecd
+fit 64x64x256 FULL chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x256 best1 chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x256 best2 chunk=8 grid=26 L=32 input=rna match=1498/4096
+fit 64x64x256 best3 chunk=8 grid=25 L=32 input=rna match=1495/4096
+row {4,0,0,64,64,256,32,0}
+fit 128x64x128 NN card class tf32 checksum 0x979a2df9054d26cf
+fit 128x64x128 FULL chunk=4 grid=25 L=32 input=rna match=8192/8192
+fit 128x64x128 best1 chunk=4 grid=25 L=32 input=rna match=8192/8192
+fit 128x64x128 best2 chunk=8 grid=26 L=32 input=rna match=3512/8192
+fit 128x64x128 best3 chunk=8 grid=25 L=32 input=rna match=3461/8192
+row {4,0,0,128,64,128,32,0}
+fit 64x128x64 NN card class tf32 checksum 0x2ae6f21f75efcb5d
+fit 64x128x64 FULL chunk=4 grid=25 L=32 input=rna match=8192/8192
+fit 64x128x64 best1 chunk=4 grid=25 L=32 input=rna match=8192/8192
+fit 64x128x64 best2 chunk=8 grid=25 L=32 input=rna match=3937/8192
+fit 64x128x64 best3 chunk=8 grid=26 L=32 input=rna match=3833/8192
+row {4,0,0,64,128,64,32,0}
+fit 256x128x32 NN card class tf32 checksum 0x93ccb0d5db8a6455
+fit 256x128x32 FULL chunk=4 grid=25 L=32 input=rna match=32768/32768
+fit 256x128x32 best1 chunk=4 grid=25 L=32 input=rna match=32768/32768
+fit 256x128x32 best2 chunk=4 grid=25 L=28 input=rna match=24328/32768
+fit 256x128x32 best3 chunk=4 grid=25 L=24 input=rna match=17371/32768
+row {4,0,0,256,128,32,32,0}
+fit 128x256x32 NN card class tf32 checksum 0x5d45b3936449e725
+fit 128x256x32 FULL chunk=4 grid=25 L=32 input=rna match=32768/32768
+fit 128x256x32 best1 chunk=4 grid=25 L=32 input=rna match=32768/32768
+fit 128x256x32 best2 chunk=4 grid=25 L=28 input=rna match=24128/32768
+fit 128x256x32 best3 chunk=8 grid=25 L=32 input=rna match=17324/32768
+row {4,0,0,128,256,32,32,0}
+fit 256x256x16 NN card class tf32 checksum 0xbdc3542eac6bcef3
+fit 256x256x16 FULL chunk=4 grid=25 L=8 input=rna match=65536/65536
+fit 256x256x16 best1 chunk=4 grid=25 L=8 input=rna match=65536/65536
+fit 256x256x16 best2 chunk=8 grid=25 L=8 input=rna match=53185/65536
+fit 256x256x16 best3 chunk=8 grid=26 L=8 input=rna match=52014/65536
+row {4,0,0,256,256,16,8,0}
+fit 128x128x32 TN card class tf32 checksum 0xfbceb1de26986057
+fit 128x128x32 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x32 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x32 best2 chunk=4 grid=25 L=28 input=rna match=12178/16384
+fit 128x128x32 best3 chunk=4 grid=25 L=24 input=rna match=8735/16384
+row {4,1,0,128,128,32,32,0}
+fit 128x128x64 TN card class tf32 checksum 0xce8b616e5758bbeb
+fit 128x128x64 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best2 chunk=8 grid=25 L=32 input=rna match=7796/16384
+fit 128x128x64 best3 chunk=8 grid=26 L=32 input=rna match=7641/16384
+row {4,1,0,128,128,64,32,0}
+fit 128x128x64 NT card class tf32 checksum 0x49c91a0af402aa4f
+fit 128x128x64 FULL chunk=4 grid=25 L=8 input=rna match=16384/16384
+fit 128x128x64 best1 chunk=4 grid=25 L=8 input=rna match=16384/16384
+fit 128x128x64 best2 chunk=8 grid=25 L=8 input=rna match=11971/16384
+fit 128x128x64 best3 chunk=8 grid=26 L=8 input=rna match=11615/16384
+row {4,0,1,128,128,64,8,0}
+fit 128x128x64 TT card class tf32 checksum 0x9abb6fd9dab0244c
+fit 128x128x64 FULL chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best1 chunk=4 grid=25 L=32 input=rna match=16384/16384
+fit 128x128x64 best2 chunk=8 grid=25 L=32 input=rna match=7941/16384
+fit 128x128x64 best3 chunk=8 grid=26 L=32 input=rna match=7761/16384
+row {4,1,1,128,128,64,32,0}
+fit 64x64x128 TN card class tf32 checksum 0x6c686b61c0217fc2
+fit 64x64x128 FULL chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x128 best1 chunk=4 grid=25 L=32 input=rna match=4096/4096
+fit 64x64x128 best2 chunk=8 grid=25 L=32 input=rna match=1712/4096
+fit 64x64x128 best3 chunk=8 grid=26 L=32 input=rna match=1685/4096
+row {4,1,0,64,64,128,32,0}
+fit 128x128x80 NN card class tf32 checksum 0x5595167acad93bdf
+fit 128x128x80 FULL chunk=4 grid=25 L=8 input=rna match=16384/16384
+fit 128x128x80 best1 chunk=4 grid=25 L=8 input=rna match=16384/16384
+fit 128x128x80 best2 chunk=8 grid=25 L=8 input=rna match=11603/16384
+fit 128x128x80 best3 chunk=8 grid=26 L=8 input=rna match=11317/16384
+row {4,0,0,128,128,80,8,0}
+fit 128x128x160 NN card class tf32 checksum 0xec843a3c887bac48
+fit 128x128x160 FULL chunk=4 grid=25 L=160 input=rna match=16384/16384
+fit 128x128x160 best1 chunk=4 grid=25 L=160 input=rna match=16384/16384
+fit 128x128x160 best2 chunk=8 grid=26 L=160 input=rna match=2840/16384
+fit 128x128x160 best3 chunk=4 grid=25 L=128 input=rna match=2578/16384
+row {4,0,0,128,128,160,160,0}

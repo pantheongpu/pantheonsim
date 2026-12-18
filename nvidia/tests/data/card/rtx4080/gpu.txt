@@ -1,0 +1,4 @@
+NVIDIA GeForce RTX 4080, 595.91.07, 8.9
+Cuda compilation tools, release 12.8, V12.8.93
+Build cuda_12.8.r12.8/compiler.35583870_0
+2026-12-17

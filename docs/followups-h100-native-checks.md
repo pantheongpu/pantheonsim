@@ -27,14 +27,62 @@ Hopper engine dumps) were not kept: the findings drawn from them are stated belo
 | `lowprec-lt` | rc 134 (SIGABRT) in group `scalemix`, after `RUN scalemix/outer_b128_e4m3` (the last line); no backtrace, no stderr message beyond the shell's `Aborted`; the transcript was deleted by the runner | consistent with the `lt_paths` finding that outer-vector scales are not supported at small shapes on Hopper; the abort itself (the probe not checking a status) is the probe's, not the card's. **Inferred**, not shown |
 | `lowprec-sparselt` | rc 139 (SIGSEGV) in group `alphabeta`, after `RUN alphabeta/e4m3_f16_alphavec`; consistent with `sparselt_paths` failing the alpha-vector attribute and plan | the probe goes on with a plan the library refused; probe bug, **inferred** |
 | `dnn-fp8-attention` / `-frontend` | both FAIL as on sm_120, same two lines, with both amax checks `ok`. The 13-configuration probe (`dnn-fp8-attention-probe.log`, raw bytes in `fp8attn/`): with unit scales or a uniform input every one of 256 bytes matches the documented formula (scale_O 1 and 4, descale_V 1 and 2 included), so **`scale_O` is honoured and is not a factor of two or a flush**; with random data 145 of 256 bytes match (132 at scale_S 100, 140 at scale_O 3), the best variant is `no_quant_P` at 177 of 256 and no variant of the nine reaches 256 | the earlier reading ("scale_O is not the documented formula") is **wrong for the H100**: the difference is in how the softmax P is quantized, which none of the nine variants reproduces. Not implemented: no rule is determined |
-| `cudnn-dnn_frontend_ops` | the only fails are `rotary embedding alone` and `rotary embedding backward alone`: cuDNN **plans** both on cc 9.0 (no engine on the RTX 3060). Every other refusal (MoE, upsampling, block mask, resampling) holds on the H100 | the test no longer asserts that refusal from cc 9.0; the simulator still refuses these graphs for the h100 profile, which disagrees with the card: **finding**, not changed |
+| `cudnn-dnn_frontend_ops` | the only fails are `rotary embedding alone` and `rotary embedding backward alone`: cuDNN **plans** both on cc 9.0 (no engine on the RTX 3060). Every other refusal (MoE, upsampling, block mask, resampling) holds on the H100 | the test no longer asserts that refusal from cc 9.0; the h100 profile now plans these graphs as the card does (`numerics.cudnn_rope_alone: true`, measured on this card; other cc 9.0 profiles keep the refusal), held by `e2e_dnn_rope_alone` |
 | `cudnn-dnn_attention` | one fail: `raw SDPA backward operation, half, sink runs` (the unified-engine sink forward and backward checks before it pass); the log is full of `ARCH_MISMATCH` warnings for the SDPA engines that do not run on cc 9.0, which are normal | the raw backward descriptor for a sink on a Hopper is refused or fails in `finalize`; the reason is not in the log. **Finding**, not changed |
 
 What this changes in the plan under "Order of work": step 1 is done except the two probes (n=16 row-wise scales; n=3 status); step 2's alignment-on-cc-9.0 item is
 dropped (the H100 does not show it), and the clamp item is now **measured for sm_90 and sm_120** and **held back on purpose**: the rule would be a new
 profile key (`profile.hpp`, `profile.cpp`, `memo.cpp` digest, `main.cpp`, the SIMD `tile_i32` call and the interpreter's second integer path) that this session could not
-build or run, so it is not in this change. Next change, with a build: key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
+build or run, so it is not in this change. **Done in the numerics-2026-12-17 change (written without a build; first run in CI):** key `numerics.tensor_int_sat_blocks` (default current behaviour: every 128 bits of K; `once` for
 h100 and rtx-pro-6000), digests of every other profile unchanged, hold the hash to the committed log.
+
+## The H100 session of 2026-12-17: the probes ran (measured)
+
+One Lambda `gpu_1x_h100_sxm5` (H100 80GB HBM3, driver 570.148.08, `cuda-compat-13-0` on the loader path, nvcc 13.0.88; 27 minutes of card time, about $0.9 of the $10 cap, ledger
+`lambda-h100-ledger3.md`; the four launch attempts of the day cost about $1.3 in total, three were terminated within a minute because the driver's remote start hung). Every raw log is
+under `nvidia/tests/data/card/h100/probes/` (232 KB, large ones gzipped; `steps.txt` is the session's own timeline). No probe needed a compile fix. What each one settled:
+
+| Item | Measured on the H100 | Status |
+|---|---|---|
+| (1) row-wise (outer-vector) scales, `lt_rowwise_sweep.txt` | 576 rows (324 cells, 240 of the rows repeated): the tensor-wise control is accepted in **all 576**; the outer-vector matmul is accepted in 240 and refused (`AlgoGetHeuristic` returns 15, no algorithm found) in 336. The refusal is **exactly** `m % 8 != 0 or lda % 16 != 0` (0 violations of that rule in 576 rows; m in 4, 8, 12, 16, 32, 64, lda in 8 to 48 bytes, k in 8, 16, 32, n in 3 to 32 do not matter otherwise). So **both** an 8-byte leading dimension and m = 4 (or 12) refuse: the earlier "8-byte leading dimension" and "outer-vector mode" explanations were each half right | **settled** for the H100; the rule is not in the simulator (it accepts these) and is **not implemented**: the matching profile key was not built here (no build on this machine) and the sm_120 card refused at a different call, so one rule would not serve both |
+| (2) block-scaled n = 3 | status **0** (accepted) for the 128-element modes at n = 3; the simulator answers INVALID_VALUE (`m % 4 \|\| n % 4`, `cublaslt_api.cpp`). The sanity line is printed by `lt_blockscaled_paths` and kept in `session-lt_blockscaled_paths.txt.gz` | **settled**: the card disagrees; the test already only prints a note on cc 9; the simulator rule is left as is (the data say only n = 3, not which sizes the card refuses) |
+| (3) raw SDPA backward with a sink | `cudnnBackendExecute returned 2000 (CUDNN_STATUS_BAD_PARAM), cudaDeviceSynchronize no error` (the unified-engine and composite sink backward checks pass; only the raw backend descriptor path fails) | **settled** as a status; the cause inside cuDNN is **unknown** |
+| (4) `lowprec-lt` abort | SIGABRT inside `cublasLtMatmul` (probe line 310) from `libcublasLt.so.13` (the cu13.3 wheel), in a `pthread_once` initializer, at `scalemix/outer_b128_e4m3` (outer-vector scale on A, 128x128 block scale on B, E4M3); no message. The probe is not at fault: it is a library abort on an unsupported mixed-scale descriptor. `gdb-lowprec-lt.txt.gz` | **settled** (library abort; not a simulator behaviour to model) |
+| (4) `lowprec-sparselt` segfault | SIGSEGV inside `cusparseLtMatmul` at `alphabeta/e4m3_f16_alphavec` (probe line 185), one frame under the call. The probe passes a **device** vector as alpha; the library on this card does not take it (the alpha-vector attribute is one of the 25 `sparselt_paths` failures). The probe now skips the call when the attribute was refused (not run: no card left to test the guard) | **settled** as the call site; whether the segfault needs the refused attribute is **inferred** |
+| (6) `mma_forms` hashes | 123 forms recorded in `mma_forms_hashes.txt`; `s8_m16n8k32_satfinite` = `78eaef8c79913f66` **confirmed**; the test run says `PASS: 123 of 123 mma forms match the RTX 3060` with that one form expected to differ, so the other 122 equal the RTX 3060's | **settled** |
+| (5) FP8 attention sweep | see the next section | formula **not** exact |
+
+The `lt_paths` failure that remains on the H100 is a different line: `cublasLtMatmul` with an **FP8 output** (D scale and amax, `d8`, m 4 n 6 k 8, no algorithm passed) returns 15. The sweep did not cover FP8 outputs, so the cause (m = 4, a 4-byte ldd, or the null algorithm) is **unknown**.
+
+## FP8 attention sweep and the P-quantisation fit, out of sample (2026-12-17)
+
+`PROBE_SWEEP=1` ran 36 random-input configurations (Skv up to 64, D 16 to 64, 2 heads, scale_S 1 to 448, scale_O 0.5 to 100, descale_V, magnitude and Q/K scale combinations; 14,080 bytes, `fp8attn_sweep.txt.gz`); the size 1x16x16 case did not run (status 0 returned, no output). Against **all 49 dumps (13 fixed + 36 sweep, 17,408 bytes)**:
+
+* the **documented** formula (normalised softmax, then quantise): 12,837 bytes (73.7%), 6 dumps exact;
+* the **unnormalised-P** formula fitted on the 13 small dumps: 17,372 bytes (**99.79%**), 41 dumps exact: all 13 fixed, 28 of the 36 sweep configurations (14,044 of 14,080 bytes). So the structure is **confirmed out of sample** (longer Skv up to 64 and D up to 64 need no running-max rescale or chunked softmax: the 4x64x32 dump with 64 keys has 1 wrong byte of 256), but the formula is **not bit-exact**: 36 bytes differ, +-1 code mostly, a few larger where an output row cancels;
+* the 36 bytes sit in rows where an exp value times scale_S lies within about 1e-4 (relative) of an E4M3 rounding boundary, on both sides (16.9946 becomes 18 on the card, 216.008 becomes 208), so the card's exp, or the argument it exponentiates, carries a small error this model lacks. **Tried and rejected** (all worse than the exact exp, 52 to 1,200 differing bytes): float32 for any stage (identical to exact: 36), `ex2` with a float32 `log2e` product, fp16 or bf16 for S, S - rowmax, exp or the row sum, fp16 `log2e` products, flush-to-zero of subnormal P, summing the quantised P, round-toward-zero. Chunked softmax and running-max variants were not needed to explain any mismatch (they appear in 8-key dumps too) and were not separately fitted. **Unknown**: the exp implementation that reproduces the last 36 bytes.
+
+`tools/tcpapers/fp8_attention_fit.py --check` (ctest `tcpapers_fp8_attention_fit`) now holds the formula to the 13 fixed dumps **exactly** and **pins** the sweep result (14,044 of 14,080 bytes, 28 of 36) so a better or worse model shows up. The simulator is **not changed**: it still uses the documented formula (6 of 13 fixed dumps exact); switching the h100 profile to the unnormalised-P form would raise the match to 99.8% of the sweep but not to 100%, and the profile key needs a build and a card to check the other profiles' digests stay unchanged.
+
+## Offline fit of the FP8 attention P quantization (2026-12-16)
+
+`tools/tcpapers/fp8_attention_fit.py` searches 972 variants of the formula against the 13 committed raw O8 dumps (3,328 bytes). **Measured fit, 100%:** one
+variant reproduces **every byte of all 13 dumps** (the documented formula reproduces 2,533 of 3,328 and 6 dumps): P is **not normalized before it is quantized**.
+`e_j = exp(S_j - rowmax)` is multiplied by `scale_S` and rounded to E4M3 (nearest even, saturating); the second GEMM runs on those values; the result is multiplied by
+`descale_S` and `descale_V` and **divided by the row sum of the unquantized `e_j`** at the end; then `scale_O` and E4M3 again. This is flash-attention's
+unnormalized-P form (the earlier nine variants all normalized first, which is why none fitted). Limits, stated plainly: **all 13 dumps have Skv = 8 (one softmax block), D = 16
+and 2 heads**; variants that differ only in the precision of the sum (exact or float32) or of the intermediate P (f64, f32, f16) fit equally, so the data do not choose between them; a
+longer sequence may add a running-max rescale (several blocks) that these dumps cannot show. The probe now has a `PROBE_SWEEP=1` mode (random inputs, other
+sizes, other scale combinations, `PROBE_DUMP` also writes Q, K, V and O as text) to test the fit out of sample: **it was run on 2026-12-17, see the section above** (the 2026-12-16 attempt got no H100: Lambda
+had no `gpu_1x_h100_sxm5` capacity for 60 minutes, one instance never left `booting`; nothing was billed that is known, ledger `lambda-h100-ledger3.md`). `tcpapers_fp8_attention_fit` holds the fit to the 13 dumps. The simulator
+is **not changed**: its documented formula (`cudnn_backend.cpp`, normalized softmax then `round_to(E4M3, p * scale_S)`) disagrees with the card on 6 of 13 configurations, and a rule keyed to the h100
+profile needs a build and the sweep first.
+
+Also added, still **unrun on a card** (the same missing session): `nvidia/tools/h100_probes/lt_rowwise_sweep.cu` (324 cells of m, n, k and leading dimensions, tensor-wise control and
+outer-vector scales, status per cell: separates the 8-byte leading dimension from the outer-vector mode), the `raw SDPA backward ... sink` check now prints the status and error text
+of `cudnnBackendExecute` when it fails, `nvidia/tools/h100_probes/remote.sh` (the whole session: toolkit + `cuda-compat-13-0` on the loader path, the standard session, the sweeps, `gdb -batch` backtraces of
+`lowprec-lt` and `lowprec-sparselt`, every `mma_forms` hash with `MMA_FORMS_RECORD=1`). The `lt_blockscaled_paths` n = 3 status is already printed by the current test on a cc 9 card. Items 1 to 4 and 6 of the
+list were **settled by the 2026-12-17 session** (section above).
 
 ## What was and was not kept (the main limit)
 
@@ -78,8 +126,7 @@ Not failures, for completeness: `dsmem_cluster`, `cooperative_cluster`, `setmaxn
 - `e2e_fp8_h100_card` (`nvidia/tests/e2e/run_fp8_h100_card.sh`): the 10,000 recorded H100 `mma.sync` vectors with an f32 accumulator through a real `mma.sync` on the
   `h100` profile, SASS and PTX engines, must give 0 mismatches. The two f16-accumulator files are **reported, not enforced** (see below). **Written without being run.**
 
-**Where the simulator is known to disagree and nothing is held to it, on purpose:** the `s8_m16n8k32_satfinite` clamp (the simulator gives the RTX 3060's hash on every
-profile, the sm_120 card gives another; a test holding it to the card would fail until the rule is profile-gated), the FP8 `lt_paths` alignment on cc 9.0, and the
+**The `s8_m16n8k32_satfinite` clamp is now profile-gated** (`numerics.tensor_int_sat_blocks: once` on `nvidia/h100` and `nvidia/rtx-pro-6000-server`, **measured** on one card of each; `e2e_mma_forms` holds both to the card hash 78eaef8c79913f66 and every other profile to the 3060's; the h100-pcie, h100-nvl, rtx-pro-6000, -max-q and other sm_100/sm_120 profiles keep `block`, UNVERIFIED). **Where the simulator is known to disagree and nothing is held to it, on purpose:** the FP8 `lt_paths` alignment on cc 9.0, and the
 FP8 attention `scale_O` formula. These are findings, not fixed here.
 
 ## The FP8 `mma.sync` vectors: H100 against sm_120
@@ -114,5 +161,5 @@ this; **do not fit anything to the f16 NaN cases until the simulator's own resul
 
 1. One short card session (any H100, about 3 minutes, keep every log): `mma_forms`, `lt_paths`, `lt_blockscaled_paths`, `sparselt_paths`, `dnn_frontend_ops`, `dnn_attention`,
    `dnn_fp8_attention_probe` and the two `lowprec` probes with `--group` one at a time. This turns every "inferred" above into measured or wrong.
-2. No card: gate the `s8` `.satfinite` clamp on the profile (sm_120: once; keep 3060 and sm_89), apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
+2. No card: (the `s8` `.satfinite` clamp is gated, above) apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
 3. After CI has run the two new tests: if `e2e_fp8_h100_card` passes, `numerics.tensor_sum_fp8: via_f16` on the h100 profile can be `measured` (profile files are another agent's, not touched here).

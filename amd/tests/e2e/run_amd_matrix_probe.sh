@@ -4,7 +4,8 @@
 # instruction each, and tools/fttn/amd_card_report.py's verdict. The simulator sums an instruction's products and accumulator in double and
 # rounds once, a rule of the block-FMA family (block 16, every bit kept, to nearest), so the verdict must be "agrees" with no mismatch: a
 # probe that loaded its operands into the wrong lanes or read the wrong result lane would not be in the family at all. The same program
-# on a card is what card-run-amd.sh runs. Skips where no ROCm hipcc is installed.
+# on a card is what card-run-amd.sh runs. The MI300X and the MI350X are the exception (#730): a card gave the CDNA3 model's words, not the double sum's, so their
+# probe runs on the card's recorded inputs (amd/tests/data/card/<profile>/matrix) and must give the card's recorded words. Skips where no ROCm hipcc is installed.
 set -uo pipefail
 build="${VGPU_BUILD_DIR:-build}"
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -34,13 +35,27 @@ for p in mi300x:gfx942 mi250x:gfx90a mi350x:gfx950 rx7900xtx:gfx1100 rx9070xt:gf
   if ! "$rocm/bin/hipcc" -O1 -w --offload-arch="$gfx" -I"$rocm/include" "$root/tools/fttn/amd_matrix_probe.cpp" -o "$d/probe" -L"$rocm/lib" -Wl,-rpath,"$rocm/lib" 2>"$d/err"; then
     echo "FAIL  $rocm's hipcc builds the probe for $gfx: $(grep -m1 error "$d/err")"; fail=1; continue
   fi
-  if [[ -n "$preload" ]]; then
-    LD_PRELOAD="$preload" VGPU_QUIET=1 VGPU_GPU="amd/$prof" LD_LIBRARY_PATH="$build/shim:$rocm/lib" timeout 600 "$d/probe" "$tmp/vectors.txt" "$d/results.txt" 2>"$d/run.err"
-  else
-    LD_LIBRARY_PATH="$rocm/lib" VGPU_QUIET=1 "$build/vgpu" run --preload --gpu "amd/$prof" -- "$d/probe" "$tmp/vectors.txt" "$d/results.txt" 2>"$d/run.err"
+  rec="$root/amd/tests/data/card/$prof/matrix"; recorded=0
+  sets="$tmp/vectors.txt:$d/results.txt"
+  if [[ -r "$rec/results.txt" ]]; then
+    recorded=1; sets="$rec/vectors.txt:$d/results.txt:$rec/results.txt"
+    mv="$rec/model-vectors.txt"; [[ -r "$mv" ]] || mv="$root/amd/tests/data/card/mi300x/matrix/model-vectors.txt"   # (the MI350X's words are on the MI300X's inputs)
+    [[ -r "$rec/model-results.txt" ]] && sets="$sets $mv:$d/model-results.txt:$rec/model-results.txt"
   fi
-  rc=$?
+  rc=0
+  for set in $sets; do
+    IFS=: read -r vin vout vwant <<< "$set"
+    if [[ -n "$preload" ]]; then
+      LD_PRELOAD="$preload" VGPU_QUIET=1 VGPU_GPU="amd/$prof" LD_LIBRARY_PATH="$build/shim:$rocm/lib" timeout 600 "$d/probe" "$vin" "$vout" 2>"$d/run.err"
+    else
+      LD_LIBRARY_PATH="$rocm/lib" VGPU_QUIET=1 "$build/vgpu" run --preload --gpu "amd/$prof" -- "$d/probe" "$vin" "$vout" 2>"$d/run.err"
+    fi
+    rc=$?
+    (( rc == 0 )) || break
+    if [[ -n "$vwant" ]] && ! cmp -s "$vout" "$vwant"; then rc=99; echo "FAIL  $prof ($gfx): $(diff "$vout" "$vwant" | grep -c '^<') of $(wc -l < "$vwant") words differ from the card's in $(basename "$vwant")"; break; fi
+  done
   if (( rc != 0 )); then echo "FAIL  the probe on the simulated $prof ($gfx): rc=$rc"; tail -25 "$d/run.err" | sed 's/^/        /'; fail=1; continue; fi
+  if (( recorded )); then echo "ok    $prof ($gfx): every word of the card's recorded run (the CDNA3 model's)"; continue; fi
   cp "$tmp/vectors.txt" "$d/vectors.txt"; echo "gfx $gfx" > "$d/gpu.txt"
   bash "$root/tools/fttn/card-run-amd.sh" --analyze "$d" > "$d/report.txt" 2>&1
   verdict=$(python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); print(j["verdict"], j["mismatches_of_today"])' "$d/matrix-sum.json" 2>/dev/null)

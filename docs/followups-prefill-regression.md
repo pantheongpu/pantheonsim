@@ -164,3 +164,29 @@ copies (feed the loaders to `product_epilogue` directly or cache the converted w
 counter), and take the vector kernel for all f16-accumulator tiles that cannot reach a subnormal. Keep the bits the same, which the existing
 `e2e_cublas_tc_gemm` vectors check. If the numerics-faithful path is a deliberate default, an opt-out for people who want speed
 (`VGPU_TC_EXACT=0` already is one) should be named in the README next to the speed numbers.
+
+## Step 3: GemmEx reads A and B in place (REVERTED 2026-12-17, speed-up below 10%, not claimed)
+
+Tried: the F16/BF16 branch of `cublasGemmEx` read A and B in place (a `Half16Src` source type widening per element while the product packs its panels) instead of
+widening both matrices into float vectors. The same-bits test written for it (79 cases, FNV checksums recorded on the pre-change tree on a rig) failed in CI on
+`f16_o16_TT_1536x181x576_a1_b0` (every case before it matched), on two different CI machines. The cause was not found without a build, and the change gave +2.3%
+prefill (below), so the code and its test were removed; the measurement is kept below as a record. A retry must reproduce that case first.
+
+One g5.xlarge A10G, Ollama 0.21.0, smollm2:135m, Simple mode, Release/Ninja builds of each tree on the rig, 3 runs each, 8 decoded tokens. Raw:
+`docs/data/prefill-step3-2026-12-17.jsonl`.
+
+| variant | prefill tok/s (median, runs) | decode tok/s | load_s | short ttft_s |
+|---|---|---:|---:|---:|
+| v0.2.2 | 8.35 (8.35-8.38) | 0.141 | 10.2 | 6.75 |
+| main a0d86ae5 (before this change) | 8.14 (8.13-8.14) | 0.145 | 10.3 | 6.75 |
+| this change | 8.33 (8.32-8.35) | 0.144 | 10.0 | 6.46 |
+| v0.2.2 `VGPU_TC_EXACT=0` (ceiling) | 10.97 (10.92-10.99) | 0.142 | 8.4 | 5.40 |
+| v0.2.1 (Step 0, not re-run) | 11.83 | | 8.0 | 5.16 |
+
+Text output is identical across all four variants (first token `A`, then `Once upon a time in the land of`).
+
+Reading: the change gives +2.3% prefill over main (8.14 to 8.33), well under the 10% bar, so no speed-up is claimed; it only removes two full float copies
+per call (memory, not time). MEASURED: the table above. INFERRED: the remaining gap to the ceiling (about 2.6 tok/s) is the chunked tensor-core sum itself
+(`mma` decode and tile loop), not the copies or the split-K lookup, since removing the copies moved little. Closing it needs either decoding each operand
+once per product instead of once per tile (an interface change to `mma`, to be proved bit-identical with the new test) or the default-off opt-out
+(`VGPU_TC_EXACT=0`). Weight caching by pointer was not done: device memory has no generation counter, so a cache could return stale bits.

@@ -482,7 +482,8 @@ static void refusals(cudnnHandle_t h) {
   int cc_major = 0;
   cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
   // Measured on an H100 80GB HBM3 (2026-12-15, nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt): cuDNN PLANS both rotary
-  // graphs below on cc 9.0 ("planned at (code 0)"); the refusal holds on an RTX 3060 (sm_86) and is not asserted from cc 9.0.
+  // graphs below on cc 9.0 ("planned at (code 0)"); the refusal holds on an RTX 3060 (sm_86) and is not asserted from cc 9.0. The simulator's
+  // h100 profile plans them too (numerics.cudnn_rope_alone), which e2e_dnn_rope_alone holds.
   if (cc_major < 9) {  // Rotary embeddings alone: below cc 9 cuDNN runs them only inside a graph with a matrix multiplication or attention.
     fe::graph::Graph g;
     g.set_intermediate_data_type(fl).set_compute_data_type(fl);

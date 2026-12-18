@@ -811,6 +811,7 @@ class Runner {
   int64_t jit_ret_target(Warp& w, unsigned r, Mask ex, Mask group, uint64_t base, uint64_t count, uint64_t pc0) const;   // tier_ops.inc: where a RET takes the whole group
   void tier_exec_mem(Block& blk, Warp& w, const Instr& ins, Mask ex) { exec_mem(blk, w, ins, ex); }
   uint32_t tier_cbank32(unsigned bank, uint64_t offset) const { return cbank32(bank, offset); }
+  bool tier_int_sat_once() const { return profile_.numerics.tensor_int_sat_once; }   // numerics.tensor_int_sat_blocks: once
   void tier_exec_float(Block& blk, Warp& w, const Instr& ins, Mask ex) { exec_float(blk, w, ins, ex); }
   // A float instruction as Runner::execute runs it: the 32-lane fast path first, then the general rule. The tier's handlers for the
   // forms whose result rules are more than a call of a SIMD kernel use this (so that the rules stay in one place, exec_ops.inc).

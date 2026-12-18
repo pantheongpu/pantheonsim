@@ -137,14 +137,14 @@ IGMMA.U8.S8	-	-	-	-	M	-	-		yes
 IGMMA.U8.U8	-	-	-	-	M	-	-		yes
 IMAD	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMAD.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
-IMMA.S4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.S8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
-IMMA.U8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4	yes
+IMMA.S4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.S4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.S8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.S8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.U4.S4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.U4.U4	-	M	V	V	-	-	-	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.U8.S8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
+IMMA.U8.U8	-	M	V	V	V	M	V	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-sm89,cublas-gemm-t4,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060	yes
 IMNMX	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMNMX.S64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 IMNMX.U32	V	M	V	M	-	-	-	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes

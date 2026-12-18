@@ -45,6 +45,10 @@
 // Every other digest is the baseline's.
 // Five more after gfx1030's v_rcp_f32 (e32, e64, iflag), v_rsq_f32 and v_sqrt_f32 became the RX 6800's bits (test_amd_rdna2_trans, issues #729 and #741), from the
 // tree that has it: lines 15973, 15974, 15976, 15989 and 15993 of same_bits_digests.txt (isa_corpus_gfx1030.txt) (found by a run with VGPU_SAME_BITS_ALL=1: nothing else differed).
+// MFMA digests re-recorded after the CDNA3 card model became the default for the binary16 K = 16 forms (v_mfma_f32_16x16x16_f16 on gfx942 and gfx950,
+// v_mfma_f32_32x32x16_f16 on gfx950; #730, an MI300X and an MI350X card), from the tree that has it: the lines of those instructions in isa_corpus.txt,
+// isa_corpus_gfx950.txt, isa_corpus_matrix_gfx942.txt and isa_corpus_matrix_gfx950.txt, and no others.
+// 113 more MFMA digests re-recorded after the card-fitted models became the default (#730 and the MI300X/MI350X second session: the CDNA3 model for the binary16 K = 4, 8 and 32 shapes on gfx942 and gfx950, for the fp8 and bf8 same-format forms on gfx942, and the fused multiply-add chain for v_mfma_f32_32x32x2_f32 and v_mfma_f32_16x16x4_f32 on gfx942), from the tree that has them: only v_mfma lines of isa_corpus.txt, isa_corpus_gfx950.txt, isa_corpus_matrix_gfx942.txt and isa_corpus_matrix_gfx950.txt (the CI run printed every differing line; nothing else differed). The models reproduce the recorded card words on every finite vector, so the new digests are the correct ones.
 // One more after gfx1030's v_exp_f32 became the RX 6800's bits (test_amd_rdna2_trans, issue #729): line 15646 (v_exp_f32_e32 v14, v14 of isa_corpus_gfx1030.txt), the only one.
 // Two more after gfx1030's v_log_f32 became the RX 6800's bits and its v_sin_f32 of a tiny angle did too (test_amd_rdna2_trans_binades, issue #729): lines 15723 (v_log_f32_e32 v13, v13) and 15991 (v_sin_f32_e32 v16, v14) of isa_corpus_gfx1030.txt, the only two (the test reported 2 of 16806 differing).
 // One more after gfx1030's v_cos_f32 became the RX 6800's bits for the operands of exponent fields 111 to 121 (test_amd_rdna2_trans_binades, issue #729): line 15574 (v_cos_f32_e32 v14, v14 of
@@ -186,7 +190,7 @@ VTEST(every_instruction_of_the_isa_corpora_gives_the_recorded_bits) {
       std::snprintf(buf, sizeof buf, "%08x", digests[i]);
       ++checked;
       nonzero += digests[i] != 0;
-      if (golden[at] != buf && golden[at] != "ffffffff" && digests[i] != 0xFFFFFFFFu && ++wrong <= (std::getenv("VGPU_SAME_BITS_ALL") ? 100000u : 8u)) report += std::string("\n  ") + c.file + ": " + texts[i] + ": got " + buf + ", recorded " + golden[at];
+      if (golden[at] != buf && golden[at] != "ffffffff" && digests[i] != 0xFFFFFFFFu && ++wrong <= 100000u) report += std::string("\n  L") + std::to_string(at + 1) + " " + c.file + ": " + texts[i] + ": got " + buf + ", recorded " + golden[at];
     }
     wrong_total += wrong;
   }

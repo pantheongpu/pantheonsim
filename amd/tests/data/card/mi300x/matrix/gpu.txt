@@ -1,0 +1,4 @@
+gfx gfx942
+  Marketing Name:          AMD EPYC 9474F 48-Core Processor
+HIP version: 7.0.51831-a3e329ad8
+2026-12-17

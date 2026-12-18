@@ -582,7 +582,9 @@ Hash128 profile_hash(const DeviceProfile& p) {
   h.u64(static_cast<uint64_t>(static_cast<int64_t>(n.tensor_sum_wgmma_fp8_grid))), h.u64(static_cast<uint64_t>(static_cast<int64_t>(n.tensor_sum_wgmma_fp8_out_bits)));
   h.u64(static_cast<uint64_t>(n.tensor_sum_wgmma)), h.u64(static_cast<uint64_t>(n.tensor_sum_tcgen05)), h.u64(static_cast<uint64_t>(n.tensor_sum_m8n8k4)), h.u64(static_cast<uint64_t>(n.tensor_sum_sparse));
   h.u64(static_cast<uint64_t>(n.cublas_splitk));
+  if (n.tensor_int_sat_once) h.str("tensor_int_sat_once");   // only when named: the others keep their hash
   if (n.cublas_tf32_min_mnk != (int64_t(1) << 21)) h.u64(static_cast<uint64_t>(n.cublas_tf32_min_mnk));   // only when named: the others keep their hash
+  if (n.cudnn_rope_alone) h.u64(1);   // likewise
   return h.done();
 }
 

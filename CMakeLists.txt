@@ -2600,6 +2600,11 @@ target_compile_definitions(test_amd_mfma_models PRIVATE VGPU_SOURCE_DIR="${CMAKE
 target_include_directories(test_amd_mfma_models PRIVATE amd/src)
 add_test(NAME test_amd_mfma_models_switched_on COMMAND test_amd_mfma_models)
 set_tests_properties(test_amd_mfma_models_switched_on PROPERTIES ENVIRONMENT "VGPU_MFMA_MODEL=khattak")
+# An MI350X's v_mfma_f32_16x16x16_f16 as recorded on a card (#730; amd/tests/data/card/mi350x/matrix): the CDNA3 model gives the card's word on every vector,
+# which is why gfx950's binary16 K = 16 form sums as that model by default (VGPU_MFMA_MODEL=double turns it off).
+vgpu_unit_test(test_amd_cdna3_card_matrix amd/tests/unit/test_cdna3_card_matrix.cpp)
+target_compile_definitions(test_amd_cdna3_card_matrix PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_include_directories(test_amd_cdna3_card_matrix PRIVATE amd/src)
 
 vgpu_unit_test(test_amd_gcn_globals amd/tests/unit/test_gcn_globals.cpp)
 target_compile_definitions(test_amd_gcn_globals PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -3584,7 +3589,7 @@ if(TARGET vgpucublas)
                           "sparse_tridiag_paths:cusparse" "sparse_vector_paths:cusparse"
                           "sparse_helper_paths:cusparse" "sparselt_paths:cusparseLt" "dnn_backward:cudnn"
                           "dnn_graph:cudnn" "dnn_int8x32:cudnn" "dnn_fp8_attention:cudnn" "dnn_fp8_attention_probe:cudnn" "dnn_fp8_attention_frontend:cudnn"
-                          "dnn_attention:cudnn" "dnn_frontend_ops:cudnn" "dnn_dropout:cudnn" "dnn_host_ops:cudnn" "dnn_rnn_dropout:cudnn"
+                          "dnn_attention:cudnn" "dnn_frontend_ops:cudnn" "dnn_rope_alone:cudnn" "dnn_dropout:cudnn" "dnn_host_ops:cudnn" "dnn_rnn_dropout:cudnn"
                           "dnn_attn_dropout:cudnn" "dnn_sdpa_mask:cudnn" "cutensor_paths:cutensor"
                           "cutensornet_paths:cutensornet" "cutensornet_state_paths:cutensornet" "cutensornet_state_gradient:cutensornet" "cutensornet_decomp_paths:cutensornet"
                           "solver_metis_paths:cusolver:cusparse"
@@ -3600,6 +3605,8 @@ if(TARGET vgpucublas)
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")
     elseif(_name STREQUAL "lt_blockscaled_paths")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/b200")
+    elseif(_name STREQUAL "dnn_rope_alone")
+      list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # an H100's cuDNN plans a rotary embedding alone (numerics.cudnn_rope_alone)
     elseif(_name STREQUAL "dnn_fp8_attention" OR _name STREQUAL "dnn_fp8_attention_probe" OR _name STREQUAL "dnn_fp8_attention_frontend")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # cuDNN's FP8 attention is Hopper's and Blackwell's
     endif()
@@ -5693,6 +5700,12 @@ add_test(NAME tcpapers_khattak_fp8_model
 # RTX PRO 6000 (clamp every 16 products against one clamp), and the first vectors of the H100 mma.sync and wgmma FP8 files against via_f16 and the Hopper wgmma rule.
 add_test(NAME tcpapers_h100_card_replicas
          COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/h100_card_replicas.py ${CMAKE_SOURCE_DIR})
+# cuDNN's FP8 attention on an H100 (raw O8 dumps of 13 fixed and the sweep configurations, nvidia/tests/data/card/h100): the formula that reproduces every byte
+# (tools/tcpapers/fp8_attention_fit.py --check; P is not normalized before its E4M3 rounding); needs no GPU.
+# (it needs numpy: where the image has none (the root, no-sudo container job) the check is a no-op that says so; the jobs with numpy run it)
+add_test(NAME tcpapers_fp8_attention_fit
+         COMMAND sh -c "python3 -I -c 'import numpy' 2>/dev/null || { echo 'numpy is not installed here: fp8_attention_fit not run'; exit 0; }; exec python3 -I \"$0\" \"$1\" --check"
+                 ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_attention_fit.py ${CMAKE_SOURCE_DIR})
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES

@@ -1,0 +1,5 @@
+# tools/fttn/fit_tc_model.py --rule ... on the card's dump (2026-12-17); dump not kept, its sha256 is dump-sha256.txt
+== chunk=8,grid=25
+rule {'chunk': 8, 'grid': 25, 'cut': 'trunc', 'final': 'rz'}: 8388608 of 8388608 results reproduced (100.0000 %)
+== chunk=16,grid=26
+rule {'chunk': 16, 'grid': 26, 'cut': 'trunc', 'final': 'rz'}: 8366093 of 8388608 results reproduced (99.7316 %)

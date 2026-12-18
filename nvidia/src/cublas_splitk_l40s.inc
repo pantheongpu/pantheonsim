@@ -3,7 +3,7 @@
 // from zero, summed in order in f32 (serial: the two-slice epilogue of product_epilogue). type: 0 f16 -> f32, 1 f16 -> f16, 2 bf16 -> f32, 3 bf16 -> f16, 4 tf32 -> f32. Products of the grid m, n in
 // 32..1024 and k in 64..8192 that are not listed were measured unsplit, or are of another structure (nvidia/docs/cublas.md); products off the grid are not
 // known (the chain is used).
-// TF32 products of m n k in [2^18, 2^21) are not listed: the survey skipped them (tools/cublas_splitk/gen_cases.py), though this card runs its TF32 kernel from 2^18 (numerics.cublas_tf32_min_mnk); their cut is UNVERIFIED (the plain chain is used).
+// TF32 products of m n k in [2^18, 2^21) are NOT in the survey, so none is listed except 5 TF32 rows for the 128x128 NN K sweep (K = 16, 48, 64, 96, 384; the other K of the sweep are unsplit or already surveyed), found by fitting the sweep file's checksums (nvidia/tests/data/card/sm89-l4/tf32/check-l40s.txt), each reproduced bit for bit with slices of L products (chunk 4, grid 25); every other TF32 product below 2^21 is UNVERIFIED (the plain chain is used).
 // Only products whose slices matched the sum epilogue on random data (tools/cublas_splitk/classify.cu) are listed. Products of the survey whose tree is not slices of chains (status odd) and cut products matching neither epilogue are NOT listed and are UNVERIFIED (the plain chain is used); see numerics.cublas_splitk in nvidia/profiles/l40s.yaml.
 {0,0,0,32,32,2048,64,0},
 {0,0,0,32,32,4096,64,0},
@@ -1263,7 +1263,12 @@
 {4,0,0,128,64,2048,128,0},
 {4,0,0,128,64,4096,256,0},
 {4,0,0,128,64,8192,128,0},
+{4,0,0,128,128,16,4,0},
+{4,0,0,128,128,48,4,0},
+{4,0,0,128,128,64,32,0},
+{4,0,0,128,128,96,32,0},
 {4,0,0,128,128,256,64,0},
+{4,0,0,128,128,384,64,0},
 {4,0,0,128,128,512,64,0},
 {4,0,0,128,128,768,96,0},
 {4,0,0,128,128,1024,128,0},
