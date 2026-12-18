@@ -1,14 +1,14 @@
-/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d1" was set but never used
+nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d1" was set but never used
     float d0, d1, d2, d3;
               ^
 
 Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
 
-/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d2" was set but never used
+nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d2" was set but never used
     float d0, d1, d2, d3;
                   ^
 
-/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d3" was set but never used
+nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d3" was set but never used
     float d0, d1, d2, d3;
                       ^
 

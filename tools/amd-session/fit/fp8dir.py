@@ -1,5 +1,5 @@
 import sys, math; sys.path.insert(0,"fit")
-sys.path.insert(0,"/tmp/claude-1002/-home-saqib-tools-pantheon/0ea4283f-ca91-4cde-a3ff-d995166271d9/scratchpad/af/tools/mfma-models")
+sys.path.insert(0,__import__("os").path.join(__import__("os").path.dirname(__import__("os").path.abspath(__file__)), "..", "..", "mfma-models"))
 import ocp, model_ref as M
 from fractions import Fraction as F
 def loadx(path_v, path_r, fmt_a, fmt_b, K, emin_a, emin_b):
