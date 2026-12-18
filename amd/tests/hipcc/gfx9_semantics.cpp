@@ -169,7 +169,7 @@ int main() {
     hipLaunchKernelGGL(k_scalar, dim3(1), dim3(64), 0, 0, d);
     if (hipDeviceSynchronize() != hipSuccess) return 1;
     hipMemcpy(o.data(), d, 32, hipMemcpyDeviceToHost);
-    report("s_max_i32 / s_max_u32 set SCC on a tie", (o[0] != 1) + (o[1] != 1), 2);
+    report("s_max_i32 / s_max_u32 leave SCC clear on a tie (MI300X, recorded)", (o[0] != 0) + (o[1] != 0), 2);
     report("s_absdiff_i32 wraps in 32 bits (1 against 0x80000000)", o[2] != 0x7fffffffu, 1);
   }
   std::printf("gfx9_semantics: %d failed\n", failed);
