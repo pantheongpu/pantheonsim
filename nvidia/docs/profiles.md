@@ -24,13 +24,13 @@ before trusting a number.
 | `nvidia/h100`, `nvidia/h100-pcie`, `nvidia/gh200-480gb` | Hopper | 9.0 | 132, 114, 132 |
 | `nvidia/rtx-pro-6000-server` | Blackwell | 12.0 | 188 |
 | `nvidia/rtx-pro-4500` | Blackwell | 12.0 | 82 |
+| `nvidia/b200` | Blackwell | 10.0 | 148 |
 
 ## Public documentation only (`verified: false`)
 
 | Profile | Architecture | Compute capability | SMs | Memory | What is not NVIDIA's own figure |
 | --- | --- | --- | --- | --- | --- |
 | `nvidia/h200` | Hopper | 9.0 | 132 | 141 GiB HBM3e | inherits the H100 |
-| `nvidia/b200` | Blackwell | 10.0 | 148 | 179 GiB (measured total) HBM3e | SM count |
 | `nvidia/b300` | Blackwell Ultra | 10.3 | 148 | 268 GiB HBM3e | SM count |
 | `nvidia/gb200` | Blackwell | 10.0 | 148 | 185 GiB HBM3e | SM count and clocks are the B200's; the memory (189,471 MiB) is a published CUDA-visible figure for one GPU of a GB200 (arXiv 2610.20354) |
 | `nvidia/rtx5090` | Blackwell | 12.0 | 170 | 31.8 GiB GDDR7 (measured framebuffer, an upper bound) | |
