@@ -962,7 +962,7 @@ VTEST(tc_exact_switch_changes_only_sm86_tensor_sums) {
   }
 }
 
-// The Blackwell profiles by default (2026-11-16, 2026-11-17). b200 and gb200 (sm_100) sum by the Hopper rule, `inferred` from the 20,000 vectors
+// The Blackwell profiles by default (2026-11-16, 2026-11-17). b200 and gb200 (sm_100) sum by the Hopper rule, `measured` on a B200 (b200) and `inferred` (gb200) from the 20,000 vectors
 // recorded on a B200 (docs/numerics/tcpapers.md); the compute capability 12.0 profiles sum by it too, `measured` on rtx-pro-6000-server (an
 // RTX PRO 6000 Blackwell Server Edition was run, test below) and `inferred` on the other four; b300, vr200, thor and gb10 keep the
 // sequential sum, `unknown`, because nothing covers them. VGPU_TC_EXACT=0 is the opt-out that gives the earlier sequential sum back everywhere.
@@ -974,7 +974,8 @@ VTEST(blackwell_b200_gb200_default_to_the_hopper_rule_and_the_rest_do_not) {
     const DeviceProfile p = load_gpu(gpu);
     if (p.numerics.tensor_sum != vgpu::TensorSum::Hopper) throw vtest::Failure(std::string(gpu) + ": numerics.tensor_sum is not hopper");
     VCHECK(p.numerics.tensor_sum_chunk == 16 && p.numerics.tensor_sum_chunk_tf32 == 8 && p.numerics.tensor_sum_grid == 26);
-    VCHECK(p.provenance_of("numerics.tensor_sum") == vgpu::Provenance::Inferred);   // data recorded by others, not measured by us
+    // b200: measured by us on a RunPod B200 (2026-12-17, profile b200.yaml); gb200: the same rule inferred from the B200's data
+    VCHECK(p.provenance_of("numerics.tensor_sum") == (std::string(gpu) == "nvidia/b200" ? vgpu::Provenance::Measured : vgpu::Provenance::Inferred));
     VCHECK(p.numerics.tensor_sum_published == vgpu::TensorSum::Sequential);        // nothing is left to opt in to
     VCHECK(sum_model(p) == SumModel::Hopper && sum_rule(p) == &kHopperRule);
     for (const char* mode : {"published", "force", "1"}) { refresh_exact(mode); VCHECK(sum_model(p) == SumModel::Hopper); }

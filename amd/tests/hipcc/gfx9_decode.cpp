@@ -97,8 +97,8 @@ WIDEN32(k_sc_pk32_f16_bf6, "v_cvt_scalef32_pk32_f16_bf6 %0, %1, %2", v16u, 16)
 WIDEN32(k_sc_pk32_bf16_bf6, "v_cvt_scalef32_pk32_bf16_bf6 %0, %1, %2", v16u, 16)
 #endif
 
-// v_mfma_f64_4x4x4_4b_f64: four 4x4x4 products at once, in the guide's layout (7.1.4): A[b,i,k] in lane i + 4 * (b + 4 * k), B[b,k,j] in lane
-// j + 4 * (b + 4 * k), and C and D[b,i,j] in lane j + 4 * (i + 4 * b).
+// v_mfma_f64_4x4x4_4b_f64: four 4x4x4 products at once, in the guide's layout (7.1.4) for A and B: A[b,i,k] in lane i + 4 * (b + 4 * k), B[b,k,j] in lane
+// j + 4 * (b + 4 * k); C and D[b,i,j] are in lane j + 4 * b + 16 * i on an MI300X and an MI350X (recorded 2026-12-17), not the guide's j + 4 * (i + 4 * b).
 __global__ void k_mfma_f64_4b(const double* a, const double* b, const double* c, double* d) {
   const int l = threadIdx.x;
   d[l] = __builtin_amdgcn_mfma_f64_4x4x4f64(a[l], b[l], c[l], 0, 0, 0);
@@ -267,10 +267,10 @@ int main() {
         for (int y = 0; y < 4; ++y) {
           la[x + 4 * (bk + 4 * y)] = A[bk][x][y];   // lane i + 4 * (b + 4 * k)
           lb[y + 4 * (bk + 4 * x)] = B[bk][x][y];   // lane j + 4 * (b + 4 * k), x the row k and y the column j
-          lc[y + 4 * (x + 4 * bk)] = C[bk][x][y];
+          lc[y + 4 * bk + 16 * x] = C[bk][x][y];   // the cards' layout
           double sum = C[bk][x][y];
           for (int k = 0; k < 4; ++k) sum += A[bk][x][k] * B[bk][k][y];
-          want[y + 4 * (x + 4 * bk)] = sum;
+          want[y + 4 * bk + 16 * x] = sum;
         }
     double *da, *db, *dc, *dd;
     hipMalloc(&da, 512), hipMalloc(&db, 512), hipMalloc(&dc, 512), hipMalloc(&dd, 512);
@@ -280,7 +280,7 @@ int main() {
     hipMemcpy(out.data(), dd, 512, hipMemcpyDeviceToHost);
     int wrong = 0;
     for (int l = 0; l < 64; ++l) wrong += out[l] != want[l];
-    report("v_mfma_f64_4x4x4_4b_f64 (four 4x4x4 products, the guide's layout)", wrong, 64);
+    report("v_mfma_f64_4x4x4_4b_f64 (four 4x4x4 products, the cards' layout)", wrong, 64);
   }
 
 

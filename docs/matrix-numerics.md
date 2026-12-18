@@ -305,7 +305,7 @@ An MI300X (gfx942, ROCm 7.2) was in stock after the MI350X work; the same probes
 - **`v_cvt_rpi_i32_f32`: a NaN is the saturated value of its sign (0x7fffffff / 0x80000000) on gfx942 too** (14 NaNs; 2,008 other inputs floor(x + 0.5)); now both cards.
 - **smfmac f16 (16x16x32, all 16 CBSZ x ABID pairs; 32x32x16, ABID 0-3): the guide's rule is the card's**, 16 of 16 and 4 of 4 configurations (the i8, bf16 and fp8 sparse forms are unmeasured). No replay in the tree (it needs a kernel object); no change.
 - **`v_dot2_f32_f16` / `dot2c`: as on gfx950, no rule fitted** (4,593 of 6,084 results agree with the unflushed exact sum; flushing the denormals fits 1,600): the simulator's flush is unchanged and unverified. `v_sqrt_f64` is not correctly rounded here either (4,015 of 4,017), no rule.
-- `s_max_*` / `s_min_*` SCC on gfx942: the pod's probe (one wave a case) reads "first source kept" on a non-tie but 0 on both max and min ties, as gfx950; **gfx942's rule was NOT changed** (the run's table is in the pod notes, not replayed), so a tie still sets SCC as the guide says there.
+- `s_max_*` / `s_min_*` SCC on gfx942 (one wave a case, 8 ties): "first source kept" on every non-tie and **0 on a tie** for max and min alike, the words of gfx950: gfx942 now sets SCC = S0 > S1 (the guide says >=); the scalar and the tier handler follow. The test `scalar_bit_fields_shifts_and_comparisons_give_what_the_isa_says` holds it.
 - Nothing here is enabled for gfx942 that the MI300X did not reproduce at 100%; where a rule fits gfx950 alone it stays gfx950's (the OCP fp8 forms, the OCP conversions).
 
 Not known: the OCP fp8 forms of gfx950 (a partial fit above); the sparse forms but f16 on gfx942; gfx950's behaviour on

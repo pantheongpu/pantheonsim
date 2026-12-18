@@ -123,7 +123,7 @@ VTEST(scalar_bit_fields_shifts_and_comparisons_give_what_the_isa_says) {
         u(shifted), u(shifted >> 32),
         u(std::min(x, y)), x < y,
         std::min(ux, uy), ux < uy,
-        u(std::max(x, y)), x >= y,   // the CDNA3 guide: SCC is set on a tie
+        u(std::max(x, y)), x > y,   // an MI300X (2026-12-17): SCC is 0 on a tie (the CDNA3 guide says set)
         (ux | 8u) & ~0x80000000u,
         (ux >> 5) & 1, !((ux >> 5) & 1),
         ux > 0x8000u, x < -32768,

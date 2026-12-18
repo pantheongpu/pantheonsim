@@ -215,11 +215,14 @@ def cdna3_block(ta, tb, a, b, c):
         cm = int(abs(F(c)) / F(2) ** ce * 2 ** (23 + neab))
         cp = (ce, -cm if c < 0 else cm)
     e, total = two(prod, cp, 8, 0, fp8, True)
-    return f32_round(F(total) * F(2) ** (e - 23 - neab))
+    out = f32_round(F(total) * F(2) ** (e - 23 - neab))
+    return 0.0 if out == 0 else out   # (a sum that underflows to zero is +0 on the cards, bfloat16 and xf32 -- an MI300X and an MI350X, 2026-12-17)
 
 
 def model_dot(model, ta, tb, a, b, c):
     ps = [x * y for x, y in zip(a, b)]
+    if model == "cdna3":   # the cards (MI300X, MI350X, 2026-12-17): a product of 2^128 or more is an infinity of its own sign over the whole row
+        ps = [INF if p >= 2.0 ** 128 else -INF if p <= -(2.0 ** 128) else p for p in ps]
     allv = ps + [c]
     if any(v != v for v in allv) or (INF in allv and -INF in allv):
         return float("nan")

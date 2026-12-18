@@ -1430,8 +1430,8 @@ int main(int argc, char** argv) {
     if (record) { printf("%s %016llx\n", f.name, (unsigned long long)h); continue; }
     // MMA_FORMS_WANT=<form>=<hex>: the hash a card of another model recorded for that form (run_mma_forms.sh: the H100's and the RTX PRO 6000's s8 clamp).
     unsigned long long want = f.want;
-    // The two cards that measured the int8 .satfinite form (numerics.tensor_int_sat_blocks: once) clamp once after the whole K: the card's hash.
-    if (!strcmp(f.name, "s8_m16n8k32_satfinite") && (strstr(devname, "H100 80GB HBM3") || strstr(devname, "RTX PRO 6000 Blackwell Server")))
+    // The three cards that measured the int8 .satfinite form (an H100, an RTX PRO 6000 Server, a B200: numerics.tensor_int_sat_blocks: once) clamp once after the whole K: the card's hash.
+    if (!strcmp(f.name, "s8_m16n8k32_satfinite") && (strstr(devname, "H100 80GB HBM3") || strstr(devname, "RTX PRO 6000 Blackwell Server") || strstr(devname, "B200")))
       want = 0x78eaef8c79913f66ull;
     if (const char* w = getenv("MMA_FORMS_WANT")) {
       const size_t n = strlen(f.name);

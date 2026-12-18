@@ -2475,7 +2475,7 @@ struct Machine {
     if (!(op == "s_max_u32"_op)) goto L_ladder_24;
     {
       const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
-      w.scc = in.arch == gcn::Target::Gfx1250 || in.arch == gcn::Target::Gfx942 ? x >= y : x > y;   // (SCC = S0 >= S1, so a tie sets it)
+      w.scc = in.arch == gcn::Target::Gfx1250 ? x >= y : x > y;   // (SCC = S0 >= S1, so a tie sets it)
       write_scalar(w, in.dst[0], w.scc ? x : y);
     }
     break;
@@ -2706,7 +2706,7 @@ struct Machine {
     {
       // SCC says whether the first source was the one kept.
       const int32_t x = static_cast<int32_t>(a), y = static_cast<int32_t>(b);
-      w.scc = op == "s_min_i32"_op ? x < y : in.arch == gcn::Target::Gfx1250 || in.arch == gcn::Target::Gfx942 ? x >= y : x > y;
+      w.scc = op == "s_min_i32"_op ? x < y : in.arch == gcn::Target::Gfx1250 ? x >= y : x > y;
       write_scalar(w, in.dst[0], static_cast<uint32_t>(w.scc ? x : y));
     }
     break;

@@ -1848,7 +1848,7 @@ TIER_S2(s_max_u32, {
   *R.scc = x > y;
   v = *R.scc ? x : y;
 })
-// (gfx942 and gfx950: SCC = S0 >= S1, so a tie sets it; the table has these under the names with _ge, chosen by the instruction's architecture.)
+// (gfx1250: SCC = S0 >= S1, so a tie sets it (an MI300X and an MI350X give 0 on a tie, as the plain handlers do); the table has these under the names with _ge, chosen by the instruction's architecture.)
 TIER_S2(s_max_u32_ge, {
   const uint32_t x = static_cast<uint32_t>(a), y = static_cast<uint32_t>(b);
   *R.scc = x >= y;
@@ -2898,7 +2898,7 @@ void tier_classify(Inst& in) {
     ep = &kCarry;
   } else {
     std::string eff = in.short_name.empty() ? in.name : in.short_name;
-    if ((in.arch == gcn::Target::Gfx942 || in.arch == gcn::Target::Gfx950) && (eff == "s_max_u32" || eff == "s_max_i32")) eff += "_ge";
+    if (in.arch == gcn::Target::Gfx1250 && (eff == "s_max_u32" || eff == "s_max_i32")) eff += "_ge";
     // (gfx942 and gfx950 take a shift count of this one over 4 as zero, CDNA3 and CDNA4 guides: a handler of its own.)
     if ((in.arch == gcn::Target::Gfx942 || in.arch == gcn::Target::Gfx950) && eff == "v_lshl_add_u64") eff += "_g";
     const auto& tab = table();

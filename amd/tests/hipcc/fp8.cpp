@@ -1,6 +1,6 @@
 // The 8-bit floats -- gfx942's, or gfx950's -- converted on the device by the instructions HIP's
 // header uses there, and on the host by the same header's software
-// conversion, which is how AMD says they come out: every float in a sweep
+// conversion, which is how AMD says they come out (but for the overflow band and the NaN byte the cards were recorded to differ in, card_narrow): every float in a sweep
 // narrowed to fp8 and bf8 (rounded to nearest, saturating or not, in pairs,
 // and stochastically), and every one of the 256 bytes widened back.
 #include <hip/hip_runtime.h>
@@ -64,6 +64,20 @@ static unsigned host_narrow(float x, int t, bool saturate, bool stochastic, unsi
   return internal::cast_to_f8<float, kFnuz>(x, wm, we, saturate, stochastic, random);
 }
 
+// What an MI300X (FNUZ) and an MI350X (OCP) were recorded to give (amd/tests/data/card/mi300x|mi350x/scalar/cvt_pk_f8_f32.txt, 48,011 inputs each) differs from the header's
+// software conversion in two places: the overflow test is on the value ROUNDED to the format (240 < x < 248 is the largest e4m3 on gfx942, 448 < x <= 464 on gfx950;
+// 57344 < x < 61440 the largest e5m2), where the header tests the unrounded one, and a NaN is 0xff / 0xfe on gfx950, whatever its sign. The rounding itself and the
+// stochastic forms are the header's.
+static unsigned card_narrow(float x, int t, bool saturate) {
+  if (std::isnan(x) && !kFnuz) return t ? 0xFE : 0xFF;
+  if (std::isfinite(x)) {
+    const float a = std::fabs(x);
+    const bool within = t ? a < 61440.0f : kFnuz ? a < 248.0f : a <= 464.0f;
+    if (within) return host_narrow(x, t, true, false, 0);   // (up to the largest: the saturating conversion is the rounded one)
+  }
+  return host_narrow(x, t, saturate, false, 0);
+}
+
 static bool same(float a, float b) { return (std::isnan(a) && std::isnan(b)) || std::memcmp(&a, &b, 4) == 0; }
 
 int main() {
@@ -108,7 +122,7 @@ int main() {
       int wrong = 0;
       for (int i = 0; i < n; ++i) {
         const float in = way == 3 ? x[(i + 1) % n] : x[i];
-        const unsigned want = host_narrow(in, t, way == 1 || way == 5, way >= 4, random[i]);
+        const unsigned want = way < 4 ? card_narrow(in, t, way == 1) : host_narrow(in, t, way == 5, true, random[i]);
         const unsigned have = got[(size_t(i) * 2 + t) * kWays + way];
         if (have != want && wrong++ < 3)
           std::printf("  %s %s: %a gives 0x%02x, not 0x%02x\n", kType[t], kWay[way], in, have, want);

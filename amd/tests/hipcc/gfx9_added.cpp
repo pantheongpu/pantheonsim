@@ -177,7 +177,7 @@ int main() {
   unary("v_cvt_norm_i16_f16", k_norm_i16, {h(1.0f), h(-1.0f), h(0.0f), h(2.0f)}, {0x7FFF, 0x8001, 0, 0x7FFF}, 0xFFFF);
   unary("v_cvt_norm_u16_f16", k_norm_u16, {h(1.0f), h(0.0f), h(-1.0f), h(0.5f)}, {0xFFFF, 0, 0, 0x8000}, 0xFFFF);
   unary("v_sat_pk_u8_i16", k_sat_pk_u8, {0xFFFB012Cu, 0x00640064u}, {0x00FFu, 0x6464u}, 0xFFFF);
-  unary("v_cvt_rpi_i32_f32", k_rpi, {fb(2.5f), fb(-2.5f), fb(1e10f), fb(std::nanf("")), fb(0.49f)}, {3u, 0xFFFFFFFEu, 0x7FFFFFFFu, 0u, 0u}, 0xFFFFFFFFu);
+  unary("v_cvt_rpi_i32_f32", k_rpi, {fb(2.5f), fb(-2.5f), fb(1e10f), fb(std::nanf("")), fb(0.49f)}, {3u, 0xFFFFFFFEu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0u}, 0xFFFFFFFFu);
   {
     std::vector<uint32_t> a(64), b(64), z(64, 0);
     for (int l = 0; l < 64; ++l) a[l] = h(1.5f * (1 + l % 4)), b[l] = l % 5;   // ldexp: a * 2^b (b an integer in the half's place)
