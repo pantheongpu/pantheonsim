@@ -118,6 +118,58 @@ def load_sweep(root):
     return out
 
 
+def load_b200(root, fixed):
+    """The B200's O8 bytes for the same 13 fixed configurations, from the probe's printed log (inputs are the probe's own pattern)."""
+    import re
+    p = os.path.join(root, "nvidia/tests/data/card/b200/native/dnn-fp8-attention-probe.log.gz")
+    if not os.path.exists(p):
+        return []
+    by, cur = {c["name"]: c for c in fixed}, None
+    got = {}
+    for line in gzip.open(p, "rt"):
+        m = re.match(r"== (\S+)", line)
+        if m:
+            cur = m.group(1); got[cur] = []
+        m = re.match(r"\s+O8\[h\d,i\d\]\s+(.*)", line)
+        if m and cur:
+            got[cur] += [int(x, 16) for x in m.group(1).split()]
+    return [dict(by[n], O=np.array(v, dtype=np.uint8)) for n, v in got.items() if n in by and len(v) == len(by[n]["O"])]
+
+
+# ---- the tensor-core sum (2026-12-18): both GEMMs through the H100 wgmma e4m3 rule -------------------------------------------------
+def _tc_sum(a, b):
+    """One chain of 32-product blocks, each product aligned to the block's largest exponent, 13 fraction bits kept, cut toward zero
+    (khattak_fp8_model.py `h100`: the rule the simulator already uses for wgmma e4m3, one chunk of 32)."""
+    import importlib
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    K = importlib.import_module("khattak_fp8_model")
+    from fractions import Fraction
+    c = Fraction(0)
+    for k in range(0, len(a), 32):
+        c, _ = K.km_block(a[k:k + 32], b[k:k + 32], c, -6, (-10, 13, -126, "rz", -133))
+    return float(c)
+
+
+def model_tc(c):
+    """The unnormalized-P form with S = Q.K and O = P.V computed by the H100's FP8 tensor-core sum instead of an exact sum."""
+    from fractions import Fraction
+    H, Sq, Skv, D = c["H"], c["Sq"], c["Skv"], c["D"]
+    Q = dec(c["Q"]).reshape(H, Sq, D); K = dec(c["K"]).reshape(H, Skv, D); V = dec(c["V"]).reshape(H, Skv, D)
+    fr = lambda v: [Fraction(float(x)) for x in v]
+    out = np.zeros((H, Sq, D))
+    for h in range(H):
+        Kf = [fr(K[h, j]) for j in range(Skv)]
+        Vf = [fr(V[h, :, d]) for d in range(D)]
+        for i in range(Sq):
+            qf = fr(Q[h, i])
+            s = np.array([_tc_sum(qf, Kf[j]) for j in range(Skv)]) * c["attn"] * c["dq"] * c["dk"]
+            e = np.exp(s - s.max())
+            pf = fr(q(e * c["ss"]))
+            for d in range(D):
+                out[h, i, d] = _tc_sum(pf, Vf[d]) * c["ds"] * c["dv"] / e.sum() * c["so"]
+    return enc(out).reshape(-1)
+
+
 # ---- candidate formulas ----------------------------------------------------------------------------------------------------
 def model(c, pn="norm", pq="rn", ps="ss", den="exact", ds="ds", oq="rn", pmid="f64"):
     """pn: how P is formed (norm: exp/sum; unnorm: exp(s-max), divided by the row sum after the second GEMM; rowmax: p/max p)
@@ -187,6 +239,22 @@ def main():
             print(f"sweep, unnormalized-P: {sum(ssw)} of {tot_sw} bytes, {n_ex} of {len(sweep)} configurations exact")
             if (sum(ssw), tot_sw, n_ex, len(sweep)) != (14044, 14080, 28, 36):
                 bad.append(f"sweep count changed: {sum(ssw)}/{tot_sw} bytes, {n_ex}/{len(sweep)} exact (pinned 14044/14080, 28/36)")
+        # 2026-12-18: the 36 bytes are the tensor core's own sum. With S = Q.K and O = P.V each cut to 13 fraction bits (H100 wgmma e4m3, chunks
+        # of 32, toward zero) every one of the 17,408 bytes of all 49 dumps is reproduced; an exact sum gives 17,372, either GEMM alone fewer.
+        tc_ok = sum(int((model_tc(c) == c["O"]).sum()) for c in fixed + sweep)
+        tc_total = sum(len(c["O"]) for c in fixed + sweep)
+        print(f"tensor-core-sum model: {tc_ok} of {tc_total} bytes")
+        if tc_ok != tc_total:
+            bad.append(f"tensor-core-sum model: {tc_ok}/{tc_total} bytes (pinned: all)")
+        # The B200 (log in nvidia/tests/data/card/b200/native): the same unnormalized-P form with an exact sum reproduces 12 of the 13 fixed
+        # configurations byte for byte (3,129 of 3,328 bytes; the old best variant gave 177 of 256 on the first). The 13th, scale_S = 100, gives 57 of
+        # 256: +-1 code everywhere, a P quantization the H100 does not show. Not a fit; pinned so a better model shows up.
+        b2 = load_b200(root, fixed)
+        if b2:
+            sb = score(b2, fitted)
+            print(f"B200, unnormalized-P: {sum(sb)} of {sum(len(c['O']) for c in b2)} bytes, {sum(1 for c, v in zip(b2, sb) if v == len(c['O']))} of {len(b2)} exact")
+            if (sum(sb), len(b2)) != (3129, 13):
+                bad.append(f"B200 count changed: {sum(sb)} bytes of {len(b2)} dumps (pinned 3129, 13)")
         if bad:
             print("FAIL:", bad); return 1
         print("PASS"); return 0
