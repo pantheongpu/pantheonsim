@@ -1403,14 +1403,14 @@ v_cvt_norm_u16_f16	M	M	M	V	M	M	M	amd-hi16-gfx1030	yes
 v_cvt_off_f32_i4	M	-	M	M	M	M	M		yes
 v_cvt_pk_bf16_f32	-	-	U	-	-	-	U		no
 v_cvt_pk_bf8_f16	-	-	-	-	-	-	M		yes
-v_cvt_pk_bf8_f32	-	-	v	-	-	M	M	amd-cvt-pk-f8-f32-gfx950	yes
+v_cvt_pk_bf8_f32	-	-	v	-	-	M	M	amd-cvt-pk-f8-f32-gfx942,amd-cvt-pk-f8-f32-gfx950	yes
 v_cvt_pk_f16_bf8	-	-	-	-	-	-	M		yes
 v_cvt_pk_f16_f32	-	-	U	-	-	-	U		no
 v_cvt_pk_f16_fp8	-	-	-	-	-	-	U		no
 v_cvt_pk_f32_bf8	U	U	U	-	-	U	U		no
 v_cvt_pk_f32_fp8	U	U	U	-	-	U	U		no
 v_cvt_pk_fp8_f16	-	-	-	-	-	-	M		yes
-v_cvt_pk_fp8_f32	-	-	v	-	-	M	M	amd-cvt-pk-f8-f32-gfx950	yes
+v_cvt_pk_fp8_f32	-	-	v	-	-	M	M	amd-cvt-pk-f8-f32-gfx942,amd-cvt-pk-f8-f32-gfx950	yes
 v_cvt_pk_i16_f32	-	-	-	-	M	M	M		yes
 v_cvt_pk_i16_i32	M	M	M	M	M	M	M		yes
 v_cvt_pk_norm_i16_f16	-	-	-	-	U	U	U		no
@@ -1427,7 +1427,7 @@ v_cvt_pknorm_i16_f32	M	M	M	M	-	-	-		yes
 v_cvt_pknorm_u16_f16	M	M	M	M	-	-	-		yes
 v_cvt_pknorm_u16_f32	M	M	M	M	-	-	-		yes
 v_cvt_pkrtz_f16_f32	M	M	M	V	-	-	-	amd-nan-gfx1030	yes
-v_cvt_rpi_i32_f32	M	-	v	M	-	-	-	amd-cvt-rpi-gfx950	yes
+v_cvt_rpi_i32_f32	M	-	v	M	-	-	-	amd-cvt-rpi-gfx942,amd-cvt-rpi-gfx950	yes
 v_cvt_scale_pk16_bf16_bf6	-	-	-	-	-	-	U		no
 v_cvt_scale_pk16_bf16_fp6	-	-	-	-	-	-	U		no
 v_cvt_scale_pk16_f16_bf6	-	-	-	-	-	-	U		no

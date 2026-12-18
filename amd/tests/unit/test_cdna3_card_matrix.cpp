@@ -50,7 +50,8 @@ bool is_nan(uint32_t w) { return (w & 0x7f800000u) == 0x7f800000u && (w & 0x7fff
 
 // path: relative to amd/tests/data/card. K products, binary16 inputs (the shapes' vectors are tools/fttn/gen_amd_model_vectors.py's, 720 each, NaN and infinity
 // inputs included: a NaN word is any NaN).
-size_t check_k(const std::string& vpath, const std::string& rpath, int K, char fmt = 'h') {
+size_t check_k(const std::string& vpath, const std::string& rpath, int K, char fmt = 'h', char fmt_b = 0) {
+  if (!fmt_b) fmt_b = fmt;
   const auto v = lines(vpath), r = lines(rpath);
   VCHECK_EQ(v.size(), r.size());
   for (size_t i = 0; i < v.size(); ++i) {
@@ -59,10 +60,14 @@ size_t check_k(const std::string& vpath, const std::string& rpath, int K, char f
     std::istringstream s(l);
     std::vector<double> a(K), b(K);
     std::string w;
-    for (int k = 0; k < 2 * K; ++k) { s >> w; (k < K ? a[k] : b[k - K]) = fmt == 'h' ? half(std::stoul(w, nullptr, 16)) : (fmt == 'b' || fmt == 'F') ? bf16_or_xf32(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), fmt) : fp8(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), fmt); }
+    for (int k = 0; k < 2 * K; ++k) {
+      s >> w;
+      const char f = k < K ? fmt : fmt_b;
+      (k < K ? a[k] : b[k - K]) = f == 'h' ? half(std::stoul(w, nullptr, 16)) : (f == 'b' || f == 'F') ? bf16_or_xf32(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f) : fp8(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f);
+    }
     s >> w;
     const uint32_t c = static_cast<uint32_t>(std::stoul(w, nullptr, 16)), want = static_cast<uint32_t>(std::stoul(r[i], nullptr, 16));
-    const uint32_t got = bits(static_cast<float>(kh::dot(kh::Model::Cdna3, fmt, fmt, a.data(), b.data(), 1, K, from_bits(c))));
+    const uint32_t got = bits(static_cast<float>(kh::dot(kh::Model::Cdna3, fmt, fmt_b, a.data(), b.data(), 1, K, from_bits(c))));
     if (got != want && !(is_nan(got) && is_nan(want))) {
       char buf[160];
       std::snprintf(buf, sizeof buf, "%s line %zu: the CDNA3 model gives 0x%08x, the card 0x%08x", rpath.c_str(), i + 1, got, want);
@@ -108,6 +113,58 @@ size_t f32_chain_form(int n, int K, const char* card = "mi300x") {
     }
   }
   return v.size();
+}
+// An MI300X's second session (2026-12-17): the targeted bfloat16 vectors (t<n>), and the mixed fp8 x bf8 forms (n<n>, vectors matrix-forms/n<n>.txt).
+size_t targeted300(int n, int K) {
+  return check_k("matrix-forms/t" + std::to_string(n) + ".txt", "mi300x/matrix/forms/t" + std::to_string(n) + ".res", K, 'b');
+}
+size_t mixed300(int n, int K, char fa, char fb) {
+  return check_k("matrix-forms/n" + std::to_string(n) + ".txt", "mi300x/matrix/forms/n" + std::to_string(n) + ".res", K, fa, fb);
+}
+// v_mfma_f64_*: a fused multiply-add chain in order of k from C. Vectors matrix-forms/d<form>.txt (A | B | C, one 64-bit word each, a sample of the probe's vectors),
+// the card's accumulators mi300x/matrix/forms/d<form>.res. Form 1 is 16x16x4 (lane x of A: row x % 16, k = x / 16; D(lane j, register r): row 4r + j / 16, column j % 16;
+// four registers), form 2 is 4x4x4_4b (card layout: A lane i + 4b + 16k, B lane c + 4b + 16k, D lane c + 4b + 16i).
+double dbl(uint64_t u) { double d; std::memcpy(&d, &u, 8); return d; }
+uint64_t dbits(double d) { uint64_t u; std::memcpy(&u, &d, 8); return u; }
+size_t f64_chain_form(int form) {
+  const auto v = lines("matrix-forms/d" + std::to_string(form) + ".txt"), r = lines("mi300x/matrix/forms/d" + std::to_string(form) + ".res");
+  VCHECK_EQ(v.size(), r.size());
+  const int nreg = form == 1 ? 4 : 1;
+  size_t outputs = 0;
+  for (size_t i = 0; i < v.size(); ++i) {
+    std::string l = v[i];
+    for (char& ch : l) if (ch == '|') ch = ' ';
+    std::istringstream s(l), q(r[i]);
+    std::vector<double> A(64), B(64), C(64 * nreg), out(64 * nreg);
+    std::string w;
+    for (auto* arr : {&A, &B, &C})
+      for (double& x : *arr) { s >> w; x = dbl(std::stoull(w, nullptr, 16)); }
+    for (double& x : out) { q >> w; x = dbl(std::stoull(w, nullptr, 16)); }
+    for (int j = 0; j < 64; ++j)
+      for (int reg = 0; reg < nreg; ++reg) {
+        double acc;
+        int ia[4], ib[4];
+        if (form == 1) {
+          const int row = 4 * reg + j / 16, col = j % 16;
+          for (int k = 0; k < 4; ++k) ia[k] = row + 16 * k, ib[k] = col + 16 * k;
+          acc = C[j * 4 + reg];
+        } else {
+          const int ii = j / 16, b = (j % 16) / 4, c = j % 4;
+          for (int k = 0; k < 4; ++k) ia[k] = ii + 4 * b + 16 * k, ib[k] = c + 4 * b + 16 * k;
+          acc = C[j];
+        }
+        for (int k = 0; k < 4; ++k) acc = std::fma(A[ia[k]], B[ib[k]], acc);
+        const double want = out[j * nreg + reg];
+        ++outputs;
+        if (dbits(acc) != dbits(want) && !(std::isnan(acc) && std::isnan(want))) {
+          char buf[200];
+          std::snprintf(buf, sizeof buf, "mi300x/matrix/forms/d%d.res vector %zu lane %d register %d: the fma chain gives 0x%016llx, the card 0x%016llx", form, i + 1, j, reg,
+                        static_cast<unsigned long long>(dbits(acc)), static_cast<unsigned long long>(dbits(want)));
+          throw vtest::Failure(buf);
+        }
+      }
+  }
+  return outputs;
 }
 }  // namespace
 
@@ -218,6 +275,77 @@ VTEST(the_mi350x_fp8_and_bf8_conversions_follow_card_scalar_hpp) {
 }
 VTEST(the_mi350x_cvt_rpi_i32_f32_gives_a_nan_the_saturated_value_of_its_sign) {
   const auto rows = lines("mi350x/scalar/cvt_rpi_i32_f32.txt");
+  VCHECK(rows.size() > 2000);
+  for (const std::string& l : rows) {
+    std::istringstream s(l);
+    std::string in, out;
+    s >> in >> out;
+    const uint32_t got = vgpu::amd::card::cvt_rpi_i32_f32(from_bits(static_cast<uint32_t>(std::stoul(in, nullptr, 16))), true), want = static_cast<uint32_t>(std::stoul(out, nullptr, 16));
+    if (got != want) {
+      char buf[160];
+      std::snprintf(buf, sizeof buf, "v_cvt_rpi_i32_f32 of %s: 0x%08x, the card 0x%08x", in.c_str(), got, want);
+      throw vtest::Failure(buf);
+    }
+  }
+}
+
+// The MI300X's second session (2026-12-17, RunPod, tools/amd-session): the same bfloat16 overflow / NaN vectors as the MI350X's, the binary32 K = 1 forms, the mixed fp8 x bf8
+// forms, the f64 forms (numerics and the 4x4x4_4b layout, which is gfx950's), the FNUZ fp8 / bf8 conversions and v_cvt_rpi_i32_f32.
+VTEST(the_cdna3_model_gives_the_mi300x_word_on_bfloat16_products_near_the_overflow_and_nan_cases) {
+  VCHECK_EQ(targeted300(8, 16), size_t{720});
+  VCHECK_EQ(targeted300(9, 8), size_t{720});
+}
+VTEST(the_mi300x_binary32_k1_mfma_is_a_single_fused_multiply_add) {
+  VCHECK_EQ(f32_chain_form(22, 1, "mi300x"), size_t{720});   // v_mfma_f32_4x4x1_16b_f32
+  VCHECK_EQ(f32_chain_form(23, 1, "mi300x"), size_t{720});   // 16x16x1_4b
+  VCHECK_EQ(f32_chain_form(24, 1, "mi300x"), size_t{720});   // 32x32x1_2b
+}
+VTEST(the_cdna3_model_gives_the_mi300x_word_on_the_mixed_fp8_and_bf8_forms) {
+  VCHECK_EQ(mixed300(25, 32, 'e', 'g'), size_t{880});   // v_mfma_f32_16x16x32_fp8_bf8
+  VCHECK_EQ(mixed300(26, 32, 'g', 'e'), size_t{880});   // 16x16x32_bf8_fp8
+  VCHECK_EQ(mixed300(27, 16, 'g', 'g'), size_t{880});   // 32x32x16_bf8_bf8
+}
+VTEST(the_mi300x_f64_mfma_is_a_chain_of_fused_multiply_adds) {
+  VCHECK_EQ(f64_chain_form(1), size_t{23 * 256});   // v_mfma_f64_16x16x4_f64
+  VCHECK_EQ(f64_chain_form(2), size_t{36 * 64});    // v_mfma_f64_4x4x4_4b_f64 (card layout)
+}
+VTEST(the_mi300x_f64_4x4x4_4b_output_layout_is_gfx950s) {
+  const auto rows = lines("mi300x/scalar/f64_4x4x4_4b_layout.txt");
+  VCHECK_EQ(rows.size(), size_t{32});
+  for (const std::string& l : rows) {
+    std::istringstream s(l);
+    std::string kind;
+    unsigned x;
+    s >> kind >> x;
+    unsigned n = 0, lane;
+    while (s >> lane) {
+      uint32_t block, row, col;
+      kh::f64_4x4x4_4b_gfx950_d_position(lane, &block, &row, &col);
+      VCHECK_EQ(block, x / 4);
+      VCHECK_EQ(kind == "A" ? row : col, x % 4);
+      ++n;
+    }
+    VCHECK_EQ(n, 4u);
+  }
+}
+VTEST(the_mi300x_fp8_and_bf8_conversions_overflow_on_the_rounded_value) {
+  const auto rows = lines("mi300x/scalar/cvt_pk_f8_f32.txt");
+  VCHECK(rows.size() > 9000);
+  for (const std::string& l : rows) {
+    std::istringstream s(l);
+    std::string fmt, in, out;
+    s >> fmt >> in >> out;
+    const float x = from_bits(static_cast<uint32_t>(std::stoul(in, nullptr, 16)));
+    const uint32_t got = vgpu::amd::card::f32_to_fnuz8(x, fmt == "e4m3", false), want = static_cast<uint32_t>(std::stoul(out, nullptr, 16));
+    if (got != want) {
+      char buf[160];
+      std::snprintf(buf, sizeof buf, "%s of %s: 0x%02x, the card 0x%02x", fmt.c_str(), in.c_str(), got, want);
+      throw vtest::Failure(buf);
+    }
+  }
+}
+VTEST(the_mi300x_cvt_rpi_i32_f32_gives_a_nan_the_saturated_value_of_its_sign) {
+  const auto rows = lines("mi300x/scalar/cvt_rpi_i32_f32.txt");
   VCHECK(rows.size() > 2000);
   for (const std::string& l : rows) {
     std::istringstream s(l);

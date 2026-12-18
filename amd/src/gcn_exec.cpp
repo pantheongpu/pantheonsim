@@ -724,7 +724,7 @@ struct Machine {
   // gfx942's binary32 MFMA (v_mfma_f32_32x32x2_f32, k = 2, and v_mfma_f32_16x16x4_f32, k = 4: 660 of 660 finite recorded vectors each): one fused multiply-add after another in order of k, each rounded to binary32
   // (an MI300X, amd/tests/data/card/mi300x/matrix/forms; VGPU_MFMA_MODEL=double turns it off).
   bool f32_chain_for(char in, char out, uint32_t k) const {
-    return cdna3_card_model() && in == 'f' && out == 'f' && ((target() == gcn::Target::Gfx942 && (k == 2 || k == 4)) || (target() == gcn::Target::Gfx950 && (k == 1 || k == 2 || k == 4)));
+    return cdna3_card_model() && in == 'f' && out == 'f' && ((target() == gcn::Target::Gfx942 || target() == gcn::Target::Gfx950) && (k == 1 || k == 2 || k == 4));
   }
   // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
   __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
@@ -737,7 +737,7 @@ struct Machine {
     // every binary16 shape of the ISA (k = 4, 8, 16; gfx950 also 32), 720 recorded vectors each on an MI300X and an MI350X (amd/tests/data/card/mi300x|mi350x/matrix/forms)
     const bool shape = k == 4 || k == 8 || k == 16 || (target() == gcn::Target::Gfx950 && k == 32);
     // gfx942's fp8 and bf8 forms (FNUZ codes, both operands the same format, k = 16 and 32): 720 of 720 recorded vectors each (amd/tests/data/card/mi300x/matrix/forms)
-    const bool f8 = target() == gcn::Target::Gfx942 && (in == 'e' || in == 'g') && (in_b == 0 || in_b == in) && (k == 16 || k == 32);
+    const bool f8 = target() == gcn::Target::Gfx942 && (in == 'e' || in == 'g') && (in_b == 0 || in_b == 'e' || in_b == 'g') && (k == 16 || k == 32);   // (also the mixed fp8 x bf8 forms: 880 of 880 each, MI300X)
     // bfloat16 (every shape, k = 4, 8, 16 and gfx950's 32; MI300X and MI350X, 720 of 720 vectors each, with the two card rules of mfma_models.hpp: an infinity of the
     // sign of an overflowing product over the whole row, NaN for both signs, and +0 for a sum that underflows) and gfx942's xf32 (k = 4, 8; 720 of 720)
     const bool bf16 = in == 'b' && (in_b == 0 || in_b == 'b') && shape;
@@ -1279,9 +1279,10 @@ struct Machine {
   // or with saturate the largest value. An infinity becomes the NaN, but
   // stays one in E5M2.
   // With `ovfl` (gfx1250's MODE.FP16_OVFL), the largest value stands in for every overflow and for an infinity, in both formats.
-  // `card950`: the instruction is gfx950's v_cvt_pk_fp8_f32 / v_cvt_pk_bf8_f32 (an MI350X's words, amd/src/card_scalar.hpp: the overflow test comes after the rounding, a NaN is 0xff / 0xfe).
+  // `card950`: the instruction is gfx942's or gfx950's v_cvt_pk_fp8_f32 / v_cvt_pk_bf8_f32 (an MI350X's words, amd/src/card_scalar.hpp: the overflow test comes after the rounding, a NaN is 0xff / 0xfe).
   static uint32_t float_to_f8(double x, const F8& t, bool saturate, const uint32_t* random, bool ovfl = false, bool card950 = false) {
     if (card950 && !random && (t.style == F8::OcpE4M3 || t.style == F8::OcpE5M2)) return card::f32_to_ocp8(x, t.style == F8::OcpE4M3, saturate, ovfl);
+    if (card950 && !random && t.style == F8::Fnuz) return card::f32_to_fnuz8(x, t.mant == 3, saturate || ovfl);   // gfx942 (an MI300X's words)
     const uint32_t sign_bit = 1u << (t.bits - 1), sign = std::signbit(x) ? sign_bit : 0;
     const uint32_t top = sign_bit - 1;                                // the largest magnitude's code
     const uint32_t nan = t.style == F8::Fnuz ? sign_bit : sign | 0x7F;
@@ -5358,10 +5359,10 @@ struct Machine {
     }
     if (name == "v_cvt_rpi_i32_f32") {
       // Round to nearest (halves up) to a signed integer: floor(x + 0.5), saturating, a NaN zero (the same conversion as
-      // v_cvt_i32_f32 after the rounding) -- except on gfx950, whose card gives a NaN the saturated value of its sign.
+      // v_cvt_i32_f32 after the rounding) -- except on gfx942 and gfx950, whose cards give a NaN the saturated value of its sign.
       for (uint32_t lane = 0; lane < kLanes; ++lane) {
         if (!(w.exec >> lane & 1)) continue;
-        write_lane(w, in.dst[0], lane, card::cvt_rpi_i32_f32(lane_float(w, in.src[0], lane), target() == gcn::Target::Gfx950));   // (a NaN: gfx950's card gives the saturated value of its sign; amd/src/card_scalar.hpp)
+        write_lane(w, in.dst[0], lane, card::cvt_rpi_i32_f32(lane_float(w, in.src[0], lane), target() == gcn::Target::Gfx950 || target() == gcn::Target::Gfx942));   // (a NaN: the cards' gives the saturated value of its sign; amd/src/card_scalar.hpp)
       }
       return true;
     }
@@ -6714,8 +6715,8 @@ struct Machine {
       // bit 3 says the high one), the other half kept.
       const F8& t = op == "v_cvt_pk_fp8_f32"_op ? fp8() : bf8();
       each([&](uint32_t lane) {
-        const uint32_t two = float_to_f8(lane_float(w, in.src[0], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950()) |
-                             float_to_f8(lane_float(w, in.src[1], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950()) << 8;
+        const uint32_t two = float_to_f8(lane_float(w, in.src[0], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950() || target() == gcn::Target::Gfx942) |
+                             float_to_f8(lane_float(w, in.src[1], lane), t, f8_saturate(in), nullptr, fp16_ovfl(w, in), d.object->gfx950() || target() == gcn::Target::Gfx942) << 8;
         const uint32_t was = w.vgpr[in.dst[0].index][lane];
         write_lane(w, in.dst[0], lane, in.op_sel & 8 ? (was & 0xFFFFu) | two << 16 : (was & 0xFFFF0000u) | two);
       });
@@ -11409,10 +11410,10 @@ struct Machine {
     char in_b = 0;  // B's type, where it is not A's
     char lay = 0;   // 1: gfx950's v_mfma_f64_4x4x4_4b_f64 output layout (an MI350X: D[b,i,j] is in lane j + 4 * b + 16 * i, not j + 4 * i + 16 * b)
   };
-  // The shape for this target (the one form whose layout differs between the cards measured is gfx950's f64 4x4x4_4b).
+  // The shape for this target (the one form whose layout differs from the guide's is f64 4x4x4_4b, on gfx942 (MI300X) and gfx950 (MI350X) alike).
   const MatrixShape* for_target(const MatrixShape* s) const {
     static const MatrixShape f64_4x4x4_4b_gfx950{4, 4, 4, 4, 'd', 'd', 0, 1};
-    return s && s->out == 'd' && s->m == 4 && target() == gcn::Target::Gfx950 ? &f64_4x4x4_4b_gfx950 : s;
+    return s && s->out == 'd' && s->m == 4 && (target() == gcn::Target::Gfx950 || target() == gcn::Target::Gfx942) ? &f64_4x4x4_4b_gfx950 : s;
   }
   static const MatrixShape* matrix_shape(const OpName& op) {
     static const MatrixShape f16_16x16x16{16, 16, 16, 1, 'h', 'f'}, f32_16x16x4{16, 16, 4, 1, 'f', 'f'},

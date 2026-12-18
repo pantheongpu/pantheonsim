@@ -292,7 +292,23 @@ on an MI350X (gfx950); an MI300X was not in stock for this run (see the SUMMARY 
   but the sum is not an exact-then-rounded one either (an addend 2^-24 below a result of 65504 * 2^-24 is dropped: truncation in the alignment), so no rule and no change. `s_max_*` SCC: the first
   attempt (one wave, lane-0 operands for the whole wave: a probe bug) shows nothing; unmeasured.
 
-Not known: the OCP fp8 forms of gfx950 (a partial fit above); f64 on gfx942; f32 on gfx950; the binary16 shapes of gfx942 beyond those listed; gfx950's behaviour on
+### MI300X, third session (2026-12-17, RunPod, `tools/amd-session`; words in `amd/tests/data/card/mi300x/`)
+
+An MI300X (gfx942, ROCm 7.2) was in stock after the MI350X work; the same probes ran on it. Every one of these is held to the recorded words by `test_amd_cdna3_card_matrix`.
+- **bfloat16 and xf32: the CDNA3 model with the two card rules reproduces 720 of 720** on the targeted overflow / NaN vectors (K = 16 and K = 8; the repository's C++ model ran on the pod itself) and on both xf32 shapes. Already the default on gfx942.
+- **binary32 K = 1 forms (4x4x1_16b, 16x16x1_4b, 32x32x1_2b): one fused multiply-add, 720 of 720 each** (product rounded first: 522, 521, 548). Now the default on gfx942 as on gfx950 (`f32_chain_for`).
+- **binary64**: `v_mfma_f64_16x16x4_f64` and `v_mfma_f64_4x4x4_4b_f64` are a fused multiply-add chain in order of k from C, 100% of 153,856 + 30,464 and 38,400 + 7,680 outputs (the other orders 65-73%): the simulator's chain.
+  **The 4x4x4_4b D layout is gfx950's (lane j + 4b + 16i), not the guide's, on the MI300X too** (the lanes are identical to the MI350X's): gfx942 now takes it.
+- **Mixed fp8 x bf8 forms (fp8_bf8 and bf8_fp8 16x16x32, bf8_bf8 32x32x16): the FNUZ CDNA3 model, 880 of 880 each.** Default on gfx942 (the same-format forms were already).
+- **`v_cvt_pk_fp8_f32` / `bf8_f32` (FNUZ, 48,011 inputs each): 100% with the overflow test on the ROUNDED value** (240 < x < 248 gives 0x7f, 248 ties to 256 and overflows to the NaN 0x80; bf8 likewise at 61440), where the simulator tested the unrounded
+  value (241 gave the NaN). A NaN and an infinity are 0x80, zero has no negative form. Now gfx942's (`card::f32_to_fnuz8`). The fp8 input values 241-247 therefore convert to the largest value; the simulator's old reading of "past 240" was wrong.
+- **`v_cvt_rpi_i32_f32`: a NaN is the saturated value of its sign (0x7fffffff / 0x80000000) on gfx942 too** (14 NaNs; 2,008 other inputs floor(x + 0.5)); now both cards.
+- **smfmac f16 (16x16x32, all 16 CBSZ x ABID pairs; 32x32x16, ABID 0-3): the guide's rule is the card's**, 16 of 16 and 4 of 4 configurations (the i8, bf16 and fp8 sparse forms are unmeasured). No replay in the tree (it needs a kernel object); no change.
+- **`v_dot2_f32_f16` / `dot2c`: as on gfx950, no rule fitted** (4,593 of 6,084 results agree with the unflushed exact sum; flushing the denormals fits 1,600): the simulator's flush is unchanged and unverified. `v_sqrt_f64` is not correctly rounded here either (4,015 of 4,017), no rule.
+- `s_max_*` / `s_min_*` SCC on gfx942: the pod's probe (one wave a case) reads "first source kept" on a non-tie but 0 on both max and min ties, as gfx950; **gfx942's rule was NOT changed** (the run's table is in the pod notes, not replayed), so a tie still sets SCC as the guide says there.
+- Nothing here is enabled for gfx942 that the MI300X did not reproduce at 100%; where a rule fits gfx950 alone it stays gfx950's (the OCP fp8 forms, the OCP conversions).
+
+Not known: the OCP fp8 forms of gfx950 (a partial fit above); the sparse forms but f16 on gfx942; gfx950's behaviour on
 inputs the probe does not reach (one element row and column, K = 16); the probe's NaN and infinity cases; MI325X (the same architecture as the MI300X, not run).
 
 ### The opt-in MI250X rule and what the two papers say

@@ -311,10 +311,10 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `v_cvt_i32_f64` | M | M | M | V | M | M | M | amd-nan-gfx1030 |
 | `v_cvt_norm_i16_f16` | M | M | M | V | M | M | M | amd-hi16-gfx1030 |
 | `v_cvt_norm_u16_f16` | M | M | M | V | M | M | M | amd-hi16-gfx1030 |
-| `v_cvt_pk_bf8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx950 |
-| `v_cvt_pk_fp8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx950 |
+| `v_cvt_pk_bf8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx942, amd-cvt-pk-f8-f32-gfx950 |
+| `v_cvt_pk_fp8_f32` | - | - | v | - | - | M | M | amd-cvt-pk-f8-f32-gfx942, amd-cvt-pk-f8-f32-gfx950 |
 | `v_cvt_pkrtz_f16_f32` | M | M | M | V | - | - | - | amd-nan-gfx1030 |
-| `v_cvt_rpi_i32_f32` | M | - | v | M | - | - | - | amd-cvt-rpi-gfx950 |
+| `v_cvt_rpi_i32_f32` | M | - | v | M | - | - | - | amd-cvt-rpi-gfx942, amd-cvt-rpi-gfx950 |
 | `v_cvt_u16_f16` | M | - | M | V | M | M | M | amd-hi16-gfx1030 |
 | `v_cvt_u32_f64` | M | M | M | V | M | M | M | amd-nan-gfx1030 |
 | `v_div_fixup_f16` | M | - | M | V | M | M | M | amd-hi16-gfx1030, amd-nan-gfx1030 |
@@ -494,10 +494,15 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | cublaslt-b200-rules | card | partial | sm_100 | e2e_lt_h100_rules_other | y | cuBLASLt statuses on a B200 (2026-12-17, cuBLAS 13.0): all 576 rows of the FP8 outer-vector sweep replayed (outer-vector refused in every row, tensor-wise control accepted in every row; numerics.cublaslt_outer_vector_refused); heuristic statuses only; other types, E5M2, block scales and batches not measured; the 13.0 library, not 13.3 |
 | amd-mfma-bf16-xf32-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): D[0][0] of every bfloat16 shape (K 4, 8, 16) and both xf32 shapes, 720 inputs each; the CDNA3 model with two card rules (an overflowing product is an infinity of its own sign over the whole row, both signs a NaN, 0xffc00000; a sum that underflows to zero is +0) gives the card word on every vector, default on gfx942 |
 | amd-mfma-bf16-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): the same model and rules on every bfloat16 shape (K 4, 8, 16, 32), 720 random and directed inputs each plus 720 targeted ones (products at +-2^127..2^129, overflow only in the accumulation, infinities, NaN payloads) for K 8, 16, 16, 32; every card NaN word is 0xffc00000 |
-| amd-mfma-f32-k1-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): the three binary32 K = 1 multi-block forms, 720 inputs each: one fused multiply-add (the product rounded first: 522, 521, 548 of 720); gfx942 not measured, so only gfx950 takes the chain (f32_chain_for) |
-| amd-mfma-f64-4b-layout-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): one-hot A and B lanes of v_mfma_f64_4x4x4_4b_f64: D[b,i,j] is in lane j + 4b + 16i (the guide: j + 4i + 16b); the arithmetic is a fused multiply-add chain in order of k on 38,400 random and 7,680 special outputs of this form and 153,856 + 30,464 of v_mfma_f64_16x16x4_f64 (raw words in tools/amd-session, not in the tree); gfx942 not measured |
+| amd-mfma-f32-k1-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): the three binary32 K = 1 multi-block forms, 720 inputs each: one fused multiply-add (the product rounded first: 522, 521, 548 of 720); gfx942: see amd-mfma-k1-mixed-f8-gfx942 |
+| amd-mfma-f64-4b-layout-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): one-hot A and B lanes of v_mfma_f64_4x4x4_4b_f64: D[b,i,j] is in lane j + 4b + 16i (the guide: j + 4i + 16b); the arithmetic is a fused multiply-add chain in order of k on 38,400 random and 7,680 special outputs of this form and 153,856 + 30,464 of v_mfma_f64_16x16x4_f64 (raw words in tools/amd-session, not in the tree); gfx942: amd-cvt-rpi-gfx942 |
 | amd-cvt-pk-f8-f32-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): 48,011 inputs each, no saturation, rounding to nearest even: the overflow test is on the rounded value (448 < x < 464 gives 0x7e) and a NaN is 0xff (fp8) / 0xfe (bf8) whatever its sign; the replay file keeps the boundary values, the specials and a random sample (11,371 lines) |
-| amd-cvt-rpi-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): 2,022 inputs: floor(x + 0.5) saturating; a NaN is 0x7fffffff (positive) or 0x80000000 (negative), not 0; gfx942 not measured |
+| amd-cvt-rpi-gfx950 | card | partial | gfx950 | test_amd_cdna3_card_matrix | y | MI350X (RunPod, 2026-12-17): 2,022 inputs: floor(x + 0.5) saturating; a NaN is 0x7fffffff (positive) or 0x80000000 (negative), not 0; gfx942: amd-cvt-rpi-gfx942 |
+| amd-mfma-k1-mixed-f8-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): binary32 K = 1 forms, one fused multiply-add (720 of 720 each); mixed fp8 x bf8 forms, the FNUZ CDNA3 model (880 of 880 each); both default on gfx942 |
+| amd-mfma-bf16-targeted-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): the targeted bfloat16 overflow / NaN / underflow vectors (K = 16, 8), 720 of 720 each with the two card rules |
+| amd-mfma-f64-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): a fused multiply-add chain in order of k from C (100% of the 230,400 outputs of the probe; the replay keeps 23 + 36 random vectors); the 4x4x4_4b layout is gfx950's (lane j + 4b + 16i) |
+| amd-cvt-pk-f8-f32-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): FNUZ, 48,011 inputs each, 100%: the overflow test is on the rounded value (240 < x < 248 gives 0x7f, 248 gives the NaN 0x80); the replay file keeps every 16th input, the top range and the specials (9,402 lines) |
+| amd-cvt-rpi-gfx942 | card | partial | gfx942 | test_amd_cdna3_card_matrix | y | MI300X (RunPod, 2026-12-17): 2,022 inputs, floor(x + 0.5) saturating, a NaN the saturated value of its sign (as gfx950) |
 
 ### Recorded files that are not replayed as dumps
 
