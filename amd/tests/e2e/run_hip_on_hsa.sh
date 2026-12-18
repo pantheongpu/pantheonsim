@@ -70,10 +70,7 @@ for lib in "${libs[@]}"; do
   out=$(VGPU_QUIET=1 VGPU_GPU=amd/mi300x LD_LIBRARY_PATH="$tmp:$lib" timeout 300 "$bin/hostcall.gfx942" call malloc crowd fprintf 2>&1)
   expect "  a kernel calls a host function, mallocs and frees, and prints" "6" "$(grep -c ': 0 of [0-9]* wrong$' <<< "$out")"
   out=$(run "$lib" fp8)
-  # (10 of 16: the fp8.gfx942 executable, built 2026-12-16, checks against the header's own software conversion, which differs from the MI300X's
-  # recorded rule in the band just past the largest value, so the six non-saturating narrowings are 7 or 6 of 4096 wrong, as in run_hipcc.sh;
-  # 16 again when build.sh rebuilds it from hipcc/fp8.cpp on a ROCm host.)
-  expect "  the 8-bit float conversions are right but in the overflow band the cards' rule differs: 10 of 16 kinds" "10" "$(grep -c ': 0 of [0-9]* wrong$' <<< "$out")"
+  expect "  the 8-bit float conversions are right, all 16 kinds" "16" "$(grep -c ': 0 of [0-9]* wrong$' <<< "$out")"
   out=$(run "$lib" textures)
   expect "  the texture API's answers are the ones the simulator gives" "same" \
     "$(diff -q <(echo "$out") "$bin/rocm/textures.expected" >/dev/null && echo same ||
