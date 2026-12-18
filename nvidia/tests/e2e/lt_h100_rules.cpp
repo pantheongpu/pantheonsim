@@ -119,6 +119,9 @@ int main(int argc, char** argv) {
   expect(vec128(lt, 8, 4, s1) == 0, "VEC128/BLK128 at m 8, n 4 is accepted");
   expect(vec128(lt, 8, 3, s1) == (h100 ? 0 : (int)CUBLAS_STATUS_INVALID_VALUE), h100 ? "n = 3 is accepted (the card's status 0)" : "n = 3 is INVALID_VALUE");
   expect(vec128(lt, 6, 4, s1) == (int)CUBLAS_STATUS_INVALID_VALUE, "m = 6 stays INVALID_VALUE (no card data)");
+  cudaFree(s1);
+  cudaFree(sa);
+  cudaFree(sb);
   cublasLtDestroy(lt);
   std::printf("%s\n", fails ? "FAIL" : "PASS");
   return fails ? 1 : 0;
