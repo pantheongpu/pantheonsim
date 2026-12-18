@@ -16,6 +16,11 @@
 // buffer_load_d16_hi_u8 off, s[0:3], s32). The buffer's index stride was 64 lanes for every kernel and is the wave's size now, so a
 // wave32 kernel's dword lands at the offset a flat pointer to the same stack slot names (test_hipcc_scratch_flat.cpp); the bytes
 // are the same bytes, at twice the offset in the lane's scratch. The other 16,064 digests are as they were.
+// Re-recorded on purpose a third time (the scaluq failure, flat_store_short_d16_hi into LDS or private memory): the flat
+// half-register forms (flat_store_short_d16_hi, flat_store_byte_d16_hi, flat_load_ubyte_d16_hi, the RDNA flat_*_d16_hi_b16 and
+// _b8) with an address in the shared or private aperture used to be refused as "not implemented" and are executed now. 71 digests
+// change, all of them of flat instructions whose family (the name variants this test runs) has such a form, so every way that
+// aims one of them at LDS or private memory now gives a result where it gave the text of the error. The other digests are as they were.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

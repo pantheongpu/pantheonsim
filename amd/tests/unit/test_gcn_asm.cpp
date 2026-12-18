@@ -1267,6 +1267,21 @@ VTEST(buffers_lds_and_private_memory_are_reached_as_a_card_reaches_them) {
   VCHECK_EQ(after[4], 104u);    // the one past the end did not
 }
 
+VTEST(flat_half_register_accesses_reach_lds_and_private_memory) {
+  // flat_store_short_d16_hi and its kin with a flat address in LDS or in private memory: scaluq's ProbabilisticGate test
+  // stored a half through a pointer to a local, and the access was refused as not implemented.
+  const amd::CodeObject o = object("asm_flat_d16");
+  MemoryManager mem(16ull << 20);
+  const uint64_t out = mem.alloc(6 * 4);
+  const std::vector<uint32_t> r = run(o, "flat_d16", mem, out, 6, {out});
+  VCHECK_EQ(r[0], 0xaaaa1234u);   // the high half of 0x12345678 into LDS, the other two bytes as they were
+  VCHECK_EQ(r[1], 0xbbbbbb34u);   // its byte 2 into LDS, the other three as they were
+  VCHECK_EQ(r[2], 0xcafe0000u);   // a short from LDS into the high half, the low half cleared
+  VCHECK_EQ(r[3], 0x00fe0000u);   // a byte from LDS, likewise
+  VCHECK_EQ(r[4], 0xaaaa1234u);   // the short store into private memory, read back as scratch
+  VCHECK_EQ(r[5], 0xcafe0000u);   // a short from private memory into the high half
+}
+
 VTEST(vector_comparisons_packed_math_and_mixed_precision_give_what_the_isa_says) {
   const amd::CodeObject o = object("asm_vector");
   MemoryManager mem(16ull << 20);

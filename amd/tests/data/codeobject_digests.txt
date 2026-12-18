@@ -37,6 +37,7 @@ data/asm_dot2.gfx1030.o	4d31ac269da2bbb1
 data/asm_dot_clamp.gfx942.o	6b808558de0b7282
 data/asm_ds_tr.gfx950.o	cd632a50402cd1e2
 data/asm_dyn_stack.gfx942.o	ad07388fc3ed184e
+data/asm_flat_d16.gfx942.o	aa5617fb9c9863b8
 data/asm_fminmax11.gfx1100.o	186f82fb6abc01b9
 data/asm_fminmax12.gfx1201.o	dad1870abd4be860
 data/asm_hi16.gfx1030.o	c7b00e8f7ed26113

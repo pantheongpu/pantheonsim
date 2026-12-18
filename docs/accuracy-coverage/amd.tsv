@@ -470,7 +470,7 @@ flat_load_sbyte	M	-	M	M	-	-	-		yes
 flat_load_sbyte_d16	-	-	-	U	-	-	-		no
 flat_load_sbyte_d16_hi	-	-	-	U	-	-	-		no
 flat_load_short_d16	-	-	-	U	-	-	-		no
-flat_load_short_d16_hi	-	-	-	U	-	-	-		no
+flat_load_short_d16_hi	-	-	-	M	-	-	-		yes
 flat_load_sshort	M	-	M	M	-	-	-		yes
 flat_load_u16	-	-	-	-	U	U	U		no
 flat_load_u8	-	-	-	-	U	U	U		no
@@ -494,7 +494,7 @@ flat_store_dwordx2	U	-	U	U	-	-	-		no
 flat_store_dwordx3	U	-	U	U	-	-	-		no
 flat_store_dwordx4	U	-	U	U	-	-	-		no
 flat_store_short	M	-	M	M	-	-	-		yes
-flat_store_short_d16_hi	U	-	U	U	-	-	-		no
+flat_store_short_d16_hi	M	-	M	M	-	-	-		yes
 global_atomic_add	M	-	M	M	-	-	-		yes
 global_atomic_add_f32	M	-	M	-	M	M	M		yes
 global_atomic_add_f64	M	-	M	-	-	-	M		yes

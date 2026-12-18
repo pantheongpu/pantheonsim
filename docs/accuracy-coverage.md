@@ -55,8 +55,8 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 |---|---|---|---|---|---|---|---|
 | `V` verified against a card | 0 | 0 | 0 | 139 | 0 | 0 | 0 |
 | `v` partly verified against a card | 0 | 0 | 3 | 0 | 0 | 0 | 0 |
-| `M` modelled only | 563 | 317 | 587 | 461 | 464 | 505 | 579 |
-| `U` untested | 326 | 254 | 327 | 422 | 591 | 660 | 748 |
+| `M` modelled only | 564 | 317 | 588 | 463 | 464 | 505 | 579 |
+| `U` untested | 325 | 254 | 326 | 420 | 591 | 660 | 748 |
 | `-` not on this architecture | 1089 | 1407 | 1061 | 956 | 923 | 813 | 651 |
 
 ## Rows with card or spec evidence
