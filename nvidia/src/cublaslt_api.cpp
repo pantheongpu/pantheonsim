@@ -1113,9 +1113,10 @@ cublasStatus_t narrow_kernel_check(const MatmulDesc& md, const MatrixLayout& la,
     // outer-vector scales for both A and B is refused (NOT_SUPPORTED, no algorithm) exactly when m % 8 != 0 or an operand's leading dimension
     // is not a multiple of 16 elements; the tensor-wise control was accepted in all 576. Only profiles that name it
     // (numerics.cublaslt_outer_vector_align) refuse; the others keep accepting every shape. The sweep had A and B share one leading
-    // dimension, so refusing on either one is inferred, and its D was BF16, so the rule is held to that.
+    // dimension, so refusing on either one is inferred, and its D was BF16, so the rule is held to that. A B200 refused all 576 rows of the same sweep
+    // (nvidia/tests/data/card/b200/probes/lt_rowwise_sweep.txt.gz): numerics.cublaslt_outer_vector_refused refuses at every shape.
     if (md.a_scale_mode == kScaleOuterVec && md.b_scale_mode == kScaleOuterVec && is_fp8(la.type) && is_fp8(lb.type) && ld.type == CUDA_R_16BF &&
-        (profile_lt_rules() & 1) && (ld.rows % 8 || la.ld % 16 || lb.ld % 16))
+        (((profile_lt_rules() & 1) && (ld.rows % 8 || la.ld % 16 || lb.ld % 16)) || (profile_lt_rules() & 4)))
       return CUBLAS_STATUS_NOT_SUPPORTED;
     if ((fa == 1 || fa == 2 || fa == 5 || fa == 6) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;
     if ((is_fp4(la.type) || is_fp4(lb.type) || is_fp4(ld.type)) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;

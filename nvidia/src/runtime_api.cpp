@@ -7697,7 +7697,7 @@ extern "C" __attribute__((visibility("default"))) int vgpu_cudnn_rope_alone_v1(i
   return v;
 }
 
-// The cuBLASLt rules the profile of `device` carries, as bits: 1 numerics.cublaslt_outer_vector_align, 2 numerics.cublaslt_hopper_scale_n_any (0 when absent).
+// The cuBLASLt rules the profile of `device` carries, as bits: 1 numerics.cublaslt_outer_vector_align, 2 numerics.cublaslt_hopper_scale_n_any, 4 numerics.cublaslt_outer_vector_refused (0 when absent).
 extern "C" __attribute__((visibility("default"))) int vgpu_cublaslt_rules_v1(int device) {
   int v = 0;
   State& s = st();
@@ -7705,7 +7705,7 @@ extern "C" __attribute__((visibility("default"))) int vgpu_cublaslt_rules_v1(int
   try {
     ensure_init(s);
     const auto& n = s.rt->device(device).profile().numerics;
-    v = (n.cublaslt_outer_vector_align ? 1 : 0) | (n.cublaslt_hopper_scale_n_any ? 2 : 0);
+    v = (n.cublaslt_outer_vector_align ? 1 : 0) | (n.cublaslt_hopper_scale_n_any ? 2 : 0) | (n.cublaslt_outer_vector_refused ? 4 : 0);
   } catch (const std::exception&) {
   }
   return v;

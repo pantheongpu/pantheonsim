@@ -340,6 +340,9 @@ struct Numerics {
   // numerics.cublaslt_hopper_scale_n_any: the 128-element scale modes (VEC128_32F for A with BLK128x128_32F for B) accept an N that is not a multiple of
   // 4 (an H100 answered status 0 at n = 3); M must still be a multiple of 4. Optional; absent is false (INVALID_VALUE unless M and N are multiples of 4).
   bool cublaslt_hopper_scale_n_any = false;
+  // numerics.cublaslt_outer_vector_refused: the same matmul is refused (CUBLAS_STATUS_NOT_SUPPORTED, no algorithm) at EVERY shape: a B200 refused all 576
+  // cells of the sweep that an H100 answers by alignment. Optional; absent is false. Takes precedence over cublaslt_outer_vector_align.
+  bool cublaslt_outer_vector_refused = false;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.

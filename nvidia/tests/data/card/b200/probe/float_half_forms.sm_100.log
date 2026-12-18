@@ -1,0 +1,45 @@
+/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d1" was set but never used
+    float d0, d1, d2, d3;
+              ^
+
+Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+
+/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d2" was set but never used
+    float d0, d1, d2, d3;
+                  ^
+
+/root/repo/nvidia/tests/e2e/float_half_forms.cu(367): warning #550-D: variable "d3" was set but never used
+    float d0, d1, d2, d3;
+                      ^
+
+126,139c126,139
+< mma_f16_k16 style0 590154e34c7adabb
+< mma_f16_k16 style1 d08efa4a4139f6b5
+< mma_f16_k8 style0 1752a23c2fdfa213
+< mma_f16_k8 style1 c085c1ba65d6aaee
+< mma_f16acc_k16 style0 ee8ee3131005ebce
+< mma_f16acc_k16 style1 4e5d026ae784ce7a
+< mma_bf16_k16 style0 e4b3d4d74ddb89f2
+< mma_bf16_k16 style1 bb986fa346cb239b
+< mma_bf16_k8 style0 79d5e3f217c750f1
+< mma_bf16_k8 style1 ea0609a471500fb9
+< mma_tf32_k8 style0 bbcf3abdea540752
+< mma_tf32_k8 style1 90cde3f70041e303
+< mma_tf32_k4 style0 412db646c860c37d
+< mma_tf32_k4 style1 d3255168fceecbbc
+---
+> mma_f16_k16 style0 f043ffab93f105ca
+> mma_f16_k16 style1 8253fa5cc5386f91
+> mma_f16_k8 style0 4d7fc06caaa446c3
+> mma_f16_k8 style1 54393bf9485a0f6f
+> mma_f16acc_k16 style0 996f33b11197e486
+> mma_f16acc_k16 style1 63e628ef3a50e799
+> mma_bf16_k16 style0 8476e189a00a4cb5
+> mma_bf16_k16 style1 1d5c556899c2e541
+> mma_bf16_k8 style0 fee5e5304ef86cf9
+> mma_bf16_k8 style1 52463c72e4fac200
+> mma_tf32_k8 style0 7d424e7dae58b64f
+> mma_tf32_k8 style1 4591b1f322772af0
+> mma_tf32_k4 style0 b3199ed8e35f58c0
+> mma_tf32_k4 style1 2606a6d99edb62bc
+FAIL: the card (sm_100) disagrees with float_half_forms.rtx3060.txt

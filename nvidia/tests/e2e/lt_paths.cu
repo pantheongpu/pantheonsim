@@ -215,11 +215,11 @@ static void fp8_scaled() {
   CK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &dsbr, sizeof dsbr));
   int cc_major = 0;
   cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
-  if (!std::getenv("VGPU_GPU") && cc_major == 9) {
+  if (!std::getenv("VGPU_GPU") && (cc_major == 9 || cc_major == 10)) {
     // Measured on an H100 80GB HBM3 (2026-12-15, nvidia/tests/data/card/h100/logs/native/lt_paths.txt): the tensor-wise matmul above passes at this
     // shape (m 4, n 6, k 8) and THIS call returns CUBLAS_STATUS_NOT_SUPPORTED (15). Which condition refuses (the 8-byte leading dimension or
     // the outer-vector mode on cc 9.0) is not known, so the check is not run on a real Hopper.
-    std::printf("skip E4M3 A^T B with row-wise (outer-vector) scales: NOT_SUPPORTED at this shape on an H100\n");
+    std::printf("skip E4M3 A^T B with row-wise (outer-vector) scales: NOT_SUPPORTED at this shape on an H100 or a B200 (refused at every shape of the B200 sweep)\n");
   } else if (cc_major == 9) {
     // The simulator's H100 profile names numerics.cublaslt_outer_vector_align: the card refuses outer-vector scales unless m % 8 == 0 and the leading
     // dimensions are multiples of 16 (nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt; replayed whole by e2e_lt_h100_rules). m 4 is refused;

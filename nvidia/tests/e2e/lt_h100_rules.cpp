@@ -3,8 +3,9 @@
 //   lt_h100_rules           run on nvidia/h100: replays every row of nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt (576 rows: m, n, k, lda, ldb, ldc,
 //                           and the status cublasLtMatmulAlgoGetHeuristic gave for the tensor-wise control and for outer-vector scales) and holds the simulator
 //                           to each status; then the block-scaled n = 3 point (status 0 on the card, lt_blockscaled_paths).
-//   lt_h100_rules other     run on another profile (nvidia/b200): the rules are not named there, so every outer-vector row is accepted and n = 3 is INVALID_VALUE
-//                           (the behaviour before the h100 profile named numerics.cublaslt_outer_vector_align and numerics.cublaslt_hopper_scale_n_any).
+//   lt_h100_rules other     run on nvidia/b200: replays every row of nvidia/tests/data/card/b200/probes/lt_rowwise_sweep.txt.gz (the same 576 cells on a B200, 2026-12-17):
+//                           the card refused the outer-vector matmul in ALL 576 (status 15) and accepted the tensor-wise control in all 576
+//                           (numerics.cublaslt_outer_vector_refused); the h100's block-scaled n = 3 rule is not named there (not run on the B200), so n = 3 stays INVALID_VALUE.
 //
 // Heuristic calls only: nothing is run, the card's data is the status. The rows are the card's, the descriptors are those of
 // nvidia/tools/h100_probes/lt_rowwise_sweep.cu (E4M3 x E4M3 into BF16, A transposed, FAST_ACCUM).
@@ -92,8 +93,8 @@ int main(int argc, char** argv) {
   cudaMalloc((void**)&s1, 4);
   cudaMalloc((void**)&sa, 1024);
   cudaMalloc((void**)&sb, 1024);
-  const std::string path = std::string(data) + "/card/h100/probes/lt_rowwise_sweep.txt";
-  std::FILE* f = std::fopen(path.c_str(), "r");
+  const std::string path = std::string(data) + (h100 ? "/card/h100/probes/lt_rowwise_sweep.txt" : "/card/b200/probes/lt_rowwise_sweep.txt.gz");
+  std::FILE* f = h100 ? std::fopen(path.c_str(), "r") : popen(("gzip -dc '" + path + "'").c_str(), "r");   // (the B200's file is gzipped)
   if (!f) { std::printf("FAIL cannot open %s\n", path.c_str()); return 1; }
   char line[512];
   int rows = 0, refused = 0, accepted = 0;
@@ -106,13 +107,12 @@ int main(int argc, char** argv) {
     char what[128];
     std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d tensor-wise control", m, n, k, lda, ldc);
     expect(heuristic(lt, false, m, n, k, lda, ldb, ldc, s1, sa, sb) == th, what);   // the card accepted all 576 (th == 0)
-    std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d outer-vector (card heuristic status %d)", m, n, k, lda, ldc, oh);
-    const int want = h100 ? oh : 0;
-    expect(heuristic(lt, true, m, n, k, lda, ldb, ldc, s1, sa, sb) == want, what);
+    std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d outer-vector (card heuristic status %d)", m, n, k, lda, ldc, oh);   // (the B200's rows all say 15)
+    expect(heuristic(lt, true, m, n, k, lda, ldb, ldc, s1, sa, sb) == oh, what);
     (oh ? refused : accepted)++;
   }
-  std::fclose(f);
-  expect(rows == 576 && refused == 336 && accepted == 240, "the sweep file holds 576 rows, 336 refused and 240 accepted by the card");
+  if (h100) std::fclose(f); else pclose(f);
+  expect(rows == 576 && refused == (h100 ? 336 : 576) && accepted == (h100 ? 240 : 0), "the sweep file holds 576 rows with the card's refusals (H100 336, B200 576)");
   std::printf("%d rows replayed: the card refused %d, accepted %d\n", rows, refused, accepted);
 
   // Block-scaled n = 3: the card gave status 0 at m 8, n 3 (session-lt_blockscaled_paths.txt.gz). The simulator's m % 4 rule stays (not measured).

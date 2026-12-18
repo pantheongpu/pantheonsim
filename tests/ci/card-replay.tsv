@@ -6,13 +6,14 @@ e2e_bmma_gemm	pr	bmma-rtx3060
 e2e_cublas_tc_gemm	pr	cublas-gemm-a10g,cublas-gemm-h100,cublas-gemm-h100-pcie,cublas-gemm-rtx-pro-6000-server,cublas-gemm-t4
 e2e_dnn_conv_tf32	pr	dnn-conv-tf32-a10g,dnn-conv-tf32-t4
 e2e_float_half_forms	pr	float-half-h100,float-half-rtx3060
+e2e_fp8_b200_card	pr	fp8-card-b200
 e2e_lowprec_cvt	pr	lowprec-cvt-l4,lowprec-cvt-l40s,lowprec-cvt-rtx-pro-6000-server
 e2e_lowprec_lt	nightly	lowprec-lt-l4,lowprec-lt-l40s,lowprec-lt-rtx-pro-6000-server,lowprec-lt-rtx3060
 e2e_lowprec_ptx120	pr	lowprec-ptx120-rtx-pro-6000
 e2e_lowprec_sparselt	pr	lowprec-sparselt-l4,lowprec-sparselt-l40s,lowprec-sparselt-rtx-pro-6000-server,lowprec-sparselt-rtx3060
 e2e_lt_h100_rules	pr	cublaslt-h100-rules
-e2e_lt_h100_rules_other	pr	cublaslt-h100-rules
-e2e_mma_forms	pr	mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060
+e2e_lt_h100_rules_other	pr	cublaslt-b200-rules,cublaslt-h100-rules
+e2e_mma_forms	pr	mma-s8-satfinite-b200,mma-s8-satfinite-h100,mma-s8-satfinite-rtx-pro-6000-server,mma-s8-satfinite-rtx3060
 e2e_numerics_mathfn	pr	numerics-mathfn
 e2e_sass_fastpath	pr	conv-forms-rtx3060
 e2e_simd_lane_forms	pr	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4

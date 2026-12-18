@@ -117,9 +117,16 @@ VTEST(h100_profile_values) {
 // nvidia/tests/e2e/run_mma_forms.sh replays it); every other profile keeps the RTX 3060's clamp after every 128 bits of K, and a bad value is refused.
 VTEST(int_sat_blocks_is_named_only_by_the_cards_that_measured_it) {
   for (const auto& id : vgpu::available_gpus()) {
-    const bool want = id == "nvidia/h100" || id == "nvidia/rtx-pro-6000-server";
+    const bool want = id == "nvidia/h100" || id == "nvidia/rtx-pro-6000-server" || id == "nvidia/b200";
     if (vgpu::load_gpu(id).numerics.tensor_int_sat_once != want) throw vtest::Failure(id + ": numerics.tensor_int_sat_blocks is not what the card evidence allows");
   }
+}
+
+VTEST(only_the_b200_profile_refuses_every_outer_vector_matmul) {
+  // numerics.cublaslt_outer_vector_refused: all 576 sweep cells refused on a B200 (nvidia/tests/data/card/b200/probes/lt_rowwise_sweep.txt.gz); no other profile names it.
+  for (const auto& id : vgpu::available_gpus()) VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_outer_vector_refused, id == "nvidia/b200");
+  VCHECK(vgpu::load_gpu("nvidia/b200").provenance_of("numerics.cublaslt_outer_vector_refused") == vgpu::Provenance::Measured);
+  VCHECK(!vgpu::load_gpu("nvidia/b200").numerics.cublaslt_hopper_scale_n_any);   // the block-scaled n = 3 point was not run on the B200
 }
 
 VTEST(only_the_h100_profile_names_the_cublaslt_hopper_rules) {
@@ -647,7 +654,7 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       {"nvidia/a10", I}, {"nvidia/a40", I}, {"nvidia/rtx-a5000", I}, {"nvidia/rtx-a6000", M}, {"nvidia/rtx3070", M}, {"nvidia/rtx3080ti", M}, {"nvidia/rtx3090", M},   // 8.6
       {"nvidia/l40", I}, {"nvidia/rtx4080", M}, {"nvidia/rtx4090", M}, {"nvidia/rtx6000-ada", I},                                 // 8.9
       {"nvidia/h100", M}, {"nvidia/h100-nvl", I}, {"nvidia/h200", I}, {"nvidia/h200-nvl", I}, {"nvidia/gh200-480gb", I},          // 9.0
-      {"nvidia/b200", I}, {"nvidia/gb200", I}, {"nvidia/b300", U}, {"nvidia/vr200", U}, {"nvidia/thor", U},                       // 10.x, 11.0
+      {"nvidia/b200", M}, {"nvidia/gb200", I}, {"nvidia/b300", U}, {"nvidia/vr200", U}, {"nvidia/thor", U},                       // 10.x, 11.0
       {"nvidia/rtx5090", M}, {"nvidia/rtx-pro-4500", I}, {"nvidia/rtx-pro-6000", I}, {"nvidia/rtx-pro-6000-server", M}, {"nvidia/rtx-pro-6000-max-q", I}, {"nvidia/gb10", U}};   // 12.x
   int nvidia = 0, measured = 0, inferred = 0, unknown = 0;
   auto ids = vgpu::available_gpus();
@@ -690,7 +697,7 @@ VTEST(every_builtin_profile_tags_its_numerics) {
       // (verified: true means the card's limits were read too. The Tesla V100 and the seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn)
       // were run for their tensor-core sum only: their other values are public, unmeasured ones.)
       static const char* const sum_only[] = {"nvidia/v100", "nvidia/rtx-a6000", "nvidia/rtx2080ti", "nvidia/rtx3070", "nvidia/rtx3090",
-                                             "nvidia/rtx4080", "nvidia/rtx4090", "nvidia/rtx5090"};
+                                             "nvidia/rtx4080", "nvidia/rtx4090", "nvidia/rtx5090", "nvidia/b200"};
       bool sum_only_card = false;
       for (const char* s : sum_only) sum_only_card = sum_only_card || id == s;
       VCHECK(p.verified || sum_only_card);
@@ -699,8 +706,8 @@ VTEST(every_builtin_profile_tags_its_numerics) {
   }
   VCHECK_EQ(nvidia, 39);
   VCHECK_EQ(static_cast<int>(std::size(rows)), 39);
-  VCHECK_EQ(measured, 18);   // 11 + seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn/fit.txt): rtx-a6000, rtx3070, rtx3090, rtx4080, rtx4090, rtx5090, rtx2080ti
-  VCHECK_EQ(inferred, 17);
+  VCHECK_EQ(measured, 19);   // 11 + seven cards run 2026-12-17 (nvidia/tests/data/card/<gpu>/fttn/fit.txt): rtx-a6000, rtx3070, rtx3090, rtx4080, rtx4090, rtx5090, rtx2080ti; + the B200
+  VCHECK_EQ(inferred, 16);
   VCHECK_EQ(unknown, 4);
   // A Turing card has no tf32 form, so the T4's tf32 chunk is the model's number and not its own measurement.
   VCHECK(vgpu::load_gpu("nvidia/t4").provenance_of("numerics.tensor_sum_chunk_tf32") == Provenance::Inferred);

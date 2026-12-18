@@ -5209,6 +5209,12 @@ if(TARGET vgpucudart)
     DEPENDS vgpucudart
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     TIMEOUT 900)
+  # The same for a B200 profile against 20,000 vectors recorded on our own B200 (2026-12-17), SASS and PTX engines.
+  add_test(NAME e2e_fp8_b200_card COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_fp8_b200_card.sh)
+  set_tests_properties(e2e_fp8_b200_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    TIMEOUT 900)
   # The f16, bf16 and tf32 sum of wgmma on an H100 profile: recorded H100 mma.sync vectors through a real wgmma with a non-zero accumulator, SASS and PTX engines (tc_forms.hpp).
   add_test(NAME e2e_wgmma_vectors COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_wgmma_vectors.sh)
   set_tests_properties(e2e_wgmma_vectors PROPERTIES

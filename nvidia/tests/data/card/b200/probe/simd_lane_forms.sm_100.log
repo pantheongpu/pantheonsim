@@ -1,0 +1,19 @@
+27,30c27,30
+< wmma_f16_f32acc        random 2d1055b6a5b8f10b
+< wmma_f16_f16acc        random 333f183029c4a7b9
+< wmma_bf16_f32acc       random dfd6f636d3b5ed76
+< wmma_tf32_f32acc       random 86bd936e5bfbb35a
+---
+> wmma_f16_f32acc        random c302cee6cdb796e7
+> wmma_f16_f16acc        random 033c30f85102da01
+> wmma_bf16_f32acc       random a5505e4a98820e19
+> wmma_tf32_f32acc       random 76bdaa1781a04ee5
+58,60c58,60
+< wmma_f16_f16acc        edges bf08f1f8e0848d04
+< wmma_bf16_f32acc       edges f41926582f84361b
+< wmma_tf32_f32acc       edges fe40df6dd0003817
+---
+> wmma_f16_f16acc        edges e33dce1aacd2a966
+> wmma_bf16_f32acc       edges 27e34f1db5067e9b
+> wmma_tf32_f32acc       edges 6fa2eda16723044c
+FAIL: the card (sm_100) disagrees with simd_lane_forms.rtx3060.txt

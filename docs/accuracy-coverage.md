@@ -29,12 +29,12 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 
 | class | sm_75 | sm_80 | sm_86 | sm_89 | sm_90 | sm_100 | sm_120 |
 |---|---|---|---|---|---|---|---|
-| `V` verified against a card | 26 | 8 | 47 | 16 | 25 | 0 | 11 |
-| `v` partly verified against a card | 0 | 0 | 0 | 1 | 1 | 0 | 4 |
-| `T` verified against vectors recorded by others on a card | 0 | 5 | 0 | 4 | 12 | 9 | 0 |
+| `V` verified against a card | 26 | 8 | 47 | 16 | 25 | 3 | 11 |
+| `v` partly verified against a card | 0 | 0 | 0 | 1 | 1 | 1 | 4 |
+| `T` verified against vectors recorded by others on a card | 0 | 5 | 0 | 4 | 12 | 6 | 0 |
 | `S` spec-checked | 0 | 0 | 0 | 0 | 0 | 14 | 0 |
 | `s` partly spec-checked | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| `M` modelled only | 103 | 118 | 84 | 110 | 105 | 121 | 130 |
+| `M` modelled only | 103 | 118 | 84 | 110 | 105 | 120 | 130 |
 | `U` untested | 6 | 7 | 7 | 7 | 7 | 7 | 7 |
 | `-` not on this architecture | 17 | 14 | 14 | 14 | 2 | 0 | 0 |
 
@@ -43,8 +43,9 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | class | sm_75 | sm_80 | sm_86 | sm_89 | sm_90 | sm_100 | sm_120 |
 |---|---|---|---|---|---|---|---|
 | `V` verified against a card | 25 | 1 | 91 | 15 | 80 | 0 | 26 |
+| `v` partly verified against a card | 0 | 0 | 0 | 0 | 0 | 4 | 0 |
 | `T` verified against vectors recorded by others on a card | 0 | 4 | 0 | 6 | 9 | 4 | 0 |
-| `M` modelled only | 134 | 175 | 99 | 128 | 139 | 203 | 202 |
+| `M` modelled only | 134 | 175 | 99 | 128 | 139 | 199 | 202 |
 | `U` untested | 33 | 36 | 32 | 31 | 36 | 49 | 44 |
 | `-` not on this architecture | 135 | 111 | 105 | 147 | 63 | 71 | 55 |
 
@@ -78,7 +79,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `mad` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `max` | V | M | V | M | V | M | M | float-half-h100, float-half-rtx3060, simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `min` | V | M | V | M | V | M | M | float-half-h100, float-half-rtx3060, simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
-| `mma` | V | T | V | V | V | T | V | bmma-rtx3060, cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, float-half-h100, float-half-rtx3060, lowprec-ptx120-rtx-pro-6000, m8n8k4-a10g, m8n8k4-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060, sparse-a10g, tc-vectors-h100, tc-vectors-rtx3060, tcpapers-a100, tcpapers-b200, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100, tcpapers-h100, tcpapers-v100 |
+| `mma` | V | T | V | V | V | V | V | bmma-rtx3060, cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, float-half-h100, float-half-rtx3060, fp8-card-b200, lowprec-ptx120-rtx-pro-6000, m8n8k4-a10g, m8n8k4-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060, sparse-a10g, tc-vectors-h100, tc-vectors-rtx3060, tcpapers-a100, tcpapers-b200, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100, tcpapers-h100, tcpapers-v100 |
 | `mul` | V | M | V | M | V | M | M | float-half-h100, float-half-rtx3060, simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `neg` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
 | `popc` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
@@ -116,9 +117,9 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `wgmma.tf32.f32` | - | - | - | - | T | M | M | tcpapers-h100 |
 | `wgmma.e4m3.f32` | - | - | - | - | T | M | M | tcpapers-fp8-wgmma-h100 |
 | `wgmma.e5m2.f32` | - | - | - | - | T | M | M | tcpapers-fp8-wgmma-h100 |
-| `mma.e4m3.f32` | M | M | M | T | M | T | V | tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000 |
+| `mma.e4m3.f32` | M | M | M | T | M | V | V | fp8-card-b200, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000 |
 | `mma.e4m3.f16` | M | M | M | T | T | T | V | tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `mma.e5m2.f32` | M | M | M | T | M | T | V | tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000 |
+| `mma.e5m2.f32` | M | M | M | T | M | V | V | fp8-card-b200, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000 |
 | `mma.e5m2.f16` | M | M | M | T | T | T | V | tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
 | `mma.m8n8k4.f32` | V | M | V | M | M | M | M | m8n8k4-a10g, m8n8k4-t4 |
 | `mma.m8n8k4.f16` | V | M | V | M | M | M | M | m8n8k4-a10g, m8n8k4-t4 |
@@ -138,7 +139,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `cvt.f16.bf16` | M | M | M | M | M | S | M | spec-cvt |
 | `cvt.f16x2.e4m3x2` | M | M | M | M | M | S | M | spec-cvt |
 | `cvt.f16x2.e5m2x2` | M | M | M | M | M | S | M | spec-cvt |
-| `mma.s8.satfinite` | M | M | V | M | v | M | v | mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `mma.s8.satfinite` | M | M | V | M | v | v | v | mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
 
 ### SASS
 
@@ -224,14 +225,14 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `IADD3` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `IMAD` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `IMAD.U32` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
-| `IMMA.S4.S4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.S4.U4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.S8.S8` | - | M | V | V | V | M | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.S8.U8` | - | M | V | V | V | M | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.U4.S4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.U4.U4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.U8.S8` | - | M | V | V | V | M | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
-| `IMMA.U8.U8` | - | M | V | V | V | M | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.S4.S4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.S4.U4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.S8.S8` | - | M | V | V | V | v | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.S8.U8` | - | M | V | V | V | v | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.U4.S4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.U4.U4` | - | M | V | V | - | - | - | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.U8.S8` | - | M | V | V | V | v | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
+| `IMMA.U8.U8` | - | M | V | V | V | v | V | cublas-gemm-a10g, cublas-gemm-h100, cublas-gemm-h100-pcie, cublas-gemm-rtx-pro-6000-server, cublas-gemm-sm89, cublas-gemm-t4, mma-s8-satfinite-b200, mma-s8-satfinite-h100, mma-s8-satfinite-rtx-pro-6000-server, mma-s8-satfinite-rtx3060 |
 | `IMNMX` | V | M | V | M | - | - | - | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `IMNMX.U32` | V | M | V | M | - | - | - | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `ISETP` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
@@ -245,22 +246,22 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `QGMMA.F32.E4M3.E4M3` | - | - | - | - | T | - | - | tcpapers-fp8-wgmma-h100 |
 | `QGMMA.F32.E4M3.E5M2` | - | - | - | - | T | - | - | tcpapers-fp8-wgmma-h100 |
 | `QGMMA.F32.E5M2.E4M3` | - | - | - | - | T | - | - | tcpapers-fp8-wgmma-h100 |
-| `QMMA.F16.E4M3.E4M3` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F16.E5M2.E5M2` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E2M1.E2M1` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E2M1.E3M2` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E2M1.E4M3` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E2M3.E2M1` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E2M3.E4M3` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E3M2.E2M1` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E3M2.E4M3` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E4M3.E2M1` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E4M3.E4M3` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E4M3.E5M2` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E5M2.E2M1` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E5M2.E2M3` | - | - | - | - | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E5M2.E4M3` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
-| `QMMA.F32.E5M2.E5M2` | - | - | - | T | - | - | V | lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F16.E4M3.E4M3` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F16.E5M2.E5M2` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E2M1.E2M1` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E2M1.E3M2` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E2M1.E4M3` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E2M3.E2M1` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E2M3.E4M3` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E3M2.E2M1` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E3M2.E4M3` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E4M3.E2M1` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E4M3.E4M3` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E4M3.E5M2` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E5M2.E2M1` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E5M2.E2M3` | - | - | - | - | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E5M2.E4M3` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
+| `QMMA.F32.E5M2.E5M2` | - | - | - | T | - | - | V | fp8-card-b200, lowprec-ptx120-rtx-pro-6000, tcpapers-fp8-ada, tcpapers-fp8-b200, tcpapers-fp8-card-rtxpro6000, tcpapers-fp8-h100 |
 | `RED` | M | M | V | M | - | - | - | atomic-subnormal-rtx3060 |
 | `RED.F32` | M | M | V | M | - | - | - | atomic-subnormal-rtx3060 |
 | `RED.F64` | M | M | V | M | - | - | - | atomic-subnormal-rtx3060 |
@@ -484,6 +485,9 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | mma-s8-satfinite-h100 | card | partial | sm_90 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on an H100 SXM5 (2026-12-15): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/h100); the h100 profile is held to it by e2e_mma_forms. Only this form, dense; int4 m16n8k64 by analogy (inferred), sparse not measured; nvidia/h100-pcie and h100-nvl keep block (no card of those models) |
 | mma-s8-satfinite-rtx-pro-6000-server | card | partial | sm_120 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on an RTX PRO 6000 Server (2026-11-17): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/rtx-pro-6000-server); held to it by e2e_mma_forms. Only this form, dense; nvidia/rtx-pro-6000, -max-q, rtx5090 and the other sm_120 and sm_100 profiles keep block (UNVERIFIED: no card of those models) |
 | cublaslt-h100-rules | card | partial | sm_90 | e2e_lt_h100_rules, e2e_lt_h100_rules_other | y | cuBLASLt statuses on an H100 SXM5 (2026-12-15/17): all 576 rows of the FP8 outer-vector sweep replayed (refused iff m % 8 != 0 or lda % 16 != 0; numerics.cublaslt_outer_vector_align) and the block-scaled n = 3 point (status 0; numerics.cublaslt_hopper_scale_n_any, N half only). Heuristic statuses only, no products; lda != ldb, FP8 outputs, E5M2, mixed scale modes and other n not measured; other profiles keep the old behaviour (e2e_lt_h100_rules_other) |
+| fp8-card-b200 | card | full | sm_100 | e2e_fp8_b200_card | y | FP8 mma.sync m16n8k32 vectors run by us on a B200 (2026-12-17, 5,000 per form, e4m3 and e5m2, f32 and f16 accumulators); the f32 files are held bit for bit through a real mma.sync on nvidia/b200 (numerics.tensor_sum_fp8: via_f16), SASS and PTX engines; the f16 files are reported, not enforced (the card gives NaN where the two HMMA halves overflow to opposite infinities) |
+| mma-s8-satfinite-b200 | card | partial | sm_100 | e2e_mma_forms | y | int8 m16n8k32 .satfinite on a B200 (2026-12-17): card hash 78eaef8c79913f66 = one clamp after the whole K (numerics.tensor_int_sat_blocks: once on nvidia/b200), the H100 and RTX PRO 6000 Server value; held by e2e_mma_forms. Only this form, dense; the other 122 forms match the RTX 3060 on the card (hashes in the file) and are not separately replayed on the b200 profile; other sm_100 profiles keep block (UNVERIFIED) |
+| cublaslt-b200-rules | card | partial | sm_100 | e2e_lt_h100_rules_other | y | cuBLASLt statuses on a B200 (2026-12-17, cuBLAS 13.0): all 576 rows of the FP8 outer-vector sweep replayed (outer-vector refused in every row, tensor-wise control accepted in every row; numerics.cublaslt_outer_vector_refused); heuristic statuses only; other types, E5M2, block scales and batches not measured; the 13.0 library, not 13.3 |
 
 ### Recorded files that are not replayed as dumps
 
@@ -499,8 +503,9 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 - `nvidia/tests/data/simd_lane_forms.sass*.txt`, `nvidia/tests/data/simd_lane_forms.ptx*.txt`: the simulator's own lines for the two engines (the card's are simd_lane_forms.<card>.txt).
 - `nvidia/tests/data/lowprec/other/**`: a second cuBLAS version's dump on the L4, kept for comparison (nvidia/docs/lowprec.md), not compared by a test.
 - `nvidia/tests/data/card/sm89-l4/**`, `nvidia/tests/data/card/sm89-l40s/**`: the rest of the two cards' capture directories: environment, nvidia-smi, nsys, SDPA backends, app smoke, cluster occupancy and cooperative-group tiles; not numerics dumps.
+- `nvidia/tests/data/card/b200/**`: FTTN rows and fit, six subnormal corners, probe outputs (both probes FAIL against the RTX 3060 files: no sm_100 pinned file exists), the 123 mma_forms hashes, the FP8 dump sha256s, cuBLAS split-K surveys (19 of 240 cases unexplained), cuBLASLt and cuDNN transcripts of a B200 (2026-12-17); the wmma fit reaches the simulator through the profile (numerics.tensor_sum), not replayed as dumps.
 
 ## The replay set
 
-`tests/ci/card-replay.tsv` lists the 37 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
+`tests/ci/card-replay.tsv` lists the 38 ctest tests that replay a recorded dump or a spec check; `ci.yml`'s `card-replay` job runs the `pr` tier on every pull request that is heavy and the whole set every night (and on a push to main and a manual run), the nightly again with `VGPU_TIER=0` and `VGPU_SIMD=base`. The tests are ordinary ctest tests that the build-and-test job also runs; the job exists to give a regression in a verified result its own named signal and the variant legs.
 

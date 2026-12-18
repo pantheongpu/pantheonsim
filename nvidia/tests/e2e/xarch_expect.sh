@@ -12,11 +12,11 @@ xarch_groups[round9_probe@ptx]="$tc"
 xarch_groups[round9_probe@native]="a100 a10g l4 | h100 h200 | b200 rtx5090"   # the probe builds other f64 and NaN forms for sm_100 and sm_120 (__CUDA_ARCH__); the PTX engine agrees across them
 
 # The int8 .satfinite clamp (numerics.tensor_int_sat_blocks: once) is measured on an H100 SXM5 card: the h100 profile gives its hash (78eaef8c79913f66), every other profile the RTX 3060's.
-xarch_groups[mma_forms@ptx]="t4 a100 a10g l4 h200 b200 rtx5090 | h100"
+xarch_groups[mma_forms@ptx]="t4 a100 a10g l4 h200 rtx5090 | h100 b200"
 
 # --- real hardware: what the architecture has.
 xarch_groups[mma_accumulate_probe]="t4 a100 a10g l4 h100 h200 b200"   # block-scaled mma.sync exists on compute capability 12 only (it SKIPs on b200)
-xarch_groups[mma_forms@native]="a100 a10g l4 h200 b200 | h100"          # the same: sm_120's block-scaled forms are built there only
+xarch_groups[mma_forms@native]="a100 a10g l4 h200 | h100 b200"          # the same: sm_120's block-scaled forms are built there only
 xarch_groups[vector_atomics]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"   # red/atom .v2/.v4 need sm_90 (the program says SKIP below it)
 xarch_groups[smem_size_regs@native]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"   # %aggr_smem_size is from sm_90 (PTX ISA 7.8)
 xarch_groups[launch_refusals]="t4 a100 a10g l4 | h100 h200 b200 rtx5090"          # clusters are from sm_90: cudaErrorInvalidClusterSize below

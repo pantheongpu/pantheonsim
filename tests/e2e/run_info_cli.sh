@@ -52,7 +52,7 @@ expect "h100-pcie is the measured one" "tensor_sum: hopper [measured]" "$("$vgpu
 
 # ---- Blackwell: b200 and gb200 sum by the Hopper rule, inferred from data others recorded on a B200 (RE-RECORDED 2026-11-16; before: ------
 # ---- sequential, unknown, with the published model named as not in force); the other Blackwell profiles stay sequential, unknown ---------
-for gpu in b200 gb200 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
+for gpu in gb200 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
   out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
   expect "$gpu: hopper, inferred" "tensor_sum: hopper [inferred]" "$(line 'tensor_sum:' <<<"$out")"
   expect "$gpu: chunk 16" "tensor_sum_chunk: 16 [inferred]" "$(line 'tensor_sum_chunk:' <<<"$out")"
@@ -60,10 +60,17 @@ for gpu in b200 gb200 rtx-pro-4500 rtx-pro-6000 rtx-pro-6000-max-q; do
   expect "$gpu: grid 26" "tensor_sum_grid: 26 [inferred]" "$(line 'tensor_sum_grid:' <<<"$out")"
   lacks "$gpu: nothing left to opt in to" "tensor_sum_published" "$out"
 done
-for gpu in b200 gb200; do
-  out=$("$vgpu" info --gpu nvidia/$gpu 2>&1)
-  contains "$gpu: the evidence says whose data it is" "NOT run by us on a card" "$out"
-done
+out=$("$vgpu" info --gpu nvidia/gb200 2>&1)
+contains "gb200: the evidence says whose data it is" "NOT run by us on a card" "$out"
+# The B200's own card was run (2026-12-17, nvidia/tests/data/card/b200/fttn/fit.txt): measured, the Hopper rule, and the FP8 sum via f16.
+out=$("$vgpu" info --gpu nvidia/b200 2>&1)
+expect "b200: hopper, measured" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"
+expect "b200: chunk 16" "tensor_sum_chunk: 16 [measured]" "$(line 'tensor_sum_chunk:' <<<"$out")"
+expect "b200: tf32 chunk 8" "tensor_sum_chunk_tf32: 8 [measured]" "$(line 'tensor_sum_chunk_tf32:' <<<"$out")"
+expect "b200: grid 26" "tensor_sum_grid: 26 [measured]" "$(line 'tensor_sum_grid:' <<<"$out")"
+lacks "b200: nothing left to opt in to" "tensor_sum_published" "$out"
+contains "b200: the card, the driver and the date" "driver: 595.112.07" "$out"
+contains "b200: the evidence names the card that was run" "card: NVIDIA B200 (this model)" "$out"
 # The compute capability 12.0 profiles (2026-11-17): the server edition's card was run, the rest are inferred from it.
 out=$("$vgpu" info --gpu nvidia/rtx-pro-6000-server 2>&1)
 expect "rtx-pro-6000-server: hopper, measured" "tensor_sum: hopper [measured]" "$(line 'tensor_sum:' <<<"$out")"

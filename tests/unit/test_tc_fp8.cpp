@@ -220,8 +220,8 @@ VTEST(profiles_name_their_fp8_sum) {
       VCHECK(!p.provenance_of("numerics.tensor_sum_fp8"));   // not stated, so no class is claimed
       continue;
     }
-    // only the RTX PRO 6000 Blackwell Server Edition ran a plain FP8 mma.sync on a card of ours: everything else says inferred
-    const bool carded = id == "nvidia/rtx-pro-6000-server";
+    // only the RTX PRO 6000 Blackwell Server Edition and a B200 ran a plain FP8 mma.sync on a card of ours: everything else says inferred
+    const bool carded = id == "nvidia/rtx-pro-6000-server" || id == "nvidia/b200";
     for (const char* key : {"numerics.tensor_sum_fp8", "numerics.tensor_sum_fp8_chunk", "numerics.tensor_sum_fp8_grid", "numerics.tensor_sum_fp8_out_bits"}) {
       const auto c = p.provenance_of(key);
       if (want == Fp8Sum::ViaF16 && std::string(key) != "numerics.tensor_sum_fp8") continue;
