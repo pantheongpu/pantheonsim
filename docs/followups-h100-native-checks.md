@@ -177,3 +177,15 @@ this; **do not fit anything to the f16 NaN cases until the simulator's own resul
    `dnn_fp8_attention_probe` and the two `lowprec` probes with `--group` one at a time. This turns every "inferred" above into measured or wrong.
 2. No card: (the `s8` `.satfinite` clamp is gated, above) apply the 16-byte alignment rule to cc 9.0, then hold both to the files.
 3. After CI has run the two new tests: if `e2e_fp8_h100_card` passes, `numerics.tensor_sum_fp8: via_f16` on the h100 profile can be `measured` (profile files are another agent's, not touched here).
+
+## B200 (sm_100) card run, 2026-12-17
+
+Data: `nvidia/tests/data/card/b200/` (fit, corners, 123 `mma_forms` hashes, the cuBLASLt sweep, cuBLAS split-K surveys, probe outputs), `nvidia/tests/data/tcpapers/fp8-card/b200.*` (20,000 FP8 vectors). Implemented: the profile keys `numerics.cublaslt_outer_vector_refused` (every FP8 outer-vector matmul refused: all 576 sweep cells; the H100 alone refuses by alignment) and `numerics.tensor_int_sat_blocks: once`, class `measured` for the tensor sum and the FP8 sum. Written without a build here; CI is the first run.
+
+### B200: unexplained (no claim is made, nothing is implemented)
+
+- **cuBLAS split-K, 19 odd cases of 240** (`probes/splitk-survey2.txt.gz`: bf16 2, f16 to f16 3, f16 to f32 5, tf32 9). 221 of 240 and all 48 of the first survey are ok; slice lengths follow K (4096 for k = 8192, two slices). Why those 19 differ is unknown, so no cuBLAS pin was written for sm_100.
+- **cuDNN FP8 attention**: no candidate formula reproduces more than 177 of 256 bytes (best: `no_quant_P`); the closed form for the sink case is 256 of 256. The documented test FAILs and so does the frontend test, as on the H100.
+- **`lt_paths` FAIL 1 on the B200**: the `cublasLtMatmul` that returned 15 is the outer-vector call, now explained by the sweep (refused in all 576 cells). `lt_blockscaled_paths` FAIL 4 (MXFP8 D, NVFP4 D, FP8 with VEC128_32F / BLK128x128_32F, 128-element modes need M and N multiples of 4) and cuSPARSELt (36 failures, attribute calls return status 3, for example the GELU activation and algorithm attributes) are **not explained** and not modelled; these ran on cuBLAS 13.0 because the 13.3 wheel download timed out.
+- **tcgen05.mma**: no vectors; the Hopper model stays `inferred`.
+- Not run: the full torch install of the cross-architecture run, cuDNN graph probes beyond FP8 attention, split-K at the shapes of the issue.
