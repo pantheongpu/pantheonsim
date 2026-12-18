@@ -53,8 +53,8 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | class | gfx90a | gfx942 | gfx950 | gfx1030 | gfx1100 | gfx1201 | gfx1250 |
 |---|---|---|---|---|---|---|---|
 | `V` verified against a card | 0 | 0 | 0 | 139 | 0 | 0 | 0 |
-| `M` modelled only | 563 | 317 | 590 | 461 | 464 | 505 | 579 |
-| `U` untested | 326 | 254 | 327 | 422 | 591 | 660 | 748 |
+| `M` modelled only | 564 | 317 | 591 | 463 | 464 | 505 | 579 |
+| `U` untested | 325 | 254 | 326 | 420 | 591 | 660 | 748 |
 | `-` not on this architecture | 1089 | 1407 | 1061 | 956 | 923 | 813 | 651 |
 
 ## Rows with card or spec evidence
