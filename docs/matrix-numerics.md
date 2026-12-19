@@ -340,7 +340,7 @@ Run on the words already in `amd/tests/data/card/` and `tools/amd-session/` only
 
 The probe the previous section asked for was run: 256 dense vectors a class, all four group exponents equal (the sum of operand exponents of the largest product of each group of 8 k is the same), every product within 6 binades
 below it (so on the group grid, nothing is cut), and C = 0, or C of random mantissa at exponent E - 4, E, E + 4 with each sign; forms 16x16x32 fp8, 16x16x32 bf8 (K = 32), 32x32x16 fp8, 32x32x16 bf8 (K = 16): 7,168 words in
-`amd/tests/data/card/mi350x/fp8-equal-exp/` (`equal-exponent-vectors.tgz`, generator `gen_fp8.py`). Findings (`tools/amd-session/fit/fp8_950_groups.py` is the model):
+`amd/tests/data/card/mi350x/fp8-equal-exp/` (generator `gen_fp8.py`; the 7,168 captured words, `equal-exponent-vectors.tgz`, 531 KB, sha256 `85e5cc6eb2740fc7…`, are kept off-repo and regenerate on an MI350X from the generator). Findings (`tools/amd-session/fit/fp8_950_groups.py` is the model):
 - **C = 0: the card is the exact sum, rounded to nearest even, in 1,024 of 1,024.** The one-ulp-low words of the earlier dense sets are not a bias of the products; they come with C.
 - **K = 32 is two chained steps of K = 16**: the first 16 k and C give an f32 word, which is the C of the second 16 k. With one K = 32 sum the groups-of-8 model scored 210-255 of 256 in every class with C at or below E; chained, 256 of 256 in all 7 classes of both K = 32 forms.
   (Taking the second half first: 225-248 of 256.) This is also what the earlier random sets lacked.
