@@ -62,6 +62,7 @@
 
 #include "host_gemm.hpp"
 #include "host_parallel.hpp"
+#include "vgpu/exec/tc_fp8.hpp"
 #include "vgpu/runtime/capture.hpp"
 #include "vgpu/telemetry.hpp"
 
@@ -1653,6 +1654,21 @@ bool rope_alone_engine() {
   return fn(dev) != 0;
 }
 
+// The sum the current device's tensor cores make of e4m3 products in wgmma, when its profile names one (numerics.tensor_sum_wgmma_fp8; false: none,
+// the products are summed exactly). cuDNN's FP8 attention on an H100 runs both of its products through it (the unnormalised-P form, see run_sdpa).
+bool wgmma_fp8_rule(vgpu::Fp8SumRule* rule) {
+  using Fn = int (*)(int, unsigned*, int*, int*);
+  static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cudnn_wgmma_fp8_rule_v1"));
+  if (!fn) return false;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  unsigned chunk = 0;
+  int grid = 0, bits = 0;
+  if (!fn(dev, &chunk, &grid, &bits)) return false;
+  *rule = vgpu::Fp8SumRule{"wgmma e4m3", chunk, grid, bits};
+  return true;
+}
+
 // Why no cuDNN engine on the RTX 3060 this follows offers one for a graph
 // that is otherwise valid (empty: one does). An operation's own reason, or:
 // rotary embedding alone -- cuDNN runs it only inside a graph with a matrix
@@ -3073,7 +3089,16 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   const double d_q = fp8 ? factor(op.role[kDescQ]) : 1.0, d_k = fp8 ? factor(op.role[kDescK]) : 1.0,
                d_v = fp8 ? factor(op.role[kDescV]) : 1.0, d_s = fp8 ? factor(op.role[kDescS]) : 1.0,
                s_s = fp8 ? factor(op.role[kScaleS]) : 1.0, s_o = fp8 ? factor(op.role[kScaleO]) : 1.0;
-  const double scale = (op.role[kScale] >= 0 ? (*in[op.role[kScale]])[0] : 1.0) * d_q * d_k;
+  const double attn_scale = op.role[kScale] >= 0 ? (*in[op.role[kScale]])[0] : 1.0;
+  const double scale = attn_scale * d_q * d_k;
+  // A profile that names the wgmma e4m3 sum (numerics.tensor_sum_wgmma_fp8: the H100's) runs FP8 attention as the card does (17,408 of 17,408 recorded
+  // bytes, tools/tcpapers/fp8_attention_fit.py --check): S = Q K^T and O = P8 V are both that tensor-core sum (chunks of 32 products, terms aligned to
+  // the largest exponent, 13 fraction bits kept, cut toward zero), and P is NOT normalised before it is quantised: P8 = E4M3(exp(S - rowmax) scale_S),
+  // O = (P8 V) descale_S descale_V / rowsum(exp(S - rowmax)) scale_O. Any other profile keeps the exact products and the normalised P.
+  vgpu::Fp8SumRule tc_rule{};
+  const bool tc = fp8 && op.dropout <= 0.0 && op.in[op.role[kQ]].l.type == CUDNN_DATA_FP8_E4M3 && op.in[op.role[kK]].l.type == CUDNN_DATA_FP8_E4M3 &&
+                  op.in[op.role[kV]].l.type == CUDNN_DATA_FP8_E4M3 && wgmma_fp8_rule(&tc_rule);
+  constexpr int kE4M3Emin = vgpu::exec::tc86::kEminE4M3;
   const bool padded = (op.role[kSeqQ] >= 0 || op.role[kCuQ] >= 0) && has_len_kv;
   const std::vector<double> len_q = lengths(op.role[kSeqQ], op.role[kCuQ], Sq), len_kv = lengths(op.role[kSeqKV], op.role[kCuKV], Skv);
   auto len = [&](int r, int64_t b, int64_t full) {
@@ -3092,7 +3117,12 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
       const double* q = Q.data() + static_cast<size_t>((b * Hq + h) * Sq) * D;
       const double* k = K.data() + static_cast<size_t>((b * Hk + hk) * Skv) * D;
       double* s = S.data() + static_cast<size_t>((b * Hq + h) * Sq) * Skv;
-      if (Sq > 0 && Skv > 0)
+      if (tc) {
+        for (int64_t i = 0; i < Sq; ++i)
+          for (int64_t j = 0; j < Skv; ++j)
+            s[i * Skv + j] = ((vgpu::exec::tc86::fp8_dot(tc_rule, false, kE4M3Emin, kE4M3Emin, q + i * D, 1, k + j * D, 1, static_cast<unsigned>(D), 0.0) *
+                               attn_scale) * d_q) * d_k;
+      } else if (Sq > 0 && Skv > 0)
         vgpu::hostgemm::gemm<double, double>(true, false, Sq, Skv, D, q, D, k, D,
                                              [=](int64_t i, int64_t j, double acc) { s[i * Skv + j] = static_cast<float>(acc * scale); });
     }
@@ -3136,12 +3166,29 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
     // product does not skip: a zero p adds a product 0 * V, which is +-0 when V is finite and changes no bit of a chain that is
     // never -0. So with a finite V the products go to the host product (dead rows as rows of zeros); otherwise the loops below run.
     bool v_finite = true;
+    if (!tc)
     for (double e : V)
       if (!std::isfinite(e)) {
         v_finite = false;
         break;
       }
-    if (v_finite) {
+    if (tc) {
+      // Row r: e_j = exp(S_j - max_r), P8_j = E4M3(e_j scale_S), O_e = tensor-core sum over j of P8_j V_je, times descale_S, descale_V, over sum_j e_j.
+      const int64_t rows = B * Hq * Sq;
+      const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(rows) * static_cast<uint64_t>(Skv) * static_cast<uint64_t>(Dv + 1) * 4, rows);
+      vgpu::hostpar::parallel_for(threads, rows, [&](int64_t r) {
+        if (!row_live[static_cast<size_t>(r)] || !(sm.sum[static_cast<size_t>(r)] > 0.0)) return;   // a dead row stays 0
+        const int64_t bh = r / Sq, b = bh / Hq, h = bh % Hq, hv = h / (Hq / Hv);
+        std::vector<double> pr(static_cast<size_t>(Skv));
+        const double m = sm.max[static_cast<size_t>(r)];
+        for (int64_t j = 0; j < Skv; ++j) pr[static_cast<size_t>(j)] = vc::round_to(CUDNN_DATA_FP8_E4M3, std::exp(S[static_cast<size_t>(r * Skv + j)] - m) * s_s);
+        const double* v = V.data() + static_cast<size_t>((b * Hv + hv) * Skv) * Dv;
+        for (int64_t e = 0; e < Dv; ++e)
+          O[static_cast<size_t>(r * Dv + e)] =
+              ((vgpu::exec::tc86::fp8_dot(tc_rule, false, kE4M3Emin, kE4M3Emin, pr.data(), 1, v + e, static_cast<size_t>(Dv), static_cast<unsigned>(Skv), 0.0) *
+                d_s) * d_v) / sm.sum[static_cast<size_t>(r)];
+      });
+    } else if (v_finite) {
       std::vector<double> pr(static_cast<size_t>(Sq) * static_cast<size_t>(Skv));
       for (int64_t b = 0; b < B; ++b)
         for (int64_t h = 0; h < Hq; ++h) {
@@ -3178,9 +3225,9 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
     if (fp8) {
       const bool o8 = op.out.l.type == CUDNN_DATA_FP8_E4M3 || op.out.l.type == CUDNN_DATA_FP8_E5M2;
       for (double& o : O) {
-        o = static_cast<float>(o * d_s * d_v);
+        if (!tc) o = static_cast<float>(o * d_s * d_v);   // (the tensor-core form has applied both factors, and the row sum, in double)
         amax_o = std::fmax(amax_o, std::fabs(o));
-        if (o8) o = static_cast<float>(o * s_o);
+        if (o8) o = tc ? o * s_o : static_cast<float>(o * s_o);
       }
       if (op.role[kAmaxS] > 0) (*outs)[op.role[kAmaxS]] = {amax_s};
       if (op.role[kAmaxO] > 0) (*outs)[op.role[kAmaxO]] = {amax_o};

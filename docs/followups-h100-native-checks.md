@@ -222,3 +222,7 @@ Data: `nvidia/tests/data/card/b200/` (fit, corners, 123 `mma_forms` hashes, the 
 - **`lt_paths` FAIL 1 on the B200**: the `cublasLtMatmul` that returned 15 is the outer-vector call, now explained by the sweep (refused in all 576 cells). `lt_blockscaled_paths` FAIL 4 (MXFP8 D, NVFP4 D, FP8 with VEC128_32F / BLK128x128_32F, 128-element modes need M and N multiples of 4) and cuSPARSELt (36 failures, attribute calls return status 3, for example the GELU activation and algorithm attributes) are **not explained** and not modelled; these ran on cuBLAS 13.0 because the 13.3 wheel download timed out.
 - **tcgen05.mma**: no vectors; the Hopper model stays `inferred`.
 - Not run: the full torch install of the cross-architecture run, cuDNN graph probes beyond FP8 attention, split-K at the shapes of the issue.
+
+## cuDNN FP8 attention on the h100 profile (issues #664, #733)
+
+A profile that names `numerics.tensor_sum_wgmma_fp8` (h100, h100-pcie, h100-nvl, gh200) now runs per-tensor FP8 attention as the card does: `S = Q K^T` and `O = P8 V` are both the profile's wgmma e4m3 tensor-core sum (`fp8_dot`, one chunk of 32 products), and P is not normalised before it is quantised (`P8 = E4M3(exp(S - rowmax) scale_S)`, the row sum divides at the end). `e2e_dnn_fp8_attention_h100_card` replays the 13 fixed and 36 random dumps (17,408 bytes) through the simulator; `e2e_dnn_fp8_attention_h100_card_other` runs it on the b200 profile, which does not name the rule and keeps the exact sum and the normalised P (its `scale_S = 100` configuration is still not reproduced).
