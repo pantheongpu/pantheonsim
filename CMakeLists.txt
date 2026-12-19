@@ -2026,6 +2026,9 @@ vgpu_unit_test(test_amd_gcn_math amd/tests/unit/test_gcn_math.cpp)
 # v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 against an RX 6800's hashes of all 2^32 operands (amd/src/rdna2_trans.cpp).
 vgpu_unit_test(test_amd_rdna2_trans amd/tests/unit/test_rdna2_trans.cpp)
 target_compile_definitions(test_amd_rdna2_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 of gfx950 against an MI350X's hashes of all 2^32 operands (tools/numerics/amd/gfx950.hashes.txt).
+vgpu_unit_test(test_amd_gfx950_trans amd/tests/unit/test_gfx950_trans.cpp)
+target_compile_definitions(test_amd_gfx950_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # v_log_f32 and the tiny-angle v_sin_f32 of gfx1030 against an RX 6800's hash of every binade of both signs (amd/tests/data/gfx1030.trans-binade-hashes.txt).
 vgpu_unit_test(test_amd_rdna2_trans_binades amd/tests/unit/test_rdna2_trans_binades.cpp)
 target_compile_definitions(test_amd_rdna2_trans_binades PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -5730,6 +5733,10 @@ add_test(NAME tcpapers_h100_card_replicas
 add_test(NAME tcpapers_fp8_attention_fit
          COMMAND sh -c "python3 -I -c 'import numpy' 2>/dev/null || { echo 'numpy is not installed here: fp8_attention_fit not run'; exit 0; }; exec python3 -I \"$0\" \"$1\" --check"
                  ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_attention_fit.py ${CMAKE_SOURCE_DIR})
+# The B200's cuBLAS split-K scans of 2026-12-19 (raw `split_probe shape` rows, nvidia/tests/data/card/b200/probes/splitk-scan) held to the slice model's per-file disagreement counts
+# (tools/cublas_splitk/scan_check.py --check); standard library only, no GPU.
+add_test(NAME cublas_splitk_scan_check
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/cublas_splitk/scan_check.py ${CMAKE_SOURCE_DIR} --check)
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES

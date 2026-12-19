@@ -908,3 +908,9 @@ What a model needs, in order (stop at the first that closes it):
    about 250 mantissa x exponent dumps; `v_sin_f32` / `v_cos_f32`: a dump over [0, 1) turns with 2^23 steps near each zero, plus the argument-reduction range. Fit with
    `tools/numerics/amd_trans_table_fit.py` and accept a model only if it reproduces 100% of the dumped words (the RDNA2 fit needed full binades, not a sample).
 
+**Measured on an MI350X (gfx950, ROCm 7.2.4, 2026-12-19; `tools/numerics/amd-trans-card-run.sh`, step 1 above): `v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_exp_f32`, `v_log_f32`, `v_sin_f32`,
+`v_cos_f32` (and `v_sin_f32` with f32 denormals flushed) have the RX 6800's hashes on all 2^32 inputs, chunk for chunk** (`tools/numerics/amd/gfx950.hashes.txt`: the 520 lines equal gfx1030's). No dump was needed. The
+simulator's gfx950 path for the five operations that `amd/src/rdna2_trans.cpp` / `rdna2_exp.cpp` / `rdna2_log.cpp` model completely now uses those functions (`rdna2::on_gfx950`, the quiet bit of a NaN operand as the card
+returns it; `test_amd_gfx950_trans` replays the card's hash file). `v_sin_f32` and `v_cos_f32` stay on the host's `turns_trig` on gfx950: the card's results are the RX 6800's, but the RDNA2 model of them is partial
+(sine below 3 * 2^-13, cosine in [2^-16, 2^-3)), so switching would make part of the range worse. gfx90a and gfx942 (an MI300X) are **not measured** (no MI300X was in stock on RunPod on 2026-12-19) and unchanged.
+

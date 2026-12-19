@@ -124,6 +124,40 @@ unset variable (`set -u`); the rest ran from a resume script with the same comma
   output tile rather than per product; two or three shapes first (64x128x16384 f16, 256x256x4096 tf32, 2048x512x16384 bf16).
 * **(d) B200 cuDNN FP8 attention.** Now **mostly derived**, see the section above: 12 of 13 configurations exact with the unnormalized-P form; one unknown (`scale_S` = 100).
 
+## B200 probes of 2026-12-19: split-K raw scans and non-power-of-two scale_S (card-measured; no simulator rule)
+
+One Vast B200 (driver 595.112.13, CUDA 13.2.1 image, cuBLAS 13.2, cuDNN 9.29.0.40 from the `nvidia-cudnn-cu13` wheel because the image's cuDNN lacks the SDPA descale attributes); four launches of 2 to 6 minutes each (the first ran the split-K part and its FP8 build failed on the image's old cuDNN headers, the next two failed the same build before the wheel fallback worked), about $1.2 in total. Data: `nvidia/tests/data/card/b200/probes/splitk-scan/` (28 scans, `survey.txt`) and `probes/fp8attn/` (79 dumps with Q, K, V, O, the probe
+log, the session timeline). The probe is `nvidia/tests/e2e/dnn_fp8_attention_probe.cu` (new `PROBE_SS=1` configurations, and `PROBE_SS` also writes the text dump of the fixed ones); the run script is `nvidia/tools/b200_probes/remote.sh`.
+
+**Split-K (#733 (c)), measured.** `split_probe survey` was rerun with chunk 16 / tf32 8 on 7 shapes: the 4 odd (f16 64x128x16384 nt, bf16 64x64x16384 nt, tf32 256x256x4096 nt, f16 1024x1024x16384 nt) are odd again and the
+3 ok (f16 128x512x16384 nt L 4096, bf16 2048x64x16384 nt L 8192, tf32 128x64x8192 nn L 256) are ok again, with the same L and slice counts as the 2026-12-17 survey (the verdicts are deterministic). The raw products were kept:
+`split_probe shape` for a = 0, 1000, 8191 and 16383 over every b (16,383 rows each; the tf32 256x256x4096 shape a = 0, 1000, 4095). `tools/cublas_splitk/scan_check.py --check` (ctest `cublas_splitk_scan_check`) replays them against the slice model.
+What they show:
+
+* For a = 0, 1000 and 8191 **all four fp16/bf16 shapes, odd or ok, follow the slice model in every row** (0 of 16,383 disagree). The survey's "odd" verdict for the K = 16384 shapes comes from the third probe value, a = k - 1, alone.
+* With the last product as a, the odd shapes disagree on a contiguous block of b: bf16 64x64x16384 (L 1856, 9 slices) b in 9280..14847 (5,568 rows), f16 64x128x16384 (L 2368, 7 slices) b in 9472..14207 (4,736 rows), f16 1024x1024x16384 (one slice)
+  b in 8192..16367 (8,191 rows). There the card's count is k (no product of the k - 2 ones is lost) where the model says 0, and for the unsplit shape b in 16368..16382 (the last chunk) gives 8192 where the model says 0. So the last product of
+  the last slice is not the last term of a chain: it meets the middle slices (and, unsplit, the second half of K) in a sum of its own, which is not the "slices added in order" tree. The ok shapes have 0 disagreeing rows for a = k - 1.
+* tf32 256x256x4096 (the survey's L 16) follows no slice model at chunk 8 for any a: for a = 0 the counts are those of a chain of chunks of 8 that starts with a chunk of 4 (b 1..3 give k - 4, b 4..11 give k - 12, b 12..19 give k - 20), and a = 1000 gives
+  non-monotonic blocks (b 0..911: 2956, 912..991: 4004).
+
+**No rule is written.** Four values of a fix where the last product goes but not the tree the middle slices are summed in, and the simulator's `cublas_splitk.hpp` table has no way to name a tail rule; a layout rule would need the scan with a = every
+slice start and end (a few thousand rows per shape, a few minutes of card time). Nothing changes in the simulator. **Unknown**: the tree of the last slice; the tf32 offset-4 chunking.
+
+**FP8 attention scale_S (#664, #733), measured on the B200.** The probe ran the 13 fixed configurations, the 36 PROBE_SWEEP ones and 30 new ones (scale_S 2, 3, 4, 5, 10, 100, 128, 448 each with descale_S 1/scale_S, 1/256 and 1, and 6 at scale_S 100 including 16x32x32). The unnormalized-P form with an exact sum
+(`fp8_attention_fit.py`, pinned in `--check`) reproduces **24,916 of 26,624 bytes and 38 of 79 dumps**; the H100's tensor-core-sum variant is not better on these (scale_S_100: 57 of 256 either way). Where it fails:
+
+* **scale_S 100.** Solving each output row for the P codes that reproduce its 16 O bytes (all other P codes at the model's, only the row-max element free) explains **183 of 192 rows at scale_S 100 completely**, and the only element that differs from
+  the model is the row maximum, whose e * scale_S is exactly 100.0, a tie between the E4M3 codes 96 and 104. The model rounds it to 96 (nearest even); the card gives **104 in 113 rows and 96 in 70 rows** (some rows fit both). So scale_S_100's 57 of 256 is not a different formula: it is one
+  element per row, and which side the card takes **varies by row**. It is not row-parity, not the tensor-core sum, not an FMA residual of `qk * c - max * c` (tested in f32 with three constant forms: no relation to the 96/104 choice); 104 is favoured when the second largest score is close to the max
+  (mean gap 0.45 vs 3.2 at Skv 8) and 96 when the max dominates, and with Skv 32 inputs 96 is the common case. Nine rows (8 of the 16 of scale_S_100 itself, 1 of the 32 of one 16x32x32 dump) have other elements wrong too. **Unknown**: what decides the tie. No rule: rounding every P tie away from zero (not only the row maximum) gives 24,694 bytes, fewer than the pinned model's 24,916, because it breaks the Skv 32 dumps; the pinned model rounds ties to even (96).
+* **small scale_S** (1 to 10; most P land in the E4M3 subnormal range): 180 to 254 of 256 bytes, e.g. scale_S 1: 180/256, 2 with descale_S 1/2: 216/256, 10: 244/256. The row solver finds the card's P codes 1 to 3 codes below the model's for P around 0.1 and a denominator that is not exactly the sum of the
+  exp values (best-fit rows keep 1 to 5 bytes wrong with all P codes free), so the model is also wrong in the denominator or in P of small entries; not derived.
+* scale_S 16, 64, 128, 256, 448 are exact or within 6 bytes of 256 (descale_S held at 1/256 with scale_S 128 gives 2 wrong bytes).
+
+The earlier "the only different input is a non-power-of-two scale_S, so P is scaled in the exponent or the scale is rounded" is **not what the data show**: scale_S 3, 5 and 10 (also non-powers of two) deviate no more than 2 and 4 do, and the 100 failure is one tie-rounded element per row.
+Not implemented: cuDNN FP8 attention has no per-profile switch in the simulator code.
+
 ## FP8 attention sweep and the P-quantisation fit, out of sample (2026-12-17)
 
 `PROBE_SWEEP=1` ran 36 random-input configurations (Skv up to 64, D 16 to 64, 2 heads, scale_S 1 to 448, scale_O 0.5 to 100, descale_V, magnitude and Q/K scale combinations; 14,080 bytes, `fp8attn_sweep.txt.gz`); the size 1x16x16 case did not run (status 0 returned, no output). Against **all 49 dumps (13 fixed + 36 sweep, 17,408 bytes)**:

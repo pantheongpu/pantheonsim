@@ -136,6 +136,32 @@ def load_b200(root, fixed):
     return [dict(by[n], O=np.array(v, dtype=np.uint8)) for n, v in got.items() if n in by and len(v) == len(by[n]["O"])]
 
 
+def load_b200_dumps(root):
+    """The B200's own dumps of the 2026-12-19 run (nvidia/tests/data/card/b200/probes/fp8attn/fp8attn_b200_dumps.txt.gz): the 13 fixed configurations,
+    the 36 PROBE_SWEEP ones and 30 non-power-of-two scale_S ones (PROBE_SS), each with Q, K, V and O as written by the probe (same text format as the H100 sweep)."""
+    p = os.path.join(root, "nvidia/tests/data/card/b200/probes/fp8attn/fp8attn_b200_dumps.txt.gz")
+    if not os.path.exists(p):
+        return []
+    out, cur = [], {}
+    for line in gzip.open(p, "rt"):
+        w = line.split()
+        if not w:
+            continue
+        if w[0] == "name":
+            if cur:
+                out.append(cur)
+            cur = {"name": w[1]}
+        elif w[0] == "B":
+            cur.update(H=int(w[3]), Sq=int(w[5]), Skv=int(w[7]), D=int(w[9]))
+        elif w[0] == "dq":
+            cur.update(dq=float(w[1]), dk=float(w[3]), dv=float(w[5]), ds=float(w[7]), ss=float(w[9]), so=float(w[11]), attn=float(w[13]))
+        elif w[0] in ("Q", "K", "V", "O") and len(w) == 2:
+            cur[w[0]] = np.frombuffer(bytes.fromhex(w[1]), dtype=np.uint8)
+    if cur:
+        out.append(cur)
+    return out
+
+
 # ---- the tensor-core sum (2026-12-18): both GEMMs through the H100 wgmma e4m3 rule -------------------------------------------------
 def _tc_sum(a, b):
     """One chain of 32-product blocks, each product aligned to the block's largest exponent, 13 fraction bits kept, cut toward zero
@@ -255,6 +281,18 @@ def main():
             print(f"B200, unnormalized-P: {sum(sb)} of {sum(len(c['O']) for c in b2)} bytes, {sum(1 for c, v in zip(b2, sb) if v == len(c['O']))} of {len(b2)} exact")
             if (sum(sb), len(b2)) != (3129, 13):
                 bad.append(f"B200 count changed: {sum(sb)} bytes of {len(b2)} dumps (pinned 3129, 13)")
+        # 2026-12-19, the B200's own dumps (79: 13 fixed, 36 sweep, 30 scale_S in {2, 3, 4, 5, 10, 100, 128, 448} with descale_S 1/scale_S, 1/256 and 1,
+        # and 6 more at scale_S 100). The same exact-sum unnormalized-P form: 24,916 of 26,624 bytes, 38 of 79 dumps exact. The misses: every dump at
+        # scale_S 100 (the exact tie 100 = between E4M3 96 and 104 for the row-max element: 70 rows of 192 want 96, 113 want 104, 9 other bytes wrong), and
+        # small scale_S (1 to 10, where P is mostly subnormal in E4M3) by a few bytes to 20%; scale_S 16, 64, 128, 256, 448 are exact or within 6 bytes. Pinned.
+        b3 = load_b200_dumps(root)
+        if b3:
+            sb3 = score(b3, fitted)
+            tb3 = sum(len(c["O"]) for c in b3)
+            ex3 = sum(1 for c, v in zip(b3, sb3) if v == len(c["O"]))
+            print(f"B200 own dumps, unnormalized-P: {sum(sb3)} of {tb3} bytes, {ex3} of {len(b3)} dumps exact")
+            if (sum(sb3), tb3, ex3, len(b3)) != (24916, 26624, 38, 79):
+                bad.append(f"B200 own-dump count changed: {sum(sb3)}/{tb3} bytes, {ex3}/{len(b3)} exact (pinned 24916/26624, 38/79)")
         if bad:
             print("FAIL:", bad); return 1
         print("PASS"); return 0

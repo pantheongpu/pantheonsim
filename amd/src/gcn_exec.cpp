@@ -7062,7 +7062,7 @@ struct Machine {
         // As the reciprocal is: the host's exact answer, where a card's is a
         // table good to about one unit in the last place (gfx1030: the card's).
         const float x = lane_float(w, in.src[0], lane);
-        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::rsq(x) : trans::rsq(x));
+        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::rsq(x) : in.arch == gcn::Target::Gfx950 ? rdna2::on_gfx950(x, rdna2::rsq) : trans::rsq(x));
       });
     }
     break;
@@ -7687,7 +7687,7 @@ struct Machine {
     {
       each([&](uint32_t lane) {
         const float x = lane_float(w, in.src[0], lane);
-        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::sqrt(x) : trans::sqrt(x));
+        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::sqrt(x) : in.arch == gcn::Target::Gfx950 ? rdna2::on_gfx950(x, rdna2::sqrt) : trans::sqrt(x));
       });
     }
     break;
@@ -7697,7 +7697,7 @@ struct Machine {
       each([&](uint32_t lane) {
         // gfx1030 (an RX 6800 and an RX 6700 XT) gives the card's bits (rdna2_exp.cpp).
         const float x = lane_float(w, in.src[0], lane);
-        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::exp2(x) : trans::exp2(x));
+        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::exp2(x) : in.arch == gcn::Target::Gfx950 ? rdna2::on_gfx950(x, rdna2::exp2) : trans::exp2(x));
       });
     }
     break;
@@ -7708,7 +7708,7 @@ struct Machine {
         {
           // gfx1030 (an RX 6800 and an RX 6700 XT) gives the card's bits (rdna2_log.cpp).
           const float x = lane_float(w, in.src[0], lane);
-          write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::log2(x) : trans::log2(x));
+          write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::log2(x) : in.arch == gcn::Target::Gfx950 ? rdna2::on_gfx950(x, rdna2::log2) : trans::log2(x));
         }
       });
     }
@@ -7854,7 +7854,7 @@ struct Machine {
         // here raises any. gfx1030 (an RX 6800 and an RX 6700 XT) gives the
         // card's bits (rdna2_trans.hpp).
         const float x = lane_float(w, in.src[0], lane);
-        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::rcp(x) : trans::rcp(x));
+        write_float(w, in, lane, in.arch == gcn::Target::Gfx1030 ? rdna2::rcp(x) : in.arch == gcn::Target::Gfx950 ? rdna2::on_gfx950(x, rdna2::rcp) : trans::rcp(x));
       });
     }
     break;
