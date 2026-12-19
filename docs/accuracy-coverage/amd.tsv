@@ -1840,7 +1840,7 @@ v_rcp_bf16	-	-	-	-	-	-	M		yes
 v_rcp_f16	M	-	M	V	M	M	M	amd-hi16-gfx1030,amd-nan-gfx1030	yes
 v_rcp_f32	M	M	M	V	M	M	M	amd-nan-gfx1030	yes
 v_rcp_f64	M	M	M	V	M	M	M	amd-nan-gfx1030	yes
-v_rcp_iflag_f32	U	U	U	U	U	U	U		no
+v_rcp_iflag_f32	M	M	M	M	M	M	M		yes
 v_readfirstlane_b32	M	-	M	M	M	M	M		yes
 v_readlane_b32	M	-	M	M	M	M	M		yes
 v_rndne_f16	M	-	M	V	M	M	M	amd-hi16-gfx1030,amd-nan-gfx1030	yes

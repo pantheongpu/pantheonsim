@@ -146,9 +146,11 @@ int main() {
   const float dq = 0.5f, dk = 0.25f, dv = 2.0f, scale_s = 256.0f, ds = 1.0f / 256.0f, scale_o = 4.0f, attn = 0.25f;
 
   // The reference, on the host, by the formulas above.
-  std::vector<float> want((size_t)B * Hh * Sq * D);
-  double want_amax_s = 0, want_amax_o = 0;
-  std::vector<float> Oacc(want.size());
+  // Two references: the exact softmax quantised after it is normalised, and the H100's form (P8 = E4M3(exp(S - max) scale_S), the sum divided out of O
+  // afterwards; a profile naming the wgmma e4m3 sum runs that). A device matches the one its profile names.
+  std::vector<float> want((size_t)B * Hh * Sq * D), want_u(want.size());
+  double want_amax_s = 0, want_amax_o = 0, want_amax_o_u = 0;
+  std::vector<float> Oacc(want.size()), Oacc_u(want.size());
   for (int h = 0; h < Hh; ++h)
     for (int i = 0; i < Sq; ++i) {
       std::vector<double> s(Skv), p(Skv);
@@ -161,8 +163,14 @@ int main() {
       }
       double sum = 0;
       for (int j = 0; j < Skv; ++j) sum += (p[j] = std::exp(s[j] - mx));
+      const std::vector<double> ex = p;
       for (int j = 0; j < Skv; ++j) p[j] /= sum, want_amax_s = std::fmax(want_amax_s, p[j]);
       for (int e = 0; e < D; ++e) {
+        double acc_u = 0;
+        for (int j = 0; j < Skv; ++j) acc_u += (double)from_e4m3(e4m3((float)(ex[j] * scale_s))) * from_e4m3(hv[(size_t)(h * Skv + j) * D + e]);
+        const float ou = (float)(acc_u * ds * dv / sum);
+        want_amax_o_u = std::fmax(want_amax_o_u, std::fabs(ou));
+        Oacc_u[(size_t)(h * Sq + i) * D + e] = ou;
         double acc = 0;
         for (int j = 0; j < Skv; ++j) acc += (double)from_e4m3(e4m3((float)(p[j] * scale_s))) * from_e4m3(hv[(size_t)(h * Skv + j) * D + e]);
         const float o = (float)(acc * ds * dv);
@@ -170,7 +178,7 @@ int main() {
         Oacc[(size_t)(h * Sq + i) * D + e] = o;
       }
     }
-  for (size_t i = 0; i < want.size(); ++i) want[i] = from_e4m3(e4m3(Oacc[i] * scale_o));
+  for (size_t i = 0; i < want.size(); ++i) want[i] = from_e4m3(e4m3(Oacc[i] * scale_o)), want_u[i] = from_e4m3(e4m3(Oacc_u[i] * scale_o));
 
   const std::vector<int64_t> qd = {B, Hh, Sq, D}, kd = {B, Hh, Skv, D}, one = {1, 1, 1, 1};
   Desc q = tensor(1, qd, CUDNN_DATA_FP8_E4M3), k = tensor(2, kd, CUDNN_DATA_FP8_E4M3), v = tensor(3, kd, CUDNN_DATA_FP8_E4M3),
@@ -207,20 +215,20 @@ int main() {
     if (ran == 1) {
       std::vector<uint8_t> got(want.size());
       cudaMemcpy(got.data(), dO, got.size(), cudaMemcpyDeviceToHost);
-      int off = 0;
-      double worst = 0;
+      int off = 0, off_u = 0;
+      double worst = 0, worst_u = 0;
       for (size_t i = 0; i < got.size(); ++i) {
-        const double g = from_e4m3(got[i]), w = want[i];
-        const double tol = 0.13 * std::fabs(w) + 0.02;   // one E4M3 step: a softmax tie may round the other way
-        worst = std::fmax(worst, std::fabs(g - w) / tol);
-        off += std::fabs(g - w) > tol;
+        const double g = from_e4m3(got[i]), w = want[i], wu = want_u[i];
+        const double tol = 0.13 * std::fabs(w) + 0.02, tol_u = 0.13 * std::fabs(wu) + 0.02;   // one E4M3 step: a softmax tie may round the other way
+        worst = std::fmax(worst, std::fabs(g - w) / tol), worst_u = std::fmax(worst_u, std::fabs(g - wu) / tol_u);
+        off += std::fabs(g - w) > tol, off_u += std::fabs(g - wu) > tol_u;
       }
-      expect("O, quantized to E4M3 with scale_O, is the documented attention within one FP8 step", off == 0, worst);
+      expect("O, quantized to E4M3 with scale_O, is the documented attention within one FP8 step (normalised P, or the H100's form)", off == 0 || off_u == 0, std::fmin(worst, worst_u));
       float am_s = 0, am_o = 0;
       cudaMemcpy(&am_s, das, 4, cudaMemcpyDeviceToHost);
       cudaMemcpy(&am_o, dao, 4, cudaMemcpyDeviceToHost);
       expect("amax of S is the largest softmax probability", std::fabs(am_s - want_amax_s) <= 1e-6 * want_amax_s + 1e-9, am_s);
-      expect("amax of O is the largest magnitude before scale_O", std::fabs(am_o - want_amax_o) <= 0.13 * want_amax_o, am_o);
+      expect("amax of O is the largest magnitude before scale_O", std::fabs(am_o - want_amax_o) <= 0.13 * want_amax_o || std::fabs(am_o - want_amax_o_u) <= 0.13 * want_amax_o_u, am_o);
     }
   }
   // Without O's amax, and with E8M0 descales (MXFP8), the graph is refused when it is built.

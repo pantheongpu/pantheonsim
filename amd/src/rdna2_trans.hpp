@@ -7,6 +7,7 @@
 // operands (zero, denormal, infinity, NaN, a negative operand of rsq and sqrt) are the host rule of transcendental.hpp, which the card's
 // vectors confirm.
 #pragma once
+#include <bit>
 #include <cstdint>
 
 namespace vgpu::amd::rdna2 {
@@ -24,5 +25,13 @@ float sin_turns(float x);
 // v_cos_f32 (the angle in turns): the card's bits for exponent fields 111 to 123 (|x| in [2^-16, 2^-3)), one range coded run-length table a binade (rdna2_cos.cpp); the host's turns_trig elsewhere, which the card's results
 // confirm (1.0 below exponent field 111 and for a whole number of turns); exponent fields 124 to 149 are not modelled.
 float cos_turns(float x);
+
+// An MI350X (gfx950) returns the RX 6800's bits for v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 over all 2^32 operands (measured on the card,
+// tools/numerics/amd/gfx950.hashes.txt, test_amd_gfx950_trans; v_sin_f32 and v_cos_f32 have the same hashes there but the model above is partial, so they stay as they were).
+// A NaN operand comes back with its quiet bit set (the card's rule, as in test_rdna2_trans); the function itself is not asked to make NaNs.
+inline float on_gfx950(float x, float (*fn)(float)) {
+  const uint32_t b = std::bit_cast<uint32_t>(x);
+  return (b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffffu) ? std::bit_cast<float>(b | 0x400000u) : fn(x);
+}
 
 }  // namespace vgpu::amd::rdna2

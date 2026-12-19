@@ -2968,8 +2968,11 @@ void tier_classify(Inst& in) {
           default: break;   // v_min_f32 and v_max_f32 (MODE.IEEE decides), the rounding and the angles in turns: the interpreter's
         }
         if (in.arch == gcn::Target::Gfx1030) f.nan = kNanHandBack;   // (gfx1030's NaNs are the card's: the interpreter's rdna2_nan)
+        const bool gfx950_card = in.arch == gcn::Target::Gfx950 && (e.k == FRCP || e.k == FSQRT || e.k == FRSQ || e.k == FEXP || e.k == FLOG);   // (an MI350X's bits are the RX 6800's for these five: rdna2::on_gfx950 in the interpreter)
+        if (gfx950_card) f.nan = kNanHandBack;   // (a NaN lane: the interpreter's quiet-bit rule)
         int kernel = (e.flags & kTrigTurns) ? e.k + 1 : e.k;   // (every target counts the angle in turns and keeps its fraction)
         if (in.arch == gcn::Target::Gfx1030) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : e.k == FLOG ? FLOG_G10 : e.k == FSIN_R ? FSIN_T_G10 : e.k == FCOS_R ? FCOS_T_G10 : kernel;   // (an RX 6800's bits: rdna2_trans.hpp)
+        if (gfx950_card) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : FLOG_G10;
         f.kern = reinterpret_cast<AnyFn>(T.f32[kernel]);
         f.run = e.k == FLDEXP ? TIER_RUN(h_ldexp) : TIER_RUN(h_f32);
       } else {

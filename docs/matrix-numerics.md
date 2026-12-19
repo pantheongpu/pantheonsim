@@ -311,6 +311,48 @@ An MI300X (gfx942, ROCm 7.2) was in stock after the MI350X work; the same probes
 Not known: the OCP fp8 forms of gfx950 (a partial fit above); the sparse forms but f16 on gfx942; gfx950's behaviour on
 inputs the probe does not reach (one element row and column, K = 16); the probe's NaN and infinity cases; MI325X (the same architecture as the MI300X, not run).
 
+### Offline re-analysis of the saved card words (2026-12-18; no new card time)
+
+Run on the words already in `amd/tests/data/card/` and `tools/amd-session/` only. No rule was added to the simulator: nothing below reproduced 100% of the recorded words.
+
+- **OCP fp8 / bf8 on gfx950 (555-725 of 618-739 dense words).** A grid search over the group width (1, 2, 4, 8, 16, 32 consecutive k), the truncation width of a product below the group
+  exponent (6 to 25 bits, toward zero and toward minus infinity), the C grid (2^(E - 22 .. 30), toward zero, toward minus infinity, to nearest, exact) and whether C's exponent joins E,
+  scored on the first 150-250 vectors of the random e4m3 K = 32 set and of the directed set: **groups of 8 with 13 bits below the group exponent is the only structure that fits** (136 of
+  150 dense; the next best width 95), and the published C rule (cut toward minus infinity at 2^(E - 24)) is the best of the C rules tried (223 of 250 dense, 250 of 250 directed; to nearest 226 and 239).
+  A sequential model (C and the four group sums added one after another, each pair aligned to the larger exponent and truncated at 2^(E - 20 .. 28)) fits 175 of 200, no better than the exact sum of
+  the groups (about 87 against 90 %). So the open part is not the width of any one stage.
+  **A concrete finding the next rule must explain:** dense vectors 75 and 129 of the e4m3 K = 32 set (vectors `o15`, card words of the MI350X) have every product exactly on the
+  group grid (nothing is cut), C exactly representable and the exact sum of the products and C exactly representable in binary32, yet the card is **one result-ulp below the exact sum**
+  (2^-17 at a result near 100). Dense vectors 180 and 186 (the products' sum close to |C| with the opposite sign, the result an order of magnitude below C) are off by exactly one unit of C's
+  grid (2^-35). In all four the model equals the exact sum, so no choice of widths or truncation modes in the family above can reach the card: some other mechanism
+  (a one-sided bias in the final add, or another treatment of a cancelling group sum) exists. The probe that would settle it: **dense vectors with all four group exponents equal
+  and every product on the group grid, C = 0** (does the one-ulp bias appear without C?), then the same with C of exponent E - 4, E and E + 4, a positive and a negative C each
+  (does the bias follow C's sign or the sign of the group sums?), 256 vectors each, K = 32 and K = 16, fp8 and bf8, on an MI350X; with those 6 x 256 words per form the bias can be tabulated
+  against sign and exponent. The directed set cannot show it: its products are one to three, so group sums never cancel.
+- **smfmac forms other than f16.** There are no saved words for them (only the f16 16x16x32 and 32x32x16 forms were run, on both cards), so nothing can be fitted. Probes needed, on an
+  MI350X and an MI300X: `v_smfmac_f32_16x16x32_bf16` and `32x32x16_bf16`, `v_smfmac_i32_16x16x64_i8` and `32x32x32_i8`, `v_smfmac_f32_16x16x64_fp8_fp8` (and the other three fp8 / bf8 pairs) and
+  the 32x32x32 forms (FNUZ on gfx942, OCP on gfx950, whose forms are 16x16x128 and 32x32x64), each with 24 full-wave vectors per CBSZ x ABID pair, random index words, and with indices
+  arranged so that two products land on the same k (duplicate indices; the f16 form adds them). The numerics of the sparse forms (sum order and truncation, compared with the dense
+  forms of the same type) are not covered by the f16 words either: add 720 random dense-value vectors per form.
+  The dense bfloat16 forms need nothing more: 720 of 720 on every shape on both cards.
+
+### gfx950 OCP fp8 / bf8: the equal-exponent probe and a model that misses 2 of 6,485 words (2026-12-19, an MI350X)
+
+The probe the previous section asked for was run: 256 dense vectors a class, all four group exponents equal (the sum of operand exponents of the largest product of each group of 8 k is the same), every product within 6 binades
+below it (so on the group grid, nothing is cut), and C = 0, or C of random mantissa at exponent E - 4, E, E + 4 with each sign; forms 16x16x32 fp8, 16x16x32 bf8 (K = 32), 32x32x16 fp8, 32x32x16 bf8 (K = 16): 7,168 words in
+`amd/tests/data/card/mi350x/fp8-equal-exp/` (generator `gen_fp8.py`; the 7,168 captured words, `equal-exponent-vectors.tgz`, 531 KB, sha256 `85e5cc6eb2740fc7…`, are kept off-repo and regenerate on an MI350X from the generator). Findings (`tools/amd-session/fit/fp8_950_groups.py` is the model):
+- **C = 0: the card is the exact sum, rounded to nearest even, in 1,024 of 1,024.** The one-ulp-low words of the earlier dense sets are not a bias of the products; they come with C.
+- **K = 32 is two chained steps of K = 16**: the first 16 k and C give an f32 word, which is the C of the second 16 k. With one K = 32 sum the groups-of-8 model scored 210-255 of 256 in every class with C at or below E; chained, 256 of 256 in all 7 classes of both K = 32 forms.
+  (Taking the second half first: 225-248 of 256.) This is also what the earlier random sets lacked.
+- C: cut toward minus infinity at 2^(E - 24), E the larger of the group exponent and C's exponent (K = 16: 256 of 256 in all seven classes, both formats); toward zero fails (164-167 of 256 for negative C).
+- With random exponents (the saved sets): C is dropped when its exponent is more than 25 below E (not floored to -1 grid unit), and each group's sum (after the 13-bit cut of its products) is cut toward minus infinity at 2^(G - 24), G
+  the larger group exponent of the step. Result on every saved NaN-free dense and directed word (fp8, bf8, fp8 x bf8, bf8 x fp8, K = 16 and 32) together with the new 7,168: **7,168 of 7,168 new, 6,483 of 6,485 old**
+  (before: 555-725 of 618-739 an old set; with only the chain and the C cut: 6,422).
+- The two misses (o16 vector 366 and o26 vector 328 of the 2026-12-17 sets, K = 32, group exponents 13, 7, 15, 7 and 9, 12, 7, 10 with a large C) are one result-ulp away and not explained. **Because of them nothing is
+  added to `amd/src`: the rule is not 100%.** A rule would be the chain and four steps above; the simulator's gfx950 fp8 / bf8 forms are still the grouped model it had.
+Not run: the smfmac forms other than f16 (raw words for 24 layout vectors x 16 CBSZ/ABID pairs plus 720 numerics vectors per form are some 30 MB before compression, over the 3 MB data budget: an analysis must run on the pod and
+keep only a table), and everything on an MI300X (none in stock).
+
 ### The opt-in MI250X rule and what the two papers say
 
 `VGPU_MFMA_CDNA2=fttn` makes gfx90a's f16 and bf16 forms with an f32 accumulator sum as the FTTN paper's MI250X row reads

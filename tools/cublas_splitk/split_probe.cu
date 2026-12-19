@@ -196,9 +196,33 @@ int main(int argc, char** argv) {
     if (!std::strcmp(argv[3], "f16")) c.out = F16;
     cublasHandle_t h;
     cublasCreate(&h);
-    const int a = std::atoi(argv[9]), b0 = std::atoi(argv[10]), b1 = std::atoi(argv[11]);
     const int probes = c.m < c.n ? c.m : c.n;
     Prober pr(c);
+    if (argv[9][0] == '@') {
+      // shape ... @<file> b-first b-last: one scan per value of a listed in the file (whitespace separated), printed as runs "a b-first b-last count" (b == a is skipped, a run may span it)
+      std::vector<int> as;
+      if (FILE* f = std::fopen(argv[9] + 1, "r")) { int v; while (std::fscanf(f, "%d", &v) == 1) as.push_back(v); std::fclose(f); }
+      const int rb0 = std::atoi(argv[10]), rb1 = std::atoi(argv[11]);
+      for (int a : as) {
+        long cur = -2, first = 0, last = 0;   // the run of equal counts
+        for (int b = rb0; b <= rb1;) {
+          std::vector<int> bs;
+          for (; b <= rb1 && (int)bs.size() < probes; ++b) if (b != a) bs.push_back(b);
+          std::vector<long> r;
+          if (bs.empty() || !pr.counts(h, a, bs, r)) break;
+          for (size_t t = 0; t < bs.size(); ++t) {
+            if (r[t] != cur) {
+              if (cur != -2) std::printf("%d %ld %ld %ld\n", a, first, last, cur);
+              cur = r[t]; first = bs[t];
+            }
+            last = bs[t];
+          }
+        }
+        if (cur != -2) std::printf("%d %ld %ld %ld\n", a, first, last, cur);
+      }
+      return 0;
+    }
+    const int a = std::atoi(argv[9]), b0 = std::atoi(argv[10]), b1 = std::atoi(argv[11]);
     for (int b = b0; b <= b1;) {
       std::vector<int> bs;
       for (; b <= b1 && (int)bs.size() < probes; ++b) if (b != a) bs.push_back(b);

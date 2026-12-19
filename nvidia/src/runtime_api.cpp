@@ -64,6 +64,7 @@
 #include "fatbin.hpp"
 #include "ptx_link.hpp"
 #include "vgpu/exec/tc_ampere.hpp"
+#include "vgpu/exec/tc_fp8.hpp"
 #include "vgpu/sass/exec.hpp"
 #include "vgpu/exec/cluster.hpp"
 #include "vgpu/exec/devrt.hpp"
@@ -7697,7 +7698,24 @@ extern "C" __attribute__((visibility("default"))) int vgpu_cudnn_rope_alone_v1(i
   return v;
 }
 
-// The cuBLASLt rules the profile of `device` carries, as bits: 1 numerics.cublaslt_outer_vector_align, 2 numerics.cublaslt_hopper_scale_n_any, 4 numerics.cublaslt_outer_vector_refused (0 when absent).
+// The sum rule the profile of `device` names for the e4m3 forms of wgmma (numerics.tensor_sum_wgmma_fp8: hopper), which cuDNN's FP8 attention uses
+// for both products on that card. 1 and the rule's numbers in the out parameters, or 0 for the sequential sum (the key absent, or VGPU_TC_EXACT=0).
+extern "C" __attribute__((visibility("default"))) int vgpu_cudnn_wgmma_fp8_rule_v1(int device, unsigned* chunk, int* grid, int* out_bits) {
+  int v = 0;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    if (const vgpu::Fp8SumRule* r = vgpu::exec::tc86::wgmma_fp8_rule(s.rt->device(device).profile())) {
+      *chunk = r->chunk, *grid = r->grid, *out_bits = r->out_bits;
+      v = 1;
+    }
+  } catch (const std::exception&) {
+  }
+  return v;
+}
+
+// The cuBLASLt rules the profile of `device` carries, as bits: 1 numerics.cublaslt_outer_vector_align, 2 numerics.cublaslt_hopper_scale_n_any, 4 numerics.cublaslt_outer_vector_refused, 8 numerics.cublaslt_fp8_out_align (0 when absent).
 extern "C" __attribute__((visibility("default"))) int vgpu_cublaslt_rules_v1(int device) {
   int v = 0;
   State& s = st();
@@ -7705,7 +7723,7 @@ extern "C" __attribute__((visibility("default"))) int vgpu_cublaslt_rules_v1(int
   try {
     ensure_init(s);
     const auto& n = s.rt->device(device).profile().numerics;
-    v = (n.cublaslt_outer_vector_align ? 1 : 0) | (n.cublaslt_hopper_scale_n_any ? 2 : 0) | (n.cublaslt_outer_vector_refused ? 4 : 0);
+    v = (n.cublaslt_outer_vector_align ? 1 : 0) | (n.cublaslt_hopper_scale_n_any ? 2 : 0) | (n.cublaslt_outer_vector_refused ? 4 : 0) | (n.cublaslt_fp8_out_align ? 8 : 0);
   } catch (const std::exception&) {
   }
   return v;

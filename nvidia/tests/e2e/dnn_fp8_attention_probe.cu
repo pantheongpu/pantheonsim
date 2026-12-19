@@ -157,6 +157,7 @@ struct Cfg {
   // PROBE_SWEEP configurations: random inputs of magnitude `mag` (seed != 0), sizes sq/skv/d (0 = 8/8/16)
   int seed = 0, sq = 0, skv = 0, d = 0;
   float mag = 1.0f;
+  int tie = 0;       // PROBE_TIE: one live query row (Sq 4: cuDNN does not run Sq 1), V = identity (O row = the P8 row), head 1 has Q = 0 so that amax_S is the card's 1 / denominator of head 0
 };
 
 enum Variant { DOCUMENTED, NO_QUANT_P, P8_UNSCALED, NO_DESCALE_S, NO_SCALE_O, SCALE_O_TWICE, RZ_O8, FP16_O, ROWMAX_P, N_VARIANTS };
@@ -222,6 +223,12 @@ static void one_config(const Cfg& c) {
   const size_t nq = (size_t)B * Hh * Sq * D, nk = (size_t)B * Hh * Skv * D;
   std::vector<uint8_t> hq = gen(nq, 1), hk = gen(nk, 2), hv = gen(nk, 3);
   if (c.zero_q) std::fill(hq.begin(), hq.end(), (uint8_t)0);
+  if (c.tie) {
+    for (size_t i = (size_t)D; i < (size_t)2 * Sq * D; ++i) hq[i] = 0;   // only row 0 of head 0 is live; every other row is uniform
+    for (int h = 0; h < Hh; ++h)
+      for (int j = 0; j < Skv; ++j)
+        for (int d = 0; d < D; ++d) hv[(size_t)(h * Skv + j) * D + d] = e4m3(d == j ? 1.0f : 0.0f);
+  }
   if (c.v_const)
     for (int h = 0; h < Hh; ++h)
       for (int j = 0; j < Skv; ++j)
@@ -277,8 +284,9 @@ static void one_config(const Cfg& c) {
       size_t same = 0;
       for (size_t i = 0; i < got.size(); ++i) same += got[i] == want[i];
       std::printf("   %-14s %3zu of %zu bytes match\n", kVariantName[var], same, got.size());
-      // On the simulator the documented formulas are the model, so the probe itself is checked there.
-      if (var == DOCUMENTED && std::getenv("VGPU_GPU") && same != got.size()) {
+      // On a simulated profile without the wgmma sum rule (numerics.tensor_sum_wgmma_fp8) the documented formulas are the model, so the probe
+      // itself is checked there. The h100 profile names it and reproduces the card's bytes instead (dnn_fp8_attention_h100_card.cpp).
+      if (var == DOCUMENTED && std::getenv("VGPU_GPU") && !std::strstr(std::getenv("VGPU_GPU"), "h100") && same != got.size()) {
         std::printf("FAIL the documented row does not match on the simulator\n");
         ++g_fails;
       }
@@ -297,7 +305,7 @@ static void one_config(const Cfg& c) {
       std::printf("   %-14s %3zu of %zu bytes match\n", "hdsd", hdsd, got.size());
     }
     if (const char* dir = std::getenv("PROBE_DUMP")) {
-      if (c.seed) {   // a sweep configuration: the inputs are random, so the dump holds them (Q, K, V, O as hex bytes) and the parameters
+      if (c.seed || std::getenv("PROBE_SS")) {   // a sweep configuration (or any configuration under PROBE_SS): the inputs are random, so the dump holds them (Q, K, V, O as hex bytes) and the parameters
         const std::string tp = std::string(dir) + "/fp8attn_" + c.name + ".txt";
         if (FILE* f = std::fopen(tp.c_str(), "w")) {
           std::fprintf(f, "name %s\nB %d H %d Sq %d Skv %d D %d\ndq %.9g dk %.9g dv %.9g ds %.9g scale_s %.9g scale_o %.9g attn %.9g\namax_S %.9g amax_O %.9g\n",
@@ -384,6 +392,38 @@ int main() {
     for (float mag : {0.25f, 1.0f, 4.0f}) add("mag" + std::to_string(mag), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, mag, 0, 0, 0);
     const int sizes[][3] = {{8, 8, 64}, {16, 32, 16}, {4, 64, 32}, {32, 32, 64}, {1, 16, 16}};
     for (const auto& z : sizes) add("size" + std::to_string(z[0]) + "x" + std::to_string(z[1]) + "x" + std::to_string(z[2]), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, 1, z[0], z[1], z[2]);
+  }
+  if (std::getenv("PROBE_SS")) {   // scale_S values that are not powers of two (#664, #733): scale_S_100 is the one fixed configuration the unnormalised-P form misses on a B200
+    static std::deque<std::string> names2;
+    int seed = 100;
+    auto add = [&](const std::string& tag, float dq, float dk, float dv, float ds, float ss, float so, float at, float mag, int sq, int skv, int d) {
+      names2.push_back("ss_" + tag);
+      one_config(Cfg{names2.back().c_str(), dq, dk, dv, ds, ss, so, at, false, false, ++seed, sq, skv, d, mag});
+    };
+    for (float ss : {2.0f, 3.0f, 4.0f, 5.0f, 10.0f, 100.0f, 128.0f, 448.0f}) {
+      add("ds_inv_" + std::to_string((int)ss), 1, 1, 1, 1 / ss, ss, 1, 1.0f, 1, 0, 0, 0);       // descale_S = 1 / scale_S
+      add("ds_256_" + std::to_string((int)ss), 1, 1, 1, 1 / 256.0f, ss, 1, 1.0f, 1, 0, 0, 0);   // descale_S held at 1/256
+      add("ds_one_" + std::to_string((int)ss), 1, 1, 1, 1.0f, ss, 1, 1.0f, 1, 0, 0, 0);         // descale_S = 1
+    }
+    for (int rep = 0; rep < 4; ++rep) add("s100_orig_r" + std::to_string(rep), 0.5f, 0.25f, 2.0f, 0.01f, 100.0f, 4.0f, 0.25f, 1, 0, 0, 0);
+    for (int rep = 0; rep < 2; ++rep) add("s100_big_r" + std::to_string(rep), 1, 1, 1, 0.01f, 100.0f, 1, 1.0f, 1, 16, 32, 32);
+  }
+  if (std::getenv("PROBE_TIE")) {   // #664/#733: what decides the E4M3 tie 96 / 104 of the row maximum at scale_S 100, and the small scale_S, with the card's own denominator (amax_S of one row)
+    static std::deque<std::string> names3;
+    int seed = 1000;
+    const int nseed100 = std::getenv("PROBE_TIE_N") ? std::atoi(std::getenv("PROBE_TIE_N")) : 100;
+    for (float ss : {100.0f, 1.0f, 2.0f, 3.0f, 5.0f, 10.0f})
+      for (int rep = 0; rep < (ss == 100.0f ? nseed100 : nseed100 / 4); ++rep) {
+        const int skv = rep % 2 ? 16 : 8;
+        const float mag = rep % 3 == 0 ? 0.5f : rep % 3 == 1 ? 1.0f : 2.0f;
+        ++seed;
+        for (float so : {64.0f, 96.0f}) {   // two output scales: the 8% between the codes 96 and 104 must not fall into one O code
+          names3.push_back("tie_s" + std::to_string((int)ss) + "_k" + std::to_string(skv) + "_m" + std::to_string((int)(mag * 10)) + "_r" + std::to_string(rep) + "_o" + std::to_string((int)so));
+          Cfg cc{names3.back().c_str(), 1, 1, 1, 1 / ss, ss, so, 1.0f, false, false, seed, 4, skv, 16, mag};
+          cc.tie = 1;
+          one_config(cc);
+        }
+      }
   }
   cudnnDestroy(H);
   std::printf("%s\n", g_fails ? "FAIL" : "PASS");

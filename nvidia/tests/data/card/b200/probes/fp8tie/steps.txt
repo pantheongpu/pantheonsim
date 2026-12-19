@@ -1,0 +1,18 @@
+[04:07:16] start
+cudnn_h=/usr/include/x86_64-linux-gnu/cudnn.h cudnn_so=/usr/lib/x86_64-linux-gnu/libcudnn.so
+[04:07:18] splitk build rc=0
+[04:07:18] no SDPA descriptor in image cudnn; trying wheel
+[04:07:43] pip rc=0
+wheel cudnn_h=/tmp/wheels/nvidia/cudnn/include/cudnn.h cudnn_so=/tmp/wheels/nvidia/cudnn/lib/libcudnn.so.9
+[04:07:46] fp8 build rc=0
+[04:08:11] fp8 probe rc=0
+[04:08:12] fp8 dumps 450 files
+[04:08:15] survey rc=0
+[04:08:21] scan f16 f32 64 128 16384 L=1216 a-values 34 rows 1412
+[04:08:25] scan bf16 f32 64 64 16384 L=1216 a-values 34 rows 1412
+[04:08:42] scan tf32 f32 256 256 4096 L=16 a-values 861 rows 19636
+[04:08:44] scan f16 f32 1024 1024 16384 L=16384 a-values 5 rows 3016
+[04:08:47] scan f16 f32 128 512 16384 L=4096 a-values 11 rows 1498
+[04:09:03] scan bf16 f32 2048 64 16384 L=4096 a-values 11 rows 1498
+[04:09:15] scan tf32 f32 128 64 8192 L=256 a-values 160 rows 5246
+[04:09:15] DONE

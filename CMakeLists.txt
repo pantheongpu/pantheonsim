@@ -2026,6 +2026,9 @@ vgpu_unit_test(test_amd_gcn_math amd/tests/unit/test_gcn_math.cpp)
 # v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 against an RX 6800's hashes of all 2^32 operands (amd/src/rdna2_trans.cpp).
 vgpu_unit_test(test_amd_rdna2_trans amd/tests/unit/test_rdna2_trans.cpp)
 target_compile_definitions(test_amd_rdna2_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 of gfx950 against an MI350X's hashes of all 2^32 operands (tools/numerics/amd/gfx950.hashes.txt).
+vgpu_unit_test(test_amd_gfx950_trans amd/tests/unit/test_gfx950_trans.cpp)
+target_compile_definitions(test_amd_gfx950_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # v_log_f32 and the tiny-angle v_sin_f32 of gfx1030 against an RX 6800's hash of every binade of both signs (amd/tests/data/gfx1030.trans-binade-hashes.txt).
 vgpu_unit_test(test_amd_rdna2_trans_binades amd/tests/unit/test_rdna2_trans_binades.cpp)
 target_compile_definitions(test_amd_rdna2_trans_binades PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -3588,7 +3591,7 @@ if(TARGET vgpucublas)
                           "solver_sparse_ll_paths:cusolver:cusparse" "nvjpeg_paths:nvjpeg" "nvjpeg_damaged:nvjpeg"
                           "sparse_tridiag_paths:cusparse" "sparse_vector_paths:cusparse"
                           "sparse_helper_paths:cusparse" "sparselt_paths:cusparseLt" "dnn_backward:cudnn"
-                          "dnn_graph:cudnn" "dnn_int8x32:cudnn" "dnn_fp8_attention:cudnn" "dnn_fp8_attention_probe:cudnn" "dnn_fp8_attention_frontend:cudnn"
+                          "dnn_graph:cudnn" "dnn_int8x32:cudnn" "dnn_fp8_attention:cudnn" "dnn_fp8_attention_probe:cudnn" "dnn_fp8_attention_h100_card:cudnn" "dnn_fp8_attention_frontend:cudnn"
                           "dnn_attention:cudnn" "dnn_frontend_ops:cudnn" "dnn_rope_alone:cudnn" "dnn_dropout:cudnn" "dnn_host_ops:cudnn" "dnn_rnn_dropout:cudnn"
                           "dnn_attn_dropout:cudnn" "dnn_sdpa_mask:cudnn" "cutensor_paths:cutensor"
                           "cutensornet_paths:cutensornet" "cutensornet_state_paths:cutensornet" "cutensornet_state_gradient:cutensornet" "cutensornet_decomp_paths:cutensornet"
@@ -3609,7 +3612,7 @@ if(TARGET vgpucublas)
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # the H100's cuBLASLt statuses (numerics.cublaslt_outer_vector_align, cublaslt_hopper_scale_n_any)
     elseif(_name STREQUAL "dnn_rope_alone")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # an H100's cuDNN plans a rotary embedding alone (numerics.cudnn_rope_alone)
-    elseif(_name STREQUAL "dnn_fp8_attention" OR _name STREQUAL "dnn_fp8_attention_probe" OR _name STREQUAL "dnn_fp8_attention_frontend")
+    elseif(_name STREQUAL "dnn_fp8_attention" OR _name STREQUAL "dnn_fp8_attention_probe" OR _name STREQUAL "dnn_fp8_attention_h100_card" OR _name STREQUAL "dnn_fp8_attention_frontend")
       list(APPEND _env "VGPU_E2E_GPU=nvidia/h100")   # cuDNN's FP8 attention is Hopper's and Blackwell's
     endif()
     set_tests_properties(e2e_${_name} PROPERTIES
@@ -3622,6 +3625,14 @@ if(TARGET vgpucublas)
   add_test(NAME e2e_lt_h100_rules_other
            COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_lib_check.sh lt_h100_rules cublasLt)
   set_tests_properties(e2e_lt_h100_rules_other PROPERTIES
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_E2E_GPU=nvidia/b200;VGPU_E2E_ARGS=other"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 300)
+
+  # The same program on a profile that does not name the wgmma sum rule: the exact sum and the normalised P, not the H100's bytes.
+  add_test(NAME e2e_dnn_fp8_attention_h100_card_other
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_lib_check.sh dnn_fp8_attention_h100_card cudnn)
+  set_tests_properties(e2e_dnn_fp8_attention_h100_card_other PROPERTIES
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_E2E_GPU=nvidia/b200;VGPU_E2E_ARGS=other"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 300)
@@ -5722,6 +5733,14 @@ add_test(NAME tcpapers_h100_card_replicas
 add_test(NAME tcpapers_fp8_attention_fit
          COMMAND sh -c "python3 -I -c 'import numpy' 2>/dev/null || { echo 'numpy is not installed here: fp8_attention_fit not run'; exit 0; }; exec python3 -I \"$0\" \"$1\" --check"
                  ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_attention_fit.py ${CMAKE_SOURCE_DIR})
+# The B200's cuBLAS split-K scans of 2026-12-19 (raw `split_probe shape` rows, nvidia/tests/data/card/b200/probes/splitk-scan) held to the slice model's per-file disagreement counts
+# (tools/cublas_splitk/scan_check.py --check); standard library only, no GPU.
+add_test(NAME cublas_splitk_scan_check
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/cublas_splitk/scan_check.py ${CMAKE_SOURCE_DIR} --check)
+# The B200 cuDNN FP8 attention tie probe of 2026-12-19 (450 dumps, nvidia/tests/data/card/b200/probes/fp8tie): the scale_S 100 tie rows and the card's denominator, held to the pinned findings
+# (tools/tcpapers/fp8_tie_check.py --check); standard library only, no GPU.
+add_test(NAME tcpapers_fp8_tie_check
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_tie_check.py ${CMAKE_SOURCE_DIR} --check)
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES

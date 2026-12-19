@@ -7,6 +7,9 @@
 //                           the card refused the outer-vector matmul in ALL 576 (status 15) and accepted the tensor-wise control in all 576
 //                           (numerics.cublaslt_outer_vector_refused); the h100's block-scaled n = 3 rule is not named there (not run on the B200), so n = 3 stays INVALID_VALUE.
 //
+//                           Then (2026-12-19) every row of nvidia/tests/data/card/h100/probes/lt_fp8d_sweep.txt (576 rows): E4M3 x E4M3 with tensor-wise scales into an
+//                           E4M3 D with a D scale and amax (numerics.cublaslt_fp8_out_align): refused (status 15) unless m, k and the leading dimensions are multiples
+//                           of 16. On nvidia/b200 (other) the same calls are all accepted: that profile does not name the rule (no B200 data).
 // Heuristic calls only: nothing is run, the card's data is the status. The rows are the card's, the descriptors are those of
 // nvidia/tools/h100_probes/lt_rowwise_sweep.cu (E4M3 x E4M3 into BF16, A transposed, FAST_ACCUM).
 // VGPU_E2E_EXPECTS_REFUSALS: the simulator logs every refusal it answers.
@@ -52,6 +55,32 @@ static int heuristic(cublasLtHandle_t lt, bool outer, int m, int n, int k, int l
   const int st = (int)cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, c, pref, 1, &hr, &found);
   cublasLtMatmulPreferenceDestroy(pref);
   for (auto l : {a, b, c}) cublasLtMatrixLayoutDestroy(l);
+  cublasLtMatmulDescDestroy(desc);
+  return st;
+}
+
+// E4M3 x E4M3, tensor-wise A and B scales, E4M3 D with a D scale and amax, BF16 C (nvidia/tools/h100_probes/lt_fp8d_sweep.cu); the heuristic's status.
+static int heuristic_fp8d(cublasLtHandle_t lt, int m, int n, int k, int lda, int ldb, int ldc, float* s1) {
+  cublasLtMatmulDesc_t desc;
+  cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  const cublasOperation_t T = CUBLAS_OP_T;
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof T);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &s1, sizeof s1);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &s1, sizeof s1);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &s1, sizeof s1);
+  cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &s1, sizeof s1);
+  cublasLtMatrixLayout_t a, b, c, d;
+  cublasLtMatrixLayoutCreate(&a, CUDA_R_8F_E4M3, k, m, lda);
+  cublasLtMatrixLayoutCreate(&b, CUDA_R_8F_E4M3, k, n, ldb);
+  cublasLtMatrixLayoutCreate(&c, CUDA_R_16BF, m, n, ldc);
+  cublasLtMatrixLayoutCreate(&d, CUDA_R_8F_E4M3, m, n, ldc);
+  cublasLtMatmulPreference_t pref;
+  cublasLtMatmulPreferenceCreate(&pref);
+  cublasLtMatmulHeuristicResult_t hr;
+  int found = 0;
+  const int st = (int)cublasLtMatmulAlgoGetHeuristic(lt, desc, a, b, c, d, pref, 1, &hr, &found);
+  cublasLtMatmulPreferenceDestroy(pref);
+  for (auto l : {a, b, c, d}) cublasLtMatrixLayoutDestroy(l);
   cublasLtMatmulDescDestroy(desc);
   return st;
 }
@@ -114,6 +143,26 @@ int main(int argc, char** argv) {
   if (h100) std::fclose(f); else pclose(f);
   expect(rows == 576 && refused == (h100 ? 336 : 576) && accepted == (h100 ? 240 : 0), "the sweep file holds 576 rows with the card's refusals (H100 336, B200 576)");
   std::printf("%d rows replayed: the card refused %d, accepted %d\n", rows, refused, accepted);
+
+  {   // E4M3 D: the card's statuses, row for row (h100); the profile without the rule accepts every row.
+    const std::string fpath = std::string(data) + "/card/h100/probes/lt_fp8d_sweep.txt";
+    std::FILE* g = std::fopen(fpath.c_str(), "r");
+    if (!g) { std::printf("FAIL cannot open %s\n", fpath.c_str()); return 1; }
+    int frows = 0, frefused = 0, faccepted = 0;
+    while (std::fgets(line, sizeof line, g)) {
+      int m, n, k, lda, ldb, ldc, fh, ff, fmh, fmn;
+      if (std::sscanf(line, "m %d n %d k %d lda %d ldb %d ldc %d | f8: heur %d found %d mm_h %d mm_n %d", &m, &n, &k, &lda, &ldb, &ldc, &fh, &ff, &fmh, &fmn) != 10)
+        continue;
+      ++frows;
+      char what[128];
+      std::snprintf(what, sizeof what, "m %d n %d k %d lda %d ldc %d E4M3 D (card heuristic status %d)", m, n, k, lda, ldc, fh);
+      expect(heuristic_fp8d(lt, m, n, k, lda, ldb, ldc, s1) == (h100 ? fh : 0), what);
+      (fh ? frefused : faccepted)++;
+    }
+    std::fclose(g);
+    expect(frows == 576 && frefused == 432 && faccepted == 144, "the E4M3 D sweep file holds 576 rows (432 refused, 144 accepted)");
+    std::printf("%d E4M3 D rows replayed: the card refused %d, accepted %d\n", frows, frefused, faccepted);
+  }
 
   // Block-scaled n = 3: the card gave status 0 at m 8, n 3 (session-lt_blockscaled_paths.txt.gz). The simulator's m % 4 rule stays (not measured).
   expect(vec128(lt, 8, 4, s1) == 0, "VEC128/BLK128 at m 8, n 4 is accepted");

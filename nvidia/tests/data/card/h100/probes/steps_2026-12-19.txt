@@ -1,0 +1,12 @@
+[03:35:35] start
+[03:38:40] toolkit ready
+[03:38:58] pip done
+[03:39:05] lt_paths rc=1
+[03:39:07] fp8d sweep rc=0 # cells 576: E4M3 D (null algo) ok 144 refused 432; BF16 D control ok 0 refused 576
+[03:51:04] resume after unbound-variable abort (fixed in remote2.sh)
+[03:51:50] dnn_attention plain rc=1
+[03:51:53] dnn_attention logged rc=1
+[03:51:59] dnn_attention info rc=1
+[03:52:04] fp8 probe rc=0
+[03:52:07] fp8 sweep rc=1
+[03:52:07] done

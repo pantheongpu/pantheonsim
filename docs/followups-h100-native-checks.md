@@ -89,6 +89,29 @@ quantized-sum denominator), quantized-sum or fp16 denominators, f16 or f32 stage
 different input, so the B200 applies it differently (P scaled in the exponent, or a scale rounded to a power of two with a correction); **unknown**, and one card run with `PROBE_SWEEP=1` on a B200
 (scale_S 3, 5, 10, 100, 448 against 2, 4, 128) would separate those. Pinned in the fit's `--check` (3,129 bytes, 12 of 13), not a simulator rule.
 
+## The H100 probe run of 2026-12-19 (Lambda H100 80GB HBM3, driver 570.148.08, toolkit 13.0.88, cuDNN 9.29, cuBLASLt 13.3; one instance, about 17 minutes, $1.36)
+
+Raw logs: `nvidia/tests/data/card/h100/probes/` (`lt_fp8d_sweep.txt`, `lt_paths_2026-12-19.txt`, `dnn_attention_2026-12-19.txt`, `dnn_attention_cudnn_log.err.gz`,
+`fp8attn-probe_2026-12-19.log`, `fp8dumps_2026-12-19.sha256`, `steps_2026-12-19.txt`). Driver: `nvidia/tools/h100_probes/remote2.sh`. The first run of the script stopped after the FP8-output sweep on an
+unset variable (`set -u`); the rest ran from a resume script with the same commands, and `steps_2026-12-19.txt` shows the join. The script is fixed in the repository.
+
+* **(a) FP8-output matmul, 576 rows (324 cells), measured.** E4M3 x E4M3, tensor-wise A and B scales, E4M3 D with a D scale and amax, BF16 C, A transposed: 432 rows are refused (`cublasLtMatmulAlgoGetHeuristic` returns 15, no
+  algorithm; `cublasLtMatmul` with a null algorithm returns 15 as well) and 144 accepted (matmul status 0). The refused rows are **exactly** those where `m % 16`, `k % 16` or `lda % 16` is non-zero: 0 violations in 576. `n` is free (3 to 32 all
+  accepted). The failing call of `lt_paths` (m 4, n 6, k 8, ld 8) is one of the refused rows, so it is the alignment of an FP8 matmul with an FP8 D, not the null algorithm, and not specific to outer-vector scales (which refuse at `m % 8`, `ld % 16`). The
+  per-cell raw statuses are in `lt_fp8d_sweep.txt`. **Inferred, not separable by the grid:** which of `m`, `ldc` and `ldd` refuses (lda = ldb and ldc = ldd in the grid, and ldc is a multiple of 16 whenever m is), and whether another Hopper does the same.
+  **Not a control:** the BF16-D column of the same sweep (same D scale pointer) is refused in all 576 rows with status 7 (INVALID_VALUE), so a D scale on a BF16 D is not a valid call; there is no accepted-BF16-D comparison in this file.
+  **Implemented:** profile key `numerics.cublaslt_fp8_out_align` (true only on `nvidia/h100`; `profile.hpp`, `profile.cpp`, the memo digest, `runtime_api.cpp` rule bit 8, `narrow_kernel_check`), replayed row for row by `e2e_lt_h100_rules`
+  (and accepted everywhere on the b200 profile in `e2e_lt_h100_rules_other`, which has no data for this call); `lt_paths` now expects the refusal at m 4 and checks the E4M3-out numbers at m 16, n 6, k 16 on any cc 9 device (a card passes
+  there per the sweep). Written without a build (`g++ -fsyntax-only` on the C++ parts only); CI is the first run.
+* **(b) raw SDPA backward with a sink: the cause is the probe's, measured.** With `CUDNN_LOGERR_DBG=1 CUDNN_LOGDEST_DBG=stderr` cuDNN says: `cudnnBackendExecute(): CUDNN_STATUS_BAD_PARAM; Reason: Execution plan requires 4608 bytes of workspace, but
+  workspace pointer is NULL` (`dnn_attention_cudnn_log.err.gz`). `dnn_attention.cpp` passed a null workspace. The card's refusal is therefore not a sink or stride rule. The check now reads `CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` and allocates it
+  (the simulator reports 0, so nothing changes there). **Re-run on the card after the fix (H100 80GB HBM3, driver 570.148.08, cuDNN 9.29.0, cudnn-frontend 1.30.0, 2026-12-19, card-measured):** the whole `dnn_attention` binary prints PASS; `raw SDPA backward operation, half, sink runs` is ok (status 0, no 2000) and dQ, dK, dV and dSink are all within the check's tolerance (`gtol` 1.6e-2) of the double-precision reference the test uses. The test prints only ok/fail for the errors, not their values, so the margins are not recorded. With `CUDNN_LOGERR_DBG=1 CUDNN_LOGWARN_DBG=1` the log has no `BAD_PARAM` and no workspace message (only the `ARCH_MISMATCH`/`NOT_SUPPORTED` engine-selection warnings). Data: `nvidia/tests/data/card/h100/probes/dnn_attention_sinkfix_2026-12-19.txt`, `steps_sinkfix_2026-12-19.txt`; driver `nvidia/tools/h100_probes/remote3.sh`. The card therefore agrees with the simulator's expectation for this check; no simulator rule was needed or written, and no new test. The card needs 4,608 bytes for this one shape; the simulator
+  models no workspace and no rule was written.
+* **(c) FP8 attention, confirmed on the card.** The existing probe, fixed and `PROBE_SWEEP=1`, was run again on the same card: all 13 raw O8 dumps are byte-identical to the committed ones (3,328 bytes) and all 36 sweep configurations have
+  identical Q, K, V and O hex (14,080 bytes), 17,408 of 17,408 bytes, so the card reproduces its own earlier output and the committed fit (`tcpapers_fp8_attention_fit`, 17,408 of 17,408 with the wgmma e4m3 sum) applies to this run. The 36-byte
+  difference of the exact-sum model is therefore not run-to-run noise. The size 1x16x16 case again returned status 0 without output ("did not run"), as before. New dumps are not committed (identical); their sha256 are in `fp8dumps_2026-12-19.sha256`.
+  Nothing new to implement: the rule and its replay (`e2e_dnn_fp8_attention_h100_card`) exist.
+
 ## #733 unknowns, what the saved data allows (2026-12-18, offline)
 
 * **(a) `lt_paths` FP8-output matmul, m 4 n 6 k 8, status 15.** Cannot be derived. The only sweep with a status per cell (`lt_rowwise_sweep.txt`, 576 cells) has a BF16 D and outer-vector scales; the failing call has an FP8 D and
@@ -100,6 +123,67 @@ different input, so the B200 applies it differently (P scaled in the exponent, o
   irregular lengths too (2752), so no rule on (type, m, n, K, transposes) separates odd from ok. No rule was written. Probe: rerun `tools/cublas_splitk` on the 19 shapes keeping the raw products (checksums) and refit L per
   output tile rather than per product; two or three shapes first (64x128x16384 f16, 256x256x4096 tf32, 2048x512x16384 bf16).
 * **(d) B200 cuDNN FP8 attention.** Now **mostly derived**, see the section above: 12 of 13 configurations exact with the unnormalized-P form; one unknown (`scale_S` = 100).
+
+## B200 probes of 2026-12-19: split-K raw scans and non-power-of-two scale_S (card-measured; no simulator rule)
+
+One Vast B200 (driver 595.112.13, CUDA 13.2.1 image, cuBLAS 13.2, cuDNN 9.29.0.40 from the `nvidia-cudnn-cu13` wheel because the image's cuDNN lacks the SDPA descale attributes); four launches of 2 to 6 minutes each (the first ran the split-K part and its FP8 build failed on the image's old cuDNN headers, the next two failed the same build before the wheel fallback worked), about $1.2 in total. Data: `nvidia/tests/data/card/b200/probes/splitk-scan/` (28 scans, `survey.txt`) and `probes/fp8attn/` (79 dumps with Q, K, V, O, the probe
+log, the session timeline). The probe is `nvidia/tests/e2e/dnn_fp8_attention_probe.cu` (new `PROBE_SS=1` configurations, and `PROBE_SS` also writes the text dump of the fixed ones); the run script is `nvidia/tools/b200_probes/remote.sh`.
+
+**Split-K (#733 (c)), measured.** `split_probe survey` was rerun with chunk 16 / tf32 8 on 7 shapes: the 4 odd (f16 64x128x16384 nt, bf16 64x64x16384 nt, tf32 256x256x4096 nt, f16 1024x1024x16384 nt) are odd again and the
+3 ok (f16 128x512x16384 nt L 4096, bf16 2048x64x16384 nt L 8192, tf32 128x64x8192 nn L 256) are ok again, with the same L and slice counts as the 2026-12-17 survey (the verdicts are deterministic). The raw products were kept:
+`split_probe shape` for a = 0, 1000, 8191 and 16383 over every b (16,383 rows each; the tf32 256x256x4096 shape a = 0, 1000, 4095). `tools/cublas_splitk/scan_check.py --check` (ctest `cublas_splitk_scan_check`) replays them against the slice model.
+What they show:
+
+* For a = 0, 1000 and 8191 **all four fp16/bf16 shapes, odd or ok, follow the slice model in every row** (0 of 16,383 disagree). The survey's "odd" verdict for the K = 16384 shapes comes from the third probe value, a = k - 1, alone.
+* With the last product as a, the odd shapes disagree on a contiguous block of b: bf16 64x64x16384 (L 1856, 9 slices) b in 9280..14847 (5,568 rows), f16 64x128x16384 (L 2368, 7 slices) b in 9472..14207 (4,736 rows), f16 1024x1024x16384 (one slice)
+  b in 8192..16367 (8,191 rows). There the card's count is k (no product of the k - 2 ones is lost) where the model says 0, and for the unsplit shape b in 16368..16382 (the last chunk) gives 8192 where the model says 0. So the last product of
+  the last slice is not the last term of a chain: it meets the middle slices (and, unsplit, the second half of K) in a sum of its own, which is not the "slices added in order" tree. The ok shapes have 0 disagreeing rows for a = k - 1.
+* tf32 256x256x4096 (the survey's L 16) follows no slice model at chunk 8 for any a: for a = 0 the counts are those of a chain of chunks of 8 that starts with a chunk of 4 (b 1..3 give k - 4, b 4..11 give k - 12, b 12..19 give k - 20), and a = 1000 gives
+  non-monotonic blocks (b 0..911: 2956, 912..991: 4004).
+
+**No rule is written.** Four values of a fix where the last product goes but not the tree the middle slices are summed in, and the simulator's `cublas_splitk.hpp` table has no way to name a tail rule; a layout rule would need the scan with a = every
+slice start and end (a few thousand rows per shape, a few minutes of card time). Nothing changes in the simulator. **Unknown**: the tree of the last slice; the tf32 offset-4 chunking.
+
+**FP8 attention scale_S (#664, #733), measured on the B200.** The probe ran the 13 fixed configurations, the 36 PROBE_SWEEP ones and 30 new ones (scale_S 2, 3, 4, 5, 10, 100, 128, 448 each with descale_S 1/scale_S, 1/256 and 1, and 6 at scale_S 100 including 16x32x32). The unnormalized-P form with an exact sum
+(`fp8_attention_fit.py`, pinned in `--check`) reproduces **24,916 of 26,624 bytes and 38 of 79 dumps**; the H100's tensor-core-sum variant is not better on these (scale_S_100: 57 of 256 either way). Where it fails:
+
+* **scale_S 100.** Solving each output row for the P codes that reproduce its 16 O bytes (all other P codes at the model's, only the row-max element free) explains **183 of 192 rows at scale_S 100 completely**, and the only element that differs from
+  the model is the row maximum, whose e * scale_S is exactly 100.0, a tie between the E4M3 codes 96 and 104. The model rounds it to 96 (nearest even); the card gives **104 in 113 rows and 96 in 70 rows** (some rows fit both). So scale_S_100's 57 of 256 is not a different formula: it is one
+  element per row, and which side the card takes **varies by row**. It is not row-parity, not the tensor-core sum, not an FMA residual of `qk * c - max * c` (tested in f32 with three constant forms: no relation to the 96/104 choice); 104 is favoured when the second largest score is close to the max
+  (mean gap 0.45 vs 3.2 at Skv 8) and 96 when the max dominates, and with Skv 32 inputs 96 is the common case. Nine rows (8 of the 16 of scale_S_100 itself, 1 of the 32 of one 16x32x32 dump) have other elements wrong too. **Unknown**: what decides the tie. No rule: rounding every P tie away from zero (not only the row maximum) gives 24,694 bytes, fewer than the pinned model's 24,916, because it breaks the Skv 32 dumps; the pinned model rounds ties to even (96).
+* **small scale_S** (1 to 10; most P land in the E4M3 subnormal range): 180 to 254 of 256 bytes, e.g. scale_S 1: 180/256, 2 with descale_S 1/2: 216/256, 10: 244/256. The row solver finds the card's P codes 1 to 3 codes below the model's for P around 0.1 and a denominator that is not exactly the sum of the
+  exp values (best-fit rows keep 1 to 5 bytes wrong with all P codes free), so the model is also wrong in the denominator or in P of small entries; not derived.
+* scale_S 16, 64, 128, 256, 448 are exact or within 6 bytes of 256 (descale_S held at 1/256 with scale_S 128 gives 2 wrong bytes).
+
+The earlier "the only different input is a non-power-of-two scale_S, so P is scaled in the exponent or the scale is rounded" is **not what the data show**: scale_S 3, 5 and 10 (also non-powers of two) deviate no more than 2 and 4 do, and the 100 failure is one tie-rounded element per row.
+Not implemented: cuDNN FP8 attention has no per-profile switch in the simulator code.
+
+### Second B200 session of 2026-12-19: split-K scans at every slice boundary, and the scale_S 100 tie with the card's denominator (card-measured; no simulator rule)
+
+Three short Vast B200 launches (driver 595.112.13), about $0.93 in total: one on the CUDA 13.2.1 image (cuBLAS 13.2, cuDNN 9.29.0.40 from the wheel) for the FP8 probe, two on the 13.0.0 image (cuBLAS 13.0) for split-K; the first
+split-K launch on 13.2.1 showed that **cuBLAS 13.2 picks other layouts** (survey kept as `fp8tie/survey-cublas-13.2.txt`: f16 64x128 L 1216, 14 slices; bf16 64x64 L 1216; bf16 2048x64 L 4096, 4 slices), and its a-lists were truncated by a
+shell comparison bug, so its scans were dropped; the 13.0 survey equals the committed ones (L 2368 / 1856 / 16 / 16384 / 4096 / 8192 / 256). Run script `nvidia/tools/b200_probes/remote.sh` (`SKIP_FP8`, `SKIP_SPLITK`), probe
+changes: `split_probe shape ... @alist b-first b-last` (runs "a b-first b-last count"), `dnn_fp8_attention_probe.cu` `PROBE_TIE=1`.
+
+**Split-K (#733 (c)), `probes/splitk-scan2/`** (7 shapes, a at every slice start and end and the +-1 neighbours, 1000 and k - 1: 6 to 1,025 values of a each, every b; replay `tools/cublas_splitk/scan_check.py --check`):
+
+* The two `ok` fp16/bf16 shapes follow the slice model in all 524,276 rows; so does tf32 128x64x8192 (L 256) in all 1,318,848.
+* The `odd` fp16/bf16 shapes disagree **only where a lies after b in K** (0 rows with a before b; bf16 64x64 55,680 of 753,646 rows, fp16 64x128 35,520 of 589,810, fp16 1024x1024 16,382 with a after b and 16 with a before b: the last chunk). So the
+  disagreement is a function of the order of the two cancelling products, not of the slice layout alone. It sits in the tail of K (b >= 9280 for bf16 64x64, b >= 9472 for fp16 64x128: slices 5 to 7 and 4 to 5) with a in a later slice: the
+  card's count there is k or above (k plus the ones of the slices after a's, e.g. a in slice 6 of 9: k + 3392 for b in slice 5) where the model says "lost up to the end of a's slice". Counts above k mean the ones are not just lost: the
+  result is rounded, so this is fp32 rounding of a partial next to 2^30 (the spacing is 64 below and 128 above), which is sign-dependent.
+* A direct emulation (chunks of 16 summed exactly into each slice's fp32 accumulator, slice partials added in order, round-to-nearest or toward zero) does **not** reproduce them (0 of 35 sampled rows), so the tree of the partials is still **unknown**.
+* tf32 256x256x4096 (L 16, 256 slices) disagrees in 4,101,554 of 4,198,266 rows with the chunk-8 slice model for every a; the counts are not a function of slice structure at chunk 8.
+
+**FP8 attention (#664, #733), `probes/fp8tie/`, replay `tools/tcpapers/fp8_tie_check.py --check`** (450 dumps: scale_S 100 x 100 inputs, scale_S 1, 2, 3, 5, 10 x 25 inputs; each input at two scale_O): Sq 4, Skv 8 or 16, V the identity (the O row is the P8 row), only row 0 of head 0 has
+a query, so `amax_S` is the card's own 1 / denominator of the row (the other rows are uniform).
+
+* The card's denominator is not the exact sum of exp (relative difference about 2e-6, one to two f32 ulps times a few), so the card's exp is an approximation.
+* **scale_S 100 tie** (row maximum, e * scale_S = 100.0, E4M3 96 or 104): 52 rows give 96, 47 give 104, 1 ambiguous. With Skv 16 and the maximum in the **second group of 8 columns** the card gives 96 in all 29 rows. In the first group and in every
+  Skv 8 row, 104 when `amax_S * sum(exp(s - max)) < 1` (the card's denominator above the exact one), else 96: 54 of those 70 rows right, 83 of all 99 (Skv 8: 42 of 49, the misses within 1.5e-7 of the boundary where the card's own f32 sums decide; Skv 16 first group: only 12 of 21, with misses far from it, so the tile structure is not just 8 columns). **A rule must
+  reproduce 100% of the rows and this does not, so none is written**; what is solid: a dependence on the column position (the 8-column tile of the maximum) and a sign relation to the denominator; unknown: the exact f32 sums of the card.
+* **small scale_S** (1, 2, 3, 5, 10): with the card's own denominator, the model's P8 code is inconsistent with the card's O in 77, 61, 72, 52 and 51 of 296 elements (and 200 of 1,200 non-maximum elements at scale_S 100), 300 of the 313 at scale_S 1 to 10
+  with e * scale_S < 0.2 (the card's code is 0 to 3 codes away, both above and below). The P8 of small entries is therefore not the model's; no form was found.
 
 ## FP8 attention sweep and the P-quantisation fit, out of sample (2026-12-17)
 
@@ -222,3 +306,7 @@ Data: `nvidia/tests/data/card/b200/` (fit, corners, 123 `mma_forms` hashes, the 
 - **`lt_paths` FAIL 1 on the B200**: the `cublasLtMatmul` that returned 15 is the outer-vector call, now explained by the sweep (refused in all 576 cells). `lt_blockscaled_paths` FAIL 4 (MXFP8 D, NVFP4 D, FP8 with VEC128_32F / BLK128x128_32F, 128-element modes need M and N multiples of 4) and cuSPARSELt (36 failures, attribute calls return status 3, for example the GELU activation and algorithm attributes) are **not explained** and not modelled; these ran on cuBLAS 13.0 because the 13.3 wheel download timed out.
 - **tcgen05.mma**: no vectors; the Hopper model stays `inferred`.
 - Not run: the full torch install of the cross-architecture run, cuDNN graph probes beyond FP8 attention, split-K at the shapes of the issue.
+
+## cuDNN FP8 attention on the h100 profile (issues #664, #733)
+
+A profile that names `numerics.tensor_sum_wgmma_fp8` (h100, h100-pcie, h100-nvl, gh200) now runs per-tensor FP8 attention as the card does: `S = Q K^T` and `O = P8 V` are both the profile's wgmma e4m3 tensor-core sum (`fp8_dot`, one chunk of 32 products), and P is not normalised before it is quantised (`P8 = E4M3(exp(S - rowmax) scale_S)`, the row sum divides at the end). `e2e_dnn_fp8_attention_h100_card` replays the 13 fixed and 36 random dumps (17,408 bytes) through the simulator; `e2e_dnn_fp8_attention_h100_card_other` runs it on the b200 profile, which does not name the rule and keeps the exact sum and the normalised P (its `scale_S = 100` configuration is still not reproduced).

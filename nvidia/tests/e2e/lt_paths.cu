@@ -286,7 +286,23 @@ static void fp8_scaled() {
   cublasLtMatmulDescDestroy(desc);
   cublasLtMatmulPreferenceDestroy(pref);
 
-  {  // E4M3 out: D = scaleD * (A^T B), saturating; amax is taken before scaleD.
+  // E4M3 out: D = scaleD * (A^T B), saturating; amax is taken before scaleD. Measured on an H100 80GB HBM3 (2026-12-19,
+  // nvidia/tests/data/card/h100/probes/lt_fp8d_sweep.txt, 576 rows, 0 violations): with an E4M3 D and tensor-wise scales cublasLtMatmulAlgoGetHeuristic answers
+  // NOT_SUPPORTED (15) unless m, k and the leading dimensions of A and B and of C and D are multiples of 16 (n is free). The shape above (m 4, n 6, k 8) is
+  // refused on a card and by the H100 profile (numerics.cublaslt_fp8_out_align, replayed whole by e2e_lt_h100_rules); the numbers are then checked at m 16, n 6, k 16.
+  // Other Hopper or later GPUs were not measured for an FP8 D and keep the shape above.
+  const bool d8_refused_here = cc_major == 9;
+  {
+    const int dm = d8_refused_here ? 16 : m, dn = n, dk = d8_refused_here ? 16 : k;
+    std::vector<__nv_fp8_e4m3> a8d((size_t)dk * dm), b8d((size_t)dk * dn);
+    for (int i = 0; i < dk * dm; ++i) a8d[i] = __nv_fp8_e4m3((float)val(i % dk, i / dk, 6) * 3);
+    for (int i = 0; i < dk * dn; ++i) b8d[i] = __nv_fp8_e4m3((float)val(i % dk, i / dk, 7) * 3);
+    auto *da8d = upload(a8d), *db8d = upload(b8d);
+    auto dot8 = [&](int i, int j) {
+      double s = 0;
+      for (int p = 0; p < dk; ++p) s += (double)f(a8d[(size_t)i * dk + p]) * f(b8d[(size_t)j * dk + p]);
+      return s;
+    };
     cublasLtMatmulDesc_t d8;
     CK(cublasLtMatmulDescCreate(&d8, CUBLAS_COMPUTE_32F, CUDA_R_32F));
     CK(cublasLtMatmulDescSetAttribute(d8, CUBLASLT_MATMUL_DESC_TRANSA, &T, sizeof T));
@@ -295,24 +311,37 @@ static void fp8_scaled() {
     CK(cublasLtMatmulDescSetAttribute(d8, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &dscale, sizeof dscale));
     CK(cublasLtMatmulDescSetAttribute(d8, CUBLASLT_MATMUL_DESC_AMAX_D_POINTER, &damax, sizeof damax));
     Layouts L8;
-    CK(cublasLtMatrixLayoutCreate(&L8.a, CUDA_R_8F_E4M3, k, m, k));
-    CK(cublasLtMatrixLayoutCreate(&L8.b, CUDA_R_8F_E4M3, k, n, k));
-    CK(cublasLtMatrixLayoutCreate(&L8.c, CUDA_R_16BF, m, n, m));
-    CK(cublasLtMatrixLayoutCreate(&L8.d, CUDA_R_8F_E4M3, m, n, m));
-    auto* d8out = upload(std::vector<__nv_fp8_e4m3>((size_t)m * n));
-    CK(cublasLtMatmul(lt, d8, &alpha, da, L8.a, db, L8.b, &beta, nullptr, L8.c, d8out, L8.d, nullptr, nullptr, 0, 0));
-    const auto o8 = download(d8out, (size_t)m * n);
+    CK(cublasLtMatrixLayoutCreate(&L8.a, CUDA_R_8F_E4M3, dk, dm, dk));
+    CK(cublasLtMatrixLayoutCreate(&L8.b, CUDA_R_8F_E4M3, dk, dn, dk));
+    CK(cublasLtMatrixLayoutCreate(&L8.c, CUDA_R_16BF, dm, dn, dm));
+    CK(cublasLtMatrixLayoutCreate(&L8.d, CUDA_R_8F_E4M3, dm, dn, dm));
+    auto* d8out = upload(std::vector<__nv_fp8_e4m3>((size_t)dm * dn));
+    if (d8_refused_here) {
+      // the card's refusal at m 4, n 6, k 8 (leading dimension 8), kept as a check
+      cublasLtMatrixLayout_t s8a, s8b, s8c, s8d;
+      CK(cublasLtMatrixLayoutCreate(&s8a, CUDA_R_8F_E4M3, k, m, k));
+      CK(cublasLtMatrixLayoutCreate(&s8b, CUDA_R_8F_E4M3, k, n, k));
+      CK(cublasLtMatrixLayoutCreate(&s8c, CUDA_R_16BF, m, n, m));
+      CK(cublasLtMatrixLayoutCreate(&s8d, CUDA_R_8F_E4M3, m, n, m));
+      auto* small = upload(std::vector<__nv_fp8_e4m3>((size_t)m * n));
+      check(cublasLtMatmul(lt, d8, &alpha, da, s8a, db, s8b, &beta, nullptr, s8c, small, s8d, nullptr, nullptr, 0, 0) == CUBLAS_STATUS_NOT_SUPPORTED,
+            "an E4M3 output at m 4, n 6, k 8 is refused on an H100 (m, k and the leading dimensions must be multiples of 16)", 0);
+      for (auto l : {s8a, s8b, s8c, s8d}) cublasLtMatrixLayoutDestroy(l);
+      cudaFree(small);
+    }
+    CK(cublasLtMatmul(lt, d8, &alpha, da8d, L8.a, db8d, L8.b, &beta, nullptr, L8.c, d8out, L8.d, nullptr, nullptr, 0, 0));
+    const auto o8 = download(d8out, (size_t)dm * dn);
     double amax = 0;
     bool bits = true;
     int saturated = 0;
-    for (int j = 0; j < n; ++j)
-      for (int i = 0; i < m; ++i) {
-        const double v = dot(i, j);
+    for (int j = 0; j < dn; ++j)
+      for (int i = 0; i < dm; ++i) {
+        const double v = dot8(i, j);
         amax = std::fmax(amax, std::fabs(v));
         // NVIDIA's own saturating conversion is the reference, bit for bit.
         const __nv_fp8_storage_t want = __nv_cvt_double_to_fp8(v * 40.0, __NV_SATFINITE, __NV_E4M3);
         __nv_fp8_storage_t have;
-        std::memcpy(&have, &o8[(size_t)j * m + i], 1);
+        std::memcpy(&have, &o8[(size_t)j * dm + i], 1);
         if (have != want) bits = false;
         saturated += std::fabs(v * 40.0) > 448.0;
       }
@@ -320,7 +349,8 @@ static void fp8_scaled() {
     check(bits && saturated > 0, "E4M3 out matches NVIDIA's saturating conversion bit for bit", saturated);
     check(std::fabs(got_amax - amax) <= 1e-5 * amax, "amax of D is taken before D's scale", std::fabs(got_amax - amax));
     cublasLtMatmulDescDestroy(d8);
-    for (void* p : {(void*)dscale, (void*)damax, (void*)d8out}) cudaFree(p);
+    for (auto l : {L8.a, L8.b, L8.c, L8.d}) cublasLtMatrixLayoutDestroy(l);
+    for (void* p : {(void*)dscale, (void*)damax, (void*)d8out, (void*)da8d, (void*)db8d}) cudaFree(p);
   }
   for (void* p : {(void*)da, (void*)db, (void*)dsa, (void*)dsb, (void*)dsar, (void*)dsbr, (void*)dd}) cudaFree(p);
 }

@@ -1028,7 +1028,7 @@ int device_cc() {
 }
 
 // The cuBLASLt rules the current device's profile carries (numerics.cublaslt_outer_vector_align = bit 1,
-// numerics.cublaslt_hopper_scale_n_any = bit 2; the runtime shim exports them, absent means none).
+// numerics.cublaslt_hopper_scale_n_any = bit 2, numerics.cublaslt_outer_vector_refused = bit 4, numerics.cublaslt_fp8_out_align = bit 8; the runtime shim exports them, absent means none).
 int profile_lt_rules() {
   using Fn = int (*)(int);
   static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cublaslt_rules_v1"));
@@ -1118,6 +1118,13 @@ cublasStatus_t narrow_kernel_check(const MatmulDesc& md, const MatrixLayout& la,
     if (md.a_scale_mode == kScaleOuterVec && md.b_scale_mode == kScaleOuterVec && is_fp8(la.type) && is_fp8(lb.type) && ld.type == CUDA_R_16BF &&
         (((profile_lt_rules() & 1) && (ld.rows % 8 || la.ld % 16 || lb.ld % 16)) || (profile_lt_rules() & 4)))
       return CUBLAS_STATUS_NOT_SUPPORTED;
+    // Measured on an H100 (nvidia/tests/data/card/h100/probes/lt_fp8d_sweep.txt, 576 rows, 0 violations): E4M3 x E4M3 with tensor-wise scales into an
+    // E4M3 D (D scale and amax, BF16 C) is refused (NOT_SUPPORTED, no algorithm) unless m, k and the leading dimensions of A, B, C and D are multiples of 16;
+    // n is free. The sweep had lda = ldb and ldc = ldd, and m a multiple of 16 whenever ldc was, so refusing on each of them separately is inferred.
+    if ((profile_lt_rules() & 8) && fa == 0 && md.b_scale_mode == kScaleScalar && is_fp8(la.type) && is_fp8(lb.type) && ld.type == CUDA_R_8F_E4M3) {
+      const int64_t kdim = md.transa != CUBLAS_OP_N ? la.rows : la.cols;
+      if (ld.rows % 16 || kdim % 16 || la.ld % 16 || lb.ld % 16 || lc.ld % 16 || ld.ld % 16) return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
     if ((fa == 1 || fa == 2 || fa == 5 || fa == 6) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;
     if ((is_fp4(la.type) || is_fp4(lb.type) || is_fp4(ld.type)) && !blackwell) return CUBLAS_STATUS_NOT_SUPPORTED;
     return CUBLAS_STATUS_SUCCESS;
