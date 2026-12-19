@@ -1,0 +1,2 @@
+gfx gfx950
+HIP version: 7.2.53211-97f5574fe2

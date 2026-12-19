@@ -2026,6 +2026,9 @@ vgpu_unit_test(test_amd_gcn_math amd/tests/unit/test_gcn_math.cpp)
 # v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 against an RX 6800's hashes of all 2^32 operands (amd/src/rdna2_trans.cpp).
 vgpu_unit_test(test_amd_rdna2_trans amd/tests/unit/test_rdna2_trans.cpp)
 target_compile_definitions(test_amd_rdna2_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 of gfx950 against an MI350X's hashes of all 2^32 operands (tools/numerics/amd/gfx950.hashes.txt).
+vgpu_unit_test(test_amd_gfx950_trans amd/tests/unit/test_gfx950_trans.cpp)
+target_compile_definitions(test_amd_gfx950_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # v_log_f32 and the tiny-angle v_sin_f32 of gfx1030 against an RX 6800's hash of every binade of both signs (amd/tests/data/gfx1030.trans-binade-hashes.txt).
 vgpu_unit_test(test_amd_rdna2_trans_binades amd/tests/unit/test_rdna2_trans_binades.cpp)
 target_compile_definitions(test_amd_rdna2_trans_binades PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
