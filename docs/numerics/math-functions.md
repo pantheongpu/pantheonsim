@@ -894,3 +894,17 @@ AWS g7e.2xlarge (us-east-2), driver 595.112.07, nvcc 13.0.88 and 13.2.51 (both p
   (the PTX interpreter 326: the three NaN-payload lines of `numerics_engines.txt`). No test pins an sm_120 build's lines.
 - `fp_examples`, `fp_examples_nofma` and `varity_cases` (-O0, -O3) print the same lines on this card and on the T4. The generated Varity programs
   differ between runs (the generator is not seeded in `card-run.sh`), so their 900 lines a build are not compared across cards.
+
+## AMD f32 transcendentals on CDNA (issue #729): what is saved, and what a model needs (2026-12-18)
+
+Offline check of the card data saved so far: **no sample of `v_exp_f32`, `v_log_f32`, `v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_sin_f32` or `v_cos_f32` from an MI300X or an MI350X exists**
+(the probe kit of the 2026-12-17 sessions covers MFMA, f64 MFMA, smfmac and the scalar conversions only); the only card data are the RX 6800 / 6700 XT hashes
+(`tools/numerics/amd/gfx1030.*`). Samples saved: 0, so no table or polynomial can be fitted or tested for gfx90a, gfx942 or gfx950, and none is added.
+What a model needs, in order (stop at the first that closes it):
+1. `tools/numerics/amd-trans-card-run.sh` on an MI300X and an MI350X: all 2^32 inputs hashed per function, minutes per card. If the hashes equal gfx1030's the existing tables
+   cover them and the simulator needs only a target switch; if they differ, go on.
+2. `amd_trans_probe <op> dump` one binade at a time: 2^23 mantissa words (32 MB) per binade. `v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`: the 7 binades the RDNA2 fit used (the result
+   mantissa depends on the operand mantissa only). `v_exp_f32`: the result depends on bits finer than 2^-24 and on the binade, so about 60 binades (2 GB); `v_log_f32`:
+   about 250 mantissa x exponent dumps; `v_sin_f32` / `v_cos_f32`: a dump over [0, 1) turns with 2^23 steps near each zero, plus the argument-reduction range. Fit with
+   `tools/numerics/amd_trans_table_fit.py` and accept a model only if it reproduces 100% of the dumped words (the RDNA2 fit needed full binades, not a sample).
+
