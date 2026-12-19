@@ -5737,6 +5737,10 @@ add_test(NAME tcpapers_fp8_attention_fit
 # (tools/cublas_splitk/scan_check.py --check); standard library only, no GPU.
 add_test(NAME cublas_splitk_scan_check
          COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/cublas_splitk/scan_check.py ${CMAKE_SOURCE_DIR} --check)
+# The B200 cuDNN FP8 attention tie probe of 2026-12-19 (450 dumps, nvidia/tests/data/card/b200/probes/fp8tie): the scale_S 100 tie rows and the card's denominator, held to the pinned findings
+# (tools/tcpapers/fp8_tie_check.py --check); standard library only, no GPU.
+add_test(NAME tcpapers_fp8_tie_check
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_tie_check.py ${CMAKE_SOURCE_DIR} --check)
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES

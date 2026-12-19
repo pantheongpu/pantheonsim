@@ -158,6 +158,33 @@ slice start and end (a few thousand rows per shape, a few minutes of card time).
 The earlier "the only different input is a non-power-of-two scale_S, so P is scaled in the exponent or the scale is rounded" is **not what the data show**: scale_S 3, 5 and 10 (also non-powers of two) deviate no more than 2 and 4 do, and the 100 failure is one tie-rounded element per row.
 Not implemented: cuDNN FP8 attention has no per-profile switch in the simulator code.
 
+### Second B200 session of 2026-12-19: split-K scans at every slice boundary, and the scale_S 100 tie with the card's denominator (card-measured; no simulator rule)
+
+Three short Vast B200 launches (driver 595.112.13), about $0.93 in total: one on the CUDA 13.2.1 image (cuBLAS 13.2, cuDNN 9.29.0.40 from the wheel) for the FP8 probe, two on the 13.0.0 image (cuBLAS 13.0) for split-K; the first
+split-K launch on 13.2.1 showed that **cuBLAS 13.2 picks other layouts** (survey kept as `fp8tie/survey-cublas-13.2.txt`: f16 64x128 L 1216, 14 slices; bf16 64x64 L 1216; bf16 2048x64 L 4096, 4 slices), and its a-lists were truncated by a
+shell comparison bug, so its scans were dropped; the 13.0 survey equals the committed ones (L 2368 / 1856 / 16 / 16384 / 4096 / 8192 / 256). Run script `nvidia/tools/b200_probes/remote.sh` (`SKIP_FP8`, `SKIP_SPLITK`), probe
+changes: `split_probe shape ... @alist b-first b-last` (runs "a b-first b-last count"), `dnn_fp8_attention_probe.cu` `PROBE_TIE=1`.
+
+**Split-K (#733 (c)), `probes/splitk-scan2/`** (7 shapes, a at every slice start and end and the +-1 neighbours, 1000 and k - 1: 6 to 1,025 values of a each, every b; replay `tools/cublas_splitk/scan_check.py --check`):
+
+* The two `ok` fp16/bf16 shapes follow the slice model in all 524,276 rows; so does tf32 128x64x8192 (L 256) in all 1,318,848.
+* The `odd` fp16/bf16 shapes disagree **only where a lies after b in K** (0 rows with a before b; bf16 64x64 55,680 of 753,646 rows, fp16 64x128 35,520 of 589,810, fp16 1024x1024 16,382 with a after b and 16 with a before b: the last chunk). So the
+  disagreement is a function of the order of the two cancelling products, not of the slice layout alone. It sits in the tail of K (b >= 9280 for bf16 64x64, b >= 9472 for fp16 64x128: slices 5 to 7 and 4 to 5) with a in a later slice: the
+  card's count there is k or above (k plus the ones of the slices after a's, e.g. a in slice 6 of 9: k + 3392 for b in slice 5) where the model says "lost up to the end of a's slice". Counts above k mean the ones are not just lost: the
+  result is rounded, so this is fp32 rounding of a partial next to 2^30 (the spacing is 64 below and 128 above), which is sign-dependent.
+* A direct emulation (chunks of 16 summed exactly into each slice's fp32 accumulator, slice partials added in order, round-to-nearest or toward zero) does **not** reproduce them (0 of 35 sampled rows), so the tree of the partials is still **unknown**.
+* tf32 256x256x4096 (L 16, 256 slices) disagrees in 4,101,554 of 4,198,266 rows with the chunk-8 slice model for every a; the counts are not a function of slice structure at chunk 8.
+
+**FP8 attention (#664, #733), `probes/fp8tie/`, replay `tools/tcpapers/fp8_tie_check.py --check`** (450 dumps: scale_S 100 x 100 inputs, scale_S 1, 2, 3, 5, 10 x 25 inputs; each input at two scale_O): Sq 4, Skv 8 or 16, V the identity (the O row is the P8 row), only row 0 of head 0 has
+a query, so `amax_S` is the card's own 1 / denominator of the row (the other rows are uniform).
+
+* The card's denominator is not the exact sum of exp (relative difference about 2e-6, one to two f32 ulps times a few), so the card's exp is an approximation.
+* **scale_S 100 tie** (row maximum, e * scale_S = 100.0, E4M3 96 or 104): 52 rows give 96, 47 give 104, 1 ambiguous. With Skv 16 and the maximum in the **second group of 8 columns** the card gives 96 in all 29 rows. In the first group and in every
+  Skv 8 row, 104 when `amax_S * sum(exp(s - max)) < 1` (the card's denominator above the exact one), else 96: 54 of those 70 rows right, 83 of all 99 (Skv 8: 42 of 49, the misses within 1.5e-7 of the boundary where the card's own f32 sums decide; Skv 16 first group: only 12 of 21, with misses far from it, so the tile structure is not just 8 columns). **A rule must
+  reproduce 100% of the rows and this does not, so none is written**; what is solid: a dependence on the column position (the 8-column tile of the maximum) and a sign relation to the denominator; unknown: the exact f32 sums of the card.
+* **small scale_S** (1, 2, 3, 5, 10): with the card's own denominator, the model's P8 code is inconsistent with the card's O in 77, 61, 72, 52 and 51 of 296 elements (and 200 of 1,200 non-maximum elements at scale_S 100), 300 of the 313 at scale_S 1 to 10
+  with e * scale_S < 0.2 (the card's code is 0 to 3 codes away, both above and below). The P8 of small entries is therefore not the model's; no form was found.
+
 ## FP8 attention sweep and the P-quantisation fit, out of sample (2026-12-17)
 
 `PROBE_SWEEP=1` ran 36 random-input configurations (Skv up to 64, D 16 to 64, 2 heads, scale_S 1 to 448, scale_O 0.5 to 100, descale_V, magnitude and Q/K scale combinations; 14,080 bytes, `fp8attn_sweep.txt.gz`); the size 1x16x16 case did not run (status 0 returned, no output). Against **all 49 dumps (13 fixed + 36 sweep, 17,408 bytes)**:
