@@ -1,0 +1,9 @@
+[03:47:47] start
+cudnn_h=/usr/include/x86_64-linux-gnu/cudnn.h cudnn_so=/usr/lib/x86_64-linux-gnu/libcudnn.so
+[03:47:50] splitk build rc=0
+[03:47:50] no SDPA descriptor in image cudnn; trying wheel
+[03:48:18] pip rc=0
+wheel cudnn_h=/tmp/wheels/nvidia/cudnn/include/cudnn.h cudnn_so=/tmp/wheels/nvidia/cudnn/lib/libcudnn.so.9
+[03:48:21] fp8 build rc=0
+[03:48:27] fp8 probe rc=1
+[03:48:27] DONE

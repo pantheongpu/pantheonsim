@@ -298,7 +298,7 @@ static void one_config(const Cfg& c) {
       std::printf("   %-14s %3zu of %zu bytes match\n", "hdsd", hdsd, got.size());
     }
     if (const char* dir = std::getenv("PROBE_DUMP")) {
-      if (c.seed) {   // a sweep configuration: the inputs are random, so the dump holds them (Q, K, V, O as hex bytes) and the parameters
+      if (c.seed || std::getenv("PROBE_SS")) {   // a sweep configuration (or any configuration under PROBE_SS): the inputs are random, so the dump holds them (Q, K, V, O as hex bytes) and the parameters
         const std::string tp = std::string(dir) + "/fp8attn_" + c.name + ".txt";
         if (FILE* f = std::fopen(tp.c_str(), "w")) {
           std::fprintf(f, "name %s\nB %d H %d Sq %d Skv %d D %d\ndq %.9g dk %.9g dv %.9g ds %.9g scale_s %.9g scale_o %.9g attn %.9g\namax_S %.9g amax_O %.9g\n",
@@ -385,6 +385,21 @@ int main() {
     for (float mag : {0.25f, 1.0f, 4.0f}) add("mag" + std::to_string(mag), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, mag, 0, 0, 0);
     const int sizes[][3] = {{8, 8, 64}, {16, 32, 16}, {4, 64, 32}, {32, 32, 64}, {1, 16, 16}};
     for (const auto& z : sizes) add("size" + std::to_string(z[0]) + "x" + std::to_string(z[1]) + "x" + std::to_string(z[2]), 1, 1, 1, 1 / base_ss, base_ss, 1, 1.0f, 1, z[0], z[1], z[2]);
+  }
+  if (std::getenv("PROBE_SS")) {   // scale_S values that are not powers of two (#664, #733): scale_S_100 is the one fixed configuration the unnormalised-P form misses on a B200
+    static std::deque<std::string> names2;
+    int seed = 100;
+    auto add = [&](const std::string& tag, float dq, float dk, float dv, float ds, float ss, float so, float at, float mag, int sq, int skv, int d) {
+      names2.push_back("ss_" + tag);
+      one_config(Cfg{names2.back().c_str(), dq, dk, dv, ds, ss, so, at, false, false, ++seed, sq, skv, d, mag});
+    };
+    for (float ss : {2.0f, 3.0f, 4.0f, 5.0f, 10.0f, 100.0f, 128.0f, 448.0f}) {
+      add("ds_inv_" + std::to_string((int)ss), 1, 1, 1, 1 / ss, ss, 1, 1.0f, 1, 0, 0, 0);       // descale_S = 1 / scale_S
+      add("ds_256_" + std::to_string((int)ss), 1, 1, 1, 1 / 256.0f, ss, 1, 1.0f, 1, 0, 0, 0);   // descale_S held at 1/256
+      add("ds_one_" + std::to_string((int)ss), 1, 1, 1, 1.0f, ss, 1, 1.0f, 1, 0, 0, 0);         // descale_S = 1
+    }
+    for (int rep = 0; rep < 4; ++rep) add("s100_orig_r" + std::to_string(rep), 0.5f, 0.25f, 2.0f, 0.01f, 100.0f, 4.0f, 0.25f, 1, 0, 0, 0);
+    for (int rep = 0; rep < 2; ++rep) add("s100_big_r" + std::to_string(rep), 1, 1, 1, 0.01f, 100.0f, 1, 1.0f, 1, 16, 32, 32);
   }
   cudnnDestroy(H);
   std::printf("%s\n", g_fails ? "FAIL" : "PASS");

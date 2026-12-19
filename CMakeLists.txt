@@ -5733,6 +5733,10 @@ add_test(NAME tcpapers_h100_card_replicas
 add_test(NAME tcpapers_fp8_attention_fit
          COMMAND sh -c "python3 -I -c 'import numpy' 2>/dev/null || { echo 'numpy is not installed here: fp8_attention_fit not run'; exit 0; }; exec python3 -I \"$0\" \"$1\" --check"
                  ${CMAKE_SOURCE_DIR}/tools/tcpapers/fp8_attention_fit.py ${CMAKE_SOURCE_DIR})
+# The B200's cuBLAS split-K scans of 2026-12-19 (raw `split_probe shape` rows, nvidia/tests/data/card/b200/probes/splitk-scan) held to the slice model's per-file disagreement counts
+# (tools/cublas_splitk/scan_check.py --check); standard library only, no GPU.
+add_test(NAME cublas_splitk_scan_check
+         COMMAND python3 -I ${CMAKE_SOURCE_DIR}/tools/cublas_splitk/scan_check.py ${CMAKE_SOURCE_DIR} --check)
 add_test(NAME pantheon_workloads
          COMMAND ${CMAKE_SOURCE_DIR}/tests/workloads/run_pantheon_workloads.sh)
 set_tests_properties(pantheon_workloads PROPERTIES
