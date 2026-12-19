@@ -1,0 +1,6 @@
+[04:18:25] start
+[04:21:38] toolkit ready
+[04:21:55] pip done
+[04:22:43] dnn_attention plain rc=0
+[04:22:46] dnn_attention logged rc=0
+[04:22:46] done
