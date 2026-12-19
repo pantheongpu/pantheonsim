@@ -135,6 +135,7 @@ VTEST(only_the_h100_profile_names_the_cublaslt_hopper_rules) {
   for (const auto& id : vgpu::available_gpus()) {
     VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_outer_vector_align, id == "nvidia/h100");
     VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_hopper_scale_n_any, id == "nvidia/h100");
+    VCHECK_EQ(vgpu::load_gpu(id).numerics.cublaslt_fp8_out_align, id == "nvidia/h100");   // lt_fp8d_sweep.txt, 2026-12-19
   }
 }
 

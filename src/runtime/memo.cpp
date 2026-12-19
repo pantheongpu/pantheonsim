@@ -587,6 +587,7 @@ Hash128 profile_hash(const DeviceProfile& p) {
   if (n.cudnn_rope_alone) h.u64(1);   // likewise
   if (n.cublaslt_outer_vector_align) h.str("cublaslt_outer_vector_align");   // likewise: only the profile that names it changes
   if (n.cublaslt_hopper_scale_n_any) h.str("cublaslt_hopper_scale_n_any");
+  if (n.cublaslt_fp8_out_align) h.str("cublaslt_fp8_out_align");
   return h.done();
 }
 

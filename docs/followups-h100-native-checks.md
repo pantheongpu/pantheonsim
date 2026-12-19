@@ -89,6 +89,29 @@ quantized-sum denominator), quantized-sum or fp16 denominators, f16 or f32 stage
 different input, so the B200 applies it differently (P scaled in the exponent, or a scale rounded to a power of two with a correction); **unknown**, and one card run with `PROBE_SWEEP=1` on a B200
 (scale_S 3, 5, 10, 100, 448 against 2, 4, 128) would separate those. Pinned in the fit's `--check` (3,129 bytes, 12 of 13), not a simulator rule.
 
+## The H100 probe run of 2026-12-19 (Lambda H100 80GB HBM3, driver 570.148.08, toolkit 13.0.88, cuDNN 9.29, cuBLASLt 13.3; one instance, about 17 minutes, $1.36)
+
+Raw logs: `nvidia/tests/data/card/h100/probes/` (`lt_fp8d_sweep.txt`, `lt_paths_2026-12-19.txt`, `dnn_attention_2026-12-19.txt`, `dnn_attention_cudnn_log.err.gz`, `dnn_attention_cudnn_info_tail.err.gz`,
+`fp8attn-probe_2026-12-19.log`, `fp8sweep_2026-12-19.log.gz`, `fp8dumps_2026-12-19.sha256`, `steps_2026-12-19.txt`). Driver: `nvidia/tools/h100_probes/remote2.sh`. The first run of the script stopped after the FP8-output sweep on an
+unset variable (`set -u`); the rest ran from a resume script with the same commands, and `steps_2026-12-19.txt` shows the join. The script is fixed in the repository.
+
+* **(a) FP8-output matmul, 576 rows (324 cells), measured.** E4M3 x E4M3, tensor-wise A and B scales, E4M3 D with a D scale and amax, BF16 C, A transposed: 432 rows are refused (`cublasLtMatmulAlgoGetHeuristic` returns 15, no
+  algorithm; `cublasLtMatmul` with a null algorithm returns 15 as well) and 144 accepted (matmul status 0). The refused rows are **exactly** those where `m % 16`, `k % 16` or `lda % 16` is non-zero: 0 violations in 576. `n` is free (3 to 32 all
+  accepted). The failing call of `lt_paths` (m 4, n 6, k 8, ld 8) is one of the refused rows, so it is the alignment of an FP8 matmul with an FP8 D, not the null algorithm, and not specific to outer-vector scales (which refuse at `m % 8`, `ld % 16`). The
+  per-cell raw statuses are in `lt_fp8d_sweep.txt`. **Inferred, not separable by the grid:** which of `m`, `ldc` and `ldd` refuses (lda = ldb and ldc = ldd in the grid, and ldc is a multiple of 16 whenever m is), and whether another Hopper does the same.
+  **Not a control:** the BF16-D column of the same sweep (same D scale pointer) is refused in all 576 rows with status 7 (INVALID_VALUE), so a D scale on a BF16 D is not a valid call; there is no accepted-BF16-D comparison in this file.
+  **Implemented:** profile key `numerics.cublaslt_fp8_out_align` (true only on `nvidia/h100`; `profile.hpp`, `profile.cpp`, the memo digest, `runtime_api.cpp` rule bit 8, `narrow_kernel_check`), replayed row for row by `e2e_lt_h100_rules`
+  (and accepted everywhere on the b200 profile in `e2e_lt_h100_rules_other`, which has no data for this call); `lt_paths` now expects the refusal at m 4 and checks the E4M3-out numbers at m 16, n 6, k 16 on any cc 9 device (a card passes
+  there per the sweep). Written without a build (`g++ -fsyntax-only` on the C++ parts only); CI is the first run.
+* **(b) raw SDPA backward with a sink: the cause is the probe's, measured.** With `CUDNN_LOGERR_DBG=1 CUDNN_LOGDEST_DBG=stderr` cuDNN says: `cudnnBackendExecute(): CUDNN_STATUS_BAD_PARAM; Reason: Execution plan requires 4608 bytes of workspace, but
+  workspace pointer is NULL` (`dnn_attention_cudnn_log.err.gz`). `dnn_attention.cpp` passed a null workspace. The card's refusal is therefore not a sink or stride rule. The check now reads `CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE` and allocates it
+  (the simulator reports 0, so nothing changes there). **Not re-run on a card after the fix** (the instance was gone); whether the sink backward then matches the reference is unknown. The card needs 4,608 bytes for this one shape; the simulator
+  models no workspace and no rule was written.
+* **(c) FP8 attention, confirmed on the card.** The existing probe, fixed and `PROBE_SWEEP=1`, was run again on the same card: all 13 raw O8 dumps are byte-identical to the committed ones (3,328 bytes) and all 36 sweep configurations have
+  identical Q, K, V and O hex (14,080 bytes), 17,408 of 17,408 bytes, so the card reproduces its own earlier output and the committed fit (`tcpapers_fp8_attention_fit`, 17,408 of 17,408 with the wgmma e4m3 sum) applies to this run. The 36-byte
+  difference of the exact-sum model is therefore not run-to-run noise. The size 1x16x16 case again returned status 0 without output ("did not run"), as before. New dumps are not committed (identical); their sha256 are in `fp8dumps_2026-12-19.sha256`.
+  Nothing new to implement: the rule and its replay (`e2e_dnn_fp8_attention_h100_card`) exist.
+
 ## #733 unknowns, what the saved data allows (2026-12-18, offline)
 
 * **(a) `lt_paths` FP8-output matmul, m 4 n 6 k 8, status 15.** Cannot be derived. The only sweep with a status per cell (`lt_rowwise_sweep.txt`, 576 cells) has a BF16 D and outer-vector scales; the failing call has an FP8 D and

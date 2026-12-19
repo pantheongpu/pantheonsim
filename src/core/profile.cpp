@@ -108,7 +108,7 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
         key != "tensor_sum_fp8_out_bits" && key != "tensor_sum_wgmma_fp8" && key != "tensor_sum_wgmma_fp8_chunk" &&
         key != "tensor_sum_wgmma_fp8_grid" && key != "tensor_sum_wgmma_fp8_out_bits" && key != "tensor_sum_wgmma" &&
         key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_tf32_min_mnk" &&
-        key != "cudnn_rope_alone" && key != "cublaslt_outer_vector_align" && key != "cublaslt_hopper_scale_n_any" && key != "cublaslt_outer_vector_refused")
+        key != "cudnn_rope_alone" && key != "cublaslt_outer_vector_align" && key != "cublaslt_hopper_scale_n_any" && key != "cublaslt_outer_vector_refused" && key != "cublaslt_fp8_out_align")
       fail(origin, "numerics: unknown key '" + key + "'");
   }
   // The tensor-core sum is read by the NVIDIA engines only. On another vendor's profile it would be a property nothing consults.
@@ -235,6 +235,7 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
   if (n.map.count("cudnn_rope_alone")) p.numerics.cudnn_rope_alone = get_bool(n, "cudnn_rope_alone", origin);
   if (n.map.count("cublaslt_outer_vector_align")) p.numerics.cublaslt_outer_vector_align = get_bool(n, "cublaslt_outer_vector_align", origin);
   if (n.map.count("cublaslt_outer_vector_refused")) p.numerics.cublaslt_outer_vector_refused = get_bool(n, "cublaslt_outer_vector_refused", origin);
+  if (n.map.count("cublaslt_fp8_out_align")) p.numerics.cublaslt_fp8_out_align = get_bool(n, "cublaslt_fp8_out_align", origin);
   if (n.map.count("cublaslt_hopper_scale_n_any")) p.numerics.cublaslt_hopper_scale_n_any = get_bool(n, "cublaslt_hopper_scale_n_any", origin);
   // The cuBLAS split-K table: optional; none, or the table measured on a T4 or an A10G.
   if (n.map.count("cublas_splitk")) {

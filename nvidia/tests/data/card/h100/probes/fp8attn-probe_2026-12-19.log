@@ -1,0 +1,383 @@
+== documented_test  (dq 0.5 dk 0.25 dv 2 descale_S 0.00390625 scale_S 256 scale_O 4 attn 0.25)
+   amax_S 0.323188454  amax_O 3.50442338
+   O8[h0,i0] 3c c7 4d c9 41 cb 49 be 4b c1 3c c7 4d c9 41 cb
+   O8[h0,i1] 46 38 51 c5 c5 cd 53 c7 23 cc 46 38 51 c5 c5 cd
+   O8[h0,i2] 52 c1 48 cd c0 28 56 ba cc d0 52 c1 48 cd c0 28
+   O8[h0,i3] 53 ad bb cf 4c c8 4c ca bc b4 53 ad bb cf 4c c8
+   O8[h0,i4] 4b c8 38 c1 4e bf 3e cb 48 c8 4b c8 38 c1 4e bf
+   O8[h0,i5] 3c c7 4d c9 41 cb 49 be 4b c1 3c c7 4d c9 41 cb
+   O8[h0,i6] 46 38 51 c5 c5 cd 53 c7 23 cc 46 38 51 c5 c5 cd
+   O8[h0,i7] 52 c1 48 cd c0 28 56 ba cc d0 52 c1 48 cd c0 28
+   O8[h1,i0] 46 c4 42 c4 4d ca 38 ca 4c be 46 c4 42 c4 4d ca
+   O8[h1,i1] 34 cd 3a 3e 54 c1 cb cf 54 c5 34 cd 3a 3e 54 c1
+   O8[h1,i2] cb cf 52 c1 47 cd bd a4 55 bc cb cf 52 c1 47 cd
+   O8[h1,i3] ba b4 53 b0 ba cf 4c c9 4c ca ba b4 53 b0 ba cf
+   O8[h1,i4] 45 c8 4d c7 30 c2 4e be 42 cc 45 c8 4d c7 30 c2
+   O8[h1,i5] 46 c4 42 c4 4d ca 38 ca 4c be 46 c4 42 c4 4d ca
+   O8[h1,i6] 34 cd 3a 3e 54 c1 cb cf 54 c5 34 cd 3a 3e 54 c1
+   O8[h1,i7] cb cf 52 c1 47 cd bd a4 55 bc cb cf 52 c1 47 cd
+   documented     145 of 256 bytes match
+   no_quant_P     177 of 256 bytes match
+   P8_unscaled    145 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          116 of 256 bytes match
+   fp16_O         145 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            17 of 256 bytes match
+   hdsd            14 of 256 bytes match
+== scale_O_1  (dq 0.5 dk 0.25 dv 2 descale_S 0.00390625 scale_S 256 scale_O 1 attn 0.25)
+   amax_S 0.323188454  amax_O 3.50442338
+   O8[h0,i0] 2c b7 3d b9 31 bb 39 ae 3b b1 2c b7 3d b9 31 bb
+   O8[h0,i1] 36 28 41 b5 b5 bd 43 b7 13 bc 36 28 41 b5 b5 bd
+   O8[h0,i2] 42 b1 38 bd b0 18 46 aa bc c0 42 b1 38 bd b0 18
+   O8[h0,i3] 43 9d ab bf 3c b8 3c ba ac a4 43 9d ab bf 3c b8
+   O8[h0,i4] 3b b8 28 b1 3e af 2e bb 38 b8 3b b8 28 b1 3e af
+   O8[h0,i5] 2c b7 3d b9 31 bb 39 ae 3b b1 2c b7 3d b9 31 bb
+   O8[h0,i6] 36 28 41 b5 b5 bd 43 b7 13 bc 36 28 41 b5 b5 bd
+   O8[h0,i7] 42 b1 38 bd b0 18 46 aa bc c0 42 b1 38 bd b0 18
+   O8[h1,i0] 36 b4 32 b4 3d ba 28 ba 3c ae 36 b4 32 b4 3d ba
+   O8[h1,i1] 24 bd 2a 2e 44 b1 bb bf 44 b5 24 bd 2a 2e 44 b1
+   O8[h1,i2] bb bf 42 b1 37 bd ad 94 45 ac bb bf 42 b1 37 bd
+   O8[h1,i3] aa a4 43 a0 aa bf 3c b9 3c ba aa a4 43 a0 aa bf
+   O8[h1,i4] 35 b8 3d b7 20 b2 3e ae 32 bc 35 b8 3d b7 20 b2
+   O8[h1,i5] 36 b4 32 b4 3d ba 28 ba 3c ae 36 b4 32 b4 3d ba
+   O8[h1,i6] 24 bd 2a 2e 44 b1 bb bf 44 b5 24 bd 2a 2e 44 b1
+   O8[h1,i7] bb bf 42 b1 37 bd ad 94 45 ac bb bf 42 b1 37 bd
+   documented     145 of 256 bytes match
+   no_quant_P     177 of 256 bytes match
+   P8_unscaled    145 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O     145 of 256 bytes match
+   scale_O_twice  145 of 256 bytes match
+   rz_O8          116 of 256 bytes match
+   fp16_O         145 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            17 of 256 bytes match
+   hdsd            14 of 256 bytes match
+== scale_O_16  (dq 0.5 dk 0.25 dv 2 descale_S 0.00390625 scale_S 256 scale_O 16 attn 0.25)
+   amax_S 0.323188454  amax_O 3.50442338
+   O8[h0,i0] 4c d7 5d d9 51 db 59 ce 5b d1 4c d7 5d d9 51 db
+   O8[h0,i1] 56 48 61 d5 d5 dd 63 d7 33 dc 56 48 61 d5 d5 dd
+   O8[h0,i2] 62 d1 58 dd d0 38 66 ca dc e0 62 d1 58 dd d0 38
+   O8[h0,i3] 63 bd cb df 5c d8 5c da cc c4 63 bd cb df 5c d8
+   O8[h0,i4] 5b d8 48 d1 5e cf 4e db 58 d8 5b d8 48 d1 5e cf
+   O8[h0,i5] 4c d7 5d d9 51 db 59 ce 5b d1 4c d7 5d d9 51 db
+   O8[h0,i6] 56 48 61 d5 d5 dd 63 d7 33 dc 56 48 61 d5 d5 dd
+   O8[h0,i7] 62 d1 58 dd d0 38 66 ca dc e0 62 d1 58 dd d0 38
+   O8[h1,i0] 56 d4 52 d4 5d da 48 da 5c ce 56 d4 52 d4 5d da
+   O8[h1,i1] 44 dd 4a 4e 64 d1 db df 64 d5 44 dd 4a 4e 64 d1
+   O8[h1,i2] db df 62 d1 57 dd cd b4 65 cc db df 62 d1 57 dd
+   O8[h1,i3] ca c4 63 c0 ca df 5c d9 5c da ca c4 63 c0 ca df
+   O8[h1,i4] 55 d8 5d d7 40 d2 5e ce 52 dc 55 d8 5d d7 40 d2
+   O8[h1,i5] 56 d4 52 d4 5d da 48 da 5c ce 56 d4 52 d4 5d da
+   O8[h1,i6] 44 dd 4a 4e 64 d1 db df 64 d5 44 dd 4a 4e 64 d1
+   O8[h1,i7] db df 62 d1 57 dd cd b4 65 cc db df 62 d1 57 dd
+   documented     145 of 256 bytes match
+   no_quant_P     177 of 256 bytes match
+   P8_unscaled    145 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          116 of 256 bytes match
+   fp16_O         145 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            17 of 256 bytes match
+   hdsd            14 of 256 bytes match
+== scale_S_16  (dq 0.5 dk 0.25 dv 2 descale_S 0.0625 scale_S 16 scale_O 4 attn 0.25)
+   amax_S 0.323188454  amax_O 3.50442338
+   O8[h0,i0] 3c c7 4d c9 41 cb 49 be 4b c1 3c c7 4d c9 41 cb
+   O8[h0,i1] 46 38 51 c5 c5 cd 53 c7 23 cc 46 38 51 c5 c5 cd
+   O8[h0,i2] 52 c1 48 cd c0 28 56 ba cc d0 52 c1 48 cd c0 28
+   O8[h0,i3] 53 ad bb cf 4c c8 4c ca bc b4 53 ad bb cf 4c c8
+   O8[h0,i4] 4b c8 38 c1 4e bf 3e cb 48 c8 4b c8 38 c1 4e bf
+   O8[h0,i5] 3c c7 4d c9 41 cb 49 be 4b c1 3c c7 4d c9 41 cb
+   O8[h0,i6] 46 38 51 c5 c5 cd 53 c7 23 cc 46 38 51 c5 c5 cd
+   O8[h0,i7] 52 c1 48 cd c0 28 56 ba cc d0 52 c1 48 cd c0 28
+   O8[h1,i0] 46 c4 42 c4 4d ca 38 ca 4c be 46 c4 42 c4 4d ca
+   O8[h1,i1] 34 cd 3a 3e 54 c1 cb cf 54 c5 34 cd 3a 3e 54 c1
+   O8[h1,i2] cb cf 52 c1 47 cd bd a4 55 bc cb cf 52 c1 47 cd
+   O8[h1,i3] ba b4 53 b0 ba cf 4c c9 4c ca ba b4 53 b0 ba cf
+   O8[h1,i4] 45 c8 4d c7 30 c2 4e be 42 cc 45 c8 4d c7 30 c2
+   O8[h1,i5] 46 c4 42 c4 4d ca 38 ca 4c be 46 c4 42 c4 4d ca
+   O8[h1,i6] 34 cd 3a 3e 54 c1 cb cf 54 c5 34 cd 3a 3e 54 c1
+   O8[h1,i7] cb cf 52 c1 47 cd bd a4 55 bc cb cf 52 c1 47 cd
+   documented     145 of 256 bytes match
+   no_quant_P     177 of 256 bytes match
+   P8_unscaled    145 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          116 of 256 bytes match
+   fp16_O         145 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            17 of 256 bytes match
+   hdsd            14 of 256 bytes match
+== scale_S_100  (dq 0.5 dk 0.25 dv 2 descale_S 0.01 scale_S 100 scale_O 4 attn 0.25)
+   amax_S 0.323188484  amax_O 3.4107573
+   O8[h0,i0] 3c c7 4d c9 40 cb 49 be 4b c2 3c c7 4d c9 40 cb
+   O8[h0,i1] 46 38 51 c5 c4 cc 52 c7 21 cb 46 38 51 c5 c4 cc
+   O8[h0,i2] 51 c0 48 cc c1 1f 56 ba cb d0 51 c0 48 cc c1 1f
+   O8[h0,i3] 52 ab ba ce 4b c8 4c ca b9 b4 52 ab ba ce 4b c8
+   O8[h0,i4] 4c c7 38 c2 4e c0 41 cb 47 c8 4c c7 38 c2 4e c0
+   O8[h0,i5] 3c c7 4d c9 40 cb 49 be 4b c2 3c c7 4d c9 40 cb
+   O8[h0,i6] 46 38 51 c5 c4 cc 52 c7 21 cb 46 38 51 c5 c4 cc
+   O8[h0,i7] 51 c0 48 cc c1 1f 56 ba cb d0 51 c0 48 cc c1 1f
+   O8[h1,i0] 46 c4 42 c3 4d ca 35 cb 4c be 46 c4 42 c3 4d ca
+   O8[h1,i1] 36 cd 3b 3c 53 c1 cb ce 53 c5 36 cd 3b 3c 53 c1
+   O8[h1,i2] ca cf 52 c0 47 cd bc ad 55 bd ca cf 52 c0 47 cd
+   O8[h1,i3] b9 b3 52 ae b8 cf 4b c9 4c ca b9 b3 52 ae b8 cf
+   O8[h1,i4] 44 c7 4d c6 1d c2 4e bd 41 cc 44 c7 4d c6 1d c2
+   O8[h1,i5] 46 c4 42 c3 4d ca 35 cb 4c be 46 c4 42 c3 4d ca
+   O8[h1,i6] 36 cd 3b 3c 53 c1 cb ce 53 c5 36 cd 3b 3c 53 c1
+   O8[h1,i7] ca cf 52 c0 47 cd bc ad 55 bd ca cf 52 c0 47 cd
+   documented     132 of 256 bytes match
+   no_quant_P     133 of 256 bytes match
+   P8_unscaled    136 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          145 of 256 bytes match
+   fp16_O         132 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            24 of 256 bytes match
+   hdsd            10 of 256 bytes match
+== scale_O_3  (dq 0.5 dk 0.25 dv 2 descale_S 0.00390625 scale_S 256 scale_O 3 attn 0.25)
+   amax_S 0.323188454  amax_O 3.50442362
+   O8[h0,i0] 39 c3 4a c6 3d c9 45 ba 48 be 39 c3 4a c6 3d c9
+   O8[h0,i1] 42 34 4e c2 c2 ca 50 c3 20 c9 42 34 4e c2 c2 ca
+   O8[h0,i2] 4f be 44 ca bc 24 53 b8 c9 cc 4f be 44 ca bc 24
+   O8[h0,i3] 50 a9 b8 cb 49 c4 49 c8 b9 b1 50 a9 b8 cb 49 c4
+   O8[h0,i4] 48 c4 34 bd 4b bc 3b c9 45 c4 48 c4 34 bd 4b bc
+   O8[h0,i5] 39 c3 4a c6 3d c9 45 ba 48 be 39 c3 4a c6 3d c9
+   O8[h0,i6] 42 34 4e c2 c2 ca 50 c3 20 c9 42 34 4e c2 c2 ca
+   O8[h0,i7] 4f be 44 ca bc 24 53 b8 c9 cc 4f be 44 ca bc 24
+   O8[h1,i0] 43 c1 40 c1 4a c6 35 c8 49 ba 43 c1 40 c1 4a c6
+   O8[h1,i1] 31 ca 37 3a 51 bd c9 cb 51 c2 31 ca 37 3a 51 bd
+   O8[h1,i2] c8 cb 4f bd 43 ca b9 a1 52 b9 c8 cb 4f bd 43 ca
+   O8[h1,i3] b8 b1 50 ac b8 cb 49 c5 49 c8 b8 b1 50 ac b8 cb
+   O8[h1,i4] 42 c5 4a c3 2c bf 4b ba 3f c9 42 c5 4a c3 2c bf
+   O8[h1,i5] 43 c1 40 c1 4a c6 35 c8 49 ba 43 c1 40 c1 4a c6
+   O8[h1,i6] 31 ca 37 3a 51 bd c9 cb 51 c2 31 ca 37 3a 51 bd
+   O8[h1,i7] c8 cb 4f bd 43 ca b9 a1 52 b9 c8 cb 4f bd 43 ca
+   documented     140 of 256 bytes match
+   no_quant_P     178 of 256 bytes match
+   P8_unscaled    140 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    2 of 256 bytes match
+   rz_O8           80 of 256 bytes match
+   fp16_O         140 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            21 of 256 bytes match
+   hdsd            11 of 256 bytes match
+== descale_V_1  (dq 0.5 dk 0.25 dv 1 descale_S 0.00390625 scale_S 256 scale_O 4 attn 0.25)
+   amax_S 0.323188454  amax_O 1.75221169
+   O8[h0,i0] 34 bf 45 c1 39 c3 41 b6 43 b9 34 bf 45 c1 39 c3
+   O8[h0,i1] 3e 30 49 bd bd c5 4b bf 1b c4 3e 30 49 bd bd c5
+   O8[h0,i2] 4a b9 40 c5 b8 20 4e b2 c4 c8 4a b9 40 c5 b8 20
+   O8[h0,i3] 4b a5 b3 c7 44 c0 44 c2 b4 ac 4b a5 b3 c7 44 c0
+   O8[h0,i4] 43 c0 30 b9 46 b7 36 c3 40 c0 43 c0 30 b9 46 b7
+   O8[h0,i5] 34 bf 45 c1 39 c3 41 b6 43 b9 34 bf 45 c1 39 c3
+   O8[h0,i6] 3e 30 49 bd bd c5 4b bf 1b c4 3e 30 49 bd bd c5
+   O8[h0,i7] 4a b9 40 c5 b8 20 4e b2 c4 c8 4a b9 40 c5 b8 20
+   O8[h1,i0] 3e bc 3a bc 45 c2 30 c2 44 b6 3e bc 3a bc 45 c2
+   O8[h1,i1] 2c c5 32 36 4c b9 c3 c7 4c bd 2c c5 32 36 4c b9
+   O8[h1,i2] c3 c7 4a b9 3f c5 b5 9c 4d b4 c3 c7 4a b9 3f c5
+   O8[h1,i3] b2 ac 4b a8 b2 c7 44 c1 44 c2 b2 ac 4b a8 b2 c7
+   O8[h1,i4] 3d c0 45 bf 28 ba 46 b6 3a c4 3d c0 45 bf 28 ba
+   O8[h1,i5] 3e bc 3a bc 45 c2 30 c2 44 b6 3e bc 3a bc 45 c2
+   O8[h1,i6] 2c c5 32 36 4c b9 c3 c7 4c bd 2c c5 32 36 4c b9
+   O8[h1,i7] c3 c7 4a b9 3f c5 b5 9c 4d b4 c3 c7 4a b9 3f c5
+   documented     145 of 256 bytes match
+   no_quant_P     177 of 256 bytes match
+   P8_unscaled    145 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          116 of 256 bytes match
+   fp16_O         145 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd            17 of 256 bytes match
+   hdsd            14 of 256 bytes match
+== unit_scales  (dq 1 dk 1 dv 1 descale_S 1 scale_S 1 scale_O 1 attn 1)
+   amax_S 1  amax_O 3
+   O8[h0,i0] c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8
+   O8[h0,i1] b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0
+   O8[h0,i2] 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38
+   O8[h0,i3] 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0
+   O8[h0,i4] 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28
+   O8[h0,i5] c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8
+   O8[h0,i6] b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0
+   O8[h0,i7] 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38
+   O8[h1,i0] 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0
+   O8[h1,i1] 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28
+   O8[h1,i2] c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8
+   O8[h1,i3] b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0
+   O8[h1,i4] 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38
+   O8[h1,i5] 44 28 c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0
+   O8[h1,i6] 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8 b8 38 44 28
+   O8[h1,i7] c0 c0 40 b0 30 b8 b8 38 44 28 c0 c0 40 b0 30 b8
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S   256 of 256 bytes match
+   no_scale_O     256 of 256 bytes match
+   scale_O_twice  256 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P        96 of 256 bytes match
+   bshd            64 of 256 bytes match
+   hdsd            41 of 256 bytes match
+== uniform_dv1_so1  (dq 1 dk 1 dv 1 descale_S 0.00390625 scale_S 256 scale_O 1 attn 0.25, Q = 0, V constant along the sequence)
+   amax_S 0.125  amax_O 3
+   O8[h0,i0] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i1] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i2] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i3] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i4] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i5] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i6] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h0,i7] 38 b8 30 b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44
+   O8[h1,i0] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i1] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i2] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i3] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i4] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i5] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i6] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   O8[h1,i7] b0 40 c0 28 44 38 b8 30 b0 40 c0 28 44 38 b8 30
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O     256 of 256 bytes match
+   scale_O_twice  256 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd           128 of 256 bytes match
+   hdsd            32 of 256 bytes match
+   closed_form    256 of 256 bytes match (O8 = E4M3(V descale_V scale_O), no softmax involved)
+== uniform_dv2_so1  (dq 1 dk 1 dv 2 descale_S 0.00390625 scale_S 256 scale_O 1 attn 0.25, Q = 0, V constant along the sequence)
+   amax_S 0.125  amax_O 6
+   O8[h0,i0] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i1] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i2] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i3] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i4] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i5] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i6] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i7] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h1,i0] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i1] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i2] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i3] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i4] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i5] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i6] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i7] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O     256 of 256 bytes match
+   scale_O_twice  256 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd           128 of 256 bytes match
+   hdsd            32 of 256 bytes match
+   closed_form    256 of 256 bytes match (O8 = E4M3(V descale_V scale_O), no softmax involved)
+== uniform_dv1_so4  (dq 1 dk 1 dv 1 descale_S 0.00390625 scale_S 256 scale_O 4 attn 0.25, Q = 0, V constant along the sequence)
+   amax_S 0.125  amax_O 3
+   O8[h0,i0] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i1] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i2] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i3] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i4] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i5] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i6] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h0,i7] 48 c8 40 c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54
+   O8[h1,i0] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i1] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i2] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i3] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i4] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i5] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i6] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   O8[h1,i7] c0 50 d0 38 54 48 c8 40 c0 50 d0 38 54 48 c8 40
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd           128 of 256 bytes match
+   hdsd            32 of 256 bytes match
+   closed_form    256 of 256 bytes match (O8 = E4M3(V descale_V scale_O), no softmax involved)
+== uniform_dv2_so4  (dq 1 dk 1 dv 2 descale_S 0.00390625 scale_S 256 scale_O 4 attn 0.25, Q = 0, V constant along the sequence)
+   amax_S 0.125  amax_O 6
+   O8[h0,i0] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i1] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i2] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i3] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i4] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i5] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i6] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h0,i7] 50 d0 48 c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c
+   O8[h1,i0] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i1] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i2] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i3] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i4] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i5] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i6] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   O8[h1,i7] c8 58 d8 40 5c 50 d0 48 c8 58 d8 40 5c 50 d0 48
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S     0 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd           128 of 256 bytes match
+   hdsd            32 of 256 bytes match
+   closed_form    256 of 256 bytes match (O8 = E4M3(V descale_V scale_O), no softmax involved)
+== uniform_dv1_so2_ss1  (dq 1 dk 1 dv 1 descale_S 1 scale_S 1 scale_O 2 attn 0.25, Q = 0, V constant along the sequence)
+   amax_S 0.125  amax_O 3
+   O8[h0,i0] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i1] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i2] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i3] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i4] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i5] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i6] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h0,i7] 40 c0 38 b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c
+   O8[h1,i0] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i1] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i2] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i3] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i4] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i5] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i6] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   O8[h1,i7] b8 48 c8 30 4c 40 c0 38 b8 48 c8 30 4c 40 c0 38
+   documented     256 of 256 bytes match
+   no_quant_P     256 of 256 bytes match
+   P8_unscaled    256 of 256 bytes match
+   no_descale_S   256 of 256 bytes match
+   no_scale_O       0 of 256 bytes match
+   scale_O_twice    0 of 256 bytes match
+   rz_O8          256 of 256 bytes match
+   fp16_O         256 of 256 bytes match
+   rowmax_P         0 of 256 bytes match
+   bshd           128 of 256 bytes match
+   hdsd            32 of 256 bytes match
+   closed_form    256 of 256 bytes match (O8 = E4M3(V descale_V scale_O), no softmax involved)
+PASS

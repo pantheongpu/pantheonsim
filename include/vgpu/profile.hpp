@@ -343,6 +343,10 @@ struct Numerics {
   // numerics.cublaslt_outer_vector_refused: the same matmul is refused (CUBLAS_STATUS_NOT_SUPPORTED, no algorithm) at EVERY shape: a B200 refused all 576
   // cells of the sweep that an H100 answers by alignment. Optional; absent is false. Takes precedence over cublaslt_outer_vector_align.
   bool cublaslt_outer_vector_refused = false;
+  // numerics.cublaslt_fp8_out_align: cuBLASLt's matmul of two FP8 operands with tensor-wise scales into an E4M3 D (with a D scale and amax) is refused with
+  // CUBLAS_STATUS_NOT_SUPPORTED unless m, k and the leading dimensions of A, B, C and D are all multiples of 16 (nvidia/src/cublaslt_api.cpp narrow_kernel_check;
+  // n is free). Measured on an H100 (576 sweep rows, no exception). Optional; absent is false (accepted at any shape, the documentation-derived behaviour).
+  bool cublaslt_fp8_out_align = false;
 };
 
 // What a value in a profile rests on. Exactly four classes; a key carries at most one.

@@ -873,12 +873,18 @@ static void raw_sdpa_backward(cudnnHandle_t handle) {
   std::vector<void*> ptrs{Q->d->p, K->d->p, V->d->p, O->d->p, dO->d->p, Stats->d->p, dQ->d->p, dK->d->p, dV->d->p, &scale, Sink->d->p, dSink->d->p};
   Desc vp = make_desc(CUDNN_BACKEND_VARIANT_PACK_DESCRIPTOR);
   void* ws = nullptr;
+  // The plan says how much workspace it needs; the H100 (cuDNN 9.29, 2026-12-19, nvidia/tests/data/card/h100/probes/dnn_attention_cudnn_log.err.gz) answered the
+  // first version of this check, which passed a null workspace, with BAD_PARAM: "Execution plan requires 4608 bytes of workspace, but workspace pointer is NULL".
+  int64_t ws_bytes = 0, ws_count = 0;
+  cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64, 1, &ws_count, &ws_bytes);
+  if (ws_bytes > 0) cudaMalloc(&ws, static_cast<size_t>(ws_bytes));
   set_attr(vp, CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS, CUDNN_TYPE_VOID_PTR, static_cast<int64_t>(ptrs.size()), ptrs.data());
   set_attr(vp, CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS, CUDNN_TYPE_INT64, static_cast<int64_t>(uids.size()), uids.data());
   set_attr(vp, CUDNN_ATTR_VARIANT_PACK_WORKSPACE, CUDNN_TYPE_VOID_PTR, 1, &ws);
   cudnnBackendFinalize(vp);
   const cudnnStatus_t st = cudnnBackendExecute(handle, plan, vp);
   cudaDeviceSynchronize();
+  if (ws) cudaFree(ws);
   if (st != CUDNN_STATUS_SUCCESS)   // the card's refusal, kept in the log (the H100 failed this check and the reason was not printed)
     std::printf("     %s: cudnnBackendExecute returned %d (%s), cudaDeviceSynchronize %s\n", c.name.c_str(), (int)st, cudnnGetErrorString(st),
                 cudaGetErrorString(cudaGetLastError()));
