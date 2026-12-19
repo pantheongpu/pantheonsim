@@ -277,8 +277,9 @@ static void one_config(const Cfg& c) {
       size_t same = 0;
       for (size_t i = 0; i < got.size(); ++i) same += got[i] == want[i];
       std::printf("   %-14s %3zu of %zu bytes match\n", kVariantName[var], same, got.size());
-      // On the simulator the documented formulas are the model, so the probe itself is checked there.
-      if (var == DOCUMENTED && std::getenv("VGPU_GPU") && same != got.size()) {
+      // On a simulated profile without the wgmma sum rule (numerics.tensor_sum_wgmma_fp8) the documented formulas are the model, so the probe
+      // itself is checked there. The h100 profile names it and reproduces the card's bytes instead (dnn_fp8_attention_h100_card.cpp).
+      if (var == DOCUMENTED && std::getenv("VGPU_GPU") && !std::strstr(std::getenv("VGPU_GPU"), "h100") && same != got.size()) {
         std::printf("FAIL the documented row does not match on the simulator\n");
         ++g_fails;
       }
