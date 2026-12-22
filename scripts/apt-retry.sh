@@ -22,6 +22,13 @@ for ((n = 1; n <= attempts; n++)); do
   [[ $n == "$attempts" ]] && break
   echo "::warning::apt-get $1 failed or timed out (attempt $n of $attempts); trying another mirror"
   $sudo dpkg --configure -a || true
+  # A hosted runner image also lists Microsoft's repository, which nothing here installs from: when it answers 403,
+  # every update fails on it whatever the Ubuntu mirror. Set it aside, on those throwaway machines only.
+  if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+    for f in $(grep -l packages.microsoft.com /etc/apt/sources.list.d/* 2>/dev/null); do
+      $sudo mv "$f" "$f.disabled"
+    done
+  fi
   "$here/apt-mirror-fallback.sh" --next || echo "::warning::no other mirror; retrying the same one"
   if [[ $1 != update ]]; then
     $sudo env DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o Acquire::Retries=3 -o DPkg::Lock::Timeout=300 update -qq || true
