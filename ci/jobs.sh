@@ -36,7 +36,9 @@
 # see, waits (CI_MEM_WAIT_SECS) while the shares already taken leave no room, lets the machine
 # settle (CI_MEM_SETTLE_SECS) so a job that just started is counted, and only then samples the
 # memory. The ledger is a file under CI_RESERVE_DIR, edited under flock; a share is the profile's
-# minimum, and the capacity is CI_RESERVE_CAPACITY_GIB (default 5: one heavy job at a time, a
+# minimum. While it holds a share, the number of jobs counts only an equal part of the machine's
+# free memory for each share held: two sanitizer jobs that started together on server2 each took
+# all of it, ran three links each and were both killed (run 51179210430). The capacity is CI_RESERVE_CAPACITY_GIB (default 5: one heavy job at a time, a
 # host with room for two sets 10;
 # the default is 10 on the AWS burst runners, RUNNER_NAME burst-*). --release gives the share back; a share a killed runner never
 # released expires after CI_RESERVE_TTL_SECS (default 4 hours), or sooner: a waiting --check asks
@@ -207,6 +209,13 @@ ledger_open() {
   [[ -w $reserve_dir ]] || chmod 0777 "$reserve_dir" 2>/dev/null || sudo -n chmod 0777 "$reserve_dir" 2>/dev/null
   [[ -e $ledger ]] || { : >> "$ledger" 2>/dev/null && chmod 0666 "$ledger" 2>/dev/null; }
   [[ -w $ledger ]] || { echo "cannot write $ledger"; return 1; }
+}
+
+# holders ID: how many live shares the ledger has, when ID holds one of them; 1 otherwise.
+holders() {
+  local n=""
+  [[ -r $ledger ]] && n=$(awk -v now="$(now)" -v id="$1" '$3 > now { n++; if ($1 == id) mine = 1 } END { print (mine ? n : 1) }' "$ledger" 2>/dev/null)
+  echo "${n:-1}"
 }
 
 # ledger_edit ID MIB CAP_MIB TTL: under the lock, drop expired entries and ID's own, add ID
@@ -384,6 +393,8 @@ fi
 n=$(cpus)
 is_pos_int "$n" || n=1
 if [[ -n $av ]]; then
+  # The machine's free memory is shared with the other heavy jobs in the ledger; a cgroup's headroom is this job's own.
+  [[ $src == MemAvailable && ${CI_RESERVE:-1} != 0 ]] && kib=$(( kib / $(holders "$(reserve_id)") ))
   per_kib=$(awk -v g="$per" 'BEGIN { printf "%d", g * 1048576 }')
   by_mem=$(( kib / per_kib ))
   (( by_mem < n )) && n=$by_mem

@@ -23,6 +23,9 @@ shim=$(mktemp -d)
 cp -L "$VGPU_BUILD_DIR"/shim/* "$shim"/
 export LD_LIBRARY_PATH="$shim:$ROCM_RUN/opt/rocm-7.1.0/lib:$CLIENT"
 export VGPU_GPU=$gpu VGPU_QUIET=1 GTEST_TOTAL_SHARDS=$total
+# rocblas-test aborts the whole shard when one test takes longer than this (its default is 600 s). The large bfloat16
+# matrix tests do, now that they follow the card's rounding element by element.
+export ROCBLAS_TEST_TIMEOUT=${ROCBLAS_TEST_TIMEOUT:-2400}
 cd "$CLIENT"
 run() {
   GTEST_SHARD_INDEX=$1 timeout 3600 ./rocblas-test --gtest_filter="$f" --gtest_brief=1 > "$logs/$1.log" 2>&1

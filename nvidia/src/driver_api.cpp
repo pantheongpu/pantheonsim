@@ -1919,13 +1919,24 @@ static void check_ptx_image(const char* text, size_t len) {
                             "; current version is '", kPtxMajor, ".", kPtxMinor, "'");
 }
 
+// An image's first four bytes, as far as it may be read: PTX is a C string and can be shorter than that, while no
+// binary image's magic has a NUL in it. The bytes past a NUL stay zero.
+static uint32_t image_magic(const void* image) {
+  const auto* p = static_cast<const unsigned char*>(image);
+  unsigned char b[4] = {};
+  for (int i = 0; i < 4 && (b[i] = p[i]) != 0; ++i) {
+  }
+  uint32_t magic;
+  std::memcpy(&magic, b, 4);
+  return magic;
+}
+
 static CUresult cuModuleLoadData_impl(CUmodule* module, const void* image) {
   return api("cuModuleLoadData", true, false, [&](ShimState& s) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
     const char* text = static_cast<const char*>(image);
     std::string extracted;
-    uint32_t magic = 0;
-    std::memcpy(&magic, image, 4);
+    const uint32_t magic = image_magic(image);
     int dev = current_device(s);
     uint64_t mid = 0;
     std::vector<uint8_t> loaded_cubin;   // the module's code, when it is a cubin (for a profiler)
@@ -3137,8 +3148,7 @@ static CUresult cuLibraryLoadData_impl(void** library, const void* code, void* j
   (void)numLibraryOptions;
   return api("cuLibraryLoadData", true, false, [&](ShimState& s) {
     if (!library || !code) return CUDA_ERROR_INVALID_VALUE;
-    uint32_t magic = 0;
-    std::memcpy(&magic, code, 4);
+    const uint32_t magic = image_magic(code);
     LibRec lib;
     if (magic == 0x466243B1u || magic == 0xBA55ED50u) {
       lib.ptx = best_ptx(code);
