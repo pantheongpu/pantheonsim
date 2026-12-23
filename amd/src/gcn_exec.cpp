@@ -741,14 +741,9 @@ struct Machine {
   // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
   __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
     float acc = static_cast<float>(c);
-    for (uint32_t t = 0; t < k; ++t) {
-      const float x = static_cast<float>(a[t]), y = static_cast<float>(b[t * bstride]);
-#if defined(__x86_64__)
-      acc = std::fma(x, y, acc);
-#else
-      acc = nan_fma<0>(x, y, acc);   // (GCC swaps the factors of the call above, so x's NaN comes first there: the recorded bits)
-#endif
-    }
+    // (nan_fma, not std::fma: which factor's NaN comes out of the library's call depends on the order the compiler passes them in, which
+    // moves with the code around it; A's comes first in the recorded bits.)
+    for (uint32_t t = 0; t < k; ++t) acc = nan_fma<0>(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
     return acc;
   }
   bool khattak_for(char in, char in_b, char out, khattak::Model& m, uint32_t k = 0) const {
