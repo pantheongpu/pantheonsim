@@ -269,8 +269,12 @@ run() {
         else result "$name" known "$secs" "$detail; known, $kclass: $kreason ($kfix)"; fi
       done < <(entries) ;;
     hecbench)
-      while IFS='|' read -r d args card; do
+      while IFS='|' read -r d args card need; do
         log="$report/logs/$d.log"
+        avail=$("$here/../jobs.sh" --available)
+        if [[ -n $need ]] && awk -v a="$avail" -v n="$need" 'BEGIN { exit !(a + 0 < n + 0) }'; then
+          result "$d" known 0 "not run: it needs $need GiB of memory and $avail GiB are available"; continue
+        fi
         mk="src/$d/Makefile"; prog=$(awk -F'= *' '/^program/{print $2; exit}' "$mk" 2>/dev/null)
         exe=$(ls "src/$d" 2>/dev/null | grep -xE "main|${prog:-main}" | head -1)
         [[ -n $exe && -x src/$d/$exe ]] || { result "$d" FAIL 0 "did not build"; continue; }
@@ -346,12 +350,12 @@ run() {
         # shellcheck disable=SC2086
         run_one "$name" . "$log" ./gpu_burn $args
         if [[ $rc != 0 ]]; then result "$name" FAIL "$secs" "exit $rc"
-        elif grep -qE 'FAULTY|errors' "$log"; then result "$name" FAIL "$secs" "reported errors"
+        elif grep -qE 'FAULTY|errors: *-?[1-9]' "$log"; then result "$name" FAIL "$secs" "reported errors"
         elif ! grep -qF -- "$marker" "$log"; then result "$name" FAIL "$secs" "no \"$marker\""
         else result "$name" ok "$secs" ""; fi
       done < <(entries) ;;
   esac
-  known_msg=""; (( known_n )) && known_msg=", $known_n known differences"
+  known_msg=""; (( known_n )) && known_msg=", $known_n known differences"; [[ $suite == hecbench && -n $known_msg ]] && known_msg=", $known_n not run (memory)"
   {
     if [[ $mode == digest ]]; then echo "### $suite on $gpu, SASS against PTX: $((total - fails)) of $total leave the same memory"
     else echo "### $suite on $gpu: $((total - fails - known_n)) of $total ${verdict:-as on the RTX 3060}$known_msg"; fi
@@ -362,7 +366,9 @@ run() {
       echo
     fi
     if (( known_n )); then
-      echo "Known differences (ci/external/$suite-known.txt; a program that starts matching fails the job until it is taken off):"; echo
+      if [[ $suite == hecbench ]]; then echo "Not run, for lack of memory on this machine (the fourth column of ci/external/hecbench.txt):"
+      else echo "Known differences (ci/external/$suite-known.txt; a program that starts matching fails the job until it is taken off):"; fi
+      echo
       echo "| program | seconds | what differs, why, and what fixes it |"; echo "|---|---|---|"
       awk -F'\t' '$2 == "known" {printf "| %s | %s | %s |\n", $1, $3, $4}' "$report/results.tsv"
       echo

@@ -4996,6 +4996,9 @@ set_tests_properties(lint_cudnn_header_fetch PROPERTIES TIMEOUT 300)
 # job that cannot fit; synthetic meminfo and cgroup files stand in for the machine.
 add_test(NAME lint_ci_jobs COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_ci_jobs.sh)
 set_tests_properties(lint_ci_jobs PROPERTIES TIMEOUT 120)
+# ci/external/suites.sh's verdicts, on stand-in programs: gpu-burn's "errors: 0", and a benchmark too large for the machine.
+add_test(NAME lint_external_suites COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_external_suites.sh)
+set_tests_properties(lint_external_suites PROPERTIES TIMEOUT 120)
 # The CI profile (tests/ci/test-profile.tsv, docs/ci-test-audit.md): every test has a row, and the sanitizer and lint jobs pick tests by the labels
 # set from it at the end of this file. These three check the profile, which paths a pull request needs the heavy jobs for, and the per-test
 # memory sampler. They are pure checks of files, so the sanitizer jobs of a pull request leave them to the plain builds.
