@@ -337,11 +337,21 @@ VTEST(a_kernel_through_a_peer_pointer_counts_its_loads_and_stores_in_the_peer_ma
       "link 0 3 NV6\n");
   VCHECK_EQ(tx(snap, 0, kAll, &t), 256ull);   // 128 to device 2 and 128 to device 3
   VCHECK_EQ(rx(snap, 0, kAll, &t), 256ull);   // 128 from device 1 and 128 from device 3
-  VCHECK_EQ(rx(snap, 0, 0, &t), 32ull + 22ull);   // 128 / 4 from device 1; 128 over 6 links is 22 22 21 21 21 21
-  VCHECK_EQ(rx(snap, 0, 3, &t), 32ull + 21ull);
-  VCHECK_EQ(rx(snap, 0, 5, &t), 21ull);           // only the NV6 pair has a link 5
-  VCHECK_EQ(tx(snap, 0, 0, &t), 64ull + 22ull);   // 128 / 2 to device 2; 22 of the 128 to device 3
-  VCHECK_EQ(tx(snap, 0, 2, &t), 21ull);
+  // Wired directly, each pair has its own links: 0-3 go to device 1, 4-5 to device 2, 6-11 to device 3.
+  const uint64_t want_rx[13] = {32, 32, 32, 32, 0, 0, 22, 22, 21, 21, 21, 21, 0};
+  const uint64_t want_tx[13] = {0, 0, 0, 0, 64, 64, 22, 22, 21, 21, 21, 21, 0};
+  for (uint32_t k = 0; k < 13; ++k) {
+    VCHECK_EQ(rx(snap, 0, k, &t), want_rx[k]);
+    VCHECK_EQ(tx(snap, 0, k, &t), want_tx[k]);
+  }
+  // Behind a switch every pair uses the device's links from link 0 on.
+  const topology::Table sw = table("fabric nvswitch\nlink 0 1 NV4\nlink 0 2 NV2\nlink 0 3 NV6\n");
+  VCHECK_EQ(rx(snap, 0, kAll, &sw), 256ull);
+  VCHECK_EQ(rx(snap, 0, 0, &sw), 32ull + 22ull);   // 128 / 4 from device 1; 128 over 6 links is 22 22 21 21 21 21
+  VCHECK_EQ(rx(snap, 0, 3, &sw), 32ull + 21ull);
+  VCHECK_EQ(rx(snap, 0, 5, &sw), 21ull);           // only the NV6 pair has a link 5
+  VCHECK_EQ(tx(snap, 0, 0, &sw), 64ull + 22ull);   // 128 / 2 to device 2; 22 of the 128 to device 3
+  VCHECK_EQ(tx(snap, 0, 2, &sw), 21ull);
   for (uint32_t dev = 0; dev < 4; ++dev) {
     uint64_t sum_tx = 0, sum_rx = 0;
     for (uint32_t k = 0; k < 18; ++k) {
