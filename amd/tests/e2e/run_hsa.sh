@@ -148,8 +148,8 @@ fi
 # module to ask. So on a Linux machine with no AMD GPU it tests the host, not
 # the simulator, and is not run (vgpu-rocminfo prints the same in its place;
 # amd_tools compares the two where both run).
-if [[ -n "$rocminfo" && ! -e /sys/module/amdgpu/initstate && ! -e /dev/dxg ]]; then
-  echo "skip  ROCm's rocminfo: no amdgpu kernel module here, which it asks for before HSA"
+if [[ -n "$rocminfo" && ! -e /dev/dxg ]] && ! [[ -e /sys/module/amdgpu/initstate && -r /dev/kfd && -w /dev/kfd ]]; then
+  echo "skip  ROCm's rocminfo: no amdgpu kernel module here, or no access to /dev/kfd, which it asks for before HSA"
 elif [[ -n "$rocminfo" && -z "${sanitize[*]}" ]]; then
   info=$(VGPU_GPU=amd/mi300x VGPU_DEVICE_COUNT=2 LD_LIBRARY_PATH="$(cd "$shim" && pwd)" timeout 120 "$rocminfo" 2>&1)
   status=$?
