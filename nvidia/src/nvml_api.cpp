@@ -1163,11 +1163,12 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t device, int count
         v.nvmlReturn = NVML_SUCCESS;
         break;
       // NVLink traffic (#787): the bytes of peer copies and of kernel accesses through a peer pointer over the card's links, in KiB, a count that only grows.
-      // scopeId names the link, or is UINT_MAX for all of them. RAW is DATA (the protocol overhead is not
-      // measured) and the spread over a pair's links is even (modelled); vgpu/nvlink_traffic.hpp has the rules.
+      // scopeId names the link, or is UINT_MAX for all of them. RAW is DATA (the protocol overhead is not measured; NVLink 2
+      // has no raw counters) and the spread over a pair's links is even; vgpu/nvlink_traffic.hpp has the rules.
       // A card without NVLinks has no such counter.
       case kNvlinkDataTx: case kNvlinkDataRx: case kNvlinkRawTx: case kNvlinkRawRx:
         if (!d || d->nvlink_count == 0) break;
+        if ((v.fieldId == kNvlinkRawTx || v.fieldId == kNvlinkRawRx) && !vgpu::nvlink_traffic::has_raw(*d)) break;
         if (v.scopeId != vgpu::nvlink_traffic::kAllLinks && v.scopeId >= d->nvlink_count) {
           v.nvmlReturn = NVML_ERROR_INVALID_ARGUMENT;
           break;
@@ -1679,12 +1680,13 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkCapability(nvmlDevice_t device, unsi
   refresh();
   nvmlReturn_t rc = NVML_SUCCESS;
   if (!result) return NVML_ERROR_INVALID_ARGUMENT;
-  if (!nvlink_device(device, link, &rc)) return rc;
+  const auto* d = nvlink_device(device, link, &rc);
+  if (!d) return rc;
   switch (capability) {
     case NVML_NVLINK_CAP_P2P_SUPPORTED: *result = 1; break;
-    case NVML_NVLINK_CAP_SYSMEM_ACCESS: *result = 0; break;
+    case NVML_NVLINK_CAP_SYSMEM_ACCESS: *result = d->nvlink_version == 2; break;   // (a V100 SXM2 says 1)
     case NVML_NVLINK_CAP_P2P_ATOMICS: *result = 1; break;
-    case NVML_NVLINK_CAP_SYSMEM_ATOMICS: *result = 0; break;
+    case NVML_NVLINK_CAP_SYSMEM_ATOMICS: *result = d->nvlink_version == 2; break;
     case NVML_NVLINK_CAP_SLI_BRIDGE: *result = 0; break;
     case NVML_NVLINK_CAP_VALID: *result = 1; break;
     default: return NVML_ERROR_INVALID_ARGUMENT;

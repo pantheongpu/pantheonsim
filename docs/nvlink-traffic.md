@@ -1,8 +1,8 @@
 # NVLink traffic counters (#787): what is done and what is left
 
 Status on main: steps 1 to 4 of the plan in pantheonsim #787 are done. The per-run topology is the `VGPU_TOPOLOGY` file
-(docs/telemetry.md, "Topology file"), so the question of profile or per-run option is settled by the code. What remains is
-step 5 (calibration on a card machine).
+(docs/telemetry.md, "Topology file"), so the question of profile or per-run option is settled by the code. Step 5
+(calibration) is done for directly wired GPUs, on an 8 x V100 machine; an NVSwitch machine is what remains.
 
 ## Step 3: per-link TX/RX bytes (done)
 
@@ -23,9 +23,8 @@ The three places that change together:
 
 The owner's choices of the first version of this note, taken as recommended and labelled in the data:
 
-- Spread rule: even, so the sum over links is exact and one link's figure is `modelled`, not a card's (a real card spreads
-  by address hash).
-- Data versus raw: RAW equals DATA until a card run measures the overhead.
+- Spread rule: even. Confirmed on NVLink 2 (step 5).
+- Data versus raw: RAW equals DATA until a card run measures the overhead. NVLink 2 has no raw counters.
 - Peer kernel accesses: COUNTED (the owner's decision of 2026-12-14, below).
 
 Tested by `test_nvlink_traffic` (the spread, a two- and a four-GPU table, the PCIe, blocked and unlisted pairs, the
@@ -38,9 +37,9 @@ wider than 16 bytes (cp.async.bulk, TMA).
 
 A kernel's loads, stores and atomics through a pointer into another device's memory are NVLink traffic in the same counters,
 spread over the links by the same rule (B bytes over N links, B / N each, the first B mod N links one byte more; the sum is exact).
-A load moves its bytes from the owner to the kernel's device (owner TX, kernel device RX), a store the other way, and an atomic is a
-load and a store of its word, because that is what the simulator does; whether a card's NVLink moves an atomic as one 4-byte
-request and one reply is not known and is a calibration item (step 5).
+A load moves its bytes from the owner to the kernel's device (owner TX, kernel device RX), a store the other way, and an atomic sends
+its operand and gets the old value back: 4 bytes out and 4 back for a 32-bit add or exchange, 4 and 0 for RED (the kernel drops the
+result), 8 and 4 for a compare-and-swap, stored or not (measured, step 5).
 
 How, and what it costs. The resolver's own path is untouched: `MemoryManager::resolve_scalar` and `resolve_bulk` call
 `note_peer_access` only after they missed the thread's memory of this device's own allocations, which is the only way a peer's
@@ -72,10 +71,40 @@ would pick for a collective on a given topology (ring or tree, NVLS), the NCCL_D
 collectives' bandwidth. The transport computes every collective one way, so none of these can change a result; they could
 only change a log line or a timing, and the simulator is functional-only.
 
-## Step 5
+## Step 5: calibration
 
-Calibration of the NVLink counters and of an NVSwitch machine's NCCL answers needs a card machine: one p4d.24xlarge (A100)
-or one p5.48xlarge (H100, which takes the whole 192-vCPU P quota in us-east-1). Not started, and no spend is approved for it.
-Missing, exactly: a measured `nvidia-smi nvlink -gt d` / `-gt r` before and after a known peer copy (the real spread over
-links and the raw-over-data overhead), what `ncclCommQueryProperties` reports for `multimemSupport` and `nLsaTeams` on an NVSwitch
-board, and whether forcing `nvls` on one succeeds. None of it is known here, so none of it is guessed.
+### Directly wired GPUs (done, 2026-12-23)
+
+One AWS p3dn.24xlarge: eight V100 SXM2 32 GB, driver 550.163.01, NVML fields 138-141 read before and after known traffic.
+
+| What ran | What the counters added |
+|---|---|
+| peer copy of 1 KiB to 4 GiB over a one-link pair | exactly the bytes, TX on the source, RX on the destination |
+| the same over a two-link pair | exactly half on each link |
+| the same between GPUs with no link (`cudaDeviceCanAccessPeer` 0) | nothing |
+| kernel load, store of consecutive words | exactly the bytes, load owner to kernel, store the other way |
+| atomicAdd whose result is unused (add, max, float add) | 4 bytes out, 0 back |
+| atomicAdd, atomicExch with the result; the 64-bit add | 4 and 4; 8 and 8 |
+| atomicCAS | 8 out, 4 back |
+| the same words again, 4 and 64 times (volatile) | every pass counted: a peer's words are not cached |
+| fields 140 and 141 (raw) | NOT_SUPPORTED; `nvidia-smi nvlink -gt r` prints N/A |
+
+A warp's sparse accesses move whole pieces, not single words. Per 4-byte access, by the distance between the lanes' words:
+
+| Distance (bytes) | 4 | 8 | 16 | 32 | 64 | 128 and 256 |
+|---|---|---|---|---|---|---|
+| load | 4 | 8 | 16 | 32 | 48 | 32 |
+| store, add | 4 | 8 | 16 | 32 | 48 | 16 |
+| compare-and-swap, out / back | 8 / 4 | 16 / 8 | 32 / 16 | 64 / 32 | 32 / 16 | 32 / 16 |
+
+The simulator counts each access's own bytes, so it agrees with the first column and is low for the others. Not modelled: it needs the
+warp's addresses together where the count is made one lane at a time.
+
+Each pair has its own links on that board (GPU 0: link 0 to GPU 1, 1 and 5 to GPU 3, 2 and 4 to GPU 4, 3 to GPU 2). The simulator also
+gives each pair its own, numbered in the order of the peers.
+
+### An NVSwitch machine (left)
+
+Needs one p4d.24xlarge (A100) or p5.48xlarge (H100): the raw-over-data overhead, the spread over 12 or 18 links behind a switch,
+what `ncclCommQueryProperties` reports for `multimemSupport` and `nLsaTeams` there, and whether forcing `nvls` succeeds. None of it is
+known here, so none of it is guessed. (p4d.24xlarge had no capacity in us-east-1 on 2026-12-23.)

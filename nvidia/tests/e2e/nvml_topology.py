@@ -8,7 +8,7 @@ The environment (VGPU_GPU, VGPU_DEVICE_COUNT=4, VGPU_TELEMETRY_PATH, VGPU_TOPOLO
 0-1 as NV12 (pcie=PIX), 0-2 as SYS with p2p=0, 0-3 as NODE and 1-2 as PXB, and `fabric nvswitch`; the pairs it leaves
 out (1-3, 2-3) keep the default.
 """
-import ctypes, os, sys
+import ctypes, os, subprocess, sys
 
 SUCCESS, INVALID_ARGUMENT, NOT_SUPPORTED = 0, 2, 3
 shim, gpu = sys.argv[1], sys.argv[2]
@@ -33,7 +33,7 @@ for i in range(2 if NOLINKS else 4):
 
 # NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
 # or UINT_MAX for all of them. They count the bytes of peer copies and of a kernel's loads and stores through a peer
-# pointer (an atomic is a load and a store); RAW is DATA unless the calibration of docs/nvlink-traffic.md says otherwise; a
+# pointer (an atomic sends its operand and gets the old value back); RAW is DATA unless the calibration of docs/nvlink-traffic.md says otherwise; a
 # pair's bytes are spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
 class FieldValue(ctypes.Structure):
     _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),
@@ -211,4 +211,10 @@ check("device 1 sent 32 KiB over link 3", field(1, DATA_TX, 3) == (SUCCESS, SUCC
 assert cudart.cudaSetDevice(3) == 0
 check("a kernel on device 3 over its own memory", run_copy(3, own3.value, own3.value + KIB192) == (0, 0), "launch failed")
 check("...adds no traffic", field(3, DATA_RX, ALL) == (SUCCESS, SUCCESS, 192), field(3, DATA_RX, ALL))
+
+# `nvidia-smi nvlink -gt` prints the same counters.
+for kind, word in (("d", "Data"), ("r", "Raw")):
+    out = subprocess.run([os.path.join(shim, "..", "vgpu"), "smi", "nvlink", "-gt", kind, "-i", "0", "-l", "7"],
+                         capture_output=True, text=True).stdout.splitlines()[1:]
+    check(f"nvidia-smi nvlink -gt {kind}: device 0's link 7", out == [f"\t Link 7: {word} Tx: 1040 KiB", f"\t Link 7: {word} Rx: 16 KiB"], out)
 sys.exit(1 if fails else 0)

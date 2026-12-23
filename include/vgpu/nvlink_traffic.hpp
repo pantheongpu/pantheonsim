@@ -9,18 +9,23 @@
 // default of vgpu::telemetry::nvlink_pair_links), and peer access is not taken away from the pair (`p2p=0`).
 //
 // How they are put on links. A pair of N links carries a copy of B bytes as B / N bytes on each of its links, the
-// first (B mod N) links one byte more. Real hardware spreads a copy over the links by address hash, not evenly: the
-// per-link figures are `modelled` (the sum over the links is exact, one link's share is not what a card shows).
-// Link k of a device is link k of each pair that has one; a device's link k therefore adds up the share of link k over
-// its peers.
+// first (B mod N) links one byte more. An 8 x V100 SXM2 machine
+// (NVLink 2) does the same: copies and kernel accesses of 1 KiB to 1 GiB over a two-link pair put exactly half on each link
+// (docs/nvlink-traffic.md). Not measured on a machine with an NVSwitch.
+// Which links are a pair's. Where the VGPU_TOPOLOGY file joins GPUs directly and a device's pairs fit on its links together, each
+// pair has links of its own (first_link), as on that machine; which number a pair gets is the board's wiring, so here they are
+// given in the order of the peers. Behind an NVSwitch, or without a file, every pair uses the device's links from link 0 on.
 //
-// RAW is DATA. A real card's raw counters include protocol overhead (header flits), which is not known without a
-// measurement on an NVLink machine, so the raw figures are the data figures, and say so here and in docs/telemetry.md.
+// RAW is DATA from NVLink 3 on. A real card's raw counters include protocol overhead (header flits), which is not known without a
+// measurement there, so the raw figures are the data figures, and say so here and in docs/telemetry.md. NVLink 2 has no raw
+// counters: a V100 answers NOT_SUPPORTED (has_raw).
 //
 // Kernel accesses. A kernel's load, store or atomic through a pointer into another device's memory (peer access enabled, or
 // a cuMemSetAccess grant) is counted when the kernel's launch ends (runtime::Device::flush_peer_access, from the resolver's
 // count in MemoryManager::take_peer_access): a load moves its bytes from the owner to the kernel's device, a store the other
-// way, and an atomic is a load and a store of its word (what the simulator does). Then they are spread as the copies are.
+// way, and an atomic sends its operand (a compare-and-swap both of them) and gets its old value back unless the kernel drops it
+// (RED). Then they are spread as the copies are. Each access counts its own bytes, which is what the card counts for a warp that
+// touches consecutive words; a card moves whole 16- or 32-byte pieces for a sparse one, which is not modelled.
 // Counted: scalar accesses and 16-byte vector accesses. Not counted: a bulk-copy instruction wider than 16 bytes (cp.async.bulk,
 // TMA), which reaches memory through the host-side path.
 //
@@ -54,6 +59,22 @@ inline uint32_t pair_links(const telemetry::Shared& s, uint32_t a, uint32_t b, c
   return telemetry::nvlink_pair_links(da, db);
 }
 
+// Whether a card with this NVLink generation has the raw counters.
+inline bool has_raw(const telemetry::DeviceSample& d) { return d.nvlink_version >= 3; }
+
+// The first of the links of `dev` that go to `peer`: after those of the lower-numbered peers where the file wires GPUs directly
+// and the device's pairs fit on its links, else 0.
+inline uint32_t first_link(const telemetry::Shared& s, uint32_t dev, uint32_t peer, const topology::Table* table) {
+  if (!table || table->nvswitch) return 0;
+  uint32_t before = 0, all = 0;
+  for (uint32_t p = 0; p < s.device_count && p < telemetry::kMaxDevices; ++p) {
+    const uint32_t n = pair_links(s, dev, p, table);
+    if (p < peer) before += n;
+    all += n;
+  }
+  return all <= s.devices[dev].nvlink_count ? before : 0;
+}
+
 // Bytes device `dev` sent (tx) or received (!tx) over its link `link`, or over all of them (kAllLinks), in bytes.
 inline uint64_t link_bytes(const telemetry::Shared& s, uint32_t dev, uint32_t link, bool tx, const topology::Table* table) {
   if (dev >= s.device_count || dev >= telemetry::kMaxDevices) return 0;
@@ -62,8 +83,12 @@ inline uint64_t link_bytes(const telemetry::Shared& s, uint32_t dev, uint32_t li
     const uint32_t n = pair_links(s, dev, p, table);
     if (n == 0) continue;
     const uint64_t total = tx ? s.devices[dev].peer_tx_bytes[p] : s.devices[dev].peer_rx_bytes[p];
-    if (link == kAllLinks) sum += total;
-    else if (link < n) sum += total / n + (link < total % n ? 1 : 0);
+    if (link == kAllLinks) {
+      sum += total;
+      continue;
+    }
+    const uint32_t first = first_link(s, dev, p, table);
+    if (link >= first && link - first < n) sum += total / n + (link - first < total % n ? 1 : 0);
   }
   return sum;
 }

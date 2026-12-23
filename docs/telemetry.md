@@ -179,17 +179,17 @@ What is not real, because nothing public gives it:
   address stays NOT_SUPPORTED). The traffic counters, NVML fields 138-141 (`NVLINK_THROUGHPUT_DATA_TX/RX`,
   `RAW_TX/RX`), are counts of the bytes of peer copies (a copy between two devices with peer access enabled between
   them: `cudaMemcpyPeer*`, `cudaMemcpy` and `cudaMemcpyAsync`, `cuMemcpyPeer*` and `cuMemcpyDtoD*` of two devices' memory) and of the loads,
-  stores and atomics a kernel makes through a peer pointer (an atomic counts as a load and a store of its word), in KiB, the
+  stores and atomics a kernel makes through a peer pointer (an atomic sends its operand, a compare-and-swap both, and gets the old value back unless it is RED), in KiB, the
   `scopeId` naming a link or `UINT_MAX` for all of them; a link the card does not have is `INVALID_ARGUMENT`, and a
-  card without NVLinks answers NOT_SUPPORTED. The byte counts are real; the rest is modelled: a pair's copy is spread
-  evenly over the pair's links (a real card spreads it by address hash, so one link's figure is not a card's, the sum
-  over the links is exact), RAW equals DATA because the protocol overhead of a real link is unmeasured, and a pair
+  card without NVLinks answers NOT_SUPPORTED. The byte counts are real, and a pair's copy is spread
+  evenly over the pair's links, as an 8 x V100 machine does it (docs/nvlink-traffic.md). RAW equals DATA because the protocol overhead of a
+  real link is unmeasured (NVLink 2 has no raw counters: NOT_SUPPORTED, `N/A` in `nvidia-smi`), and a pair
   counts only when NVLink joins it (the `VGPU_TOPOLOGY` file's `NV<n>` links, else the profile's count) and its peer
   path is not taken away. Not counted: a kernel's bulk-copy instructions through a peer pointer (cp.async.bulk, TMA: wider than 16 bytes), the 2D and 3D copies of the
   driver API, and copies through the host (peer access not enabled). Rules in `include/vgpu/nvlink_traffic.hpp`;
   the segment is version 8 (the per-pair byte counts), and a reader of another version takes no segment of this one.
   The deprecated
-  utilization-counter entry points are not in current `nvml.h` and are not exported. `nvlink -s` prints speeds only for NVLink 3 and 4. `nvlink -p`, `-R`, `-ec`,
+  utilization-counter entry points are not in current `nvml.h` and are not exported. `nvlink -gt d` and `-gt r` print these counters. `nvlink -s` prints speeds only for NVLink 2, 3 and 4. `nvlink -p`, `-R`, `-ec`,
   `-gLowPwrInfo`, `-gBwMode`, `-gLWidth` and `-info` are refused on a GPU with links
   (a GPU without prints its name only, as the real tool does).
 - Accounting mode lives in the process that set it (the simulator has no

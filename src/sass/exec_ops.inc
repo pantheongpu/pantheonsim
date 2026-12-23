@@ -3933,6 +3933,7 @@ void Runner::exec_mem(Block& blk, Warp& w, const Instr& ins, Mask ex) {
       const unsigned n = is64 ? 8 : 4;
       const bool cas = ins.f[5] || (shared && ins.mods[0].rfind("CAS", 0) == 0);
       const bool popc_inc = shared && ins.f[2] == 1;
+      MemoryManager::PeerAtomicScope peer_scope(cas, !red);
       const Operand& a = red ? ins.src[0] : ins.src[shared ? 0 : 0];
       // Whether any lane changed a word: an atomic that finds what it leaves (a CAS that lost, an exchange of the same
       // value) writes nothing a spinning peer could be waiting for (see Warp::idle_yields).

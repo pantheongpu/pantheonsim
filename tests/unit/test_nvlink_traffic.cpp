@@ -206,7 +206,7 @@ VTEST(the_segment_version_is_eight_and_another_version_is_refused) {
 // ---- kernel accesses through a peer pointer (pantheonsim #787, the owner's decision of 2026-12-14: count them) ----
 //
 // A kernel on device 0 loads from device 1's memory, stores to device 2's (or device 1's), and adds atomically to device 3's
-// (an atomic is a load and a store of its word), and loads and stores its own memory too. 32 threads of 4 bytes: 128 bytes each.
+// (an atomic sends its operand and gets the old value back), and loads and stores its own memory too. 32 threads of 4 bytes: 128 bytes each.
 // What the kernel moves is counted as the peer copies are: a load moves bytes from the owner to the kernel's device, a store the
 // other way, and the links spread them by the same rule.
 namespace {
@@ -311,7 +311,7 @@ VTEST(a_kernel_through_a_peer_pointer_counts_its_loads_and_stores_in_the_peer_ma
   VCHECK_EQ(snap.devices[2].peer_rx_bytes[0], 128ull);
   VCHECK_EQ(snap.devices[2].peer_tx_bytes[0], 0ull);
   VCHECK_EQ(snap.devices[0].peer_rx_bytes[2], 0ull);
-  // 32 atomics of 4 bytes on device 3: each a load (device 3 to 0) and a store (0 to 3).
+  // 32 atomics of 4 bytes on device 3: each its operand (device 0 to 3) and the old value (3 to 0).
   VCHECK_EQ(snap.devices[3].peer_tx_bytes[0], 128ull);
   VCHECK_EQ(snap.devices[0].peer_rx_bytes[3], 128ull);
   VCHECK_EQ(snap.devices[0].peer_tx_bytes[3], 128ull);
@@ -381,6 +381,84 @@ VTEST(a_kernel_through_a_peer_pointer_over_a_two_gpu_file) {
   const topology::Table pcie = table("link 0 1 PIX\n");
   VCHECK_EQ(tx(snap, 0, kAll, &pcie), 0ull);
   VCHECK_EQ(rx(snap, 0, kAll, &pcie), 0ull);
+}
+
+// An 8 x V100 SXM2 machine (AWS p3dn.24xlarge) wires its GPUs directly, one or two links to each of four others, and its counters
+// were read around known traffic: a two-link pair carries half on each link, a one-link pair all of it, and a pair without a link
+// nothing. Each pair has links of its own. The link numbers are given in the order of the peers here (the board's differ).
+VTEST(a_v100_board_gives_each_pair_its_own_links) {
+  telemetry::Shared s = telemetry::idle_snapshot(load_gpu("nvidia/v100"), 8);
+  const topology::Table t = table(
+      "link 0 1 NV1\nlink 0 2 NV1\nlink 0 3 NV2\nlink 0 4 NV2\nlink 0 5 PHB p2p=0\nlink 0 6 PHB p2p=0\nlink 0 7 PHB p2p=0\n"
+      "link 1 2 NV2\nlink 1 3 NV1\nlink 1 4 PHB p2p=0\nlink 1 5 NV2\nlink 1 6 PHB p2p=0\nlink 1 7 PHB p2p=0\n"
+      "link 2 3 NV2\nlink 2 4 PHB p2p=0\nlink 2 5 PHB p2p=0\nlink 2 6 NV1\nlink 2 7 PHB p2p=0\n"
+      "link 3 4 PHB p2p=0\nlink 3 5 PHB p2p=0\nlink 3 6 PHB p2p=0\nlink 3 7 NV1\n"
+      "link 4 5 NV1\nlink 4 6 NV1\nlink 4 7 NV2\nlink 5 6 NV2\nlink 5 7 NV1\nlink 6 7 NV2\n");
+  // Every GPU of the board uses exactly its six links, and no two pairs share one.
+  for (uint32_t d = 0; d < 8; ++d) {
+    uint32_t used = 0;
+    for (uint32_t p = 0; p < 8; ++p)
+      for (uint32_t k = 0; k < nvlink_traffic::pair_links(s, d, p, &t); ++k) {
+        const uint32_t bit = 1u << (nvlink_traffic::first_link(s, d, p, &t) + k);
+        VCHECK_EQ(used & bit, 0u);
+        used |= bit;
+      }
+    VCHECK_EQ(used, 0x3fu);
+  }
+  const uint64_t gib = uint64_t{1} << 30;
+  copy(s, 0, 1, gib);   // measured: 1 GiB on the pair's one link
+  copy(s, 0, 3, gib);   // measured: 512 MiB on each of two
+  copy(s, 0, 5, gib);   // measured: nothing on any link
+  const uint64_t want[6] = {gib, 0, gib / 2, gib / 2, 0, 0};
+  for (uint32_t k = 0; k < 6; ++k) VCHECK_EQ(tx(s, 0, k, &t), want[k]);
+  VCHECK_EQ(tx(s, 0, kAll, &t), 2 * gib);
+  VCHECK_EQ(rx(s, 1, 0, &t), gib);
+  VCHECK_EQ(rx(s, 3, 0, &t), gib / 2);
+  VCHECK_EQ(rx(s, 3, 1, &t), gib / 2);
+  VCHECK_EQ(rx(s, 5, kAll, &t), 0ull);
+  // NVLink 2 has no raw counters (NVML answers NOT_SUPPORTED); the later ones do.
+  VCHECK(!nvlink_traffic::has_raw(s.devices[0]));
+  VCHECK(nvlink_traffic::has_raw(telemetry::idle_snapshot(load_gpu("nvidia/a100"), 1).devices[0]));
+}
+
+// Atomics through a peer pointer, as the V100s' link counters showed them (bytes per 4-byte atomic, out and back): RED 4 and 0,
+// an add that returns the old value 4 and 4, a compare-and-swap 8 and 4, whether or not it stores.
+VTEST(a_peer_atomic_sends_its_operands_and_gets_back_only_what_the_kernel_takes) {
+  struct Case { const char* tag; const char* ins; uint64_t out, back; };
+  const Case cases[] = {
+      {"red", "red.global.add.u32 [%rd3], 1;", 4, 0},
+      {"atom", "atom.global.add.u32 %r3, [%rd3], 1;", 4, 4},
+      {"exch", "atom.global.exch.b32 %r3, [%rd3], 7;", 4, 4},
+      {"add64", "atom.global.add.u64 %rd9, [%rd3], %rd3;", 8, 8},
+      {"cas", "atom.global.cas.b32 %r3, [%rd3], 0, 1;", 8, 4},
+      {"casmiss", "atom.global.cas.b32 %r3, [%rd3], 99, 1;", 8, 4},
+  };
+  for (const Case& c : cases) {
+    std::string ptx = kPeerPtx;
+    const std::string was = "atom.global.add.u32 %r3, [%rd3], 1;";
+    ptx.replace(ptx.find(was), was.size(), c.ins);
+    PeerRun run(c.tag);
+    runtime::Runtime rt(load_gpu("nvidia/h100"), 2);
+    runtime::Device& dev = rt.device(0);
+    dev.memory().set_peer(rt.device(1).memory(), true);
+    const uint64_t own = dev.memory().alloc(4096), peer = rt.device(1).memory().alloc(4096);
+    for (uint32_t i = 0; i < 256; ++i) {
+      dev.memory().store_scalar(own + i * 4, 4, 0);
+      rt.device(1).memory().store_scalar(peer + i * 4, 4, 0);
+    }
+    const uint64_t mod = dev.load_module(ptx);
+    exec::LaunchConfig cfg;
+    cfg.block = {32, 1, 1};
+    dev.launch(*dev.get_function(mod, "peer_k"), cfg, {u64_arg(own), u64_arg(own + 512), u64_arg(peer), u64_arg(own + 1024)},
+               dev.symbols(mod));
+    telemetry::Shared snap{};
+    VCHECK(telemetry::read_snapshot(&snap, run.dir));
+    VCHECK_EQ(snap.devices[0].peer_tx_bytes[1], 32 * c.out);
+    VCHECK_EQ(snap.devices[0].peer_rx_bytes[1], 32 * c.back);
+    VCHECK_EQ(snap.devices[1].peer_rx_bytes[0], 32 * c.out);
+    VCHECK_EQ(snap.devices[1].peer_tx_bytes[0], 32 * c.back);
+    dev.unload_module(mod);
+  }
 }
 
 VTEST_MAIN
