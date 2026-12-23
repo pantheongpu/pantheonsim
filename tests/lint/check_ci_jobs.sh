@@ -208,6 +208,21 @@ rj a --check sass >/dev/null 2>&1 || fail "capacity 10: the first was refused"
 rj b --check sass >/dev/null 2>&1 || fail "capacity 10: the second was refused"
 rj c --check sass >/dev/null 2>&1 && fail "capacity 10: the third was admitted"
 rj a --release >/dev/null; rj b --release >/dev/null
+# Two jobs that hold a share each count half of the machine's free memory (64 GiB at 3 per job is 21 alone, 10 each);
+# a job with no share, CI_RESERVE=0 and a job's own cgroup cap are not divided, and the whole is back after a release.
+rj a --check asan >/dev/null 2>&1; expect "one share: all of the free memory" 21 "$(rj a -p asan)"
+rj b --check asan >/dev/null 2>&1
+expect "two shares: the first counts half" 10 "$(rj a -p asan)"
+expect "two shares: the second counts half" 10 "$(rj b -p asan)"
+expect "a job without a share is not divided" 21 "$(rj other -p release)"
+expect "CI_RESERVE=0 is not divided" 21 "$(CI_RESERVE=0 rj a -p asan)"
+expect "an expired share does not count" 21 "$(CI_NOW=$((1000000 + 14401)) rj a -p asan)"
+fixture own "$(kib 64)"
+echo $((12 * GiB)) > "$d/own/cg/ci/memory.max"; echo 0 > "$d/own/cg/ci/memory.current"
+expect "a cgroup cap of the job's own is not divided" 4 "$(CI_RESERVE_ID=a run own 24 -p asan)"
+rj b --release >/dev/null
+expect "after the release the first counts all of it" 21 "$(rj a -p asan)"
+rj a --release >/dev/null
 unset CI_RESERVE_CAPACITY_GIB
 # On an AWS burst runner (32 GiB, two runners) the default capacity is two heavy jobs; elsewhere one.
 RUNNER_NAME=burst-i-0123456789abcdef0-1 rj a --check sass >/dev/null 2>&1 || fail "burst default: the first was refused"
