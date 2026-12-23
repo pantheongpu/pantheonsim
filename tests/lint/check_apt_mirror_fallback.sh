@@ -100,6 +100,35 @@ printf '#!/bin/sh\nexit 0\n' > "$tmp/bin/apt-get"; rm -f "$tmp/calls"
 PATH="$tmp/bin:$PATH" SUDO= "$tmp/apt-retry.sh" update -qq >/dev/null 2>&1
 check "a working apt-get is run once and exits 0" "$([[ $? == 0 ]] && echo ok)"
 
+# 8. An update that fails only for a repository nothing is installed from (packages.microsoft.com answering 403)
+# succeeds with a warning; one that fails for Ubuntu's or NVIDIA's, or for any other reason, does not.
+fake_apt() {  # $@: the lines apt-get prints before it exits 100
+  printf '%s\n' "$@" > "$tmp/apt-out"
+  printf '#!/bin/sh\necho "apt-get $*" >> "%s/calls"\ncat "%s/apt-out"\nexit 100\n' "$tmp" "$tmp" > "$tmp/bin/apt-get"
+}
+update() { rm -f "$tmp/calls" "$tmp/state"; mk_etc
+  PATH="$tmp/bin:$PATH" APT_ETC="$tmp/etc" APT_STATE="$tmp/state" APT_ATTEMPTS=2 SUDO= "$tmp/apt-retry.sh" update -qq 2>&1; }
+ms=https://packages.microsoft.com/ubuntu/24.04/prod
+fake_apt "E: Failed to fetch $ms/dists/noble/InRelease  403  Forbidden [IP: 10.0.0.1 443]" \
+         "E: The repository '$ms noble InRelease' is not signed."
+out=$(update); rc=$?
+check "a refused third-party repository does not fail the update" "$([[ $rc == 0 ]] && echo ok)"
+check "the warning names it" "$([[ $out == *"::warning::apt-get update could not read packages.microsoft.com;"* ]] && echo ok)"
+check "apt's own errors are still shown" "$([[ $out == *"403  Forbidden"* ]] && echo ok)"
+check "it is not retried" "$([[ $(wc -l < "$tmp/calls") == 1 ]] && echo ok)"
+for host in http://archive.ubuntu.com/ubuntu https://developer.download.nvidia.com/compute/cuda https://repo.radeon.com/rocm; do
+  fake_apt "E: Failed to fetch $ms/dists/noble/InRelease  403  Forbidden" \
+           "E: Failed to fetch $host/dists/noble/InRelease  503  Service Unavailable"
+  update >/dev/null
+  check "a failing needed repository (${host#*//}) still fails the update" "$([[ $? == 1 ]] && echo ok)"
+done
+fake_apt "E: Could not get lock /var/lib/apt/lists/lock"
+update >/dev/null
+check "an error that names no repository still fails the update" "$([[ $? == 1 ]] && echo ok)"
+fake_apt "E: Failed to fetch $ms/dists/noble/InRelease  403  Forbidden"
+PATH="$tmp/bin:$PATH" APT_ETC="$tmp/etc" APT_STATE="$tmp/state" APT_ATTEMPTS=1 SUDO= "$tmp/apt-retry.sh" install -y foo >/dev/null 2>&1
+check "an install is never excused" "$([[ $? == 1 ]] && echo ok)"
+
 # Every hosted-runner apt-get in the workflows and action.yml goes through apt-retry.sh (the self-hosted pool steps take a
 # flock and are not hosted; cuda-toolkits.yml has its own retry; clean-install.yml's first step runs in a bare container before the checkout and has its own loop; apt-get download is not an install).
 missing=$(cd "$here" && python3 -I - <<'PY'
