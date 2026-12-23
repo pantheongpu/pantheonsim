@@ -212,7 +212,9 @@ layer(L, 'Linear, three dimensions, no bias', lambda: nn.Linear(24, 10, bias=Fal
 layer(L, 'Linear half', lambda: nn.Linear(32, 16), [(8, 32)], 3e-2, dtype=H)
 layer(L, 'Bilinear', lambda: nn.Bilinear(6, 5, 4), [(7, 6), (7, 5)], 1e-4)
 layer(L, 'Embedding with padding_idx', lambda: nn.Embedding(20, 8, padding_idx=3), [('i', 0, 20, 4, 6)], 1e-4)
-layer(L, 'Embedding with max_norm', lambda: nn.Embedding(20, 8, max_norm=0.9), [('i', 0, 20, 4, 6)], 1e-4, tier='full')
+# (One row of indices: PyTorch's embedding_renorm_cuda_ sorts them along the last dimension only and then drops neighbours that are equal, so
+# an index in two rows is renormalized by two blocks at once, and its weights are scaled once or twice as they race, on any GPU.)
+layer(L, 'Embedding with max_norm', lambda: nn.Embedding(20, 8, max_norm=0.9), [('i', 0, 20, 24)], 1e-4, tier='full')
 layer(L, 'EmbeddingBag sum', lambda: nn.EmbeddingBag(20, 8, mode='sum'), [('i', 0, 20, 4, 6)], 1e-4)
 layer(L, 'EmbeddingBag mean', lambda: nn.EmbeddingBag(20, 8, mode='mean'), [('i', 0, 20, 4, 6)], 1e-4)
 layer(L, 'EmbeddingBag max', lambda: nn.EmbeddingBag(20, 8, mode='max'), [('i', 0, 20, 4, 6)], 1e-4)
