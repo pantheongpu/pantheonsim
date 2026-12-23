@@ -107,7 +107,7 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
         key != "tensor_sum_published" && key != "tensor_sum_fp8" && key != "tensor_sum_fp8_chunk" && key != "tensor_sum_fp8_grid" &&
         key != "tensor_sum_fp8_out_bits" && key != "tensor_sum_wgmma_fp8" && key != "tensor_sum_wgmma_fp8_chunk" &&
         key != "tensor_sum_wgmma_fp8_grid" && key != "tensor_sum_wgmma_fp8_out_bits" && key != "tensor_sum_wgmma" &&
-        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_tf32_min_mnk" &&
+        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_recorded" && key != "cublas_tf32_min_mnk" &&
         key != "cudnn_rope_alone" && key != "cublaslt_outer_vector_align" && key != "cublaslt_hopper_scale_n_any" && key != "cublaslt_outer_vector_refused" && key != "cublaslt_fp8_out_align")
       fail(origin, "numerics: unknown key '" + key + "'");
   }
@@ -249,6 +249,19 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
     if (!known) fail(origin, "numerics.cublas_splitk must be none, t4, a10g, l4 or l40s, got: " + name);
     if (p.numerics.cublas_splitk != CublasSplitK::None && !tensor_sum_rule(p.numerics.tensor_sum))
       fail(origin, "numerics.cublas_splitk cuts a chain of tensor-core chunks into slices, so it needs a tensor_sum that is not sequential");
+  }
+  // The table of calls recorded on a card: optional; none, or one card's.
+  if (n.map.count("cublas_recorded")) {
+    const std::string name = get_str(n, "cublas_recorded", origin);
+    bool known = false;
+    for (CublasRecorded m : {CublasRecorded::None, CublasRecorded::Rtx3060, CublasRecorded::T4, CublasRecorded::A10g, CublasRecorded::A100, CublasRecorded::H100})
+      if (name == cublas_recorded_name(m)) {
+        p.numerics.cublas_recorded = m;
+        known = true;
+      }
+    if (!known) fail(origin, "numerics.cublas_recorded must be none, rtx3060, t4, a10g, a100 or h100, got: " + name);
+    if (p.numerics.cublas_recorded != CublasRecorded::None && !tensor_sum_rule(p.numerics.tensor_sum))
+      fail(origin, "numerics.cublas_recorded orders chains of tensor-core chunks, so it needs a tensor_sum that is not sequential");
   }
 }
 

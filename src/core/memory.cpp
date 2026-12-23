@@ -634,7 +634,15 @@ const MemoryManager::Allocation& MemoryManager::resolve_scalar(uint64_t addr, ui
 void MemoryManager::note_peer_access(uint64_t addr, uint64_t len, bool writing) const {
   if (!is_device_va(addr) || (addr >= va_base_ && addr - va_base_ < kDeviceVaStride)) return;
   const size_t w = (addr - kDeviceVaBase) / kDeviceVaStride;
-  (writing ? peers_->written_bytes : peers_->read_bytes)[w].fetch_add(len, std::memory_order_relaxed);
+  if (peer_atomic_ != PeerAtomic::None) {   // the whole atomic is counted at its load; its store adds nothing
+    if (writing) return;
+    const bool cas = peer_atomic_ == PeerAtomic::CasReply || peer_atomic_ == PeerAtomic::CasNoReply;
+    peers_->written_bytes[w].fetch_add(cas ? 2 * len : len, std::memory_order_relaxed);
+    if (peer_atomic_ == PeerAtomic::Reply || peer_atomic_ == PeerAtomic::CasReply)
+      peers_->read_bytes[w].fetch_add(len, std::memory_order_relaxed);
+  } else {
+    (writing ? peers_->written_bytes : peers_->read_bytes)[w].fetch_add(len, std::memory_order_relaxed);
+  }
   if (!peers_->dirty.load(std::memory_order_relaxed)) peers_->dirty.store(true, std::memory_order_relaxed);
 }
 

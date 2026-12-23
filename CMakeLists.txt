@@ -1754,6 +1754,10 @@ target_compile_definitions(test_tc_forms PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE
 # cuBLAS's split-K table, the slices' sums and the epilogue forms (nvidia/src/cublas_splitk.hpp, gemm_tensor_sum.hpp), and which profile carries which table.
 vgpu_unit_test(test_cublas_splitk)
 target_include_directories(test_cublas_splitk PRIVATE nvidia/src)
+# The calls recorded on cards (nvidia/src/cublas_recorded.hpp): the tables and trees are well formed, each order's arithmetic, and which profile carries which table.
+vgpu_unit_test(test_cublas_recorded)
+target_compile_definitions(test_cublas_recorded PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_include_directories(test_cublas_recorded PRIVATE nvidia/src)
 # The L4 and L40S split-K tables product by product against the 5,604-product surveys of the two cards, the profiles that name them, and tex.grad's recorded hashes.
 vgpu_unit_test(test_sm89_card_data)
 target_include_directories(test_sm89_card_data PRIVATE nvidia/src)

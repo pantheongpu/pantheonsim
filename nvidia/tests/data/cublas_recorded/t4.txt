@@ -1,0 +1,19 @@
+# The calls whose summation order nvidia/src/cublas_recorded.hpp takes from this card (numerics.cublas_recorded: t4), and the card's outputs of them.
+# card: Tesla T4, 40 multiprocessors, AWS g4dn.xlarge; driver 620.70.10; 2026-12-22.
+# cuBLAS 13.1.0.3 (the nvidia-cublas wheel of PyTorch 2.10.0+cu130), PyTorch calling cublasGemmEx for torch.nn.functional.linear: op(A) the transposed weights (ta = 1, tb = 0), n the tokens, alpha = 1, beta = 0. The model is Qwen3-0.6B (28 layers, hidden size 1024); prompt 0 has 5 tokens, prompt 2 has 9.
+# found: probe = a pairwise summation-tree probe on the card (two big products of opposite sign at k = i and j, every other product tiny, every pair);
+#   fit = the one layout, of those evaluated against the card's saved outputs of the call, that reproduced every element of all 28 layers bit for bit
+#   in FP16 and BF16 and on both prompts (nvidia/docs/cublas.md, Products recorded on the card).
+# Lines:
+#   call <type> <ta> <tb> <m> <n> <k> <order> <a> <b> <partial16> <found> <products>   one per row of the table (test_cublas_recorded checks the table against them)
+#   kernel <type> <product> <kernels the profiler named for it on this card, ; separated>
+#   out <type> <prompt> <layer> <product> <m> <n> <k> <sha256>   the card's output of that call: SHA-256 of the n x m 16-bit values in the
+#     order PyTorch holds them (row-major, little-endian); layer - for the head. The simulator, fed the card's inputs of each call, gives these bytes.
+call f16 1 0 151936 1 1024 tree 1 0 0 probe head
+call bf16 1 0 151936 1 1024 tree 1 0 0 probe head
+kernel bf16 head std::enable_if<true, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16
+kernel f16 head std::enable_if<true, void>::type internal::gemvx::kernel<int, int, __half, __hal
+out f16 p0 - head 151936 1 1024 82ad62abec7d46c5f9172f45ebddd67b902b9cb5a0ef35fb00ba6dc96630b4ad
+out bf16 p0 - head 151936 1 1024 1dcdb1c8f3d47cdb8332c3073bc43fd2965ba86e38d4a0789ebfaa06e31e3689
+out f16 p2 - head 151936 1 1024 591912957c802a9044f02ce65b1d563f1f244d212229212d9e0578dba08b57ce
+out bf16 p2 - head 151936 1 1024 b1d87b845cbab50188436425c197d67609bf2b4c2ca29b52d009cb45c9a4fecc

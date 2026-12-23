@@ -14647,6 +14647,7 @@ class Interpreter {
   // other atomics take -- 16-byte atomicity is promised against other atomics.
   void exec_atom128(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpAtom& op, Mask m) {
     AtomicScope atomic_scope(in_atomic_);
+    MemoryManager::PeerAtomicScope peer_scope(op.op == AtomOp::Cas, !op.discards_result);
     Lanes _s_base, s1, s2, s3, s4;
     const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
     const Lanes& blo = read_operand(w, ctx, ins, op.b, s1);
@@ -14878,6 +14879,7 @@ class Interpreter {
   // one: register 2i is its low half and 2i+1 its high.
   void exec_atom_vec(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpAtom& op, Mask m) {
     AtomicScope atomic_scope(in_atomic_);
+    MemoryManager::PeerAtomicScope peer_scope(/*cas=*/false, !op.discards_result);
     const bool wide = op.ty.bits == 32 || op.packed_half;   // one register per word
     const uint32_t nwords = wide ? op.vec : op.vec / 2u;
     const uint32_t bytes = nwords * 4u;
@@ -14954,6 +14956,7 @@ class Interpreter {
       exec_atom128(w, ctx, ins, op, m);
       return;
     }
+    MemoryManager::PeerAtomicScope peer_scope(op.op == AtomOp::Cas, !op.discards_result);
     // The access width is not the element width for the half forms: an
     // f16x2 atomic reads and writes a whole 32-bit word, and a scalar f16 one
     // touches 2 bytes. Taking the width from the element type alone is what
