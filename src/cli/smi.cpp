@@ -29,6 +29,7 @@
 #include "vgpu/regs.hpp"
 #include "vgpu/amd_chip.hpp"
 #include "vgpu/driver_version.hpp"
+#include "vgpu/nvlink_traffic.hpp"
 #include "vgpu/registry.hpp"
 #include "vgpu/telemetry.hpp"
 #include "vgpu/topology.hpp"
@@ -1029,7 +1030,7 @@ int numa_nodes() {
 // Two devices of one profile that names its NVLinks (the SXM parts: A100, H100, H200, B200, B300, GB200) are
 // shown as NV<links>, the way an HGX board with NVSwitch prints it: every GPU reaches every other of the
 // board by all of its links, so the count is the profile's (NV12 on an A100, NV18 on an H100). This is the
-// data sheet's count, not a measured topology, unless VGPU_TOPOLOGY says otherwise (below); the link counters stay
+// data sheet's count, not a measured topology, unless VGPU_TOPOLOGY says otherwise (below); the error counters stay
 // zero. Every other pair -- PCIe profiles, or two different profiles -- reaches the host bridge, PHB, as
 // before: peer copies and NCCL's transport go through host memory.
 //
@@ -1354,9 +1355,10 @@ void print_smi_usage(FILE* to) {
 
 // `nvidia-smi nvlink`: one block per GPU, with each display asked for, for
 // the GPUs whose profile names their links (telemetry.nvlink). The speed is
-// NVLink's per-link rate by generation, from NVIDIA's data sheets: 25 GB/s for
-// NVLink 3 and 26.562 GB/s for NVLink 4; a generation not listed here prints
-// no speed. Links are all up, error and traffic counters zero, and the
+// NVLink's per-link rate by generation: 25.781 GB/s for NVLink 2 (as a V100
+// SXM2 prints it), and from NVIDIA's data sheets 25 GB/s for NVLink 3 and
+// 26.562 GB/s for NVLink 4; a generation not listed here prints no speed.
+// Links are all up, error counters zero, the traffic counters NVML's, and the
 // capabilities those of nvmlDeviceGetNvLinkCapability -- see
 // nvidia/src/nvml_api.cpp for the assumptions. -cBridge prints no link lines:
 // the profiles with NVLink are SXM boards, whose links run through the
@@ -1376,17 +1378,25 @@ void print_nvlink(const vgpu::telemetry::Shared& s, const std::vector<uint32_t>&
           std::printf("\t Link %u: CRC Errors: 0\n", link);
         } else if (op == 'c') {
           std::printf("\t Link %u, P2P is supported: true\n", link);
-          std::printf("\t Link %u, Access to system memory supported: false\n", link);
+          std::printf("\t Link %u, Access to system memory supported: %s\n", link, d.nvlink_version == 2 ? "true" : "false");
           std::printf("\t Link %u, P2P atomics supported: true\n", link);
-          std::printf("\t Link %u, System memory atomics supported: false\n", link);
+          std::printf("\t Link %u, System memory atomics supported: %s\n", link, d.nvlink_version == 2 ? "true" : "false");
           std::printf("\t Link %u, SLI is supported: false\n", link);
           std::printf("\t Link %u, Link is supported: true\n", link);
         } else if (op == 'd' || op == 'r') {
           const char* kind = op == 'd' ? "Data" : "Raw";
-          std::printf("\t Link %u: %s Tx: 0 KiB\n", link, kind);
-          std::printf("\t Link %u: %s Rx: 0 KiB\n", link, kind);
+          for (const bool tx : {true, false}) {
+            if (op == 'r' && !vgpu::nvlink_traffic::has_raw(d)) {
+              std::printf("\t Link %u: %s %s: N/A\n", link, kind, tx ? "Tx" : "Rx");
+            } else {
+              const uint64_t kib = vgpu::nvlink_traffic::link_bytes(s, i, link, tx, vgpu::topology::active()) / 1024;
+              std::printf("\t Link %u: %s %s: %" PRIu64 " KiB\n", link, kind, tx ? "Tx" : "Rx", kib);
+            }
+          }
         } else if (op != 's') {
           // 'b' (no bridge on an SXM board) and 'u' (refused earlier).
+        } else if (d.nvlink_version == 2) {
+          std::printf("\t Link %u: 25.781 GB/s\n", link);   // (a V100 SXM2)
         } else if (d.nvlink_version == 3) {
           std::printf("\t Link %u: 25 GB/s\n", link);
         } else if (d.nvlink_version == 4) {

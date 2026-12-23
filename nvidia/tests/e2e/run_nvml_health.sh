@@ -133,6 +133,13 @@ smi nvlink -x >/dev/null; expect "nvlink takes -s and -e only" "2" "$?"
 machine nvidia/a100
 expect "nvlink -s on an A100: twelve links at 25 GB/s" "12" "$(count 'Link [0-9]+: 25 GB/s' "$(smi nvlink -s)")"
 
+# V100: NVLink 2 x 6, as an 8 x V100 SXM2 machine prints it: no raw counters, and links that reach system memory.
+machine nvidia/v100
+expect "nvlink -s on a V100: six links at 25.781 GB/s" "6" "$(count 'Link [0-9]+: 25.781 GB/s' "$(smi nvlink -s)")"
+expect "nvlink -gt r on a V100: N/A" "12" "$(count 'Link [0-9]+: Raw [TR]x: N/A$' "$(smi nvlink -gt r)")"
+expect "nvlink -c on a V100: system memory access and atomics" "12" \
+  "$(count 'Link [0-9]+, (Access to system memory|System memory atomics) supported: true$' "$(smi nvlink -c)")"
+
 # L4: GDDR, but Ada remaps rows.
 machine nvidia/l4
 "$vgpu" fault inject --ecc uncorrected >/dev/null

@@ -143,6 +143,22 @@ class MemoryManager {
   // reaches the count, so a program without peer access pays nothing. The runtime hands the counts to telemetry when a launch ends
   // (Device::flush_peer_access). False (and the arrays untouched) when nothing was counted.
   bool take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t written[kDeviceVaWindows]);
+  // What an atomic in progress on this thread sends to a peer, set around the instruction. Its word is loaded and stored here, but
+  // the link carries a request with the operands and, where the kernel takes the old value, a reply (measured on NVLink 2,
+  // docs/nvlink-traffic.md): one operand out and one word back, two operands out for a compare-and-swap, nothing back for RED.
+  enum class PeerAtomic : uint8_t { None, NoReply, Reply, CasReply, CasNoReply };
+  class PeerAtomicScope {
+   public:
+    PeerAtomicScope(bool cas, bool reply) : was_(peer_atomic_) {
+      peer_atomic_ = cas ? (reply ? PeerAtomic::CasReply : PeerAtomic::CasNoReply) : reply ? PeerAtomic::Reply : PeerAtomic::NoReply;
+    }
+    ~PeerAtomicScope() { peer_atomic_ = was_; }
+    PeerAtomicScope(const PeerAtomicScope&) = delete;
+    PeerAtomicScope& operator=(const PeerAtomicScope&) = delete;
+
+   private:
+    const PeerAtomic was_;
+  };
 
   // Allocates `size` bytes of virtual device memory. size == 0 is invalid.
   // `align` (a power of two) starts the allocation on a multiple of it if that
@@ -906,6 +922,7 @@ class MemoryManager {
   const Allocation& resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out, bool writing) const;
   // Adds a kernel's access of [addr, addr + len) to the peer counts when it lies in another device's window (take_peer_access).
   void note_peer_access(uint64_t addr, uint64_t len, bool writing) const;
+  static inline constinit thread_local PeerAtomic peer_atomic_ = PeerAtomic::None;
   // The mapped-memory half of resolve: a hit returns the handle's allocation,
   // a miss returns null so the caller can carry on with its own diagnostics.
   // `accessor` is the device manager whose kernel reached this one's window (null: this device itself, or a host-side call): a
