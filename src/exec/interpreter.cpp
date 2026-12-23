@@ -4435,7 +4435,7 @@ class Interpreter {
     bool nan_result = false;
     auto run = [&](auto f) {
       for_active(fm, W_, [&](uint32_t l) {
-        r[l] = f64bits(f(f64(a[l]), f64(b[l])));
+        r[l] = simd::f64_result(f(f64(a[l]), f64(b[l])), f64(a[l]), f64(b[l]));
         nan_result |= f64_is_nan(r[l]);
       });
     };
@@ -4489,7 +4489,7 @@ class Interpreter {
         // A NaN operand: b's, else c's, else a's, as the register holds it (the negations do not apply to a NaN), quieted
         // (an RTX 3060; the general path's rule, whichever NaN the host's fma would have picked).
         d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
-                                          : f64bits(std::fma(sa * x, y, sc * z));
+                                          : simd::f64_result(std::fma(sa * x, y, sc * z), x, y, z);
       });
     } else {
 #if defined(__x86_64__) && defined(__GNUC__)
@@ -4502,7 +4502,7 @@ class Interpreter {
       for_active(fm, W_, [&](uint32_t l) {
         const double x = f64(a[l]), y = f64(b[l]), z = f64(c[l]);
         d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
-                                          : f64bits(std::fma(x, y, z));
+                                          : simd::f64_result(std::fma(x, y, z), x, y, z);
       });
     }
     w.written64[u.dst] = 1;
@@ -6233,6 +6233,7 @@ class Interpreter {
 
     if (const Operand* members = sync_members(ins); members && m != 0 && wait_for_members(w, ctx, ins, idx, *members, m))
       return;
+    if (w.paths.size() > 1 && m == active && needs_whole_warp(ins) && wait_for_warp(w, idx)) return;
 
     if (m != 0) {
       try {
@@ -6512,6 +6513,33 @@ class Interpreter {
     w.paths[idx].mask &= ~waiting;
     m &= ~waiting;
     w.paths.push_back(parked);
+    return false;
+  }
+
+  // The tcgen05 operations and wgmma are .sync.aligned: the whole warp executes them together.
+  static bool tcgen05_collective(Tcgen05Kind k) {
+    return k != Tcgen05Kind::Mma && k != Tcgen05Kind::Cp && k != Tcgen05Kind::Shift && k != Tcgen05Kind::Commit &&
+           k != Tcgen05Kind::FenceBefore && k != Tcgen05Kind::FenceAfter;
+  }
+  static bool needs_whole_warp(const Instr& ins) {
+    if (const auto* t = std::get_if<OpTcgen05>(&ins.op)) return tcgen05_collective(t->kind);
+    return std::holds_alternative<OpWgmma>(ins.op);
+  }
+
+  // A path at such an instruction while lanes of its warp are on other paths waits for them, as at bar.sync: on a card the warp
+  // has reconverged by then, and here a path that select_path boosted gets there ahead of a lane still spinning (CUTLASS's stream-K,
+  // whose lane 0 waits for another block's partial sum). Returns true when it waits; false when no other path can come.
+  bool wait_for_warp(Warp& w, size_t idx) {
+    if (select_other_runnable(w, idx) != idx) {
+      w.paths[idx].parked = Path::kAtBarrier;
+      return true;
+    }
+    for (size_t i = 0; i < w.paths.size(); ++i)
+      if (i != idx && w.paths[i].parked == Path::kThisTurn) {   // (it waits for another warp, and runs again next turn)
+        w.paths[idx].parked = Path::kThisTurn;
+        w.yield_now = true;
+        return true;
+      }
     return false;
   }
 
@@ -7057,7 +7085,7 @@ class Interpreter {
     for_active(m, W_, [&](uint32_t l) {
       const double x = f64(a[l]), y = f64(b[l]), z = f64(c[l]);
       d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
-                                        : f64bits(std::fma(x, y, z));
+                                        : simd::f64_result(std::fma(x, y, z), x, y, z);
     });
     w.written64[op.dst.id] = 1;
     return true;
@@ -7570,7 +7598,7 @@ class Interpreter {
             r[l] = (std::isnan(bv) ? bm : std::isnan(cv) ? c[l] : am) | 0x0008000000000000ull;
             return;
           }
-          r[l] = f64bits(std::fma(sa * av, bv, sc * cv));
+          r[l] = simd::f64_result(std::fma(sa * av, bv, sc * cv), av, bv, cv);
         });
       if (op->round != FRound::Nearest) {
         std::fesetround(prev_round);
@@ -8860,7 +8888,7 @@ class Interpreter {
             } else {
               const double x = f64(v[lane]);
               volatile double one = 1.0;
-              r[lane] = f64bits(op->op == MathOp::Sqrt ? std::sqrt(x) : one / x);
+              r[lane] = simd::f64_result(op->op == MathOp::Sqrt ? std::sqrt(x) : one / x, x);
             }
             if (directed) {
               std::fesetround(prev);
@@ -8922,7 +8950,7 @@ class Interpreter {
           // by refining that value, and its last bits depend on it. rsqrt.approx.f64 is what ptxas expands it to.
           if ((op->op == MathOp::Rcp || op->op == MathOp::Rsqrt) && op->ftz) r[lane] = approx64h(op->op == MathOp::Rsqrt, v[lane]);
           else if (op->op == MathOp::Rsqrt) r[lane] = rsqrt_approx64(v[lane]);
-          else r[lane] = f64bits(apply(f64(v[lane])));
+          else r[lane] = simd::f64_result(apply(f64(v[lane])), f64(v[lane]));
         }
       // A half result still occupies a 32-bit register, packed or not.
       alu_fault(r, m, op->ty.bits == 16 ? 16u : op->ty.bits);
@@ -11440,10 +11468,7 @@ class Interpreter {
 
   void exec_tcgen05(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpTcgen05& op, Mask m) {
     if (!ctx.tmem) ctx_fail(ins, -1, Err::UnsupportedPtx, "tcgen05 outside a block context");
-    const bool collective = op.kind != Tcgen05Kind::Mma && op.kind != Tcgen05Kind::Cp &&
-                            op.kind != Tcgen05Kind::Shift && op.kind != Tcgen05Kind::Commit &&
-                            op.kind != Tcgen05Kind::FenceBefore && op.kind != Tcgen05Kind::FenceAfter;
-    if (collective && m != all_)
+    if (tcgen05_collective(op.kind) && m != all_)
       ctx_fail(ins, -1, Err::UnsupportedPtx,
                "this tcgen05 instruction is .sync.aligned: every thread of the warp must execute it, "
                "and this warp reached it with some lanes inactive or predicated off");
@@ -12814,7 +12839,7 @@ class Interpreter {
     if (vgpu::mufu::enabled())   // the card's unit: the upper word in, the upper word out
       return static_cast<uint64_t>(vgpu::mufu::eval(rsqrt ? vgpu::mufu::OpRsq64h : vgpu::mufu::OpRcp64h, static_cast<uint32_t>(bits >> 32))) << 32;
     const double d = f64(bits & 0xFFFFFFFF00000000ull);
-    return f64bits(rsqrt ? 1.0 / std::sqrt(d) : 1.0 / d) & 0xFFFFFFFF00000000ull;
+    return simd::f64_result(rsqrt ? 1.0 / std::sqrt(d) : 1.0 / d, d) & 0xFFFFFFFF00000000ull;
   }
   // rsqrt.approx.f64, as ptxas (CUDA 13.0, sm_75 to sm_120) expands it: MUFU.RSQ64H and one correction step,
   //   y0 = rsqrt64h(x);  e = fma(x, -(y0 * y0), 1);  y = fma(fma(e, 0.375, 0.5), y0 * e, y0)
@@ -12892,12 +12917,12 @@ class Interpreter {
       case FloatBinOp::Add: r = x + y; break;
       case FloatBinOp::Sub: r = x - y; break;
       case FloatBinOp::Mul: r = x * y; break;
-      case FloatBinOp::Div: r = x / y; break;
+      case FloatBinOp::Div: return simd::f64_div(x, y);
       // -0 orders below +0 (an RTX 3060: min(-0, +0) is -0 in either order, max(-0, +0) is +0), as for f32.
       case FloatBinOp::Min: r = x == 0 && y == 0 ? (std::signbit(x) || std::signbit(y) ? -0.0 : 0.0) : std::fmin(x, y); break;
       case FloatBinOp::Max: r = x == 0 && y == 0 ? (std::signbit(x) && std::signbit(y) ? -0.0 : 0.0) : std::fmax(x, y); break;
     }
-    return f64bits(r);
+    return simd::f64_result(r, x, y);
   }
 
   // Float comparison including the NaN-aware forms: the ordered ops are false

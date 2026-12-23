@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "amd_simd_cap.hpp"
+#include "nan_order.hpp"
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -107,7 +108,7 @@ inline float add_ordered(float first, float second) {
   __asm__("addss %1, %0" : "+x"(first) : "x"(second));
   return first;
 #else
-  return first + second;
+  return nan_add<0>(first, second);
 #endif
 }
 inline float mul_ordered(float first, float second) {
@@ -115,7 +116,7 @@ inline float mul_ordered(float first, float second) {
   __asm__("mulss %1, %0" : "+x"(first) : "x"(second));
   return first;
 #else
-  return first * second;
+  return nan_mul<0>(first, second);
 #endif
 }
 
@@ -128,6 +129,10 @@ inline float mul_ordered(float first, float second) {
 #define PACKED_FMA_SWAPPED 1
 #endif
 inline float fmaf_libm(float x, float y, float z) {
+#if !defined(__x86_64__)
+  // The x86 library's choice, measured (glibc 2.39 with FMA): the second multiplicand, the first, then the addend.
+  return PACKED_FMA_SWAPPED ? nan_fma<2>(y, x, z) : nan_fma<2>(x, y, z);
+#endif
   static float (*volatile const fma_fn)(float, float, float) = &::fmaf;
   return PACKED_FMA_SWAPPED ? fma_fn(y, x, z) : fma_fn(x, y, z);
 }
@@ -140,7 +145,7 @@ inline float pin_add_ss(float first, float second) {
   __asm__("addss %1, %0" : "+x"(first) : "x"(second));
   return first;
 #else
-  return first + second;
+  return nan_add<0>(first, second);
 #endif
 }
 inline float pk_fminf(float x, float y) {

@@ -29,7 +29,9 @@ cases(L, 'transforms', {
     'InverseSpectrogram': lambda d: T().InverseSpectrogram(n_fft=256, hop_length=64).to(d)(T().Spectrogram(n_fft=256, hop_length=64, power=None).to(d)(wav.to(d))),
     'GriffinLim, 2 iterations (fixed init)': lambda d: T().GriffinLim(n_fft=256, hop_length=64, n_iter=2, rand_init=False).to(d)(T().Spectrogram(n_fft=256, hop_length=64).to(d)(wav.to(d))),
     'TimeStretch': lambda d: T().TimeStretch(64, 129).to(d)(T().Spectrogram(n_fft=256, hop_length=64, power=None).to(d)(wav.to(d)), 1.2),
-    'PitchShift': lambda d: T().PitchShift(16000, 3, n_fft=256).to(d)(wav.to(d)),
+    # An octave: its resampling is 2 to 1. (Three semitones resample 13454 to 16000, a filter bank of 5 GB on the CPU and 5 GB more
+    # on the simulated GPU.)
+    'PitchShift': lambda d: T().PitchShift(16000, 12, n_fft=256).to(d)(wav.to(d)),
     'SpecAugment-style masking with fixed masks': lambda d: T().FrequencyMasking(8).to(d)(T().Spectrogram(n_fft=128).to(d)(wav.to(d))) * 0 + 1,
     'Vol and Fade': lambda d: T().Fade(300, 300).to(d)(T().Vol(0.5).to(d)(wav.to(d))),
 }, 2e-3, needs=A)

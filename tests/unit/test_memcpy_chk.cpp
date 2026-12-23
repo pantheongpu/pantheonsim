@@ -300,7 +300,9 @@ void amd_cndmask() {
     }
   }
   amd::gcn::tier::set_enabled(was_on);
+#if defined(__x86_64__)   // (the tier is x86-64 code)
   if (shapes < 3) throw vtest::Failure("the corpus has too few v_cndmask_b32 shapes with a tier handler");
+#endif
 #if VGPU_CHECK_CHK_CALLS
   if (calls != 0) throw vtest::Failure("v_cndmask_b32 in the tier: " + std::to_string(calls) + " calls to __memcpy_chk");
 #else

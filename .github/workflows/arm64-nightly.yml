@@ -1,0 +1,56 @@
+name: Linux ARM nightly
+
+# The suite on 64-bit ARM (Neoverse, GitHub's own runners) with CUDA 13.0's compiler: results must be the ones x86 gives, bit
+# for bit. The tests that run prebuilt x86-64 programs or test x86-only code are disabled there (the end of CMakeLists.txt).
+# Nightly: three shards of one to two hours. A pull request that changes this file runs it too.
+
+on:
+  schedule:
+    - cron: "23 8 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/arm64-nightly.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  suite:
+    name: suite on ARM, shard ${{ matrix.shard }} of 3
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    permissions: { contents: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+      # (Not scripts/apt-mirror-fallback.sh: its mirrors carry no arm64 packages.)
+      - name: Install the toolchain and CUDA 13.0
+        run: |
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq ninja-build cmake g++ wget ca-certificates
+          wget -qO "$RUNNER_TEMP/keyring.deb" https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i "$RUNNER_TEMP/keyring.deb"
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends \
+            cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0 \
+            cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0 \
+            libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0 cuda-profiler-api-13-0
+          echo "/usr/local/cuda-13.0/bin" >> "$GITHUB_PATH"
+          echo "CUDA_HOME=/usr/local/cuda-13.0" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(ci/jobs.sh -p release)"
+      # e2e_cutlass_sm100 alone takes over two hours here; skipped-tests-weekly.yml runs it, on x86.
+      - name: Tests
+        run: ctest --test-dir build -j"$(ci/jobs.sh -g 6 -m 4)" -I ${{ matrix.shard }},,3 -E '^e2e_cutlass_sm100$' --timeout 1800 --output-on-failure --no-tests=error

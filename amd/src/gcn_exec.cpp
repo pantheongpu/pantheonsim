@@ -6,6 +6,7 @@
 #include "vgpu/amd_exec.hpp"
 #include "vgpu/amd_image.hpp"
 
+#include <bit>
 #include <cfenv>
 #include <chrono>
 #include <cmath>
@@ -81,8 +82,19 @@ static float libm_fmaxf(float x, float y) {
 // A multiply or an add of doubles with the first operand named: where both are NaNs the x86 instruction keeps the first one's payload, and
 // which operand the compiler makes the first is its choice, which moves with the code around (the recorded digests are of the choice the
 // build they were taken from made: v_dot2_f32_f16 and v_dot2c_f32_f16 on gfx942 and gfx950, which flush denormals as the guides say).
+#if defined(__x86_64__) || defined(__i386__)
 static inline double first_mul(double first, double second) { __asm__("mulsd %1, %0" : "+x"(first) : "x"(second)); return first; }
 static inline double first_add(double first, double second) { __asm__("addsd %1, %0" : "+x"(first) : "x"(second)); return first; }
+#else
+// The x86 instructions' NaN spelled out: the first operand's where it is one, else the second's, quieted; an invalid operation's is the negative one.
+static inline double x86_nan(double first, double second, double r) {
+  if (r == r) return r;
+  const double n = first != first ? first : second != second ? second : std::bit_cast<double>(uint64_t{0xFFF8000000000000ull});
+  return std::bit_cast<double>(std::bit_cast<uint64_t>(n) | 0x0008000000000000ull);
+}
+static inline double first_mul(double first, double second) { return x86_nan(first, second, first * second); }
+static inline double first_add(double first, double second) { return x86_nan(first, second, first + second); }
+#endif
 // v_dot2_f32_f16 and v_dot2c_f32_f16 of gfx1030 and gfx1031: two products and a float, summed exactly and rounded once (packed_math.hpp,
 // dot2_exact_sum_odd); where one of the three is an infinity or a NaN, the sum in double of the two products and then the addend.
 static inline double rdna2_dot2_sum(double p0, double p1, double c) {
@@ -729,7 +741,9 @@ struct Machine {
   // (noinline: one compiled copy for the tile path and the reference path, so a NaN payload cannot depend on how the loop around it was vectorised)
   __attribute__((noinline)) static double f32_chain(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
     float acc = static_cast<float>(c);
-    for (uint32_t t = 0; t < k; ++t) acc = std::fmaf(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
+    // (nan_fma, not std::fma: which factor's NaN comes out of the library's call depends on the order the compiler passes them in, which
+    // moves with the code around it; A's comes first in the recorded bits.)
+    for (uint32_t t = 0; t < k; ++t) acc = nan_fma<0>(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), acc);
     return acc;
   }
   bool khattak_for(char in, char in_b, char out, khattak::Model& m, uint32_t k = 0) const {
@@ -1898,15 +1912,15 @@ struct Machine {
     break;
   case "s_fmac_f32"_op.hash:
     if (!(op == "s_fmac_f32"_op)) goto L_ladder_23;
-    {put(std::fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.dst[0])))));}
+    {put(host_fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.dst[0])))));}
     break;
   case "s_fmaak_f32"_op.hash:
     if (!(op == "s_fmaak_f32"_op)) goto L_ladder_23;
-    {put(std::fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.src[2])))));}
+    {put(host_fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.src[2])))));}
     break;
   case "s_fmamk_f32"_op.hash:
     if (!(op == "s_fmamk_f32"_op)) goto L_ladder_23;
-    {put(std::fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.src[2])))));}
+    {put(host_fma(x, y, as_float(static_cast<uint32_t>(scalar(w, in.src[2])))));}
     break;
   case "s_cvt_f32_i32"_op.hash:
     if (!(op == "s_cvt_f32_i32"_op)) goto L_ladder_23;
@@ -1967,7 +1981,7 @@ struct Machine {
     break;
   case "s_fmac_f16"_op.hash:
     if (!(op == "s_fmac_f16"_op)) goto L_ladder_23;
-    {put_h(static_cast<_Float16>(std::fma(static_cast<float>(hs(0)), static_cast<float>(hs(1)),
+    {put_h(static_cast<_Float16>(host_fma(static_cast<float>(hs(0)), static_cast<float>(hs(1)),
                                            static_cast<float>(h(scalar(w, in.dst[0]))))));}
     break;
   case "s_ceil_f16"_op.hash:
@@ -3619,15 +3633,15 @@ struct Machine {
     break;
   case "v_sqrt_bf16"_op.hash:
     if (!(op == "v_sqrt_bf16"_op)) goto L_ladder_16;
-    {r = std::sqrt(x);}
+    {r = nan_made_of(std::sqrt(x), x);}
     break;
   case "v_rsq_bf16"_op.hash:
     if (!(op == "v_rsq_bf16"_op)) goto L_ladder_16;
-    {r = 1.0f / std::sqrt(x);}
+    {r = nan_made_of(1.0f / std::sqrt(x), x);}
     break;
   case "v_log_bf16"_op.hash:
     if (!(op == "v_log_bf16"_op)) goto L_ladder_16;
-    {r = std::log2(x);}
+    {r = nan_made_of(std::log2(x), x);}
     break;
   case "v_exp_bf16"_op.hash:
     if (!(op == "v_exp_bf16"_op)) goto L_ladder_16;
@@ -3883,7 +3897,7 @@ struct Machine {
     {
       each([&](uint32_t lane) {
         const float x = lane_float(w, in.src[0], lane), y = lane_float(w, in.src[1], lane), z = lane_float(w, in.src[2], lane);
-        write_float(w, in, lane, x == 0.0f || y == 0.0f ? z : std::fma(x, y, z));
+        write_float(w, in, lane, x == 0.0f || y == 0.0f ? z : host_fma(x, y, z));
       });
     }
     break;
@@ -3913,7 +3927,7 @@ struct Machine {
           const double x = bfv(0), y = bfv(1);
           const double v = op == "v_pk_add_bf16"_op ? x + y : op == "v_pk_mul_bf16"_op ? x * y
                            : op == "v_pk_min_num_bf16"_op ? std::fmin(x, y) : op == "v_pk_max_num_bf16"_op ? std::fmax(x, y)
-                                                                                                           : std::fma(x, y, bfv(2));
+                                                                                                           : host_fma(x, y, bfv(2));
           r |= (to_bf16(static_cast<float>(v)) & 0xFFFFu) << (16 * half);
         }
         write_lane(w, in.dst[0], lane, r);
@@ -4084,7 +4098,7 @@ struct Machine {
       // A double multiply-add with a 64-bit constant: s0 * K + s1 (fmamk), or s0 * s1 + K (fmaak); the sources come in
       // that order either way, the constant in its place.
       each([&](uint32_t lane) {
-        write_double(w, in, lane, std::fma(lane_double(w, in.src[0], lane), lane_double(w, in.src[1], lane), lane_double(w, in.src[2], lane)));
+        write_double(w, in, lane, host_fma(lane_double(w, in.src[0], lane), lane_double(w, in.src[1], lane), lane_double(w, in.src[2], lane)));
       });
     }
     break;
@@ -4169,7 +4183,7 @@ struct Machine {
       each([&](uint32_t lane) {
         const float x = f32(0, lane), y = f32(1, lane);
         const float z = op == "v_fmac_dx9_zero_f32"_op ? as_float(lane_src(w, in.dst[0], lane)) : f32(2, lane);
-        write_float(w, in, lane, x == 0.0f || y == 0.0f ? 0.0f + z : std::fma(x, y, z));
+        write_float(w, in, lane, x == 0.0f || y == 0.0f ? 0.0f + z : host_fma(x, y, z));
       });
     }
     break;
@@ -4379,12 +4393,12 @@ struct Machine {
                            : f == "rsq" ? 1.0 / std::sqrt(x) : f == "sqrt" ? std::sqrt(x)
                            : throw Error::make(Err::Unsupported, in.name, " is decoded but not implemented");
           if (half) {
-            const _Float16 h = static_cast<_Float16>(r);
+            const _Float16 h = static_cast<_Float16>(nan_made_of(r, x));
             uint16_t b16;
             std::memcpy(&b16, &h, 2);
             write_scalar(w, in.dst[0], b16);
           } else {
-            write_scalar(w, in.dst[0], as_bits(static_cast<float>(r)));
+            write_scalar(w, in.dst[0], as_bits(static_cast<float>(nan_made_of(r, x))));
           }
         } else if (in.arch == gcn::Target::Gfx1250 && (op.rfind("v_wmma_", 0) == 0 || op.rfind("v_swmmac_", 0) == 0)) {
           wmma1250(w, in, op);
@@ -5487,7 +5501,7 @@ struct Machine {
                         : op == "v_ceil_f16_e32"_op ? std::ceil(x)
                         : op == "v_trunc_f16_e32"_op ? std::trunc(x)
                                                      : std::nearbyint(x);
-        write_half(w, in, lane, static_cast<_Float16>(r));
+        write_half(w, in, lane, static_cast<_Float16>(nan_made_of(r, x)));
       });
     }
     break;
@@ -6537,7 +6551,7 @@ struct Machine {
     if (!(op == "v_sqrt_f64_e32"_op)) goto L_ladder_9;
     {
       // The hardware's is good to about a unit in the last place; this is the exact one.
-      each([&](uint32_t lane) { write_double(w, in, lane, std::sqrt(lane_double(w, in.src[0], lane))); });
+      each([&](uint32_t lane) { const double x = lane_double(w, in.src[0], lane); write_double(w, in, lane, nan_made_of(std::sqrt(x), x)); });
     }
     break;
   case "v_rsq_f64_e32"_op.hash:
@@ -6547,7 +6561,8 @@ struct Machine {
         // As with the reciprocal: the hardware's is a table and this is the
         // exact one, so the refinement the compiler builds around it lands on
         // the same answer either way.
-        write_double(w, in, lane, 1.0 / std::sqrt(lane_double(w, in.src[0], lane)));
+        const double x = lane_double(w, in.src[0], lane);
+        write_double(w, in, lane, nan_made_of(1.0 / std::sqrt(x), x));
       });
     }
     break;
@@ -7477,8 +7492,8 @@ struct Machine {
         const float a = ftz(lane_float(w, in.src[0], lane));
         const float b = ftz(madmk ? as_float(static_cast<uint32_t>(in.src[1].value)) : lane_float(w, in.src[1], lane));
         const float c = ftz(mac ? as_float(w.vgpr[in.dst[0].index][lane]) : lane_float(w, in.src[2], lane));
-        const float product = legacy && (a == 0.0f || b == 0.0f) ? 0.0f : ftz(a * b);
-        write_float(w, in, lane, ftz(product + c));
+        const float product = legacy && (a == 0.0f || b == 0.0f) ? 0.0f : ftz(host_mul(a, b));
+        write_float(w, in, lane, ftz(host_add(product, c)));
       });
     }
     break;
@@ -7754,7 +7769,7 @@ struct Machine {
     {
       each([&](uint32_t lane) {
         write_double(w, in, lane,
-                     std::fma(lane_double(w, in.src[0], lane), lane_double(w, in.src[1], lane),
+                     host_fma(lane_double(w, in.src[0], lane), lane_double(w, in.src[1], lane),
                               as_double(lane_src64(w, in.dst[0], lane))));
       });
     }
@@ -7831,7 +7846,7 @@ struct Machine {
                           : op == "v_pk_mul_f16"_op ? x * y
                           : op == "v_pk_min_f16"_op ? (ieee_minmax(in) || gcn::is_gfx12(in.arch) ? hw_min(in, w.mode, x, y) : packed::pk_fminf(x, y))
                           : op == "v_pk_max_f16"_op ? (ieee_minmax(in) || gcn::is_gfx12(in.arch) ? hw_max(in, w.mode, x, y) : packed::pk_fmaxf(x, y))
-                                                 : std::fma(x, y, packed_half(w, in, 2, half, lane));
+                                                 : host_fma(x, y, packed_half(w, in, 2, half, lane));
           _Float16 h = half_out(w, static_cast<_Float16>(in.clamp ? clamp01(v) : v));
           if (rdna2 && h != h) h = as_half(rdna2_pk_nan(w, in, lane, half, op == "v_pk_fma_f16"_op, pk_minmax));
           if (std::isinf(static_cast<float>(h)) && fp16_ovfl(w, in) && std::isfinite(x) && std::isfinite(y) &&
@@ -12208,6 +12223,7 @@ struct Machine {
   // pairs of K are dwords: each register's word of four lanes is two such dwords a lane.
   // (`dest[lane]`: where the lane's run of K starts in A's tile, in int16s; `pair[lane]`: the dword of B's tile that the lane's first pair of K
   // is, for the first lane of each four.)
+#if defined(__SSE2__)
   template <bool Signed>
   static void matrix_decode_a_i8(const MatrixSrc& src, const uint32_t* dest, uint32_t lanes, uint32_t per_lane, int16_t* ap) {
     const uint32_t words = per_lane / 4;
@@ -12236,6 +12252,40 @@ struct Machine {
       }
     }
   }
+#else
+  // One byte of a register's word as an int16 (the baseline code of the two below).
+  template <bool Signed>
+  static int16_t widen_byte(uint32_t v) {
+    return Signed ? static_cast<int16_t>(static_cast<int8_t>(v & 0xFF)) : static_cast<int16_t>(v & 0xFF);
+  }
+  template <bool Signed>
+  static void matrix_decode_a_i8(const MatrixSrc& src, const uint32_t* dest, uint32_t lanes, uint32_t per_lane, int16_t* ap) {
+    const uint32_t words = per_lane / 4;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      int16_t* const d = ap + dest[lane];
+      for (uint32_t w = 0; w < words; ++w)
+        for (uint32_t k = 0; k < 4; ++k) d[4 * w + k] = widen_byte<Signed>(src.rows[w][lane] >> (8 * k));
+    }
+  }
+  template <bool Signed>
+  static void matrix_decode_b_i8(const MatrixSrc& src, const uint32_t* pair, uint32_t lanes, uint32_t per_lane, uint32_t n, int16_t* bp) {
+    const uint32_t words = per_lane / 4;
+    int32_t* const pairs = reinterpret_cast<int32_t*>(bp);
+    for (uint32_t lane = 0; lane < lanes; lane += 4) {
+      int32_t* const d = pairs + pair[lane];
+      for (uint32_t w = 0; w < words; ++w)
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t x = src.rows[w][lane + j];
+          for (uint32_t h = 0; h < 2; ++h) {   // (the two pairs of K in the lane's word)
+            const uint32_t lo = static_cast<uint16_t>(widen_byte<Signed>(x >> (16 * h)));
+            const uint32_t hi = static_cast<uint16_t>(widen_byte<Signed>(x >> (16 * h + 8)));
+            const uint32_t both = lo | (hi << 16);
+            std::memcpy(d + size_t{2 * w + h} * n + j, &both, 4);
+          }
+        }
+    }
+  }
+#endif
   // The double-precision forms: two registers a value. A's run of K (a lane's own values, consecutive in its row of the tile) and B's
   // columns (four lanes' consecutive) are put together a row of 64 lanes at a time.
   void matrix_decode_f64_a(const MatrixFast& f, double* ap) {
@@ -12798,7 +12848,7 @@ struct Machine {
           sum = c0;
           for (uint32_t k = 0; k < s.k; ++k) {
             if (!kept[as[r] + k]) continue;
-            if (s.out == 'd') sum = std::fma(arow[k], bcol[k], sum);
+            if (s.out == 'd') sum = host_fma(arow[k], bcol[k], sum);
             else sum = mfma_add_o<SPARSE_ORDER>(sum, mfma_mul_o<SPARSE_ORDER>(arow[k], bcol[k]));
           }
         } else {

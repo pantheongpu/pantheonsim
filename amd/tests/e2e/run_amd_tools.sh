@@ -219,8 +219,8 @@ if [[ -x "$ours" ]]; then
   fi
   # ROCm's rocminfo stops before HSA without the amdgpu kernel module, except
   # under WSL; there it describes the host, not the simulator.
-  if [[ -n "$real" && ! -e /sys/module/amdgpu/initstate && ! -e /dev/dxg ]]; then
-    echo "skip  ROCm's rocminfo: no amdgpu kernel module here, which it asks for before HSA"
+  if [[ -n "$real" && ! -e /dev/dxg ]] && ! [[ -e /sys/module/amdgpu/initstate && -r /dev/kfd && -w /dev/kfd ]]; then
+    echo "skip  ROCm's rocminfo: no amdgpu kernel module here, or no access to /dev/kfd, which it asks for before HSA"
   elif [[ -n "$real" ]] && objdump -p "$build/shim/libhsa-runtime64.so.1" 2>/dev/null | grep -q 'NEEDED.*lib[at]san'; then
     echo "skip  ROCm's rocminfo: a sanitizer build, and ROCm's binary is not built with one"
   elif [[ -n "$real" ]]; then

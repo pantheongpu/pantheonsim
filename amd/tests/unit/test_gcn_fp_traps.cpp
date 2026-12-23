@@ -69,6 +69,7 @@ void run(const char* threads) {
   std::feraiseexcept(FE_INEXACT);   // (not trapped) a flag the host had before, which it must still have after
   const int round = std::fegetround();
   feenableexcept(kTraps);
+  const int traps_on = fegetexcept();   // (kTraps; none on a host whose CPU has no traps, as most AArch64 ones)
   std::string err;
   try {
     amd::execute(d, mem);
@@ -80,7 +81,10 @@ void run(const char* threads) {
   std::feclearexcept(FE_ALL_EXCEPT);
   unsetenv("VGPU_THREADS");
   if (!err.empty()) throw vtest::Failure(err);
-  VCHECK_EQ(traps_after, kTraps);
+  VCHECK_EQ(traps_after, traps_on);
+#if defined(__x86_64__)
+  VCHECK_EQ(traps_on, kTraps);
+#endif
   VCHECK_EQ(flags_after, FE_INEXACT);
   VCHECK_EQ(round_after, round);
   std::vector<float> r(n);

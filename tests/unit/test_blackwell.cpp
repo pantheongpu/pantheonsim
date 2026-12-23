@@ -795,6 +795,54 @@ VTEST(tcgen05_alloc_that_can_never_be_met_is_a_deadlock) {
   VCHECK_CONTAINS(err.what(), "no other warp of the CTA can free");
 }
 
+// Lane 0 spins long enough that the other lanes run ahead of it, and all of them load together: the ones that get to the
+// .sync.aligned instruction first wait there for lane 0 (CUTLASS's stream-K kernels, whose lane 0 waits for another block).
+VTEST(tcgen05_ld_waits_for_a_lane_that_spins) {
+  const std::string ptx = std::string(kHeader100a) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<4>;
+    .reg .pred %p<3>;
+    .shared .align 4 .b32 slot;
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r1, %tid.x;
+    tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [slot], 32;
+    ld.shared.u32 %r4, [slot];
+    add.u32 %r5, %r1, 100;
+    tcgen05.st.sync.aligned.32x32b.x1.b32 [%r4], {%r5};
+    tcgen05.wait::st.sync.aligned;
+    mov.u32 %r3, 0;
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra LOAD;
+LOOP:
+    add.u32 %r3, %r3, 1;
+    setp.lt.u32 %p2, %r3, 3000;
+    @%p2 bra LOOP;
+LOAD:
+    add.u32 %r6, %r3, 1;
+    tcgen05.ld.sync.aligned.32x32b.x1.b32 {%r7}, [%r4];
+    tcgen05.wait::ld.sync.aligned;
+    mul.wide.u32 %rd3, %r1, 8;
+    add.u64 %rd2, %rd1, %rd3;
+    st.global.v2.u32 [%rd2], {%r7, %r6};
+    tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r4, 32;
+    ret;
+}
+)";
+  MemoryManager mem{1 << 20};
+  const uint64_t out = mem.alloc(32 * 8);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(ptx::parse(ptx).entries[0], cfg, {arg_u64(out)}, mem, load_gpu("nvidia/b200"));
+  std::vector<uint32_t> got(64);
+  mem.read(out, got.data(), got.size() * 4);
+  for (uint32_t t = 0; t < 32; ++t) {
+    VCHECK_EQ(got[2 * t], t + 100);
+    VCHECK_EQ(got[2 * t + 1], t == 0 ? 3001u : 1u);
+  }
+}
+
 // .unpack::16b splits each register over two columns, low half first, and
 // .pack::16b puts them back together (figure 196).
 VTEST(tcgen05_pack_and_unpack_16b) {

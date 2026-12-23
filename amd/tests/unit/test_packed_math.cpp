@@ -56,8 +56,8 @@ uint32_t reference_lane(const WaveArgs& a, uint32_t lane) {
   uint32_t r = 0;
   for (uint32_t half = 0; half < 2; ++half) {
     const float x = reference_to_float(a.src[0][half].at(lane)), y = reference_to_float(a.src[1][half].at(lane));
-    float v = a.op == Op::Add   ? x + y
-              : a.op == Op::Mul ? x * y
+    float v = a.op == Op::Add   ? vgpu::amd::nan_add<0>(x, y)
+              : a.op == Op::Mul ? vgpu::amd::nan_mul<0>(x, y)
                                 : std::fma(x, y, reference_to_float(a.src[2][half].at(lane)));
     // (A fused multiply-add with a NaN operand is libm's with the multiplicands in the order the recorded results of
     // test_amd_gcn_same_bits show: fmaf_libm, whose order that test holds.)

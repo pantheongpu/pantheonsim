@@ -178,7 +178,8 @@ static bool make_texture(Tex* tx, int w, int h, int layers, int levels, int filt
 // A random gradient: a size 2^-e (e from `emin` to `emax`) times a mantissa, each component scaled and signed at
 // random; sometimes one component zero or the two vectors parallel.
 static void random_gradients(float* g, int emin, int emax, int mode) {
-  const float mag = std::ldexp(frand(1.0f, 2.0f), -(emin + int(rnd() % unsigned(emax - emin + 1))));
+  const int down = emin + int(rnd() % unsigned(emax - emin + 1));   // (drawn first, in a statement of its own: the order of two arguments is the compiler's)
+  const float mag = std::ldexp(frand(1.0f, 2.0f), -down);
   for (int i = 0; i < 4; ++i) {
     float s = frand(0.125f, 1.0f);
     if (rnd() & 1) s = -s;
@@ -343,7 +344,8 @@ int main(int argc, char** argv) {
       std::vector<float> in;
       for (int i = 0; i < n; ++i) {
         for (int k = 0; k < 3; ++k) in.push_back(frand(-0.25f, 1.25f) * c.coord_range);
-        const float mag = std::ldexp(frand(1.0f, 2.0f), -(c.emin + int(rnd() % unsigned(c.emax - c.emin + 1))));
+        const int down = c.emin + int(rnd() % unsigned(c.emax - c.emin + 1));   // (drawn first, in a statement of its own: the order of two arguments is the compiler's)
+        const float mag = std::ldexp(frand(1.0f, 2.0f), -down);
         float g[6];
         for (int k = 0; k < 6; ++k) {
           float sc = frand(0.125f, 1.0f);
@@ -404,7 +406,8 @@ int main(int argc, char** argv) {
       std::vector<float> in;
       for (int i = 0; i < 3000; ++i) {
         for (int k = 0; k < 3; ++k) in.push_back(frand(-0.25f, 1.25f));
-        const float mag = std::ldexp(frand(1.0f, 2.0f), -(2 + int(rnd() % 7u)));
+        const int down = 2 + int(rnd() % 7u);   // (drawn first, in a statement of its own: the order of two arguments is the compiler's)
+        const float mag = std::ldexp(frand(1.0f, 2.0f), -down);
         for (int k = 0; k < 6; ++k) in.push_back(mag * frand(-1.0f, 1.0f));
       }
       for (int pattern = 0; pattern < 5; ++pattern)

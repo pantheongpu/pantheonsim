@@ -1,7 +1,9 @@
 // See gcn_tier_ds.hpp.
 #include "gcn_tier_ds.hpp"
 
+#if defined(__SSE2__)
 #include <immintrin.h>
+#endif
 
 #include <cstring>
 
@@ -10,6 +12,7 @@ namespace vgpu::amd::gcn::tier_ds {
 // The lanes' words of a wide LDS access (W = 2 or 4 words a lane, 4 lanes at a time) between the LDS's lane-major layout and the register rows:
 // `quads` loads W words from each of four byte addresses into rows 0..W-1 of four lanes (`rows[k][l..l+3]` = word k of lanes l..l+3), `unquads` the
 // opposite. Pure moves of bits.
+#if defined(__SSE2__)
 [[gnu::always_inline]] inline void transpose4(__m128i& a, __m128i& b, __m128i& c, __m128i& d) {
   const __m128i t0 = _mm_unpacklo_epi32(a, b), t1 = _mm_unpacklo_epi32(c, d), t2 = _mm_unpackhi_epi32(a, b), t3 = _mm_unpackhi_epi32(c, d);
   a = _mm_unpacklo_epi64(t0, t1), b = _mm_unpackhi_epi64(t0, t1), c = _mm_unpacklo_epi64(t2, t3), d = _mm_unpackhi_epi64(t2, t3);
@@ -46,6 +49,19 @@ template <unsigned W>
     _mm_storel_epi64(reinterpret_cast<__m128i*>(to[2]), y), _mm_storel_epi64(reinterpret_cast<__m128i*>(to[3]), _mm_unpackhi_epi64(y, y));
   }
 }
+#else
+template <unsigned W>
+[[gnu::always_inline]] inline void lds_to_rows(uint32_t* const* rows, const uint8_t* const* from, unsigned lanes_at) {
+  for (unsigned l = 0; l < 4; ++l)
+    for (unsigned k = 0; k < W; ++k) std::memcpy(&rows[k][lanes_at + l], from[l] + 4 * k, 4);
+}
+// The same the other way, stored to the four addresses in lane order (so that lanes whose words overlap end as they do one at a time).
+template <unsigned W>
+[[gnu::always_inline]] inline void rows_to_lds(uint32_t* const* rows, uint8_t* const* to, unsigned lanes_at) {
+  for (unsigned l = 0; l < 4; ++l)
+    for (unsigned k = 0; k < W; ++k) std::memcpy(to[l] + 4 * k, &rows[k][lanes_at + l], 4);
+}
+#endif
 
 // The wide LDS accesses of the lanes of `ex`, one by one, for a width known here (so the words of a lane are straight-line code on rows held in
 // registers, not a loop re-reading the operand's register number): lane l's W words from the LDS address addr[l] + x0 into the rows, or back.

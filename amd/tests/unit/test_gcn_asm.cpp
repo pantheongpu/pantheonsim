@@ -319,6 +319,9 @@ VTEST(matrix_instructions_sum_their_products_in_order_from_the_accumulator) {
           const float want = static_cast<float>(sum);
           uint32_t want_bits;
           std::memcpy(&want_bits, &want, 4);
+#if !defined(__x86_64__)   // (infinity minus infinity is x86's NaN, the negative one, on every host)
+          if (want != want) want_bits |= 0x80000000u;
+#endif
           wrong += r[lane * form.regs + reg] != want_bits;
         }
       VCHECK_EQ(wrong, 0);

@@ -97,7 +97,6 @@ long run(Kernel kernel, std::mt19937_64& rng, unsigned K, int rounds) {
 }
 
 }  // namespace
-#endif
 
 // Both forms (the 512-bit one and the AVX2 one), each on a CPU that has what it needs.
 static long compare_all(Kernel k_ss, Kernel k_su, Kernel k_us, Kernel k_uu) {
@@ -111,6 +110,7 @@ static long compare_all(Kernel k_ss, Kernel k_su, Kernel k_us, Kernel k_uu) {
   }
   return calls;
 }
+#endif
 
 VTEST(imma_from_registers_equals_the_definition) {
 #ifdef VGPU_IMMA_FRAG
