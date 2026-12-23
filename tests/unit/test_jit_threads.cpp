@@ -6,7 +6,7 @@
 //  * The precompiled runtime header (GCC): made after the first compile of a process that found none, read by every compile after it, in that process
 //    and the next; a damaged one does not fail a compile; VGPU_JIT_PCH=0 makes and reads none.
 //
-// Mutants: mutated copies of jit.hpp / jit.cpp compiled outside the tree (docs/perf-design/data/sp64/scripts/mutants.sh); each makes a test here fail.
+// Mutants: mutated copies of jit.hpp / jit.cpp compiled outside the tree (round sp64; the script is in the git history); each makes a test here fail.
 #include <sys/wait.h>
 #include <unistd.h>
 

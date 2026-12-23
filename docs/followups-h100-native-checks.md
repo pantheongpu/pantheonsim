@@ -92,7 +92,7 @@ different input, so the B200 applies it differently (P scaled in the exponent, o
 ## The H100 probe run of 2026-12-19 (Lambda H100 80GB HBM3, driver 570.148.08, toolkit 13.0.88, cuDNN 9.29, cuBLASLt 13.3; one instance, about 17 minutes, $1.36)
 
 Raw logs: `nvidia/tests/data/card/h100/probes/` (`lt_fp8d_sweep.txt`, `lt_paths_2026-12-19.txt`, `dnn_attention_2026-12-19.txt`, `dnn_attention_cudnn_log.err.gz`,
-`fp8attn-probe_2026-12-19.log`, `fp8dumps_2026-12-19.sha256`, `steps_2026-12-19.txt`). Driver: `nvidia/tools/h100_probes/remote2.sh`. The first run of the script stopped after the FP8-output sweep on an
+the probe log is `logs/dnn-fp8-attention-probe.log`, `fp8dumps_2026-12-19.sha256`, `steps_2026-12-19.txt`). Driver: `nvidia/tools/h100_probes/remote2.sh`. The first run of the script stopped after the FP8-output sweep on an
 unset variable (`set -u`); the rest ran from a resume script with the same commands, and `steps_2026-12-19.txt` shows the join. The script is fixed in the repository.
 
 * **(a) FP8-output matmul, 576 rows (324 cells), measured.** E4M3 x E4M3, tensor-wise A and B scales, E4M3 D with a D scale and amax, BF16 C, A transposed: 432 rows are refused (`cublasLtMatmulAlgoGetHeuristic` returns 15, no
