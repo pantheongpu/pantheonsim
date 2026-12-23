@@ -154,6 +154,53 @@ survey of 4,320 products (`nvidia/tests/data/cublas_splitk_sm120/survey.txt`; `s
 and no row with an FP32 output, so no split-K table is carried for this card (#734 stays open: the FP32-output epilogue is another form that needs the card
 again). Other sm_120 profiles (rtx5090, 170 multiprocessors; rtx-pro-6000 and max-q, 188) take the same chain, `inferred` from the server edition.
 
+**Products recorded on the card (`numerics.cublas_recorded`, `nvidia/src/cublas_recorded.hpp`).** The split-K tables cover a grid (m and n of
+32 and up) and only products that are slices of chains added in f32. A transformer's linear layers at a short prompt are neither: they are `GemmEx`
+calls with op(A) the transposed weights and n the number of tokens, and on some cards cuBLAS runs them with split-K partial sums stored in the output's
+16-bit type, with a K tile shared by two warps, or, for a one-column product (the output head of the last token), as a GEMV kernel whose sum is a fixed
+tree of f32 additions. For one model's calls (Qwen3-0.6B: m = 1024, 2048, 3072 and the tied head's 151,936; K = 1024, 2048, 3072; prompts of 5 and 9
+tokens) the order was found per card, and the shim uses it for exactly those calls (16-bit inputs and output of one type, the transposes, m, n, k,
+`alpha = 1`, `beta = 0`); every other call is unchanged. Where the shim's own chain is already the card's (the other products), there is no row.
+
+| Card (profile) | Calls | Order | Found by |
+|---|---|---|---|
+| RTX 3060 (`rtx3060`) | head, 151,936 x 1 x 1024 | `gemv2T_kernel_val`'s tree (`cublas_recorded_tree_sm86.inc`) | probe |
+| | MLP down projection, 1024 x 48 x 3072 | 2 slices of 1536, partials in the output type | probe |
+| Tesla T4 (`t4`) | head | the sm_75 GEMV kernel's tree (`cublas_recorded_tree_sm75.inc`) | probe |
+| A10G (`a10g`) | head | the RTX 3060's tree | probe |
+| | k and v (1024 x n x 1024), o (K 2048), down (K 3072); n = 5 and 9 | slices of 256, 448 and 640, partials in the output type | fit |
+| A100 PCIe 40GB (`a100`, on the A100 SXM4 40GB profile: inferred) | q, k, v, gate, up (K 1024) | two warps to a 64-product tile (`sliced1x2`) | fit |
+| | down (K 3072); o in BF16 (K 2048) | 24 slices of 128; 7 slices of 320; f32 partials | fit |
+| | head | the plain chain (n = 1, which the shim would leave to the host's sum) | probe |
+| H100 PCIe and SXM5 (`h100`) | down (K 3072) | 2 slices of 1536, f32 partials | fit |
+| | head | the plain chain | probe |
+
+*Probe*: a pairwise summation-tree probe, the idea of `tools/cublas_splitk/split_probe.cu` run through PyTorch on the card: two big products of opposite
+sign at k = i and k = j, every other product tiny, for every pair (i, j); the count of tiny terms that survive is the size of the smallest sub-sum that
+holds both, and the matrix of those sizes is the tree (`tools/cublas_recorded/tree_inc.py` writes a binary one as table rows; the RTX 3060's and the
+A10G's are identical). *Fit*: the card's own outputs of each call were saved with their inputs (all 28 layers, both prompts, FP16 and BF16), and a small
+family of layouts (2 to 8, and 24, contiguous slices rounded up to 64 or 128; two warps to a 64-product tile; partials in f32 or in the output type;
+chunks of the profile's rule) was evaluated against them. A layout was kept only when it reproduced every element of every layer bit for bit, and
+exactly one did for each call; the next best reproduced 51 to 64% of the elements on the A10G and 99.4 to 99.9% on the A100 and the H100s. A fit shows
+that the layout reproduces these inputs, not that it is the kernel's in general: running the probe on the card would settle it. The profiler's kernel
+names agree with every fit: `cublasLt::splitKreduce_kernel` with a `__half` or `__nv_bfloat16` partial type on the A10G and a `float` one on the A100,
+and `ampere_*_s16816gemm_*_sliced1x2` for the A100's K = 1024 products. Records: cuBLAS 13.1.0.3 (the `nvidia-cublas` wheel of PyTorch 2.10.0+cu130),
+2026-12-22 (RTX 3060 head 2026-12-07); drivers in each profile's `evidence`.
+
+**How it was checked.** The card's inputs of every operation of the model's first forward pass (537 operations: 28 layers of projections, norms,
+attention, MLP, and the head) were fed to the simulator one at a time on each card's profile, for FP16 and BF16 and for prompts 0 and 2. With the
+table every projection and head output matches the card bit for bit on all six cards; without it, 424 of 537 operations match on the A10G, 345 to
+368 on the A100 and 506 to 508 on the H100s. The ones left are attention products the table does not cover: 15 and 33 on the T4 in FP16 (prompts 0
+and 2), and one or two in BF16 on prompt 2 on the A100, the H100 PCIe and the RTX 3060. Run end to end from the token ids, so that every error
+carries forward, the first step's 151,936 logits of 20 prompts match the card bit for bit wherever the prompt's length is one the table holds (6 of
+the 20 prompts, on the A10G, the A100 and the H100s, except prompt 2 on the H100 PCIe and prompt 15 on the A100 and the H100 PCIe in BF16), 20 of 20
+on the RTX 3060 in FP16 and 18 of 20 in BF16, and 14 of 20 on the T4 in BF16; without the table none of the 240 matches, because the head's order is
+different on every card.
+
+**Not known (unchanged, the chain or the split-K table):** the same layers at other prompt lengths (n other than 5 and 9; 48 on the RTX 3060), other
+scalars than `alpha = 1, beta = 0`, batched calls (the attention products), FP32 and TF32, other K, and every card not in the table; the A100 SXM4 card
+itself (its profile carries the PCIe card's orders, `inferred`).
+
 **How fast the Hopper-rule chain is (sm_90 and sm_120).** When the chain above came in, the Hopper rule (chunks of 16, cut at 2^(top - 26)) had only the
 scalar general form of `include/vgpu/exec/tc_ampere.hpp` (`mma_wide`), and every FP16 and BF16 `GemmEx` of those profiles went through it: simple-mode
 PyTorch prefill on `nvidia/rtx5090` was 10x slower than on `nvidia/b200` (sm_100, which keeps the host's sum) with the same build on the mini-Ergo

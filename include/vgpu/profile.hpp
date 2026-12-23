@@ -289,6 +289,19 @@ inline constexpr const char* cublas_splitk_name(CublasSplitK m) {
   return m == CublasSplitK::T4 ? "t4" : m == CublasSplitK::A10g ? "a10g" : m == CublasSplitK::L4 ? "l4" : m == CublasSplitK::L40s ? "l40s" : "none";
 }
 
+// numerics.cublas_recorded: which table of calls recorded on a card the cuBLAS shim follows (nvidia/src/cublas_recorded.hpp): products (types,
+// transposes, m, n, k, alpha = 1, beta = 0) whose summation order was found on a card of the model, off the split-K grid or of a kind the split-K table
+// has no form for (partial sums in the output type, a K tile shared by two warps, a GEMV kernel's tree). Used for exactly those calls. None: no table.
+enum class CublasRecorded : uint8_t { None, Rtx3060, T4, A10g, A100, H100 };
+inline constexpr const char* cublas_recorded_name(CublasRecorded m) {
+  return m == CublasRecorded::Rtx3060 ? "rtx3060"
+         : m == CublasRecorded::T4    ? "t4"
+         : m == CublasRecorded::A10g  ? "a10g"
+         : m == CublasRecorded::A100  ? "a100"
+         : m == CublasRecorded::H100  ? "h100"
+                                      : "none";
+}
+
 // A profile's `numerics:` section. Absent (present == false): the sequential sum and no published model, which is what an AMD or
 // Intel profile has -- their engines do not read this.
 struct Numerics {
@@ -326,6 +339,8 @@ struct Numerics {
   bool tensor_int_sat_once = false;
   // numerics.cublas_splitk (CublasSplitK above). Optional, absent is none.
   CublasSplitK cublas_splitk = CublasSplitK::None;
+  // numerics.cublas_recorded (CublasRecorded above). Optional, absent is none.
+  CublasRecorded cublas_recorded = CublasRecorded::None;
   // numerics.cublas_tf32_min_mnk: the smallest m*n*k at which cuBLAS takes its TF32 tensor-core kernel for a FAST_TF32 product (nvidia/src/
   // gemm_input_rounding.hpp). Optional; absent is 2^21, the RTX 3060's boundary, so every profile that does not name it is unchanged.
   int64_t cublas_tf32_min_mnk = int64_t(1) << 21;

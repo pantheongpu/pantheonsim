@@ -49,6 +49,7 @@
 #include "gemm_input_rounding.hpp"
 #include "gemm_tensor_sum.hpp"
 #include "cublas_splitk.hpp"
+#include "cublas_recorded.hpp"
 #include "host_gemm.hpp"
 #include "host_trsm.hpp"
 
@@ -460,14 +461,21 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
     vgpu::hostgemm::gemm_with<float>(ta, tb, m, n, k, LA, lda, LB, ldb, epi);
   };
   // A tensor-core kernel (a card of an architecture with a tensor-core sum model, and a shape the card gives one): the sum is
-  // the architecture's chunked one (gemm_tensor_sum.hpp), the epilogue as above.
+  // the architecture's chunked one (gemm_tensor_sum.hpp), the epilogue as above. A call whose order was recorded on a card of the profile's
+  // model (cublas_recorded.hpp: these exact shapes, alpha = 1 and beta = 0) takes that order instead, whatever its shape.
   bool tc_done = false;
-  if (const auto fmt = Atype == CUDA_R_16F ? vgpu::gemmtc::Format::F16 : vgpu::gemmtc::Format::Bf16;
-      (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && m >= 4 && n >= 2 && k > 0) {
-    int dev = 0;
+  int dev = 0;
+  const vgpu::gemmtc::RecordedRow* rec = nullptr;
+  if ((Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && k > 0) {
     cudaGetDevice(&dev);
+    if (alpha == 1.0f && beta == 0.0f)
+      rec = vgpu::gemmtc::recorded_of(vgpu::gemmtc::recorded_table_of(dev), Atype == CUDA_R_16F ? vgpu::gemmtc::Format::F16 : vgpu::gemmtc::Format::Bf16,
+                                      Ctype == Atype, ta, tb, m, n, k);
+  }
+  if (const auto fmt = Atype == CUDA_R_16F ? vgpu::gemmtc::Format::F16 : vgpu::gemmtc::Format::Bf16;
+      (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && (rec || (m >= 4 && n >= 2)) && k > 0) {
     const auto md = vgpu::gemmtc::model_of(dev);
-    if (md.takes(fmt)) {
+    if (rec || md.takes(fmt)) {
       const size_t at = Atype == CUDA_R_16F ? 0 : 1;
       std::vector<float> fa(rawA.size() / 2), fb(rawB.size() / 2), P;
       for (size_t i = 0; i < fa.size(); ++i)
@@ -481,8 +489,12 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
         for (int j = 0; j < n; ++j)
           for (int i = 0; i < m; ++i) Cold[static_cast<size_t>(i) + static_cast<size_t>(j) * m] = c_get(c0, idx(i, j, ldc), Ctype);
       }
-      const auto plan = vgpu::gemmtc::plan_of(static_cast<vgpu::gemmtc::SplitTable>(md.splitk), fmt, Ctype == CUDA_R_16F || Ctype == CUDA_R_16BF, ta, tb, m, n, k);
-      vgpu::gemmtc::product_epilogue(md, fmt, ta, tb, m, n, k, fa.data(), lda, fb.data(), ldb, plan.len, plan.serial, alpha, beta, Cold.data(), P);
+      if (rec) {
+        vgpu::gemmtc::recorded_product(md, *rec, fmt, ta, tb, m, n, k, fa.data(), lda, fb.data(), ldb, P);   // alpha = 1, beta = 0
+      } else {
+        const auto plan = vgpu::gemmtc::plan_of(static_cast<vgpu::gemmtc::SplitTable>(md.splitk), fmt, Ctype == CUDA_R_16F || Ctype == CUDA_R_16BF, ta, tb, m, n, k);
+        vgpu::gemmtc::product_epilogue(md, fmt, ta, tb, m, n, k, fa.data(), lda, fb.data(), ldb, plan.len, plan.serial, alpha, beta, Cold.data(), P);
+      }
       for (int j = 0; j < n; ++j)
         for (int i = 0; i < m; ++i) c_put(c0, idx(i, j, ldc), Ctype, P[static_cast<size_t>(i) + static_cast<size_t>(j) * m]);
       tc_done = true;
