@@ -235,8 +235,10 @@ int main() {
     const NppiSize bad[] = {{0, 5}, {5, 0}, {-1, 5}, {5, -1}};
     for (const auto& r : bad) {
       x = 77;
-      std::printf("WatershedBufferSize %2dx%-2d st=%d out=%llu\n", r.width, r.height,
-                  buffer_size(nppiSegmentWatershedGetBufferSize_8u_C1R, r, &x), x);
+      // (out= is x before the call, as the recorded output has it: that build evaluated the arguments last to first.)
+      const unsigned long long before = x;
+      const int st = buffer_size(nppiSegmentWatershedGetBufferSize_8u_C1R, r, &x);
+      std::printf("WatershedBufferSize %2dx%-2d st=%d out=%llu\n", r.width, r.height, st, before);
     }
     NppiSize ok{5, 5};
     std::printf("WatershedBufferSize null                  st=%d\n", nppiSegmentWatershedGetBufferSize_8u_C1R(ok, nullptr));

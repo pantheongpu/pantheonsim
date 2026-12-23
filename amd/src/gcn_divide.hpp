@@ -34,6 +34,8 @@
 #pragma once
 
 #include <cmath>
+
+#include "nan_order.hpp"
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -217,7 +219,7 @@ template <typename T>
 inline T scaled_fma(T a, T b, T c, int k) {
   using F = Fp<T>;
   using U = unsigned __int128;
-  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) return std::ldexp(std::fma(a, b, c), k);
+  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c)) return std::ldexp(host_fma(a, b, c), k);
   // value = sign * m * 2^e for each of a*b (up to 106 bits) and c.
   auto parts = [](T v, uint64_t* m, int* e) {
     int ex;
@@ -243,7 +245,7 @@ inline T scaled_fma(T a, T b, T c, int k) {
     }
     return n;
   };
-  if (p == 0 && cc == 0) return std::ldexp(std::fma(a, b, c), k);   // (a zero, with its sign)
+  if (p == 0 && cc == 0) return std::ldexp(host_fma(a, b, c), k);   // (a zero, with its sign)
   // Put the larger by magnitude (leading bit position) in a 120-bit window; the other is shifted to the same exponent, right shifts
   // keeping a sticky bit.
   const int top_p = p ? ep + bitlen(p) : std::numeric_limits<int>::min() / 2;
@@ -310,7 +312,7 @@ inline T scaled_fma(T a, T b, T c, int k) {
 template <typename T>
 inline T div_fmas(T s0, T s1, T s2, bool vcc) {
   using F = Fp<T>;
-  if (!vcc) return std::fma(s0, s1, s2);
+  if (!vcc) return host_fma(s0, s1, s2);
   // (ASSUMED, see the header) a quotient estimate below one means the numerator was scaled up.
   const int k = exponent_field(s2) >= F::kBias ? F::kScale : -F::kScale;
   return scaled_fma(s0, s1, s2, k);

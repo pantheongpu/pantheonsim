@@ -78,7 +78,7 @@ VTEST(a_dot_product_reads_the_same_sum_from_a_contiguous_column_as_from_the_stri
     for (uint32_t kk = 0; kk < k; ++kk) {
       old_sum += a[kk] * b[kk * n + j];
       ordered_sum = vgpu::amd::mfma_add(ordered_sum, vgpu::amd::mfma_mul(a[kk], b[kk * n + j]));
-      old_fma = std::fma(a[kk], b[kk * n + j], old_fma);
+      old_fma = vgpu::amd::host_fma(a[kk], b[kk * n + j], old_fma);
         old_int += static_cast<int64_t>(ia[kk]) * static_cast<int64_t>(ib[kk * n + j]);
       icol[kk] = ib[kk * n + j];
     }

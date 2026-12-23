@@ -2720,7 +2720,7 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
                                 ins.op == Op::DFMA ? f64raw(ins.src[2], l) : 0));
           return;
         }
-        write64(w, ins.dst[0], l, f64_bits(r));
+        write64(w, ins.dst[0], l, simd::f64_result(r, a, b, c));
       });
       return;
     }

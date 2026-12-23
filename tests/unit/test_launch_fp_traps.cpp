@@ -44,6 +44,7 @@ void with_traps(F&& body) {
   std::feraiseexcept(FE_INEXACT);   // (not trapped) a flag the host had before the launch, which it must still have after
   const int round = std::fegetround();
   feenableexcept(kTraps);
+  const int traps_on = fegetexcept();   // (kTraps; none on a host whose CPU has no traps, as most AArch64 ones)
   std::string err;
   try {
     body();
@@ -56,7 +57,10 @@ void with_traps(F&& body) {
   fedisableexcept(FE_ALL_EXCEPT);
   std::feclearexcept(FE_ALL_EXCEPT);
   if (!err.empty()) throw vtest::Failure(err);
-  VCHECK_EQ(traps_after, kTraps);
+  VCHECK_EQ(traps_after, traps_on);
+#if defined(__x86_64__)
+  VCHECK_EQ(traps_on, kTraps);
+#endif
   VCHECK_EQ(flags_after, FE_INEXACT);
   VCHECK_EQ(round_after, round);
 }
@@ -228,6 +232,7 @@ VTEST(failed_launch_restores_host_fp_environment) {
   const uint64_t bad = 0x10;   // no memory there: the store faults
   std::feclearexcept(FE_ALL_EXCEPT);
   feenableexcept(kTraps);
+  const int traps_on = fegetexcept();   // (kTraps; none on a host whose CPU has no traps, as most AArch64 ones)
   bool threw = false;
   try {
     exec::launch(m.entries[0], cfg, {bytes_of(&bad, 8)}, mem, prof);
@@ -238,7 +243,10 @@ VTEST(failed_launch_restores_host_fp_environment) {
   fedisableexcept(FE_ALL_EXCEPT);
   std::feclearexcept(FE_ALL_EXCEPT);
   VCHECK(threw);
-  VCHECK_EQ(traps_after, kTraps);
+  VCHECK_EQ(traps_after, traps_on);
+#if defined(__x86_64__)
+  VCHECK_EQ(traps_on, kTraps);
+#endif
 }
 
 VTEST_MAIN

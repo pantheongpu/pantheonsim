@@ -659,8 +659,7 @@ void dop_m_k(unsigned kind, unsigned mods, uint32_t* dlo, uint32_t* dhi, const u
       u = dop_nan(kind, raw(alo, ahi, i), raw(blo, bhi, i), kind == 2 ? raw(clo, chi, i) : 0);
     } else {
       const double x = std::bit_cast<double>(ua), y = std::bit_cast<double>(ub);
-      const double v = kind == 0 ? x + y : kind == 1 ? x * y : __builtin_fma(x, y, std::bit_cast<double>(uc));
-      u = std::bit_cast<uint64_t>(v);
+      u = f64_result(kind == 0 ? x + y : kind == 1 ? x * y : __builtin_fma(x, y, std::bit_cast<double>(uc)), x, y);
     }
     rlo[i] = static_cast<uint32_t>(u);
     rhi[i] = static_cast<uint32_t>(u >> 32);

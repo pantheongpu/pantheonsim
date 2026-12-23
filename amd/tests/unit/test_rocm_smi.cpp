@@ -6,7 +6,6 @@
 // each GPU's identity, sensors, clocks, memory, ECC and partitions, from the
 // machine `vgpu smi` reads, with what is not modelled refused as a card
 // without it refuses it.
-#include <sys/stat.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -119,11 +118,8 @@ VTEST(instinct_gpus_are_linked_by_xgmi) {
   VCHECK_EQ(rsmi_topo_get_link_type(0, 2, &hops, &type), kOutOfBounds);
 }
 
-VTEST(rccl_is_told_to_ask_this_library_where_there_is_no_kfd) {
-  // Where there is no AMD kernel driver, the library, once loaded, has asked
-  // RCCL to use it; where there is one, RCCL's own choice stands.
-  struct stat st{};
-  if (stat("/sys/class/kfd/kfd/topology/nodes", &st) == 0) return;
+VTEST(rccl_is_told_to_ask_this_library) {
+  // On every machine: with a real AMD GPU in it, /sys/class/kfd describes that one and not the simulated ones.
   const char* v = std::getenv("RCCL_USE_ROCM_SMI_LIB");
   VCHECK(v != nullptr);
   VCHECK_EQ(std::string(v), std::string("1"));

@@ -20,6 +20,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 add_compile_options(-Wall -Wextra)
+# The engines' arithmetic is written for one rounding per operation and a signed char, which is what baseline x86-64 gives. On
+# other hosts (AArch64) the compiler may fuse a*b+c by itself and plain char is unsigned: both change results, so say it there.
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  add_compile_options(-ffp-contract=off -fsigned-char)
+endif()
 # CI builds with every warning an error (the build is warning-free under GCC 13: a new warning is a
 # failed build, not a line nobody reads in a log). Off by default: a compiler the sources were not
 # checked with may warn about code that is fine.
@@ -6018,4 +6023,20 @@ if(NOT VGPU_BUILD_TESTS)
       set_target_properties(${_t} PROPERTIES EXCLUDE_FROM_ALL ON)
     endif()
   endforeach()
+endif()
+
+# What a host other than x86-64 does not have, so ctest shows these as disabled there instead of failing them:
+#   - the SIMD tiers and kernels written for x86 (the interpreter runs everything, and its own tests stay on);
+#   - the hipcc-built programs in amd/tests/hipcc, which are x86-64 executables;
+#   - amd_graph_host_source, which reads a local of a returned frame and expects what x86-64's stack layout leaves there.
+if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86)$")
+  get_property(_vgpu_tests DIRECTORY PROPERTY TESTS)
+  foreach(_t IN LISTS _vgpu_tests)
+    if(_t MATCHES "^(test_amd_gcn_tier_same_bits.*|test_amd_gcn_blocks_same_bits.*|test_bank_kernels.*|amd_hipcc|amd_debugger|amd_memtest_patterns|amd_workgroup|amd_rocm_versions|amd_graph_host_source)$")
+      set_tests_properties(${_t} PROPERTIES DISABLED TRUE)
+    endif()
+  endforeach()
+  if(TEST e2e_cutlass_sm100)   # (without the x86 kernels it does not end in 5400 s)
+    set_tests_properties(e2e_cutlass_sm100 PROPERTIES TIMEOUT 10800)
+  endif()
 endif()

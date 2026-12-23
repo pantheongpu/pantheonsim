@@ -897,7 +897,7 @@ VTEST(double_lanes_and_popcount) {
         if (kind == 0) { volatile double t = x + y; r = t; }
         else if (kind == 1) { volatile double t = x * y; r = t; }
         else r = std::fma(x, y, get(2));
-        const uint64_t u = (mask >> i) & 1 ? std::bit_cast<uint64_t>(r) : uint64_t{olo[i]} | (uint64_t{ohi[i]} << 32);
+        const uint64_t u = (mask >> i) & 1 ? simd::f64_result(r, x, y, kind == 2 ? get(2) : 0.0) : uint64_t{olo[i]} | (uint64_t{ohi[i]} << 32);
         const uint64_t g = uint64_t{dlo[i]} | (uint64_t{dhi[i]} << 32);
         // A NaN operand decides the result by the kernel's rule, not by the host instruction the compiler picked: the
         // first NaN of (b, a) for a sum or product and of (b, c, a) for an fma, with its quiet bit set, taken as the register

@@ -123,6 +123,7 @@ bool one_tile(const Shape& sh, int fmt, const std::vector<float>& A, const std::
   return took;
 }
 
+#ifdef VGPU_TC86_AVX2
 [[maybe_unused]] void kernel_cases(const char* name, bool avx512) {
   Gen g(avx512 ? 0x512u : 0x256u);
   unsigned took_ordinary = 0, cases = 0;
@@ -149,6 +150,7 @@ bool one_tile(const Shape& sh, int fmt, const std::vector<float>& A, const std::
   std::printf("  %s: %u cases, %u of the ordinary ones taken by the kernel\n", name, cases, took_ordinary);
   VCHECK(took_ordinary > 0);
 }
+#endif
 
 [[maybe_unused]] bool cpu_has_avx512() {
 #if defined(__x86_64__) && defined(__GNUC__)

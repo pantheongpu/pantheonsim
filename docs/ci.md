@@ -105,6 +105,8 @@ Two scheduled workflows check what a user meets, not what the tests build:
   toolkit installs, and a hello-world CUDA and HIP program built and run on simulated GPUs. A step that names a
   missing package or a wrong command fails the job; fix the page, not the workflow. A second job runs the Docker
   command of the page.
+- `arm64-nightly.yml` (nightly) builds on Linux ARM and runs the suite there, with CUDA 13.0's compiler for the programs it
+  compiles; the results must be x86's bit for bit. Tests of x86-only code and of prebuilt x86-64 programs are disabled on ARM.
 - `version-matrix.yml` (nightly) installs each CUDA from 12.4 to 13.2 and each ROCm from 6.4 to 7.2 through the
   setup action, and ROCm 7.2.4, 7.14.0, 7.14.1, 10.0.0, 10.1.0 and 10.2.0 by the routes AMD gives them (apt, pip and tarball for the
   new stream; `rocm-newer` job), builds the checks in `tests/version-matrix/` (a kernel, cuBLAS, cuFFT and cuRAND; HIP shared

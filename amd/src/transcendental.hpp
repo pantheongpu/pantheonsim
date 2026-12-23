@@ -17,15 +17,17 @@
 #include <bit>
 #include <cmath>
 
+#include "nan_order.hpp"
+
 namespace vgpu::amd::trans {
 
 inline float flush(float x) { return std::fpclassify(x) == FP_SUBNORMAL ? std::copysign(0.0f, x) : x; }
 
 inline float rcp(float x) { return flush(1.0f / flush(x)); }
-inline float rsq(float x) { return flush(1.0f / std::sqrt(flush(x))); }
-inline float sqrt(float x) { return flush(std::sqrt(flush(x))); }
+inline float rsq(float x) { return flush(nan_made_of(1.0f / std::sqrt(flush(x)), x)); }
+inline float sqrt(float x) { return flush(nan_made_of(std::sqrt(flush(x)), x)); }
 inline float exp2(float x) { return flush(std::exp2(flush(x))); }
-inline float log2(float x) { return flush(std::log2(flush(x))); }
+inline float log2(float x) { return flush(nan_made_of(std::log2(flush(x)), x)); }
 
 // The angle in turns: only its fraction matters, which is exact in a double (so the argument given to the library never grows large);
 // a whole number of turns is the angle +0, an infinity the NaN the ISA's examples show (0xffc00000), a NaN stays a NaN.

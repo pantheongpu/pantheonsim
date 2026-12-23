@@ -434,15 +434,13 @@ VTEST(npp_simd_large_images_on_several_threads) {
     const double c[2][3] = {{0.93, 0.31, 11.5}, {-0.29, 0.95, 17.25}};
     const Rect roi{0, 0, W, H};
     warp(si, roi, a, roi, interp, [&](int x, int y, float* sx, float* sy) { affine_point(c, x, y, sx, sy); return true; }, Bounds());
-    if (simd::warp_affine_back(si, roi, b, roi, c, interp, Bounds())) ++ran;
-    bad += differing(d0, d1);
+    if (simd::warp_affine_back(si, roi, b, roi, c, interp, Bounds())) ++ran, bad += differing(d0, d1);
     // a resize of the same image
     std::vector<uint8_t> e0(static_cast<size_t>(W) * 3 * H, 9), e1 = e0;
     Image<uint8_t> ea{e0.data(), W, H, W * 3, 3}, eb{e1.data(), W, H, W * 3, 3};
     ref_resize<uint8_t, 3>(si, ea, roi, 1.3, 0.8, 0.1, -0.2, interp, W, H);
     const auto t = simd::resize_tables(roi, W, H, 1.3, 0.8, 0.1, -0.2);
-    if (simd::resize_sqr(si, eb, roi, t.invx, t.cx, t.invy, t.cy, t.colok.data(), t.rowok.data(), interp)) ++ran;
-    bad += differing(e0, e1);
+    if (simd::resize_sqr(si, eb, roi, t.invx, t.cx, t.invy, t.cy, t.colok.data(), t.rowok.data(), interp)) ++ran, bad += differing(e0, e1);
   }
   std::printf("  large images: %d runs on the fast path, %zu elements differ\n", ran, bad);
   VCHECK_EQ(bad, static_cast<size_t>(0));

@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "amd_simd_cap.hpp"
+#include "nan_order.hpp"
 #if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -97,7 +98,7 @@ inline double mfma_mul(double a, double b) {
   return b;
 #endif
 #else
-  return a * b;
+  return nan_mul<MFMA_MUL_FIRST_A ? 0 : 1>(a, b);
 #endif
 }
 inline double mfma_add(double sum, double p) {
@@ -110,7 +111,7 @@ inline double mfma_add(double sum, double p) {
   return p;
 #endif
 #else
-  return sum + p;
+  return nan_add<MFMA_ADD_FIRST_SUM ? 0 : 1>(sum, p);
 #endif
 }
 
@@ -129,7 +130,7 @@ inline double mfma_scale_mul(double v, double s) {
   return s;
 #endif
 #else
-  return v * s;
+  return nan_mul<MFMA_SCALE_FIRST_V ? 0 : 1>(v, s);
 #endif
 }
 
@@ -191,7 +192,7 @@ inline double mfma_fma(double b, double a, double sum) {
   if (b != b) return mfma_quiet(b);
 #endif
   if (sum != sum) return mfma_quiet(sum);
-  return r;
+  return nan_made(r);
 }
 inline double mfma_dot_fma(const double* a, const double* bt, uint32_t k, double c) {
   double sum = c;
@@ -231,7 +232,7 @@ inline float cdna2_flush32(float v) { return v != 0 && std::fabs(v) < 1.17549435
 inline double cdna2_dot_seq32(const double* a, const double* b, size_t bstride, uint32_t k, double c) {
   float sum = static_cast<float>(c);
   for (uint32_t t = 0; t < k; ++t)
-    sum = cdna2_flush32(std::fma(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), sum));
+    sum = cdna2_flush32(host_fma(static_cast<float>(a[t]), static_cast<float>(b[t * bstride]), sum));
   return static_cast<double>(sum);
 }
 // A whole tile, in the layouts of mfma_tile_f (a: m rows of k; bk: k rows of n; c and out: m rows of n). The operands are flushed
@@ -292,7 +293,7 @@ inline double mfma_mul_o(double a, double b) {
   __asm__("mulsd %1, %0" : "+x"(b) : "x"(a));
   return b;
 #else
-  return a * b;
+  return nan_mul<(Order & 1) ? 0 : 1>(a, b);
 #endif
 }
 template <int Order>
@@ -305,7 +306,7 @@ inline double mfma_add_o(double sum, double p) {
   __asm__("addsd %1, %0" : "+x"(sum) : "x"(p));
   return sum;
 #else
-  return sum + p;
+  return nan_add<(Order & 2) ? 1 : 0>(sum, p);
 #endif
 }
 #ifndef WMMA_ORDER

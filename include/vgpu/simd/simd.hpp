@@ -251,13 +251,36 @@ inline bool enabled() { return detail::g_enabled; }
 // product and of (b, c, a) for an fma, with its quiet bit set -- its sign and payload exactly as the register holds them, NOT as the
 // instruction's |x| and -x modifiers would make them (an RTX 3060: DADD of -a with a = 0xfff8...0 and b = 3.0 gives 0xfff8...0, and
 // the same for |a|; probed with distinct payloads in every position, nvidia/tests/e2e/float_half_forms.cu). `a`, `b`, `c` are the raw
-// operand bits. A NaN made from operands that are not (inf - inf, 0 * inf) is the host's, 0xfff8000000000000, as on the card.
+// operand bits. A NaN made from operands that are not (inf - inf, 0 * inf) is 0xfff8000000000000, as on the card (f64_result).
 inline uint64_t dop_nan(unsigned kind, uint64_t a, uint64_t b, uint64_t c) {
   const auto is_nan = [](uint64_t u) { return (u & 0x7fffffffffffffffull) > 0x7ff0000000000000ull; };
   uint64_t pick;
   if (kind == 2) pick = is_nan(b) ? b : is_nan(c) ? c : a;
   else pick = is_nan(b) ? b : a;
   return pick | 0x0008000000000000ull;
+}
+
+// The bits of a binary64 result r of the operands x and y (and z), none of which decides a NaN here unless it is one: a NaN made from
+// operands that are not (inf - inf, 0 * inf, inf / inf, the root of a negative number) has its sign bit set on x86 and on the card,
+// and clear on other hosts (AArch64), where it is given the card's bits.
+inline uint64_t f64_result(double r, double x, double y = 0, double z = 0) {
+  uint64_t u;
+  __builtin_memcpy(&u, &r, 8);
+#if !defined(__x86_64__)
+  if (r != r && x == x && y == y && z == z) return 0xfff8000000000000ull;
+#else
+  (void)x, (void)y, (void)z;
+#endif
+  return u;
+}
+
+// x / y in binary64 with the NaN x86 gives: x's when x is one, else y's, quieted. AArch64 takes a signalling NaN first, whichever
+// operand it is.
+inline uint64_t f64_div(double x, double y) {
+#if !defined(__x86_64__)
+  if (x != x || y != y) return __builtin_bit_cast(uint64_t, x != x ? x : y) | 0x0008000000000000ull;
+#endif
+  return f64_result(x / y, x, y);
 }
 
 // Population count of a 32-bit word without a libgcc call (a baseline x86-64 build has no POPCNT instruction, so
