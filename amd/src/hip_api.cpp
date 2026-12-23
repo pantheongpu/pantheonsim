@@ -319,6 +319,11 @@ struct FatBinary {
   const void* kpack_wrapper = nullptr;              // address used to discover its binary
   uint32_t kpack_index = 0;
   std::map<int, std::unique_ptr<Module>> on_device;
+  // What was registered against this binary, so that unregistering it looks up its own entries and does not walk every
+  // binary's. (PyTorch's libraries register thousands of kernels over hundreds of binaries; at exit each binary walked
+  // them all.) An entry may since have been registered again by another binary: the binary it names is checked.
+  std::vector<const void*> host_functions;
+  std::vector<const void*> host_vars;
 };
 
 struct HostFunction {
@@ -2870,7 +2875,9 @@ void __hipRegisterFunction(void** modules, const void* host_function, char* hip_
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!modules || !host_function || !device_name) return;
-  s.host_functions[host_function] = HostFunction{reinterpret_cast<FatBinary*>(modules), device_name};
+  auto* fb = reinterpret_cast<FatBinary*>(modules);
+  s.host_functions[host_function] = HostFunction{fb, device_name};
+  fb->host_functions.push_back(host_function);
 }
 
 // Before main, once per __device__ or __constant__ variable: which host
@@ -2880,7 +2887,9 @@ void __hipRegisterVar(void** modules, void* host_var, char* hip_hostVar, const c
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!modules || !host_var || !device_name) return;
-  s.host_vars[host_var] = HostVar{reinterpret_cast<FatBinary*>(modules), device_name, size};
+  auto* fb = reinterpret_cast<FatBinary*>(modules);
+  s.host_vars[host_var] = HostVar{fb, device_name, size};
+  fb->host_vars.push_back(host_var);
 }
 
 // Before main, once per __managed__ variable: its memory, managed and
@@ -2911,18 +2920,25 @@ void __hipUnregisterFatBinary(void** modules) {
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   FatBinary* fb = reinterpret_cast<FatBinary*>(modules);
-  for (auto it = s.host_functions.begin(); it != s.host_functions.end();)
-    it = it->second.binary == fb ? s.host_functions.erase(it) : std::next(it);
-  for (auto it = s.host_vars.begin(); it != s.host_vars.end();)
-    it = it->second.binary == fb ? s.host_vars.erase(it) : std::next(it);
+  // A handle this was not given by __hipRegisterFatBinary (or was given back already) names nothing.
+  const auto known = std::find_if(s.fat_binaries.begin(), s.fat_binaries.end(), [fb](const auto& b) { return b.get() == fb; });
+  if (known == s.fat_binaries.end()) return;
+  for (const void* key : fb->host_functions) {
+    const auto it = s.host_functions.find(key);
+    if (it != s.host_functions.end() && it->second.binary == fb) s.host_functions.erase(it);
+  }
+  for (const void* key : fb->host_vars) {
+    const auto it = s.host_vars.find(key);
+    if (it != s.host_vars.end() && it->second.binary == fb) s.host_vars.erase(it);
+  }
   s.managed_vars.erase(std::remove_if(s.managed_vars.begin(), s.managed_vars.end(),
                                       [fb](const State::ManagedVar& v) { return v.binary == fb; }),
                        s.managed_vars.end());
   for (size_t i = 0; i < s.fat_binaries.size(); ++i)
     if (s.fat_binaries[i].get() == fb) {
       for (auto& [ordinal, m] : fb->on_device) {
-        for (size_t f = s.functions.size(); f-- > 0;)
-          if (s.functions[f]->module == m.get()) s.functions.erase(s.functions.begin() + f);
+        s.functions.erase(std::remove_if(s.functions.begin(), s.functions.end(), [&m](const auto& fn) { return fn->module == m.get(); }),
+                          s.functions.end());
         if (m->globals && s.rt && ordinal < s.rt->device_count()) {
           try {
             s.rt->device(ordinal).memory().free(m->globals);

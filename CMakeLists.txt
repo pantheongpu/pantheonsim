@@ -2360,6 +2360,13 @@ add_executable(test_amd_hip_at_exit amd/tests/unit/test_hip_at_exit.cpp)
 target_link_libraries(test_amd_hip_at_exit PRIVATE vgpurocprof vgpuhip)
 target_include_directories(test_amd_hip_at_exit PRIVATE tests/framework amd/include)
 add_test(NAME test_amd_hip_at_exit COMMAND test_amd_hip_at_exit)
+# Unregistering a binary takes away its own functions and no other binary's, by the keys the binary kept.
+add_executable(test_amd_hip_unregister_binary amd/tests/unit/test_hip_unregister_binary.cpp)
+target_link_libraries(test_amd_hip_unregister_binary PRIVATE vgpuhip)
+target_include_directories(test_amd_hip_unregister_binary PRIVATE tests/framework amd/include)
+add_test(NAME test_amd_hip_unregister_binary COMMAND test_amd_hip_unregister_binary)
+set_tests_properties(test_amd_hip_unregister_binary PROPERTIES ENVIRONMENT "VGPU_GPU=amd/mi300x;VGPU_QUIET=1"
+  PASS_REGULAR_EXPRESSION "^ok" FAIL_REGULAR_EXPRESSION "FAIL")
 # A module the host has no memory for is hipErrorOutOfMemory, not an invalid image.
 add_executable(test_amd_hip_module_oom amd/tests/unit/test_hip_module_oom.cpp)
 target_link_libraries(test_amd_hip_module_oom PRIVATE vgpuhip)
