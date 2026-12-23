@@ -2,7 +2,7 @@ name: Linux ARM nightly
 
 # The suite on 64-bit ARM (Neoverse, GitHub's own runners) with CUDA 13.0's compiler: results must be the ones x86 gives, bit
 # for bit. The tests that run prebuilt x86-64 programs or test x86-only code are disabled there (the end of CMakeLists.txt).
-# Nightly: three shards of about an hour. A pull request that changes this file runs it too.
+# Nightly: three shards of one to two hours. A pull request that changes this file runs it too.
 
 on:
   schedule:
@@ -53,4 +53,4 @@ jobs:
           cmake --build build -j"$(ci/jobs.sh -p release)"
       # e2e_cutlass_sm100 alone takes over two hours here; skipped-tests-weekly.yml runs it, on x86.
       - name: Tests
-        run: ctest --test-dir build -j4 -I ${{ matrix.shard }},,3 -E '^e2e_cutlass_sm100$' --timeout 1800 --output-on-failure --no-tests=error
+        run: ctest --test-dir build -j"$(ci/jobs.sh -g 6 -m 4)" -I ${{ matrix.shard }},,3 -E '^e2e_cutlass_sm100$' --timeout 1800 --output-on-failure --no-tests=error
