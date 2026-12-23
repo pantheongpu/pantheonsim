@@ -98,7 +98,7 @@ so it takes one compile at a time there). If a sanitizer job is killed with exit
 
 ## Clean-install and version-matrix
 
-Two scheduled workflows check what a user meets, not what the tests build:
+Three scheduled workflows check what a user meets, not what the tests build:
 
 - `clean-install.yml` (nightly) starts a bare `ubuntu:24.04` container and runs the steps of
   [install.md](install.md), and nothing else, with `tests/install/run_doc_steps.sh`: the build, the CUDA and ROCm
@@ -114,7 +114,7 @@ Two scheduled workflows check what a user meets, not what the tests build:
   `cuda-toolkits.yml` (12.4, 12.8, 12.9, nightly), `rocm-libraries.yml` (ROCm's own libraries, weekly) and `ci.yml`;
   `tests/lint/check_version_matrix.py` fails when a version of the range is in none of them.
 
-Both also run on a pull request that changes their own files, and by hand (`gh workflow run`). They use
+They also run on a pull request that changes their own files, and by hand (`gh workflow run`). They use
 `scripts/apt-retry.sh` for apt when the repository has it.
 
 ## Packaging (pip and conda)
