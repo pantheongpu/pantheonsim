@@ -30,6 +30,7 @@ test_amd_gcn_nan2	pr	amd-nan-gfx1030
 test_amd_mfma_models	pr	amd-mfma-paper
 test_amd_rdna2_trans	nightly	amd-exp-gfx1030
 test_amd_rdna2_trans_binades	nightly	amd-trans-gfx1030
+test_cublas_recorded	pr	cublas-recorded
 test_cvt_spec	pr	spec-cvt
 test_mufu_model	pr	mufu-rtx3060
 test_mufu_sfu_sim	pr	mufu-a100

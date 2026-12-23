@@ -588,6 +588,7 @@ Hash128 profile_hash(const DeviceProfile& p) {
   if (n.cublaslt_outer_vector_align) h.str("cublaslt_outer_vector_align");   // likewise: only the profile that names it changes
   if (n.cublaslt_hopper_scale_n_any) h.str("cublaslt_hopper_scale_n_any");
   if (n.cublaslt_fp8_out_align) h.str("cublaslt_fp8_out_align");
+  if (n.cublas_recorded != vgpu::CublasRecorded::None) h.str("cublas_recorded"), h.str(vgpu::cublas_recorded_name(n.cublas_recorded));   // likewise
   return h.done();
 }
 

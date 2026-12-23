@@ -1,0 +1,77 @@
+# The calls whose summation order nvidia/src/cublas_recorded.hpp takes from this card (numerics.cublas_recorded: rtx3060), and the card's outputs of them.
+# card: NVIDIA GeForce RTX 3060, 28 multiprocessors, local machine; driver 610.88; head probe 2026-12-07, down probe and records 2026-12-22.
+# cuBLAS 13.1.0.3 (the nvidia-cublas wheel of PyTorch 2.10.0+cu130), PyTorch calling cublasGemmEx for torch.nn.functional.linear: op(A) the transposed weights (ta = 1, tb = 0), n the tokens, alpha = 1, beta = 0. The model is Qwen3-0.6B (28 layers, hidden size 1024); prompt 0 has 5 tokens, prompt 2 has 9.
+# found: probe = a pairwise summation-tree probe on the card (two big products of opposite sign at k = i and j, every other product tiny, every pair);
+#   fit = the one layout, of those evaluated against the card's saved outputs of the call, that reproduced every element of all 28 layers bit for bit
+#   in FP16 and BF16 and on both prompts (nvidia/docs/cublas.md, Products recorded on the card).
+# Lines:
+#   call <type> <ta> <tb> <m> <n> <k> <order> <a> <b> <partial16> <found> <products>   one per row of the table (test_cublas_recorded checks the table against them)
+#   kernel <type> <product> <kernels the profiler named for it on this card, ; separated>
+#   out <type> <prompt> <layer> <product> <m> <n> <k> <sha256>   the card's output of that call: SHA-256 of the n x m 16-bit values in the
+#     order PyTorch holds them (row-major, little-endian); layer - for the head. The simulator, fed the card's inputs of each call, gives these bytes.
+call f16 1 0 1024 48 3072 slices 1536 0 1 probe down
+call bf16 1 0 1024 48 3072 slices 1536 0 1 probe down
+call f16 1 0 151936 1 1024 tree 0 0 0 probe head
+call bf16 1 0 151936 1 1024 tree 0 0 0 probe head
+kernel bf16 head gemv2T_kernel_val
+kernel f16 head gemv2T_kernel_val
+out f16 p0 - head 151936 1 1024 a5038f281325bf921e630b093bbb63ea14f1184eb80f34252226fd3576429e77
+out bf16 p0 - head 151936 1 1024 7c7b7cd493b0b71ab1b2e0db117a36c63d76a4994c40bab924d8f752949a7743
+out f16 p2 - head 151936 1 1024 467745320edb626960611f455527c403920550003a1ceff67a777251b7be5867
+out bf16 p2 - head 151936 1 1024 2213c0009534703fc143e3c4d061e29eefab674a12af53388bdf2839241226b5
+out f16 b4 0 down 1024 48 3072 fd26c515cae50c32b6e6de6385e7e1e9869ef1c76e884b9f05e3444d24d18590
+out f16 b4 1 down 1024 48 3072 20c018c1db84a88b176fffce048ad5fd9bdd6a43c85ebbe28a5a09321e0ffe74
+out f16 b4 2 down 1024 48 3072 e9adb2b7f2af9461ba0578405cbe850bbda4908063bc7a2a19ac37daaa558d87
+out f16 b4 3 down 1024 48 3072 7236699a86b30c54df5061e731f8dc49707408848a935cdc8b08f1715aeb77c4
+out f16 b4 4 down 1024 48 3072 41227a6912fe3fbf90b9213be38e7e41fa674bed591b2484b1281daf327b34f9
+out f16 b4 5 down 1024 48 3072 c53d877c783d322f6e58ca0e4b51ab6f7198e487872f04bbb56662995d3ba21a
+out f16 b4 6 down 1024 48 3072 61ce9807039da3ab42669624357ca41c9409bf4b4e941026b6e934b5975fa879
+out f16 b4 7 down 1024 48 3072 70963268d7b621401e63b2d7b2d8a688967840ea8bbbbd22229a059a7a3a52b1
+out f16 b4 8 down 1024 48 3072 daaf76f4efb912e222dc07befb7e2cc1167a19aa133a3f28f135547d220591aa
+out f16 b4 9 down 1024 48 3072 09830b4874fe9270d9a9db62466a283f32fbc71720ffa713406e85b5cef9b63d
+out f16 b4 10 down 1024 48 3072 ffa0b1e5d4fc53af183dad6127bebb3e75a951a17b93dfbe0148bd96bd0d4f3f
+out f16 b4 11 down 1024 48 3072 cfa9b435f12cdfcc3e210785f879604f6b968179f9d7df504e9fe675c1a15641
+out f16 b4 12 down 1024 48 3072 c2a7636ce62feeb3a936944ab112b248e6c99537cd3f8060b32ed09c50c91714
+out f16 b4 13 down 1024 48 3072 77c95dfec0aada4bd8719d387812e83d2e0596050796285669aa2e682c20cd2a
+out f16 b4 14 down 1024 48 3072 ab905b89976270f67878ed015b7e939dd4278ad3684d85904c5e374a1b1f518d
+out f16 b4 15 down 1024 48 3072 79980a0f701946f86d0e6a707b0b8a0f77fadcd749b6b9a16e79fa5f1142fde5
+out f16 b4 16 down 1024 48 3072 cb4f383c468767f1519c0209fd0fae14b1e97580e36b8b5be7eb72c1775b71ed
+out f16 b4 17 down 1024 48 3072 58cf5046252977fa2b894d5828896d7e6e18ca9cb493c3f6f64087ac397706fe
+out f16 b4 18 down 1024 48 3072 ee5df9e7235c22e43c557dc3fa838449b37fcef2660635e412b1e38adcaf04f6
+out f16 b4 19 down 1024 48 3072 eb859550c2365676db111751709320b20200430fc20fd71b6b5860a77608b45b
+out f16 b4 20 down 1024 48 3072 8fe450dce492d45d08063ceecd795e09cf97b07ec8fbcaa08e31b5a6f4a3d8e3
+out f16 b4 21 down 1024 48 3072 75b5c77c446b1eadd940734a4c9ece1579337238e48198eb53ca5d3e2f89d116
+out f16 b4 22 down 1024 48 3072 87ba5dabd73a4b42360ed5e0df1a879c051462c76d2f065e251773b5a5f54488
+out f16 b4 23 down 1024 48 3072 5f50ee702f876c44baf4d0da659e5183fbdce057f8cf9c905c2f8c40fe1b057b
+out f16 b4 24 down 1024 48 3072 af9351518125042cb042288250975a3ccb24a3b26f1220d68b0993f01f7b5d66
+out f16 b4 25 down 1024 48 3072 6f3c85d88f6032d96e0274cf701fec84390556c98a504e6d04d015e97116915f
+out f16 b4 26 down 1024 48 3072 4b2d73ee90974e56685a5f1a90de273954a21ac7a8e490d24d749ae518f79276
+out f16 b4 27 down 1024 48 3072 5cb83d4331c616cfd4c9e4b5c95f7b596eae7209c31d3cdae300a9b470bf341e
+out bf16 b4 0 down 1024 48 3072 fecd0dfbf69413949659608c707c9fe5fcd9eebd6de28c949cca396195a184a0
+out bf16 b4 1 down 1024 48 3072 0f3dcbfa5dd58325fdf00a805aa4c502537cb245f7a0354f5fbe1170c48f41b0
+out bf16 b4 2 down 1024 48 3072 e7e1a5e236d881960736ceb4abdc5dc00a19decd041091ecf4afa078cf8fa624
+out bf16 b4 3 down 1024 48 3072 953ea88197c98306fc6be1a5ca0b13187cd8e42fe5b9e16d670b19e61eba16e4
+out bf16 b4 4 down 1024 48 3072 1a08b946075aa4b7ac5e9f8817adc7dc7b937b4b5aa012abe77d28225777fa74
+out bf16 b4 5 down 1024 48 3072 9198e9639ff2e406f012370bc375e1d5963562c770f54fa8b663023830500d29
+out bf16 b4 6 down 1024 48 3072 b610628588b07124753a813d43f1bb0465444ac5ce05fad1129f7bbbd35fbaa3
+out bf16 b4 7 down 1024 48 3072 bea6123537dfa4a2b3656d9a7ae384cd167a0bab03c39073da5d98caf0a14630
+out bf16 b4 8 down 1024 48 3072 d27473dd7392e88a2857174469b1b17466835aa22e2e27c0f4f0935811b4bf30
+out bf16 b4 9 down 1024 48 3072 a95141b3c594b25efef6ed2d06db73deef400bc72a2a96a927cdfb0d05a36df2
+out bf16 b4 10 down 1024 48 3072 136b79be7cef2cbd2453da928b167d8fc67e95fbfd4607cbcc9d21edb0b697ba
+out bf16 b4 11 down 1024 48 3072 cd14f1c7db5a0621a8cd5bbfa26fd8eb1148484f3143a0e12472e04d28be0eb9
+out bf16 b4 12 down 1024 48 3072 e9adb12e08088e1eea17f5651c98e50cf9506c07c248d26927773f095efd4d60
+out bf16 b4 13 down 1024 48 3072 481956b81a98efa6a3cd2254816e2e29f1685b0ec314cbfa75ce6f837b5f7ea6
+out bf16 b4 14 down 1024 48 3072 c58b016b25caac22c9cafa988c06f6766e7794dd7356037e8ab7e62bf7714c02
+out bf16 b4 15 down 1024 48 3072 8fd1e55b0476ed0393ca2c33d804631eccdeb6db28e612b11896e39ddad922fc
+out bf16 b4 16 down 1024 48 3072 c4f44d5c3957e2567f571cbee7fdc8e2c5af7efce259ab5faa5c691e118327d5
+out bf16 b4 17 down 1024 48 3072 436bf6d2146839b6fb80d68a88d3c5d2139865fafee3866650b390df28c6c650
+out bf16 b4 18 down 1024 48 3072 c0516766a0570ffc64bf1ef004e3448220b1b5cd3dfdef505c6f0c21c61f567b
+out bf16 b4 19 down 1024 48 3072 ba4c493a8a97da636a982d807291c8dcf2caa49d4416622233c22783b3aebb8a
+out bf16 b4 20 down 1024 48 3072 5f1ae14a374d6d614b213f8e4d21b5902748b3b298885bbd4deaf95d201a0197
+out bf16 b4 21 down 1024 48 3072 d88dfc56e39ae528d21f6cd4efbdc323b51479b882e1d166d797b9423bf18317
+out bf16 b4 22 down 1024 48 3072 c2a1022c3c6c395d67be358ac93668d808204fbd385c4dc4dfabd3db2d1e24f9
+out bf16 b4 23 down 1024 48 3072 921056f09b5ca7eb2450e3b9b648f81e8978850ef7bb1ffbfabded5ab870a3ba
+out bf16 b4 24 down 1024 48 3072 2522039bfaae821e2197aa9e372ecb578f02392755495d67e7920b90e6c0f5c8
+out bf16 b4 25 down 1024 48 3072 70591974ec3f2700c53914de48ef9436e58c07ae3630b990100d24f1181f5e17
+out bf16 b4 26 down 1024 48 3072 819aa8baf6633a2adfaf183fb1dbd4f77d5debfd111707221c1ab656e3cfd94a
+out bf16 b4 27 down 1024 48 3072 a49d1ae1e75bdc911bcfc4714e82c35c9439933116e1d79b23d98e8ee60099e9

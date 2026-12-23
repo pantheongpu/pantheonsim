@@ -7672,6 +7672,22 @@ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v2(int dev
   return model;
 }
 
+// The table of products recorded on a card that the profile carries (numerics.cublas_recorded: 0 none, 1 rtx3060, 2 t4, 3 a10g, 4 a100, 5 h100;
+// nvidia/src/cublas_recorded.hpp). Like the split-K table it is only in force with a tensor-core sum model (VGPU_TC_EXACT=0 turns it off too).
+extern "C" __attribute__((visibility("default"))) int vgpu_cublas_recorded_v1(int device) {
+  unsigned chunk = 0, chunk_tf32 = 0;
+  int cc = 0;
+  if (vgpu_tensor_sum_v1(device, &chunk, &chunk_tf32, &cc) == 0) return 0;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    return static_cast<int>(s.rt->device(device).profile().numerics.cublas_recorded);
+  } catch (const std::exception&) {
+  }
+  return 0;
+}
+
 // The smallest m*n*k at which the profile's cuBLAS takes its TF32 tensor-core kernel (numerics.cublas_tf32_min_mnk; 2^21 when the key is absent).
 extern "C" __attribute__((visibility("default"))) long long vgpu_cublas_tf32_min_mnk_v1(int device) {
   long long v = int64_t(1) << 21;
