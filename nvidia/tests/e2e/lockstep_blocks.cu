@@ -23,6 +23,9 @@
 #include <cuda_runtime.h>
 
 constexpr unsigned kLimit = 1u << 18;   // polls before a wait gives up
+// The forward chain's own bound. Its grid is larger than the device holds and spread over host threads, so a block can wait
+// for one that another thread has not started; on a busy host that thread may be off its CPU for longer than kLimit polls take.
+constexpr unsigned kChainLimit = 1u << 22;
 
 // ---- 1. a grid barrier built from atomics, used three times ----------------------------------------
 
@@ -188,9 +191,9 @@ __global__ void forward_chain(volatile unsigned* flag, unsigned* out, unsigned* 
   const unsigned b = blockIdx.x;
   if (b > 0) {
     unsigned polls = 0;
-    while (flag[b - 1] == 0 && ++polls < kLimit) {
+    while (flag[b - 1] == 0 && ++polls < kChainLimit) {
     }
-    if (polls >= kLimit) atomicAdd(timeouts, 1u);
+    if (polls >= kChainLimit) atomicAdd(timeouts, 1u);
   }
   out[b] = b * 2 + 1;
   __threadfence();
