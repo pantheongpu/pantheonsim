@@ -760,6 +760,12 @@ struct Machine {
     switch (target()) {
       case gcn::Target::Gfx90a: if (!khattak_on) return false; m = khattak::Model::Cdna2; break;
       case gcn::Target::Gfx942: case gcn::Target::Gfx950:
+        // gfx950's fp8 and bf8 forms (OCP codes, the mixed ones too; k = 16 and 32): every recorded word of an MI350X (#730)
+        if (target() == gcn::Target::Gfx950 && (in == 'e' || in == 'g')) {
+          if ((!khattak_on && !cdna3_card_model()) || !(k == 16 || k == 32)) return false;
+          m = khattak::Model::Cdna3Ocp;
+          break;
+        }
         if (!khattak_on && !measured) return false;
         m = khattak::Model::Cdna3;
         break;
