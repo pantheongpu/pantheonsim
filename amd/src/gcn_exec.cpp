@@ -12802,7 +12802,7 @@ struct Machine {
           const double a = value(in.src[0], s.in, v, lane);
           // Two indices of a pair may name the same place: the card multiplies both values by the B there and adds both (every form on an
           // MI350X, 2026-12-24, and the f16 forms on an MI300X, 2026-12-17).
-          ap[at_k] = v % 2 && at == ((idx >> (2 * v - 2)) & 3) ? ap[at_k] + a : a;
+          ap[at_k] = v % 2 && at == ((idx >> (2 * v - 2)) & 3) ? nan_add<1>(ap[at_k], a) : a;   // (nan_add: of two NaNs, the second in every build)
           kept[at_k] = 1;
           if (by_slot) {
             const size_t slot = (L.a_row + g * per_lane) / 2 + v;
