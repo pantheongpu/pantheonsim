@@ -1,6 +1,6 @@
 # Install on a clean machine
 
-Every command in a marked step on this page is run, as written, by the [clean-install check](ci.md#clean-install-and-version-matrix)
+Every command in a marked step on this page is run, as written, by the [clean-install check](ci/ci.md#clean-install-and-version-matrix)
 (`tests/install/run_doc_steps.sh`) on a bare `ubuntu:24.04` container, so a missing package or a wrong
 command here fails CI. The blocks are for Ubuntu 22.04 and 24.04 on x86-64, with no GPU and no GPU driver. On a
 machine that already has `make`, `git` and a C++ compiler, start at the toolkits.

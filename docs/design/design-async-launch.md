@@ -7,9 +7,9 @@ after the launch.
 
 ## 1. What happens today
 
-The docs say "kernels run to completion inside the launch call" ([README](../README.md), [status.md](status.md#what-does-not-work),
-[gap-register.md](gap-register.md), `ci/external/cuda-samples-known.txt`). That is the default, but the tree has already moved part of
-the way, so the claim needs the qualifications below. The design note [perf-design/streams.md](perf-design/streams.md) holds the
+The docs say "kernels run to completion inside the launch call" ([README](../../README.md), [status.md](../status.md#what-does-not-work),
+[gap-register.md](../accuracy/gap-register.md), `ci/external/cuda-samples-known.txt`). That is the default, but the tree has already moved part of
+the way, so the claim needs the qualifications below. The design note [perf-design/streams.md](../perf-design/streams.md) holds the
 history.
 
 **NVIDIA, the default path.**
@@ -120,11 +120,11 @@ No new test may rely on timing sleeps; use flags and events.
    and consumer kernels; (d) `UnifiedMemoryPerf` moved from `cuda-samples-known.txt` to passing.
 2. Differential: every existing e2e test and the external suites (`ci/external/*.txt`) run with `VGPU_ASYNC_LAUNCH=all` and the new
    mode, outputs compared byte for byte with the synchronous run. `VGPU_THREADS=1` and default thread count both.
-3. Sanitizers: TSan on the whole set is the main check for a missed lock (`BURST_RUNS_ON` jobs, ~24 min today per `docs/ci.md`);
+3. Sanitizers: TSan on the whole set is the main check for a missed lock (`BURST_RUNS_ON` jobs, ~24 min today per `docs/ci/ci.md`);
    ASan for lifetime of the pending-kernel structures. A stress test: N host threads launching and querying on N streams.
 4. Error paths: eager and sticky errors, `cudaDeviceReset` and `cudaFree` with a kernel pending, process exit with a kernel pending,
    capture and graph launches (`tests/lint/check_capture_coverage.py` stays green).
-5. Card comparison: the real-GPU check (`docs/ci-card-check.md`) is the way to confirm that a program that spins on the host behaves
+5. Card comparison: the real-GPU check (`docs/ci/ci-card-check.md`) is the way to confirm that a program that spins on the host behaves
    as on hardware; until it exists, only a run on a rented card can.
 6. Profiling: committed CUPTI and trace expected files unchanged.
 

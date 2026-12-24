@@ -33,7 +33,7 @@ for i in range(2 if NOLINKS else 4):
 
 # NVLink traffic counters (#787 step 3): NVML fields 138-141 (data and raw, TX and RX), in KiB, the scopeId naming the link
 # or UINT_MAX for all of them. They count the bytes of peer copies and of a kernel's loads and stores through a peer
-# pointer (an atomic sends its operand and gets the old value back); RAW is DATA unless the calibration of docs/nvlink-traffic.md says otherwise; a
+# pointer (an atomic sends its operand and gets the old value back); RAW is DATA unless the calibration of docs/design/nvlink-traffic.md says otherwise; a
 # pair's bytes are spread evenly over the pair's links (modelled). A card without NVLinks has no such field.
 class FieldValue(ctypes.Structure):
     _fields_ = [("fieldId", ctypes.c_uint), ("scopeId", ctypes.c_uint), ("timestamp", ctypes.c_longlong),

@@ -1,7 +1,7 @@
 # Release checklist: PyPI and conda-forge
 
 What the project owner does, in order, to put PantheonSim on PyPI and conda-forge. Everything the repository can do by itself is
-already done and tested in CI ([packaging.md](packaging.md) explains how); this page lists only the steps that need an account.
+already done and tested in CI ([packaging.md](../packaging.md) explains how); this page lists only the steps that need an account.
 Checked 2026-12-11: `pantheonsim`, `pantheonsim-cu12` and `pantheon-sim` answer 404 on both pypi.org and test.pypi.org (free), there
 is no `pantheonsim-feedstock` on conda-forge, and the tag `v0.2.2` already contains `pyproject.toml` and the packaging, so it can be
 the first published version.
@@ -48,7 +48,7 @@ The same jobs run on every pull request that touches packaging, and a hand run o
 
 ## 5. After PyPI is live
 
-1. In the README's install table and the pip paragraph of [install.md](install.md), change the status from "not yet on PyPI" to live.
+1. In the README's install table and the pip paragraph of [install.md](../install.md), change the status from "not yet on PyPI" to live.
 2. Tell me; the packaging docs' status column (packaging.md) gets the same change.
 
 ## 6. conda-forge (on hold until you lift the hold on external repositories)

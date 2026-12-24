@@ -1,5 +1,17 @@
 # VirtualGPU architecture
 
+## Where things are
+
+| Folder | What is in it |
+| --- | --- |
+| `src/`, `include/` | The simulator engine shared by every GPU |
+| `nvidia/`, `amd/`, `intel/` | Each vendor's libraries, GPU profiles, tests and documents |
+| `turbo/` | Reserved for Turbo mode; empty today ([Simple and Turbo](docs/modes.md)) |
+| `docs/` | User guides; `docs/ci/`, `docs/accuracy/`, `docs/design/`, `docs/numerics/` and `docs/perf-design/` are for contributors |
+| `tests/` | Tests that belong to no single vendor |
+| `tools/`, `scripts/` | Measuring and checking tools; building, installing and packaging |
+| `ci/`, `.github/`, `docker/`, `packaging/` | CI helpers, workflows, the container image, pip and conda packages |
+
 ## The layer stack
 
 The non-negotiable structural rule: **no per-SKU emulators.** One shared
@@ -111,7 +123,7 @@ Divergence: a branch that splits the active mask pushes the not-taken
 retires (`ret`), the next parked path pops. Reconvergence is min-PC: paths at
 the same pc merge and the lowest pc runs next, so `bar.sync` after a divergent
 region works. Full IPDOM reconvergence and irreducible control flow remain open
-(docs/gap-register.md, "Partially implemented").
+(docs/accuracy/gap-register.md, "Partially implemented").
 
 The interpreter favours plain, checkable code over speed. Correctness,
 determinism, and diagnosability outrank speed, and the project keeps zero

@@ -74,7 +74,7 @@ Notes:
 ### What differs between generations in a program's results (2026-11-23)
 
 `nvidia/tests/e2e/run_xarch.sh` runs every standalone e2e program on t4, a100, a10g, l4, h100, h200, b200 and rtx5090 and compares output and
-memory ([../ci.md](../ci.md)). What it found that is the hardware's, each with its evidence (the table in `nvidia/tests/e2e/xarch_expect.sh` is the
+memory ([../ci.md](../ci/ci.md)). What it found that is the hardware's, each with its evidence (the table in `nvidia/tests/e2e/xarch_expect.sh` is the
 authority; issue #754 is the list):
 
 | What | Generations | Evidence |
@@ -112,4 +112,4 @@ Not matrix arithmetic, but also per profile and also mostly unmeasured: the NaN 
 `unknown` on the other five AMD targets, issue #727), the low bits of `v_rcp`, `v_rsq`, `v_sqrt` (the card's, bit for bit, on gfx1030 and gfx1031: measured, all 2^32 operands; the
 host's on the other six AMD targets, issues #729 and #741), of `v_exp` (the same, since 2026-12-07) and of `v_log`, `v_sin`, `v_cos` (the host's on all
 targets; measured on gfx1030 and gfx1031, issue #729), and the f64 forms of the first three (exact in the simulator, 24 bits on gfx1030 and gfx1031, issue #728).
-[../amd-cross-arch.md](../amd-cross-arch.md) lists what the targets do differently from one another and which side was right.
+[../amd-cross-arch.md](../accuracy/amd-cross-arch.md) lists what the targets do differently from one another and which side was right.

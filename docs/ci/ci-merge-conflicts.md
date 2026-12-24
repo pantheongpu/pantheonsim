@@ -10,14 +10,14 @@ its jobs start.
 
 - GitHub starts no `pull_request` run for a PR that conflicts with its base at
   the moment of the push.
-- When someone merges into `main`, [cancel-conflicting-prs.yml](../.github/workflows/cancel-conflicting-prs.yml)
+- When someone merges into `main`, [cancel-conflicting-prs.yml](../../.github/workflows/cancel-conflicting-prs.yml)
   checks every open PR. It cancels the queued and running `pull_request` runs of
   each PR that now conflicts and adds the `merge-conflict` label to it. It
   also runs every 20 minutes, which catches a conflict that a force-push or a
   changed base caused.
 - Each heavy job starts with the `pr-guard` step
-  ([.github/actions/pr-guard](../.github/actions/pr-guard/action.yml), which runs
-  [ci/pr-guard.sh](../ci/pr-guard.sh)). If its PR conflicts when the job starts, the
+  ([.github/actions/pr-guard](../../.github/actions/pr-guard/action.yml), which runs
+  [ci/pr-guard.sh](../../ci/pr-guard.sh)). If its PR conflicts when the job starts, the
   guard cancels the whole run and the job fails with the message
   `PR #N has a merge conflict with main: cancelling this run, rebase and push`.
 - Only a real conflict counts (the API's `mergeable_state` is `dirty`). A PR that

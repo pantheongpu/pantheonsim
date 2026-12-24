@@ -104,11 +104,11 @@ running three tests at a time**, which is a guess until the sampler has run.
 | the longest job (the critical path) | 153 (ASan 2/3) | the unit job, 65 to 98 (it varies with the host) | about 112 (ASan) |
 | a docs-only change | 602 | about 8: `changes` 1, `lint` about 5 (a guess: container start, configure, 68 lint tests), image 1, gate 1 | n/a |
 
-The table above predates the merge with the CI consolidation (`docs/ci-review.md`): there, the SASS and ollama rows are one CUDA 13 job
+The table above predates the merge with the CI consolidation (`docs/ci/ci-review.md`): there, the SASS and ollama rows are one CUDA 13 job
 (`SASS on every architecture, ollama on every NVIDIA GPU (CUDA 13)`, one build instead of two) and the six AMD ollama jobs are one
 (`ollama on every AMD GPU`). Both need `changes` and run only when it says `heavy`, so a docs-only change still skips them, and `CI gate`
 lists them. The sanitizer scope is the labels of this audit; the consolidation's `ASAN_EXCLUDE` regex was dropped, and its `-O1` ASan build
-too (it was killed by the out-of-memory killer, `docs/ci-review.md`, "What needs a CI run to prove", 1).
+too (it was killed by the out-of-memory killer, `docs/ci/ci-review.md`, "What needs a CI run to prove", 1).
 
 The shard split before was `ctest -I N,,3` (every third test by number): 93, 141 and 64 minutes of test time, 153, 103 and 73 of job time (runs 49024066377 and 49024129630; in the older run 48954407289 the same split gave 87, 120 and 75 minutes of tests: the second third is always the longest, because the eight shards of
 the AMD tier test sit together in the numbering and one third gets most of them).

@@ -7,7 +7,7 @@
   - every `ctest -L` label ci.yml uses (asan_pr_<k>, asan_full_<k>, tsan_pr, tsan_full, lint) labels at least one test, and the shard matrix of
     the sanitizers job is exactly the shards the profile has;
   - the tests that bring the profile in (lint_ci_profile, lint_ci_shards, lint_changed_paths, lint_peak_sampler) have rows, and the three sets a
-    pull request does not run under a sanitizer (digests, tables, lint) are not empty of the tests named in docs/ci-test-audit.md.
+    pull request does not run under a sanitizer (digests, tables, lint) are not empty of the tests named in docs/ci/ci-test-audit.md.
 
 Standard library only; no ctest and no build. usage: check_ci_profile.py
 """

@@ -182,7 +182,7 @@ What is not real, because nothing public gives it:
   stores and atomics a kernel makes through a peer pointer (an atomic sends its operand, a compare-and-swap both, and gets the old value back unless it is RED), in KiB, the
   `scopeId` naming a link or `UINT_MAX` for all of them; a link the card does not have is `INVALID_ARGUMENT`, and a
   card without NVLinks answers NOT_SUPPORTED. The byte counts are real, and a pair's copy is spread
-  evenly over the pair's links, as an 8 x V100 machine does it (docs/nvlink-traffic.md). RAW equals DATA because the protocol overhead of a
+  evenly over the pair's links, as an 8 x V100 machine does it (docs/design/nvlink-traffic.md). RAW equals DATA because the protocol overhead of a
   real link is unmeasured (NVLink 2 has no raw counters: NOT_SUPPORTED, `N/A` in `nvidia-smi`), and a pair
   counts only when NVLink joins it (the `VGPU_TOPOLOGY` file's `NV<n>` links, else the profile's count) and its peer
   path is not taken away. Not counted: a kernel's bulk-copy instructions through a peer pointer (cp.async.bulk, TMA: wider than 16 bytes), the 2D and 3D copies of the

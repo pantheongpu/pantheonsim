@@ -101,5 +101,5 @@ run the `nvcc` part of ctest, `lint_header_exports`, `lint_driver_proc_versions`
 `sm_75` to `sm_120` including `sm_100a`; and add nvJitLink, NVRTC, cuSOLVER, cuSPARSE, a graph with `cudaGraphAddNode` and a
 cuGetProcAddress program to the version matrix. In CI that is three more rows in `version-matrix.yml` (`'13.3'`, `'13.4'`, `'13.5'`,
 `ubuntu-24.04`) and a `ci-image` build with `CUDA_VERSION=13.5` if an image is wanted
-(`docs/docker.md`); `tests/lint/check_version_matrix.py` and the range in `docs/install.md` and `docs/ci.md` would follow. None of
+(`docs/docker.md`); `tests/lint/check_version_matrix.py` and the range in `docs/install.md` and `docs/ci/ci.md` would follow. None of
 those was changed here, because none of those versions was run.

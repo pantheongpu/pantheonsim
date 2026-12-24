@@ -4,7 +4,7 @@ This is the part of the old `TODO.md` (revision 5, text of 2026-10-22) that reco
 hardware characterisation notes, the performance log of the PTX interpreter and SASS engine up to round 9, the profile, CI and test
 inventories of that date, and the audit notes. Nothing was edited; each block is preceded by an HTML comment naming its line range in the
 old file. Counts and names in it are as of October 2026 and may have drifted. What is still open is in [TODO.md](../../TODO.md) and
-[gap-register.md](../gap-register.md); the speed history from round 10 on is in [performance.md](../performance.md) and
+[gap-register.md](../accuracy/gap-register.md); the speed history from round 10 on is in [performance.md](../performance.md) and
 [perf-design/rounds/](../perf-design/rounds/README.md).
 
 <!-- old TODO.md lines 1-897 -->
@@ -1716,11 +1716,11 @@ Workflows under `.github/workflows/` at 2ce1f45; the `bench.yml`, `pytorch-sweep
 | `pytorch-sweep-nightly.yml` | daily, dispatch | the full PyTorch sweep and the full torch.distributed set on a simulated NVIDIA GPU |
 | `docker.yml` | PR touching docker/, version tags, dispatch | builds the container images (pushed only for a `v*` tag or by hand) |
 | `ci-setup-script.yml` | PR and push touching scripts/ci-setup.sh | runs the portable setup script in a bare ubuntu:24.04 container |
-| `cancel-conflicting-prs.yml` | push to main, every 20 minutes, dispatch | cancels CI runs of pull requests that have a merge conflict (docs/ci-merge-conflicts.md) |
+| `cancel-conflicting-prs.yml` | push to main, every 20 minutes, dispatch | cancels CI runs of pull requests that have a merge conflict (docs/ci/ci-merge-conflicts.md) |
 | `workloads.yml` | push to main, daily, dispatch | pantheon workloads: one row per NVIDIA profile (1 to 8 GPUs, CUDA 12.0 or 13.0); `coverage` fails when a profile has no row |
 
 What no workflow covers: an AMD row in `workloads` or its `coverage` check, and the
-real-GPU card check designed in docs/ci-card-check.md (design, not enabled). The
+real-GPU card check designed in docs/ci/ci-card-check.md (design, not enabled). The
 external suites are pinned in `ci/external/suites.sh` (cuda-samples v13.0, hecbench,
 rodinia, polybench, hip-tests rocm-7.1.0, BabelStream 5.0). The hip-tests runs carry
 per-GPU baselines and disabled-case lists (`ci/external/hip-tests/baseline-*.tsv`,

@@ -239,7 +239,7 @@ check("pyproject.toml uses the in-tree backend and the project name the backend 
       and 'name = "pantheonsim"' in open(os.path.join(ROOT, "pyproject.toml")).read())
 
 # --- 5. the release checklist the owner follows ----------------------------------------------------------------------
-checklist = open(os.path.join(ROOT, "docs", "release-checklist.md")).read()
+checklist = open(os.path.join(ROOT, "docs", "ci", "release-checklist.md")).read()
 check("the release checklist names the workflow file, both environments and both project names the workflow and pyproject use",
       "publish-pypi.yml" in checklist and "`pypi`" in checklist and "`testpypi`" in checklist
       and "`pantheonsim-cu12`" in checklist and "owner" in checklist.lower() and "pantheongpu" in checklist

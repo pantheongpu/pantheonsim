@@ -18,7 +18,7 @@ Standard library only. Sub-commands:
   ci_profile.py ctest-resources GIB    the --resource-spec-file JSON for tests with mem_mib (VGPU_CTEST_MEMORY=ON)
   ci_profile.py names                  prints the tests in the profile, one per line
 
-Every column that is a guess says so in docs/ci-test-audit.md; the wall times are measured (ctest's own timing in CI logs).
+Every column that is a guess says so in docs/ci/ci-test-audit.md; the wall times are measured (ctest's own timing in CI logs).
 """
 import argparse
 import collections

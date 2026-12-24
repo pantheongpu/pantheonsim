@@ -94,4 +94,4 @@ with a test that holds it to the interpreter's bits (`tests/unit/test_*same_bits
 
 * [perf-design/rounds/README.md](perf-design/rounds/README.md): index of every round with a one-line result and the full text.
 * [perf-design/README.md](perf-design/README.md): the design studies (whole-kernel translation, tiering, memoisation, sharding, JIT) and later round notes.
-* [pgo.md](pgo.md): the opt-in PGO build. [cli.md](cli.md): every `VGPU_*` variable. [ci.md](ci.md): how CI keeps the same-bits tests honest.
+* [pgo.md](pgo.md): the opt-in PGO build. [cli.md](cli.md): every `VGPU_*` variable. [ci.md](ci/ci.md): how CI keeps the same-bits tests honest.

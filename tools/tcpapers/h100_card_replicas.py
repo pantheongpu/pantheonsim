@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Replicas that hold the H100 session's recorded data (nvidia/tests/data/tcpapers/fp8-card/h100.*) and the RTX PRO 6000's mma_forms hash to rules, with no GPU.
-Python ports, not simulator runs. Needs no packages; run with python3 -I.  See docs/followups-h100-native-checks.md.
+Python ports, not simulator runs. Needs no packages; run with python3 -I.  See docs/accuracy/followups-h100-native-checks.md.
 
   h100_card_replicas.py <repository root>      exit 1 on any change
 

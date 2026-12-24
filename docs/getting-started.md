@@ -166,7 +166,7 @@ In a browser: [pantheonsim.com/play](https://pantheonsim.com/play/). In GitHub A
 - [docs/status.md](status.md): what works, what does not, and the supported GPUs.
 - [docs/machine-simulator.md](machine-simulator.md): `make shell`, a whole simulated machine with `nvidia-smi` and `rocm-smi`.
 - [docs/driver-api.md](driver-api.md), [docs/telemetry.md](telemetry.md), [docs/registers.md](registers.md), [docs/pantheon-workloads.md](pantheon-workloads.md): the driver API, monitoring tools, device registers, stress workloads.
-- [docs/ci-merge-conflicts.md](ci-merge-conflicts.md): why CI cancels the runs of a pull request that has a merge conflict, and what to do.
+- [docs/ci/ci-merge-conflicts.md](ci/ci-merge-conflicts.md): why CI cancels the runs of a pull request that has a merge conflict, and what to do.
 - [nvidia/README.md](../nvidia/README.md) and [amd/README.md](../amd/README.md): the NVIDIA and AMD sides.
 - [ARCHITECTURE.md](../ARCHITECTURE.md) is how it is built and [TODO.md](../TODO.md) is what is open.
 

@@ -1,10 +1,10 @@
 # Gap register: what is refused, stubbed or not modelled
 
-The detail behind [TODO.md](../TODO.md): the out-of-scope list, the partially implemented features, the loud refusals, the milestone
+The detail behind [TODO.md](../../TODO.md): the out-of-scope list, the partially implemented features, the loud refusals, the milestone
 notes and the gap register of revision 5 (text of 2026-10-22, unedited; each block is preceded by an HTML comment naming its line range in
 the old TODO.md). Entries are older than some of the code, so search the tree for the name before relying on one: the driver graph API
 (`nvidia/src/driver_graph.cpp`), stream memory operations and the `cuLibrary*` / `cuFunc*` additions listed as missing under "Found by the
-rev 5 gap analysis" exist now. The finished work that these entries sit beside is in [history/TODO-done.md](history/TODO-done.md).
+rev 5 gap analysis" exist now. The finished work that these entries sit beside is in [history/TODO-done.md](../history/TODO-done.md).
 
 <!-- old TODO.md lines 898-1021 -->
 ## Known out of scope (not CUDA)
@@ -494,7 +494,7 @@ Still open, each with the reason:
 ### Health, RAS and registers (docs/telemetry.md, docs/registers.md, docs/machine-simulator.md)
 
 - NVML/NVIDIA: the far end of an NVLink is modelled only by a `VGPU_TOPOLOGY` file (the type SWITCH with `fabric nvswitch`; the far
-  end's PCI address stays NOT_SUPPORTED); NVLink traffic fields 138-141 count peer copies and a kernel's loads, stores and atomics through a peer pointer (docs/telemetry.md) but a pair's bytes are spread evenly over its links, RAW is DATA, and bulk-copy instructions (wider than 16 bytes) and driver 2D/3D peer copies are not counted; NCCL's capability answers (multimem, device API, NVLS) are the file transport's and do not follow the topology (docs/nvlink-traffic.md, step 4);
+  end's PCI address stays NOT_SUPPORTED); NVLink traffic fields 138-141 count peer copies and a kernel's loads, stores and atomics through a peer pointer (docs/telemetry.md) but a pair's bytes are spread evenly over its links, RAW is DATA, and bulk-copy instructions (wider than 16 bytes) and driver 2D/3D peer copies are not counted; NCCL's capability answers (multimem, device API, NVLS) are the file transport's and do not follow the topology (docs/design/nvlink-traffic.md, step 4);
   NVLink error counters read zero and `nvlink -s` speeds exist for NVLink 3 and 4 only (:176); ECC mode cannot be
   changed (:181); some paths cannot arm ECC errors (:236); `--on alu` is bit flips with no counting (:210);
   rocm-smi's RAS table columns are not checked against a card (src/cli/smi.cpp:1716); resetting ECC errors
@@ -643,7 +643,7 @@ which has not been looked into.
 - A memory-aware adversarial scheduler (feeding the race detector's shadow state back into scheduling): not
   started ("Next milestones" 2).
 - LLVM JIT (ARCHITECTURE.md D1): not started.
-- Real-GPU card check (docs/ci-card-check.md): designed on a 3080 Ti; the workflow file `card-check.yml` was never written, see the checklist there.
+- Real-GPU card check (docs/ci/ci-card-check.md): designed on a 3080 Ti; the workflow file `card-check.yml` was never written, see the checklist there.
 - AMD rows in `workloads.yml` and its `coverage` check: absent.
 - The hip-tests disabled-case lists and the SASS-vs-PTX digest differences (see "CI inventory"): unreconciled.
 - Pantheon workloads: 44 of 46 pass with `scripts/run-pantheon-workloads.sh`, which skips `media_enc_virus` and

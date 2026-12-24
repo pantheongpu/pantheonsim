@@ -12,17 +12,17 @@ expect() {   # EXPECTED NAME FILE...
   got=$(printf '%s\n' "$@" | bash "$script" classify 2>/dev/null)
   if [[ $got == "heavy=$want" ]]; then echo "ok: $name"; else echo "FAIL: $name: wanted heavy=$want, got '$got'"; fail=1; fi
 }
-expect false "docs only"                       docs/ci.md docs/ci-test-audit.md
+expect false "docs only"                       docs/ci/ci.md docs/ci/ci-test-audit.md
 expect false "README and LICENSE"              README.md LICENSE CONTRIBUTING.md
 expect false "another workflow"                .github/workflows/fuzz.yml
 expect false "issue templates"                 .github/ISSUE_TEMPLATE/bug.yml .github/PULL_REQUEST_TEMPLATE.md
 expect false "docs and another workflow"       docs/install.md .github/workflows/version-matrix.yml
 expect true  "the CI workflow itself"          .github/workflows/ci.yml
 expect true  "the reusable image workflow"     .github/workflows/ci-image-ref.yml
-expect true  "docs and the CI workflow"        docs/ci.md .github/workflows/ci.yml
+expect true  "docs and the CI workflow"        docs/ci/ci.md .github/workflows/ci.yml
 for p in src/a.cpp include/vgpu/x.hpp nvidia/src/y.cpp amd/src/z.cpp CMakeLists.txt tests/unit/t.cpp tests/lint/x.py ci/jobs.sh cmake/x.cmake; do
   expect true "$p"                             "$p"
-  expect true "$p beside docs"                 docs/ci.md "$p"
+  expect true "$p beside docs"                 docs/ci/ci.md "$p"
 done
 expect true  "a file the script has never heard of"   something/new.txt
 expect true  "a markdown file under tests/"    tests/README.md

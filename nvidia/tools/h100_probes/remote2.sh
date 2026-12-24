@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs ON a rented H100 (Lambda, driver 570.x) from the repository root; the three open probes of docs/followups-h100-native-checks.md (#733, #664), every raw log to <out>.
+# Runs ON a rented H100 (Lambda, driver 570.x) from the repository root; the three open probes of docs/accuracy/followups-h100-native-checks.md (#733, #664), every raw log to <out>.
 #   nvidia/tools/h100_probes/remote2.sh <out-dir>
 # (a) lt_paths and the 324-cell FP8-output sweep (lt_fp8d_sweep.cu); (b) dnn_attention with cuDNN's own error log; (c) the FP8 attention probe, fixed and sweep.
 set -uo pipefail
