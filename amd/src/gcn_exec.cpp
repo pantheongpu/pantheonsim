@@ -12170,8 +12170,12 @@ struct Machine {
       for (uint32_t lane = 0; lane < kLanes; ++lane) {
         const MatrixPlan::Lane& L = plan.lane[lane];
         const uint32_t idx = f.idx_row[lane] >> (f.idx_set * per_lane);
-        for (uint32_t v = 0; v < per_lane / 2; ++v)
-          ap[L.a_row + L.g * per_lane + 4 * (v / 2) + ((idx >> (2 * v)) & 3)] = matrix_value<T, V>(f.a, v, lane);
+        for (uint32_t v = 0; v < per_lane / 2; ++v) {
+          const uint32_t at = (idx >> (2 * v)) & 3;
+          V& a = ap[L.a_row + L.g * per_lane + 4 * (v / 2) + at];
+          const V value = matrix_value<T, V>(f.a, v, lane);
+          a = v % 2 && at == ((idx >> (2 * v - 2)) & 3) ? a + value : value;   // (two indices that name one place: both count)
+        }
       }
       return;
     }
@@ -12775,8 +12779,12 @@ struct Machine {
         const uint32_t sets = 32 / per_lane, set = (in.cbsz == 0 ? in.abid : 0u) % sets;
         const uint32_t idx = reg(in.src[2], 0, lane) >> (set * per_lane);
         for (uint32_t v = 0; v < per_lane / 2; ++v) {
-          const size_t at_k = L.a_row + g * per_lane + 4 * (v / 2) + ((idx >> (2 * v)) & 3);
-          ap[at_k] = value(in.src[0], s.in, v, lane);
+          const uint32_t at = (idx >> (2 * v)) & 3;
+          const size_t at_k = L.a_row + g * per_lane + 4 * (v / 2) + at;
+          const double a = value(in.src[0], s.in, v, lane);
+          // Two indices of a pair may name the same place: the card multiplies both values by the B there and adds both (every form on an
+          // MI350X, 2026-12-24, and the f16 forms on an MI300X, 2026-12-17).
+          ap[at_k] = v % 2 && at == ((idx >> (2 * v - 2)) & 3) ? ap[at_k] + a : a;
           kept[at_k] = 1;
         }
       }
