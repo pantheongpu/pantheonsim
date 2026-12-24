@@ -220,7 +220,7 @@ Round sp35's five programs over 5 %: `simpleCudaGraphs` **1.140 -> 1.044** (its 
 **Differential** (`memo_diff.py --mode correctness`: stdout and written files, exit code, kernel digest, counters, hash of all device memory at exit; off x3, cold, warm, warm verified):
 * default budget, 111 programs (the 13 longest left out): **1 differs, `samples/radixSortThrust`, which differs between two runs without the cache** (clock-seeded input; the control of round sp33); warm hits 7,722 of 41,178 launches (18.8 %: the default budget records less than the unbudgeted run of round sp35, which hit 93.4 %); **8,643 hits verified against a real run, 0 mismatches**;
 * the poisoning paths forced (`VGPU_MEMO_EVENT_CREDIT_MS=0`: every host write over its credit poisons), 58 programs that record launches: **0 differ**, 1,180 warm hits of 32,166 launches, 787 verified, 0 mismatches;
-* unbudgeted (`VGPU_MEMO_BUDGET=inf`, every miss recorded and every host write hashed), the same 58 programs: warm hits 30,611 of 32,166 launches (95.2 %), **30,610 hits verified against a real run, 0 mismatches**; stdout, files, exit code, counters and final device memory equal to the uncached run in all 58; the kernel digest of `samples/simpleCallback` (host callbacks) differs between runs *without* the cache as well (three off runs of the stress pass give two values, with 0 hits in the run that differs), so it is not read as a cache difference (the table's program line says DIFFERS: digest; data `docs/perf-design/data/sp38/memo-corpus-correctness-unbudgeted.md`).
+* unbudgeted (`VGPU_MEMO_BUDGET=inf`, every miss recorded and every host write hashed), the same 58 programs: warm hits 30,611 of 32,166 launches (95.2 %), **30,610 hits verified against a real run, 0 mismatches**; stdout, files, exit code, counters and final device memory equal to the uncached run in all 58; the kernel digest of `samples/simpleCallback` (host callbacks) differs between runs *without* the cache as well (three off runs of the stress pass give two values, with 0 hits in the run that differs), so it is not read as a cache difference (the table's program line says DIFFERS: digest; data `data/sp38/memo-corpus-correctness-unbudgeted.md`).
 
 **Tests** (`tests/unit/test_memo.cpp`, `build/test_memo`: 49 tests, 44 before; all CI-wired through the existing `test_memo`):
 * `host_writes_over_the_budget_poison_and_never_make_a_wrong_hit`: credit 0, a second of recording credit: three runs (bytes 1, bytes 5, bytes 1 again) give the answers of a device without the cache, never hit, every one has `events_skipped >= 1`, the reason `event-budget`, `event_ns` 0 and its launch recorded (it is the history that is poisoned).
@@ -412,7 +412,7 @@ Question: can a launch whose result must be that of `VGPU_THREADS=1` (blocks in 
 
 **What was built.** The decision is made while the launch runs instead of from the instruction stream. `VGPU_EXACT_THREADS=N` beside `VGPU_THREADS=1` (opt-in; unset, nothing changes) runs a SASS launch on `N` threads on trial under a shadow of device memory: one word per four bytes (untouched, read by one block, read by several, written by one block), moved by compare-and-swap before each access. A block that would read what another block wrote, or write what another read or wrote, stops the trial before making the access; a block's first write to a word keeps the old bytes. A trial with no stop is kept and is the run in order (each block read only the launch's start and its own stores, and wrote bytes no other block touched); any other is undone from the kept bytes and the launch runs in order as it always did. The argument, the table of every other channel by which a block could see the order (atomics, `%smid`, printf, device launches, textures, host and mapped memory, traces) and what each does, and the two things that are not the same (how memory is held after an undone trial, and time) are in [exact-threads.md](../../exact-threads.md). Code: `src/core/memory_spec.cpp` (shadow and undo log), the hooks in `src/core/memory.cpp` (35 methods; each is one null test when no trial is on), `Runner::run_exact` in `src/sass/exec.cpp`. Not statically decided: nothing is. A static rule only chooses the launches that are not tried at all (externs, clusters, cooperative, lockstep, textures, mapped memory).
 
-Machines: server2 (Ryzen 9 9950X, 16 cores, runs CI runners and a database) for the ceiling, the tests, the A/B and the sanitizer run, programs on cpus 8-15 (eight cores, one thread each), `nice -n 19`, under the builder lock; server3 (Ryzen 7 PRO 8840U) for instruction counts and the mutation runs. Release builds without LTO (`-DVGPU_LTO=OFF`, as the other rounds on these hosts), `VGPU_GPU=nvidia/rtx3060`. Scripts and raw data: [data/sp47](../data/sp47).
+Machines: server2 (Ryzen 9 9950X, 16 cores, runs CI runners and a database) for the ceiling, the tests, the A/B and the sanitizer run, programs on cpus 8-15 (eight cores, one thread each), `nice -n 19`, under the builder lock; server3 (Ryzen 7 PRO 8840U) for instruction counts and the mutation runs. Release builds without LTO (`-DVGPU_LTO=OFF`, as the other rounds on these hosts), `VGPU_GPU=nvidia/rtx3060`. Scripts and raw data: data/sp47.
 
 ### 1. The ceiling, measured before anything was built
 
@@ -1680,7 +1680,7 @@ Caveats and what is left:
 
 Question: Round sp47 built `VGPU_EXACT_THREADS` and found the trial's note (one atomic word per four bytes, a compare-and-swap before every first touch, the old bytes kept on a first write) to cost 1.38x per thread, so that 21 of 53 programs were slower at 2 exact threads than at one. Where does that factor go, and how much of it can be removed without weakening the proof (a kept trial is the run in order, a conflict is found before the access, a stopped trial is undone to the byte, atomics are writes)?
 
-Host: server3 only (Ryzen 7 PRO 8840U, Zen 4, 8 cores / 16 threads, g++ 13.3), shared with another session of this round; every build, test and timed run under `flock /tmp/pantheonsim-builder.lock` in holds of a few minutes, `nice -n 19`, builds at `-j3`. Release builds without LTO, `-g1`, `VGPU_GPU=nvidia/rtx3060`. Round sp47 measured on server2 (Zen 5, eight full cores), which this round could not use, so its table is not the base here: the base build (49d02daa, sp47's shadow unchanged) was measured again in the same interleaved runs. On this host the trial costs more than sp47 saw, and two base exact threads lose on more programs. Scripts and data: [data/sp55](../data/sp55).
+Host: server3 only (Ryzen 7 PRO 8840U, Zen 4, 8 cores / 16 threads, g++ 13.3), shared with another session of this round; every build, test and timed run under `flock /tmp/pantheonsim-builder.lock` in holds of a few minutes, `nice -n 19`, builds at `-j3`. Release builds without LTO, `-g1`, `VGPU_GPU=nvidia/rtx3060`. Round sp47 measured on server2 (Zen 5, eight full cores), which this round could not use, so its table is not the base here: the base build (49d02daa, sp47's shadow unchanged) was measured again in the same interleaved runs. On this host the trial costs more than sp47 saw, and two base exact threads lose on more programs. Scripts and data: data/sp55.
 
 ### 1. Where the trial's time went (the base's note)
 
@@ -2009,7 +2009,7 @@ Read from `src/sass/jit.cpp` and tried with `scripts/failure_modes.sh` (hotspot,
 
 Question: Round sp55 made the proof of `VGPU_EXACT_THREADS` cheap for pages that blocks only read, and left three things: kernels that read and write the same pages still paid for every word (LU, GEMVER, sc_gpu, backprop, ADI, s3d); a coarse stop threw a whole trial away once per in-place allocation; and JACOBI1D was slower at 8 exact threads than at one. Is there a cheaper sound note for written pages, does running the first block alone pay, and is there a width rule under which a small launch is not made slower than in order?
 
-Host: server3 only (Ryzen 7 PRO 8840U, 8 cores / 16 threads, g++ 13.3), shared with two other sessions through `flock /tmp/pantheonsim-builder.lock`; every build, test and timed run under that lock in holds of at most 280 s, `nice -n 19`, builds at `-j3`. Release builds without LTO, `-g1`, `VGPU_GPU=nvidia/rtx3060`. The base build is the branch point 1a5e209b (round sp55's shadow); the measured build is e0958739 (this round's code before the merge of `speed-round-sp46-sp51` b1380186, which changes four lines of `src/sass/exec.cpp` outside this round's code). Scripts and data: [data/sp58](../data/sp58).
+Host: server3 only (Ryzen 7 PRO 8840U, 8 cores / 16 threads, g++ 13.3), shared with two other sessions through `flock /tmp/pantheonsim-builder.lock`; every build, test and timed run under that lock in holds of at most 280 s, `nice -n 19`, builds at `-j3`. Release builds without LTO, `-g1`, `VGPU_GPU=nvidia/rtx3060`. The base build is the branch point 1a5e209b (round sp55's shadow); the measured build is e0958739 (this round's code before the merge of `speed-round-sp46-sp51` b1380186, which changes four lines of `src/sass/exec.cpp` outside this round's code). Scripts and data: data/sp58.
 
 ### 1. Measured before building: who touches a written page, and a written line
 
@@ -2169,7 +2169,7 @@ The bar of the round: a mechanism stays only if it is sound, leaves the same bit
 | the scout | yes | not measured apart; at most s3d-cuda at 2 threads (15 fewer trials thrown away, about 0.01 s of 0.36 s) | none seen | **not kept**: no three programs have 5 % to gain from it |
 | the width rule for trials | moves time only | JACOBI1D at 8 threads (0.87x to 1.10x); part of ADI's | JACOBI1D at 4 threads (11 %) and at 2 (5 %) | **not kept as built** |
 
-So, by the bar, the code of the three is taken out again: the branch ends with the sources, the tests, [exact-threads.md](../../exact-threads.md) and [cli.md](../../cli.md) of its base, and this section and [data/sp58](../data/sp58) are what the round leaves. The code as measured, with its tests and its text of the proof, is commit `ce540d04` of the branch (`e0958739` is the build of the A/B; `ce540d04` is that code merged with `speed-round-sp46-sp51` b1380186, with two tests added); `mutants.py`, `census.patch` and the scripts apply to it.
+So, by the bar, the code of the three is taken out again: the branch ends with the sources, the tests, [exact-threads.md](../../exact-threads.md) and [cli.md](../../cli.md) of its base, and this section and data/sp58 are what the round leaves. The code as measured, with its tests and its text of the proof, is commit `ce540d04` of the branch (`e0958739` is the build of the A/B; `ce540d04` is that code merged with `speed-round-sp46-sp51` b1380186, with two tests added); `mutants.py`, `census.patch` and the scripts apply to it.
 
 What would put the line over the bar, from what was measured: a page whose lines keep being written out (gaussian: 99 % of them) should stop making records, an untouched line of such a page going straight to "by word" (one compare-and-swap; its words are zero already), and the words of a shared line should be taken two at a time again as in round sp55. Neither was built. For the width rule: the verdict at 85 % is too strict for a trial that is 20 % faster than in order (JACOBI1D at 4 threads); measuring a block on one thread before a small launch goes wide, and judging by more than the best launch, are what fixed 8 threads.
 
@@ -2189,7 +2189,7 @@ What would put the line over the bar, from what was measured: a page whose lines
 Round sp59 (branch `hostgpu-relaxed`, an A10G rig) saw a host-GPU run that sent nothing to the card finish before the plain simulator (PolyBench SYRK 5.19 s
 against 6.48 s, CORR 63 s against 78 s) and named a likely cause it did not measure: `runtime.cpp` attaches launch-level result caching only when
 `VGPU_HOST_GPU` is unset, so the plain simulator would pay for a cache that never hits. Two questions followed: are sp59's speed-ups overstated, and is the
-default simulator slower than it need be for everyone? Data, scripts and the box: [`data/sp60a/`](../data/sp60a/README.md). No source file changed.
+default simulator slower than it need be for everyone? Data, scripts and the box: `data/sp60a/`. No source file changed.
 
 ### Answer
 
@@ -2287,7 +2287,7 @@ With the mode armed (the timing passes) the normalised output of form `c` is the
 
 Question: round sp58's line record (a 64-byte line held as one 64-bit record while one block alone holds it, its commit ce540d04) gained on LU and backprop and lost on gaussian, and its evidence had two holes: ThreadSanitizer was never run, and two mutants that are not equivalent survived because the race test could not hold a thread inside a window of the record. Close the holes first, then find where gaussian (and SYRK, perplexity) lose, fix it, and keep the line only if it meets the bar: sound, the same bits in every run, at least 5 % on at least three programs, no program of at least 0.2 s more than 3 % slower at any thread count.
 
-Host: server3 only (Ryzen 7 PRO 8840U, 8 cores / 16 threads, g++ 13.3), shared with two other sessions through `flock /tmp/pantheonsim-builder.lock`; every build, test and timed run under the lock, `nice -n 19`, builds at `-j3` in holds of about 200 s (`hold_build.py`: a few objects at a time, each compile run to its end, so that no hold is killed in the middle of one, which is how round sp58's ThreadSanitizer build stalled). Release builds without LTO, `-g1`; the ThreadSanitizer build Debug with `-fsanitize=thread -g -O1`, run under `setarch -R`. Scripts and data: [data/sp62](../data/sp62).
+Host: server3 only (Ryzen 7 PRO 8840U, 8 cores / 16 threads, g++ 13.3), shared with two other sessions through `flock /tmp/pantheonsim-builder.lock`; every build, test and timed run under the lock, `nice -n 19`, builds at `-j3` in holds of about 200 s (`hold_build.py`: a few objects at a time, each compile run to its end, so that no hold is killed in the middle of one, which is how round sp58's ThreadSanitizer build stalled). Release builds without LTO, `-g1`; the ThreadSanitizer build Debug with `-fsanitize=thread -g -O1`, run under `setarch -R`. Scripts and data: data/sp62.
 
 ### 1. What was brought in, and how
 
@@ -2605,7 +2605,7 @@ Sides as round sp63's (`sp64.py`): **Ba**, **Na** the base and the changed build
 ## Round sp70 (the AMD engine on inq: the register-file pool, one host thread a physical core, fmin and fmax of doubles, quads of managed memory)
 
 Branch `sp70-amd-inq`, base `origin/main` c7af104d (which holds rounds sp64 to sp68). Data, scripts and commands:
-[`data/sp70/`](../data/sp70/README.md). server3 (Ryzen 7 PRO 8840U, 8 cores and 16 hardware threads, GCC 13.3, `Release`, the default link-time
+`data/sp70/`. server3 (Ryzen 7 PRO 8840U, 8 cores and 16 hardware threads, GCC 13.3, `Release`, the default link-time
 optimization) for every build, test and measurement; no card. The workload is inq (https://gitlab.com/npneq/inq, f939e63), an electronic-structure
 code whose test suite an outside user runs on the simulated MI300X in GitLab CI: built with HIP for gfx942 against ROCm 6.4.4 (debs extracted
 without root), its `all_unit_tests` run through the shim. Eight of its tests are the measure: `operations::laplacian`, `operations::gradient`,
@@ -2829,7 +2829,7 @@ killed):
 ## Round sp71 (hiprtc: ROCm's run-time compiler behind a cache of its results, `VGPU_HIPRTC_CACHE`)
 
 Branch `sp71-hiprtc-cache`, base `origin/sp69-hotspot-start` 77a8b8c8 (which holds Round sp70). Data, scripts and commands:
-[`data/sp71/`](../data/sp71/README.md). server3 (Ryzen 7 PRO 8840U, GCC 13.3, `Release`), which another round was building and measuring on
+`data/sp71/`. server3 (Ryzen 7 PRO 8840U, GCC 13.3, `Release`), which another round was building and measuring on
 at the same time: the wall times below move by a third from run to run, the CPU-seconds by less, the counts of compiles not at all. ROCm 6.4.4
 (debs extracted without root) for the real library; inq f939e63 as in Round sp70.
 
@@ -2987,7 +2987,7 @@ written); warm 29.5 and 16.6 s (73 and 75 CPU-s, no real compile). All four pass
 ## Round sp72 (a compiled tier for AMD kernels, phase 1: the ceiling measured, the design, and blocks: `VGPU_AMD_BLOCKS`)
 
 Branch `sp72-amd-tier`, base `origin/sp69-hotspot-start` 77a8b8c8 (rounds sp69 and sp70). Design: [study 13](../13-amd-compiled-tier.md). Data,
-scripts and commands: [`data/sp72/`](../data/sp72/README.md). server3 (Ryzen 7 PRO 8840U, 8 cores and 16 hardware threads, GCC 13.3, `Release`,
+scripts and commands: `data/sp72/`. server3 (Ryzen 7 PRO 8840U, 8 cores and 16 hardware threads, GCC 13.3, `Release`,
 the default link-time optimization) for every build, test and measurement; no card; no `perf` (`perf_event_paranoid` 4). The host was shared
 with other sessions for the whole round (1-minute load 4 to 16), which decides how the timings below were taken and how far they can be read.
 
@@ -3249,7 +3249,7 @@ Study 13's milestones 2 and 3, in that order of evidence:
 ## Round sp73 (blocks for AMD kernels, phase 2: the knob off as it was, memory instructions and waits inside blocks, bound integer runs; the case for the default)
 
 Branch `sp72-amd-tier` after the merge of round sp71 (base `origin/sp69-hotspot-start` 3e4c7f3f). Design: [study 13](../13-amd-compiled-tier.md),
-section 12. Data, scripts and commands: [`data/sp73/`](../data/sp73/README.md). server3 as in round sp72 (Release, LTO), now **quiet**: nothing
+section 12. Data, scripts and commands: `data/sp73/`. server3 as in round sp72 (Release, LTO), now **quiet**: nothing
 but this round's own jobs, and those one at a time while a table was taken.
 
 It continues round sp72 and corrects it. Round sp72 measured on a loaded host, took the best of 9 runs of `bench.py`, and read rows that
@@ -3465,7 +3465,7 @@ do not suit runs the plain loop after 64 runs or 256 turns. The variant of the s
 
 Branch `sp72-amd-tier` after the merge of `origin/sp69-hotspot-start` a33ead36 (main's #644 in it: gfx1030's 16-bit and NaN results),
 which is the base of every number here. Design: [study 13](../13-amd-compiled-tier.md), section 13. Data, scripts and commands:
-[`data/sp74/`](../data/sp74/README.md). server3 as in round sp73 (Release, LTO), quiet for every table: one job of this round at a time.
+`data/sp74/`. server3 as in round sp73 (Release, LTO), quiet for every table: one job of this round at a time.
 These are changes of the tier itself (`amd/src/gcn_tier.cpp`), so they run with `VGPU_AMD_BLOCKS` off as well as on.
 
 ### The merge of #644, checked first
