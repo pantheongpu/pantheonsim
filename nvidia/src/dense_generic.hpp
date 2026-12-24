@@ -28,7 +28,6 @@ inline double re(double x) { return x; }
 inline double re(cd x) { return x.real(); }
 inline double im(double) { return 0.0; }
 inline double im(cd x) { return x.imag(); }
-template <class V> V from_re(double x) { return V(x); }
 
 // A column-major matrix with a leading dimension.
 template <class V> struct DM {

@@ -1078,10 +1078,6 @@ struct H264Encoder::Impl {
     if (mc.type == kMbI16) return 1 + mc.i16 + 4 * mc.cbp_c + (mc.cbp_l ? 12 : 0);
     return 0;
   }
-  // transform_size_8x8_flag is sent for an inter macroblock with luma coefficients when no partition is smaller than 8x8
-  bool t8_flag_present_inter(const MbCode& mc) const {
-    return t8_mode && mc.cbp_l != 0 && (mc.type != kMbDirect || true);
-  }
 
   // Writes the CAVLC residual and updates wk's coefficient counts.
   template <class W>

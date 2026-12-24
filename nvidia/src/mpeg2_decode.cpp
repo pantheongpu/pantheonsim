@@ -108,7 +108,6 @@ class Bits {
   void skip(int n) { pos_ += static_cast<size_t>(n); }
   bool over() const { return pos_ > n_ * 8; }
   size_t pos() const { return pos_; }
-  size_t bits_left() const { return pos_ >= n_ * 8 ? 0 : n_ * 8 - pos_; }
 
  private:
   const uint8_t* d_;

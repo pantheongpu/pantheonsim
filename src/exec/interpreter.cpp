@@ -2924,7 +2924,6 @@ class Interpreter {
   // Whether the process's atomics on device memory are the CPU's swaps (vgpu/exec/host_atomic.hpp); set by each launch from the thread
   // setting, which is the process's.
   static void set_lock_free_atomics(bool v) { lock_free_atomics_.store(v, std::memory_order_relaxed); }
-  void set_lockstep(bool v) { lockstep_ = v; }
   // Which of the launch's host threads this is, for %smid.
   void set_worker(unsigned t) { worker_ = t; }
   void set_device_launches(DeviceLaunches* dl) { dl_ = dl; }
@@ -5324,13 +5323,6 @@ class Interpreter {
       w.written64[id] = 1;
     }
     return r.data();
-  }
-
-  // Writes 32-bit lanes straight into the narrow file -- no widening, and half
-  // the memory traffic of the 64-bit path.
-  void write_narrow(Warp& w, const Reg& reg, Mask m, const Lanes32& vals) {
-    uint32_t* dst = dst32(w, reg.id, m);
-    for_active(m, W_, [&](uint32_t l) { dst[l] = vals[l]; });
   }
 
   // The 32 lanes of a 32-bit register copied out as they are -- the tensor-core forms take whole registers, and read_operand would widen each to 64

@@ -806,10 +806,6 @@ def pantheon_mode(args, builds, engines):
 # --------------------------------------------------------------------------- output
 
 
-def fmt_rate(st, scale=1e6):
-    return "%8.2f" % (st["median"] / scale) if st else "       -"
-
-
 def print_table(results, ab, out=sys.stdout):
     rows = {}
     for r in results:

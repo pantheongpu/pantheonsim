@@ -508,7 +508,6 @@ size_t values_bytes(int t, int64_t nk, int64_t k) { return elems_bytes(t, nk * (
 // column-major A or B).
 int64_t line_length(const MatImpl& m) { return m.order == CUSPARSE_ORDER_ROW ? m.cols : m.rows; }
 size_t descriptor_meta_bytes(const MatImpl& m) { return meta_bytes(m.type, lines(m), line_length(m)); }
-size_t descriptor_batch_bytes(const MatImpl& m) { return values_bytes(m.type, m.rows, m.cols) + descriptor_meta_bytes(m); }
 // What a plan asks of the compressed operand. For fp16 and bf16 the metadata is R32(M) x R64(K) / 8 bytes in the
 // operand's logical shape, whatever its memory order (measured on an RTX 3060 over 400 shapes: SpMMACompressedSize
 // of a plan; the descriptor-only CompressedSize2 answers the larger of the two orientations' sizes, which is
