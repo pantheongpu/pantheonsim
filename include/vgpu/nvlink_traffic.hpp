@@ -11,7 +11,7 @@
 // How they are put on links. A pair of N links carries a copy of B bytes as B / N bytes on each of its links, the
 // first (B mod N) links one byte more. An 8 x V100 SXM2 machine
 // (NVLink 2) does the same: copies and kernel accesses of 1 KiB to 1 GiB over a two-link pair put exactly half on each link
-// (docs/nvlink-traffic.md). Not measured on a machine with an NVSwitch.
+// (docs/design/nvlink-traffic.md). Not measured on a machine with an NVSwitch.
 // Which links are a pair's. Where the VGPU_TOPOLOGY file joins GPUs directly and a device's pairs fit on its links together, each
 // pair has links of its own (first_link), as on that machine; which number a pair gets is the board's wiring, so here they are
 // given in the order of the peers. Behind an NVSwitch, or without a file, every pair uses the device's links from link 0 on.

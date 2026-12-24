@@ -185,9 +185,6 @@ class CabacWriter {
   }
   // The engine's state after pcm samples (H.264 9.3.1.2, HEVC 9.3.2.5): initialised again, contexts kept.
   void restart_engine() { start(); }
-  // Raw bits between a terminate(1) and restart_engine() (PCM samples): the stream is at a byte boundary after finish().
-  void raw_byte(uint8_t b) { out_.push_back(b); }
-  size_t bytes_written() const { return out_.size(); }
 
  private:
   void renorm() {

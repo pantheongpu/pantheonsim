@@ -10,8 +10,8 @@ Collectors, one per provider: `trace-aws.sh <type>`, `trace-lambda.py <type>`,
 instance and terminates it, also on error. `TRACE_CUDA=13-0` pins the toolkit, `TRACE_AMI` picks
 an older AWS image, `TRACE_ONLY="case ..."` runs just those cases.
 
-Per card directory: `<case>.txt` card trace, `<case>.sim` simulator trace, `<case>.diff`,
-`info.txt`. The tables are `summary-cuda13.0.md`, `summary-cuda12.8.md` and `summary-aws-cuda13.2.md`.
+The collectors write one directory per card: `<case>.txt` card trace, `<case>.sim` simulator trace,
+`<case>.diff`, `info.txt`. No test reads the traces, so only `info.txt` is kept here. The tables are `summary-cuda13.0.md`, `summary-cuda12.8.md` and `summary-aws-cuda13.2.md`.
 
 ## Cards
 

@@ -5,7 +5,7 @@
 #   * the f32-accumulator files (numerics.tensor_sum_fp8: via_f16) must match bit for bit: 0 mismatches of 5,000, both engines. Until these vectors the f32
 #     form on sm_90 was inferred from B200 data and the SASS only (docs/numerics/fp8-vectors.md); a Python port of the rule reproduces all four files' f32 vectors.
 #   * the f16-accumulator files are REPORTED, not enforced: the card gives a NaN where the sum of the two f16 HMMA halves overflows to opposite infinities (144 e4m3 and
-#     344 e5m2 vectors), and whether the simulator does is not known (the Python port skips non-finite vectors). docs/followups-h100-native-checks.md has the count to beat.
+#     344 e5m2 vectors), and whether the simulator does is not known (the Python port skips non-finite vectors). docs/accuracy/followups-h100-native-checks.md has the count to beat.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 . "$root/tests/shim_guard.sh"

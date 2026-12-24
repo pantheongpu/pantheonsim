@@ -11,7 +11,7 @@
 #   scripts/ci-pool.sh            the variable, the runners that carry the label, and what to do
 #   scripts/ci-pool.sh --queued   also count the jobs now waiting for the label (one API call per queued run)
 #
-# docs/ci.md has the recovery steps this points at.
+# docs/ci/ci.md has the recovery steps this points at.
 set -uo pipefail
 command -v gh >/dev/null || { echo "gh (the GitHub CLI) is needed" >&2; exit 2; }
 repo="${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwner)}"
@@ -54,7 +54,7 @@ if [[ -n "$var" && "$online" -eq 0 ]]; then
 
 No runner with the label is online, and BURST_RUNS_ON sends jobs to it. They wait
 until GitHub cancels them after 24 hours. To run them on GitHub's hosted runners
-instead, see "The burst pool is offline" in docs/ci.md (gh variable delete BURST_RUNS_ON,
+instead, see "The burst pool is offline" in docs/ci/ci.md (gh variable delete BURST_RUNS_ON,
 then cancel and re-run the runs that are queued).
 EOF
   exit 1

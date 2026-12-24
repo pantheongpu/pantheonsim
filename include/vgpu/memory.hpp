@@ -145,7 +145,7 @@ class MemoryManager {
   bool take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t written[kDeviceVaWindows]);
   // What an atomic in progress on this thread sends to a peer, set around the instruction. Its word is loaded and stored here, but
   // the link carries a request with the operands and, where the kernel takes the old value, a reply (measured on NVLink 2,
-  // docs/nvlink-traffic.md): one operand out and one word back, two operands out for a compare-and-swap, nothing back for RED.
+  // docs/design/nvlink-traffic.md): one operand out and one word back, two operands out for a compare-and-swap, nothing back for RED.
   enum class PeerAtomic : uint8_t { None, NoReply, Reply, CasReply, CasNoReply };
   class PeerAtomicScope {
    public:

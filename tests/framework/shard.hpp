@@ -1,4 +1,4 @@
-// Which part of a test this process runs, for the long tests that CMakeLists.txt registers as parallel shards (vgpu_shard_tests, docs/ci.md).
+// Which part of a test this process runs, for the long tests that CMakeLists.txt registers as parallel shards (vgpu_shard_tests, docs/ci/ci.md).
 //
 //   const vtest::Shard shard("VGPU_GATHER_SHARD", "VGPU_GATHER_LIST");
 //   ... for each item, numbered 0, 1, 2... the same way whatever the shard: if (!shard.mine(item)) continue;

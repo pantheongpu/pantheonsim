@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Use the playground host as a burst runner, from a maintainer's machine (no token on the host).
 #   host-burst.sh check | install | start [--no-route] | status | stop
-# The host is 3 slots of 8/3 vCPUs; it takes jobs only when 2 are free (see docs/ci.md).
+# The host is 3 slots of 8/3 vCPUs; it takes jobs only when 2 are free (see docs/ci/ci.md).
 set -euo pipefail
 REPO=pantheongpu/pantheonsim
 HOST=ubuntu@3.231.61.49

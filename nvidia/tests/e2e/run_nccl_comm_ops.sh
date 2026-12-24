@@ -10,7 +10,7 @@
 # With "nvswitch" the ranks are H100s joined pairwise by 18 NVLinks behind NVSwitch (VGPU_TOPOLOGY, `fabric nvswitch`), and
 # the program also checks (NCCL_EXPECT_FILE_TRANSPORT=1) that the library still reports what its file transport can do:
 # no multimem, no device API, one LSA team. A topology says what the machine has; the library says what this transport
-# can give a program, and the second does not change with the first (docs/nvlink-traffic.md, step 4).
+# can give a program, and the second does not change with the first (docs/design/nvlink-traffic.md, step 4).
 set -uo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 . "$root/tests/shim_guard.sh"

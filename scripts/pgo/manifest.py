@@ -101,8 +101,3 @@ def make_env(entry, ctx, base=None):
     for k, v in entry.env.items():
         env[k] = subst(v, ctx)
     return env
-
-
-def program_path(entry, ctx):
-    """The executable of an entry after substitution (for the existence check)."""
-    return subst(entry.command[0], ctx)

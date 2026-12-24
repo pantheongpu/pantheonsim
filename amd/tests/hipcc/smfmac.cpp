@@ -160,13 +160,12 @@ int check(const char* what, int m, int per_lane, char ta, char tb, bool integer,
   for (int l = 0; l < 64; ++l) {
     fill(&a[8 * l], ta, per_lane / 2);
     fill(&b[8 * l], tb, per_lane);
-    // Two different places of four, in order, for each pair of A's values;
-    // every set, so the one chosen is the one read.
+    // Two places of four for each pair of A's values, in either order and
+    // now and then the same one twice (an MI350X and an MI300X add both
+    // values there); every set, so the one chosen is the one read.
     uint32_t reg = 0;
     for (int p = 0; p < 16; ++p) {
-      static const int pairs[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
-      const int* q = pairs[next() % 6];
-      reg |= static_cast<uint32_t>(q[0] | q[1] << 2) << (4 * p);
+      reg |= (next() >> 28) << (4 * p);
     }
     idx[l] = static_cast<int>(reg);
     for (int r = 0; r < outs; ++r) {
@@ -184,7 +183,7 @@ int check(const char* what, int m, int per_lane, char ta, char tb, bool integer,
     const uint32_t ix = static_cast<uint32_t>(idx[lane]) >> (set * per_lane);
     double x = 0;
     for (int v = 0; v < per_lane / 2; ++v)
-      if (4 * (v / 2) + static_cast<int>(ix >> (2 * v) & 3) == e) x = element(&a[8 * lane], ta, v);
+      if (4 * (v / 2) + static_cast<int>(ix >> (2 * v) & 3) == e) x += element(&a[8 * lane], ta, v);
     return x;
   };
   int wrong = 0;

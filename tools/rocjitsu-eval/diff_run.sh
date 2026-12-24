@@ -1,5 +1,5 @@
 #!/bin/bash
-# Differential driver for docs/amd-rocjitsu-comparison.md: runs each checked-in hipcc program on AMD's rocjitsu and on pantheonsim. Our own script; needs both built (see the document). Not wired into CI: it needs a ROCm install and rocjitsu.
+# Differential driver for docs/accuracy/amd-rocjitsu-comparison.md: runs each checked-in hipcc program on AMD's rocjitsu and on pantheonsim. Our own script; needs both built (see the document). Not wired into CI: it needs a ROCm install and rocjitsu.
 
 # usage: diff_run.sh exe... (names under amd/tests/hipcc). Runs each on rocjitsu (real ROCm runtime + emulated KMD) and on pantheonsim.
 RJROOT=$HOME/w/rocm-systems/emulation/rocjitsu; RJ=$RJROOT/build/tools/rocjitsu/rocjitsu

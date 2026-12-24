@@ -202,7 +202,7 @@ jobs:
         # The ML tests are the ml job's: on the runner whose image has PyTorch
         # and rocBLAS they would run here too, and take an hour.
         # Up to four at a time (fewer where under 24 GiB are free, ci/jobs.sh; it was two): the long
-        # tests are split into shards (vgpu_shard_tests in CMakeLists.txt; docs/ci.md,
+        # tests are split into shards (vgpu_shard_tests in CMakeLists.txt; docs/ci/ci.md,
         # "Shards and the compile cache"), which only help when there are slots to run them side by side.
         # The two CUTLASS tests were 2200 s of this step's 3200 s (run 38424481981,
         # before the binary cache above) and
@@ -256,7 +256,7 @@ jobs:
 
   card-replay:
     name: card replay
-    # The recorded card dumps (tests/ci/card-replay.tsv, written from tools/accuracy/evidence.tsv; docs/accuracy-coverage.md) replayed against the
+    # The recorded card dumps (tests/ci/card-replay.tsv, written from tools/accuracy/evidence.tsv; docs/accuracy/accuracy-coverage.md) replayed against the
     # simulator under their own name, so that a regression in a result that was verified against a card is its own failing job. A pull request runs
     # the cheap subset (tier pr); main, the nightly schedule and a manual run run every replay test, and again with VGPU_TIER=0 and VGPU_SIMD=base:
     # a verified result has to hold on the slow paths too. The tests are ordinary ctest tests that build-and-test runs as well.
@@ -417,7 +417,7 @@ jobs:
     # One job for the two that need the CUDA 13 build. Each was a job of its own until 2026-12, and each built the
     # same tree (Release, CUDA 13, key cuda13-release) in the same image on the same pool: about 6.5 minutes of
     # build and a minute of setup twice, and two places in the pool's queue (median wait 64 and 94 minutes,
-    # docs/ci-review.md). Now the build is made once and both use it.
+    # docs/ci/ci-review.md). Now the build is made once and both use it.
     #
     # The SASS tests: the build job's toolkit is Ubuntu's CUDA 12.0, which targets up to
     # sm_90a; Blackwell's SASS (sm_100, sm_120) needs CUDA 12.8 or later. This
@@ -621,7 +621,7 @@ jobs:
     # One job for the six GPUs, one after the other (amd/tests/e2e/run_ollama_amd.sh loops over VGPU_OLLAMA_PROFILES).
     # Until 2026-12 each GPU had a job of its own, when a GPU took 3 to 17 minutes; on 2026-12-09..13 each of the six
     # jobs took 3.8 minutes (median) of which the test was seconds, and each waited for the pool on its own (median
-    # 25 to 49 minutes) and built the HIP runtime on its own (1.5 minutes). docs/ci-review.md has the numbers.
+    # 25 to 49 minutes) and built the HIP runtime on its own (1.5 minutes). docs/ci/ci-review.md has the numbers.
     timeout-minutes: 150
     env:
       OLLAMA_VERSION: v0.21.0
@@ -1062,7 +1062,7 @@ jobs:
       # Debug (-O0), as before this workflow cached its objects. An -O1 build was tried (2026-12-13, run 49117337130) and
       # all three shards were killed by the out-of-memory killer in cc1plus on src/ptx/parser.cpp and builder.cpp, two
       # to five minutes in, at 10 GiB of cgroup headroom and three compiles at once; the -O0 build of the same sources
-      # in the same container passed in run 49133947683. docs/ci-review.md.
+      # in the same container passed in run 49133947683. docs/ci/ci-review.md.
       - name: Build instrumented
         env:
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
@@ -1090,7 +1090,7 @@ jobs:
         # Three at a time (fewer where under 9 GiB are free, ci/jobs.sh; it was one on the capped burst containers, six GiB a test): the tests are
         # chosen by label, a third of them per job (see the shard comment above), and run with the per-test memory sampler beside them
         # (ci/peak_rss_sampler.py: peaks-asan-<shard>.tsv, uploaded below). Three GiB a test is a guess: the first runs of the sampler give the
-        # measurement that replaces it (peak_mib in tests/ci/test-profile.tsv; docs/ci-test-audit.md, "What the next measurement unlocks").
+        # measurement that replaces it (peak_mib in tests/ci/test-profile.tsv; docs/ci/ci-test-audit.md, "What the next measurement unlocks").
         # The tests that take the nvcc_memory lock (CMakeLists.txt) still run one at a time.
         run: |
           if [ "${{ github.event_name }}" = pull_request ]; then set=asan_pr; else set=asan_full; fi
@@ -1115,7 +1115,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci.md). It reads the
+      # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci/ci.md). It reads the
       # container's own memory counter, cgroup v2's memory.peak or v1's max_usage_in_bytes, and never fails the job.
       - name: Report the peak memory
         if: always()
@@ -1261,7 +1261,7 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-      # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci.md). It reads the
+      # The peak of the whole job, build included (so an upper bound on the test step above), to choose the -g of its ctest -j with (docs/ci/ci.md). It reads the
       # container's own memory counter, cgroup v2's memory.peak or v1's max_usage_in_bytes, and never fails the job.
       - name: Report the peak memory
         if: always()

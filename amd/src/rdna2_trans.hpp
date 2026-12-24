@@ -26,8 +26,8 @@ float sin_turns(float x);
 // confirm (1.0 below exponent field 111 and for a whole number of turns); exponent fields 124 to 149 are not modelled.
 float cos_turns(float x);
 
-// An MI350X (gfx950) returns the RX 6800's bits for v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 over all 2^32 operands (measured on the card,
-// tools/numerics/amd/gfx950.hashes.txt, test_amd_gfx950_trans; v_sin_f32 and v_cos_f32 have the same hashes there but the model above is partial, so they stay as they were).
+// An MI350X (gfx950) returns the RX 6800's bits for all seven functions over all 2^32 operands (measured on the card, tools/numerics/amd/gfx950.hashes.txt,
+// test_amd_gfx950_trans), so gfx950 uses the functions above; where sin_turns and cos_turns are not modelled they give the host's result, as every other target does.
 // A NaN operand comes back with its quiet bit set (the card's rule, as in test_rdna2_trans); the function itself is not asked to make NaNs.
 inline float on_gfx950(float x, float (*fn)(float)) {
   const uint32_t b = std::bit_cast<uint32_t>(x);

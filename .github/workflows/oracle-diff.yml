@@ -12,7 +12,7 @@ name: Card-oracle diff
 #           driver or its libraries now answer differently from the file (or the pinned file was wrong).
 #
 # Both green means simulator == card for every kernel of the set. The card is one GPU: with an sm_86 card the files are the RTX 3060's,
-# with an sm_90 or sm_120 card the H100's (the scripts choose from nvidia-smi's compute capability). Docs: docs/ci-card-check.md.
+# with an sm_90 or sm_120 card the H100's (the scripts choose from nvidia-smi's compute capability). Docs: docs/ci/ci-card-check.md.
 
 on:
   schedule:

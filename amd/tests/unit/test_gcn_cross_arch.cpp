@@ -1,5 +1,5 @@
 // The same lane-wise kernels (amd/tests/data/xarch.c: one builtin each, so one instruction) on every AMD target, on the same edge-case
-// operands, to find where the targets disagree and which side is right (issues #721 to #730, docs/amd-cross-arch.md). Each test below
+// operands, to find where the targets disagree and which side is right (issues #721 to #730, docs/accuracy/amd-cross-arch.md). Each test below
 // is one finding: a rule every target must follow (with the card or the guide that says so), or a difference of the hardware with the
 // value each architecture must give. What no card or guide settles is not asserted: it is in the issues, left open.
 //

@@ -29,7 +29,7 @@ jobs:
     # waited for a free slot like the hour-long jobs: on 2026-12-09..13 its queue time was 8 minutes at the median
     # and over 4 hours at the 90th percentile, against seconds at the median on a hosted runner, and the hosted
     # jobs of the workloads, differential, SASS/PTX and external-suite workflows waited behind it too
-    # (docs/ci-review.md).
+    # (docs/ci/ci-review.md).
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:

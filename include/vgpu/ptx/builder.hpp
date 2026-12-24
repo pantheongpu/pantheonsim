@@ -185,8 +185,6 @@ class KernelBuilder {
   size_t brx(const Operand& index, const std::vector<Label>& targets);
 
   // ---- launch bounds ------------------------------------------------------
-  void set_req_ntid(uint32_t x, uint32_t y, uint32_t z) { fn_.req_ntid = {x, y, z}; }
-  void set_max_ntid(uint32_t x, uint32_t y, uint32_t z) { fn_.max_ntid = {x, y, z}; }
   void set_req_subgroups(uint32_t n) { fn_.req_subgroups = n; }
 
   // The function under construction, for the fields that have no setter (a

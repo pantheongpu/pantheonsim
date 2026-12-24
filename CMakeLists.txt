@@ -1435,7 +1435,7 @@ function(vgpu_unit_test name)
   endif()
 endfunction()
 
-# Long tests are split so that ctest -j can run the parts side by side (docs/ci.md, "Shards and the compile cache"). The test picks its part from the
+# Long tests are split so that ctest -j can run the parts side by side (docs/ci/ci.md, "Shards and the compile cache"). The test picks its part from the
 # environment variable ENV_VAR, whose value is one of SPECS; the part named by no value is the whole test.
 #   vgpu_shard_tests(<base> ENV_VAR <var> LIST_ENV <var> SPECS <spec>... COMMAND <cmd>... [ENVIRONMENT <v=x>...] [PROPERTIES <p v>...])
 # registers <base>_shard_<spec> for each spec ("/" in a spec reads "of": test_x_shard_3of8; the properties and the environment of the whole test, plus ENV_VAR=<spec>), and
@@ -1523,7 +1523,7 @@ vgpu_unit_test(test_blackwell)
 vgpu_unit_test(test_rubin)
 # The interpreter's fast paths, bit for bit against its general path.
 vgpu_unit_test(test_fastpath)
-# cvt among f16, bf16, tf32 and the narrow floats, held to the formats' definitions (spec-checked, not card-verified: docs/accuracy-coverage.md).
+# cvt among f16, bf16, tf32 and the narrow floats, held to the formats' definitions (spec-checked, not card-verified: docs/accuracy/accuracy-coverage.md).
 vgpu_unit_test(test_cvt_spec)
 # Loads and stores of a run of lanes (load_run / store_run, consecutive shared words), bit for bit against the lane loop.
 vgpu_unit_test(test_ptx_mem_runs)
@@ -2042,7 +2042,7 @@ target_compile_definitions(test_amd_gfx950_trans PRIVATE VGPU_SOURCE_DIR="${CMAK
 vgpu_unit_test(test_amd_rdna2_trans_binades amd/tests/unit/test_rdna2_trans_binades.cpp)
 target_compile_definitions(test_amd_rdna2_trans_binades PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # The same one-instruction kernels on every AMD target and the same edge-case operands: where the targets differ, which side is the
-# hardware's (amd/tests/data/xarch.c, docs/amd-cross-arch.md).
+# hardware's (amd/tests/data/xarch.c, docs/accuracy/amd-cross-arch.md).
 vgpu_unit_test(test_amd_gcn_cross_arch amd/tests/unit/test_gcn_cross_arch.cpp)
 target_compile_definitions(test_amd_gcn_cross_arch PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 target_compile_definitions(test_amd_gcn_math PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -2056,7 +2056,7 @@ target_compile_definitions(test_amd_gcn_same_bits PRIVATE VGPU_SOURCE_DIR="${CMA
 vgpu_unit_test(test_amd_gcn_mem_facts amd/tests/unit/test_gcn_mem_facts.cpp)
 target_compile_definitions(test_amd_gcn_mem_facts PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # One process took 1866 s under ASan (the ASan job's second longest test), so it is registered as eight shards of the corpora's lines
-# (VGPU_MEM_SAME_BITS_SHARD=k/n, the test's own comment; docs/ci.md, "Shards and the compile cache").
+# (VGPU_MEM_SAME_BITS_SHARD=k/n, the test's own comment; docs/ci/ci.md, "Shards and the compile cache").
 set(VGPU_SHARD8_SPECS 0/8 1/8 2/8 3/8 4/8 5/8 6/8 7/8)
 set(VGPU_UNIT_TEST_NO_ADD_TEST ON)
 vgpu_unit_test(test_amd_gcn_memory_same_bits amd/tests/unit/test_gcn_memory_same_bits.cpp)
@@ -3027,7 +3027,7 @@ add_test(NAME lint_readme_commands COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_
 set_tests_properties(lint_readme_commands PROPERTIES TIMEOUT 120)
 # ./run against a fake simulator, unshare and package tools.
 add_test(NAME lint_run_launcher COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_run.sh)
-# ci/slowest_tests.sh, the report and the budget on how long one test may take (docs/ci.md).
+# ci/slowest_tests.sh, the report and the budget on how long one test may take (docs/ci/ci.md).
 add_test(NAME lint_slowest_tests COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_slowest_tests.sh)
 add_test(NAME lint_fetch_frontend COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_fetch_frontend.sh)
 add_test(NAME lint_package_build COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_package_build.sh)
@@ -4879,7 +4879,7 @@ if(Python3_Interpreter_FOUND)
   # The pinned vectors of the opt-in AMD matrix-core models (vectors.txt, paper_directed.txt) are what their generators write.
   add_test(NAME lint_mfma_vectors
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_mfma_vectors.py ${CMAKE_SOURCE_DIR})
-  # The accuracy-coverage matrix (docs/accuracy-coverage.md) and the replay set (tests/ci/card-replay.tsv) are what tools/accuracy/coverage_matrix.py writes,
+  # The accuracy-coverage matrix (docs/accuracy/accuracy-coverage.md) and the replay set (tests/ci/card-replay.tsv) are what tools/accuracy/coverage_matrix.py writes,
   # and every recorded card dump is listed in tools/accuracy/evidence.tsv with a test that reads it (seconds, no build, no GPU).
   add_test(NAME lint_accuracy_coverage
            COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/tools/accuracy/coverage_matrix.py check)
@@ -5010,7 +5010,7 @@ set_tests_properties(lint_ci_jobs PROPERTIES TIMEOUT 120)
 # ci/external/suites.sh's verdicts, on stand-in programs: gpu-burn's "errors: 0", and a benchmark too large for the machine.
 add_test(NAME lint_external_suites COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_external_suites.sh)
 set_tests_properties(lint_external_suites PROPERTIES TIMEOUT 120)
-# The CI profile (tests/ci/test-profile.tsv, docs/ci-test-audit.md): every test has a row, and the sanitizer and lint jobs pick tests by the labels
+# The CI profile (tests/ci/test-profile.tsv, docs/ci/ci-test-audit.md): every test has a row, and the sanitizer and lint jobs pick tests by the labels
 # set from it at the end of this file. These three check the profile, which paths a pull request needs the heavy jobs for, and the per-test
 # memory sampler. They are pure checks of files, so the sanitizer jobs of a pull request leave them to the plain builds.
 add_test(NAME lint_changed_paths COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_changed_paths.sh)
@@ -5805,7 +5805,7 @@ endif()
 # compares SASS with PTX, or a SASS-only cubin's behaviour with the card's), so under VGPU_SASS=0 it fails by design:
 # "its SASS did not run". The PTX leg of .github/workflows/sass-ptx.yml (the suite again with VGPU_SASS=0) leaves
 # them out with `ctest -LE sass_path`; every other job runs them. The list is the 32 such failures of that leg on
-# 2026-12-12 (docs/ci-review.md); a new test of the same kind goes here.
+# 2026-12-12 (docs/ci/ci-review.md); a new test of the same kind goes here.
 set(_vgpu_sass_path_tests
   e2e_launch_refusals e2e_sanitizer_kernels e2e_warpsync_bsync_standoff e2e_host_atomics e2e_lockstep_blocks
   e2e_ptx_half_forms e2e_multiarch_modules e2e_dpx_intrinsics e2e_minmax_forms e2e_minmax3_half e2e_differential_diff
@@ -5943,7 +5943,7 @@ if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize")
 endif()
 
 # ---------------------------------------------------------------------------
-# The CI profile: tests/ci/test-profile.tsv, one row per test (docs/ci-test-audit.md). The first columns are read here, by position:
+# The CI profile: tests/ci/test-profile.tsv, one row per test (docs/ci/ci-test-audit.md). The first columns are read here, by position:
 #   test, asan_pr, tsan_pr, asan_full, tsan_full, asan_pr_shard, asan_full_shard, pure, threads, lock, mem_mib
 # and become ctest labels, so a CI job picks tests with `ctest -L`, not with a list of names in the workflow:
 #   asan_pr asan_pr_<k>      the tests a pull request runs under ASan + UBSan, and the shard k of 3 each is in (balanced by measured time)

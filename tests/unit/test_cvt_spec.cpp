@@ -9,7 +9,7 @@
 // and are replayed by e2e_lowprec_cvt). Where the PTX ISA leaves a result open (the payload of a NaN, the result of an infinity
 // under .satfinite for the narrow types) the input is run but its result is not compared. A form the parser refuses is printed as
 // REFUSED and not counted; the floor in the last test keeps a regression that refuses everything from passing.
-// docs/accuracy-coverage.md classifies these cells "spec-checked".
+// docs/accuracy/accuracy-coverage.md classifies these cells "spec-checked".
 #include <bit>
 #include <cmath>
 #include <cstdint>

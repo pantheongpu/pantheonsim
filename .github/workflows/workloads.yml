@@ -60,7 +60,7 @@ jobs:
 
   # The simulator, once per CUDA version, for every machine of that version below. Until 2026-12 each of the
   # eighteen machines built it itself: 14 minutes at the median of a 19-minute job, the same build eighteen times
-  # (2026-12-09..13, docs/ci-review.md). Built without the repository's tests (VGPU_BUILD_TESTS=OFF: the libraries, the
+  # (2026-12-09..13, docs/ci/ci-review.md). Built without the repository's tests (VGPU_BUILD_TESTS=OFF: the libraries, the
   # shims and vgpu, all the workloads use) and packed with the paths it was built at, which are the same in every job
   # of the same image.
   build:
