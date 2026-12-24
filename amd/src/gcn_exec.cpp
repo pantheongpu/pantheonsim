@@ -6653,6 +6653,10 @@ struct Machine {
         // tools/numerics/amd/gfx1030.vectors.txt: the sine of any whole number of turns is +0, the cosine 1, up to the largest float;
         // CDNA3, CDNA4 and CDNA5 guides, V_SIN_F32: "full range input is supported"). Every target has the card's rule.
         const float x = lane_float(w, in.src[0], lane);
+        if (in.arch == gcn::Target::Gfx950) {   // (an MI350X's bits are the RX 6800's: rdna2_trans.hpp)
+          write_float(w, in, lane, rdna2::on_gfx950(x, op == "v_sin_f32_e32"_op ? rdna2::sin_turns : rdna2::cos_turns));
+          return;
+        }
         // (A NaN goes through as it came, a signaling one too on the targets whose guides say so: the round trip through a double that
         // would quiet it is one the optimizer removes at -O1 and above and not at -O0, and the recorded bits are the removed one's.)
         if (std::isnan(x) && !(in.arch == gcn::Target::Gfx1250 || is_guide_arch(in))) {

@@ -2,7 +2,7 @@
 // tools/numerics/amd-trans-card-run.sh (tools/numerics/amd/gfx950.hashes.txt, 64 hashes of 2^26 consecutive operands' results each; the definition of the hash
 // is in tools/numerics/amd_trans_probe.cpp). The card's hashes are the RX 6800's, so the simulator's gfx950 path is the RDNA2 functions through
 // rdna2::on_gfx950 (the NaN operand's quiet bit, the card's rule): this replays that very function, as gcn_exec.cpp calls it, against the card's file.
-// The file also has the card's v_sin_f32 and v_cos_f32 hashes: they are the RX 6800's too, but the simulator has no complete model of those (not tested here).
+// v_sin_f32 and v_cos_f32 are modelled in part (rdna2_trans.hpp): the chunks that lie wholly in the modelled ranges are held to the card.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -63,7 +63,9 @@ constexpr unsigned kStride = 8;
 constexpr unsigned kStride = 1;
 #endif
 
-int check_operation(const char* name, Fn fn) {
+bool every_chunk(unsigned) { return true; }
+
+int check_operation(const char* name, Fn fn, bool (*modelled)(unsigned) = every_chunk) {
   static const auto cards = card_hashes();
   const auto& want = cards.at(name);
   VCHECK_EQ(want.size(), size_t{64});
@@ -72,12 +74,13 @@ int check_operation(const char* name, Fn fn) {
   std::vector<std::thread> pool;
   for (unsigned t = 0; t < std::max(1u, std::min(16u, std::thread::hardware_concurrency())); ++t)
     pool.emplace_back([&] {
-      for (unsigned c; (c = next++ * kStride) < 64;) got[c] = chunk_hash(fn, uint64_t{c} << 26);
+      for (unsigned c; (c = next++ * kStride) < 64;)
+        if (modelled(c)) got[c] = chunk_hash(fn, uint64_t{c} << 26);
     });
   for (auto& t : pool) t.join();
   int wrong = 0;
   for (unsigned c = 0; c < 64; c += kStride)
-    if (got[c] != want.at(c << 26) && wrong++ < 8) std::fprintf(stderr, "  %s: operands from %08x: %016llx, the card %016llx\n", name, c << 26, static_cast<unsigned long long>(got[c]), static_cast<unsigned long long>(want.at(c << 26)));
+    if (modelled(c) && got[c] != want.at(c << 26) && wrong++ < 8) std::fprintf(stderr, "  %s: operands from %08x: %016llx, the card %016llx\n", name, c << 26, static_cast<unsigned long long>(got[c]), static_cast<unsigned long long>(want.at(c << 26)));
   return wrong;
 }
 
@@ -88,6 +91,13 @@ VTEST(rsq_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operatio
 VTEST(sqrt_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("SQRT", vgpu::amd::rdna2::sqrt), 0); }
 VTEST(exp_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("EXP", vgpu::amd::rdna2::exp2), 0); }
 VTEST(log_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("LOG", vgpu::amd::rdna2::log2), 0); }
+// A chunk is 8 exponent fields of one sign: chunk c holds the fields 8 (c % 32) to 8 (c % 32) + 7.
+VTEST(sin_is_the_mi350xs_where_it_is_modelled) {   // (fields 0 to 111, and 152 up: whole turns, infinities and NaNs)
+  VCHECK_EQ(check_operation("SIN", vgpu::amd::rdna2::sin_turns, [](unsigned c) { return c % 32 <= 13 || c % 32 >= 19; }), 0);
+}
+VTEST(cos_is_the_mi350xs_where_it_is_modelled) {   // (fields 0 to 119, and 152 up)
+  VCHECK_EQ(check_operation("COS", vgpu::amd::rdna2::cos_turns, [](unsigned c) { return c % 32 <= 14 || c % 32 >= 19; }), 0);
+}
 
 // The two files are the same operation by operation (the measured fact the gfx950 path rests on), and the simulator's gfx950 path is not gfx1030's by accident.
 VTEST(the_mi350x_hashes_are_the_rx6800s_for_every_operation) {
