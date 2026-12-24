@@ -760,9 +760,9 @@ struct Machine {
     switch (target()) {
       case gcn::Target::Gfx90a: if (!khattak_on) return false; m = khattak::Model::Cdna2; break;
       case gcn::Target::Gfx942: case gcn::Target::Gfx950:
-        // gfx950's fp8 and bf8 forms (OCP codes, the mixed ones too; k = 16 and 32): every recorded word of an MI350X (#730)
+        // gfx950's fp8 and bf8 forms (OCP codes, the mixed ones too; k = 16 and 32, and the 64 stored products of a sparse 16x16x128): every recorded word of an MI350X (#730)
         if (target() == gcn::Target::Gfx950 && (in == 'e' || in == 'g')) {
-          if ((!khattak_on && !cdna3_card_model()) || !(k == 16 || k == 32)) return false;
+          if ((!khattak_on && !cdna3_card_model()) || !(k == 16 || k == 32 || k == 64)) return false;
           m = khattak::Model::Cdna3Ocp;
           break;
         }
@@ -772,6 +772,11 @@ struct Machine {
       default: return false;
     }
     return khattak::supports(m, in) && khattak::supports(m, in_b ? in_b : in);
+  }
+  // gfx950's sparse forms: the k / 2 products of A's stored values, in the order they are stored, summed as the dense form of that length
+  // is (every form on an MI350X, 2026-12-24; docs/matrix-numerics.md). gfx942's have only sums that are exact on record, and keep the double sum.
+  bool sparse_card_sum(char in, char in_b, char out, khattak::Model& m, uint32_t k) const {
+    return target() == gcn::Target::Gfx950 && khattak_for(in, in_b, out, m, k / 2);
   }
   // Across threads, an atomic on an ordinary word of device memory is a compare-and-swap on the word, not a lock.
   const bool lock_free = atomics_lock_free(), runs_on = memory_runs();
@@ -12515,15 +12520,17 @@ struct Machine {
     if (sign_b != 1.0) for (double& v : plan.fbk) v = v * sign_b;
     // Two things the reference does that a plain tile does not: the sparse forms multiply only the B values A's indices select (so a
     // NaN or infinity of B at a pruned place changes nothing), and the 32-bit float forms flush a denormal input unless MODE keeps them.
-    if (sparse)
+    khattak::Model km = khattak::Model::Cdna2;
+    if (sparse) {
+      if (sparse_card_sum(s.in, s.in_b, s.out, km, s.k)) return false;   // (summed in the order A stores its values: the reference)
       for (const double v : plan.fbk)
         if (!std::isfinite(v)) return false;
+    }
     if (!(w.mode & 0x10)) {
       const auto denormal = [](const double v) { return v != 0 && std::fabs(v) < 1.17549435e-38; };
       if (ta == 'f' && std::any_of(plan.fa.begin(), plan.fa.end(), denormal)) return false;
       if (tb == 'f' && std::any_of(plan.fbk.begin(), plan.fbk.end(), denormal)) return false;
     }
-    khattak::Model km = khattak::Model::Cdna2;
     const bool kh = !sparse && !in.scaled && khattak_for(s.in, s.in_b, s.out, km, s.k);
     const bool f32c = !sparse && !in.scaled && f32_chain_for(s.in, s.out, s.k);
     const bool seq32 = !kh && !sparse && !in.scaled && cdna2_sum(s.in, s.in_b, s.out);
@@ -12717,6 +12724,11 @@ struct Machine {
     double* const bp = plan.b.data();
     double* const cp = plan.c.data();
     std::vector<uint8_t> kept(sparse ? size_t{s.blocks} * s.m * s.k : 0, 0);   // (the sparse forms: where A has a value)
+    // (gfx950's: A's values as they are stored, k / 2 a row, and the k each one's index names)
+    khattak::Model sparse_km = khattak::Model::Cdna3;
+    const bool by_slot = sparse && sparse_card_sum(s.in, s.in_b, s.out, sparse_km, s.k);
+    std::vector<double> stored(by_slot ? plan.a.size() / 2 : 0, 0.0);
+    std::vector<uint32_t> stored_k(stored.size(), 0);
     // gfx950's scaled forms: a value at K is scaled by 2^(e - 127) of the scale of its row (A) or column (B) and block K / 32 of K
     // (CDNA4 guide, 7.2: "one scale value for every 32 K-dimension values"). The scale layout (7.2.1) puts the scales of row i
     // in lanes i, i + M, ... one block of K a lane group: block q of row i is byte OPSEL of the scale register of lane i + M * q.
@@ -12792,6 +12804,11 @@ struct Machine {
           // MI350X, 2026-12-24, and the f16 forms on an MI300X, 2026-12-17).
           ap[at_k] = v % 2 && at == ((idx >> (2 * v - 2)) & 3) ? ap[at_k] + a : a;
           kept[at_k] = 1;
+          if (by_slot) {
+            const size_t slot = (L.a_row + g * per_lane) / 2 + v;
+            stored[slot] = a;
+            stored_k[slot] = g * per_lane + 4 * (v / 2) + at;
+          }
         }
       }
       const uint32_t* const place = &plan.c_off[size_t{lane} * outs];
@@ -12821,6 +12838,14 @@ struct Machine {
       if (kh) {
         for (; r < outs; ++r)
           set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(khattak::dot(km, s.in, s.in_b ? s.in_b : s.in, ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));
+      }
+      if (by_slot) {
+        std::vector<double> x(s.k / 2);
+        for (; r < outs; ++r) {
+          const double* const av = stored.data() + as[r] / 2;
+          for (uint32_t v = 0; v < s.k / 2; ++v) x[v] = bp[bs[r] + stored_k[as[r] / 2 + v]];
+          set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(khattak::dot(sparse_km, s.in, s.in_b ? s.in_b : s.in, av, x.data(), 1, s.k / 2, cp[cs[r]]))));
+        }
       }
       if (f32c) {
         for (; r < outs; ++r) set_word(w, in.dst[0], r, lane, as_bits(static_cast<float>(f32_chain(ap + as[r], bp + bs[r], 1, s.k, cp[cs[r]]))));

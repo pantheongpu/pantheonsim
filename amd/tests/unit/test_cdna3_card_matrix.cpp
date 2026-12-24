@@ -220,6 +220,21 @@ VTEST(the_ocp_model_gives_the_mi350x_word_on_the_fp8_and_bf8_forms) {
   VCHECK(ocp("x26", 32, 'g', 'e') >= 20);   // bf8 x fp8
   VCHECK(ocp("x27", 16, 'g', 'g') >= 40);   // v_mfma_f32_32x32x16_bf8_bf8
 }
+// gfx950's sparse forms (v_smfmac_f32_*, 2026-12-24): the products of A's stored values, in the order they are stored, summed as a dense form of that length is.
+// s<form>: 24 sums a form, each A's stored values | the B values their indices name | C. (smfmac.gfx950 holds the instructions to the same rule.)
+VTEST(the_dense_rule_on_the_stored_values_gives_the_mi350x_word_on_the_sparse_forms) {
+  const auto sparse = [](const char* name, int stored, char fa, char fb) {
+    return check_k(std::string("matrix-forms/s") + name + ".txt", std::string("mi350x/matrix/forms/s") + name + ".res", stored, fa, fb, fa == 'e' || fa == 'g');
+  };
+  VCHECK_EQ(sparse("32x32x16_bf16", 8, 'b', 'b'), size_t{24});
+  VCHECK_EQ(sparse("16x16x64_bf16", 32, 'b', 'b'), size_t{24});
+  VCHECK_EQ(sparse("32x32x32_f16", 16, 'h', 'h'), size_t{24});
+  VCHECK_EQ(sparse("16x16x64_f16", 32, 'h', 'h'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_fp8_fp8", 64, 'e', 'e'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_fp8_bf8", 64, 'e', 'g'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_bf8_fp8", 64, 'g', 'e'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_bf8_bf8", 64, 'g', 'g'), size_t{24});
+}
 VTEST(the_mi300x_binary32_mfma_is_a_chain_of_fused_multiply_adds) {
   VCHECK_EQ(f32_chain_form(21, 2), size_t{720});   // v_mfma_f32_32x32x2_f32
   VCHECK_EQ(f32_chain_form(20, 4), size_t{720});   // v_mfma_f32_16x16x4_f32

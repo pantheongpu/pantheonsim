@@ -306,8 +306,12 @@ An MI300X (gfx942, ROCm 7.2) was in stock after the MI350X work; the same probes
 - **smfmac f16 (16x16x32, all 16 CBSZ x ABID pairs; 32x32x16, ABID 0-3): the guide's rule is the card's**, 16 of 16 and 4 of 4 configurations No replay in the tree (it needs a kernel object).
   An MI300X (gfx942, 2026-12-17, checked 2026-12-24) gives the same rule: all 384 vectors of the 16 CBSZ x ABID pairs and all 64 of the 4 ABIDs, every lane and register.
 - **The other `v_smfmac` forms, MI350X (2026-12-24): the same rule.** i8, bf16, the four fp8 / bf8 pairs, and gfx950's wide forms (f16 included): 26 forms x 5 settings of CBSZ and ABID x 24
-  vectors, 3,120 of 3,120. The inputs are whole numbers whose sums are exact, so this settles the indices and the layout, not the rounding. When both indices of a pair name the same place, the
+  vectors, 3,120 of 3,120. The inputs are whole numbers whose sums are exact, so this settles the indices and the layout; the rounding is the next item. When both indices of a pair name the same place, the
   card adds both values (1,560 of 1,560; the f16 vectors above had such pairs too, on both cards). The simulator kept only the second until 2026-12-24. Test: `amd/tests/hipcc/smfmac.cpp`.
+- **How the sparse forms round, MI350X (2026-12-24): the products of A's stored values, in the order they are stored, are summed as the dense form of that length is** (K / 2 products; the CDNA3 model
+  for f16 and bf16, the OCP rule below for fp8 and bf8). 24 random vectors of full waves a form, all 22 float forms, every output: 337,920 of 337,920. Summing over K with zeros at the pruned places
+  matches 0.5-83% of a form, the exact sum 0.1-82%. The simulator's rule on gfx950 (`sparse_card_sum`, `amd/src/gcn_exec.cpp`); gfx942 has only exact sums on record and keeps the double sum. Tests:
+  `test_amd_cdna3_card_matrix`, `amd/tests/hipcc/smfmac.cpp`.
 - **`v_dot2_f32_f16` / `dot2c`: as on gfx950, no rule fitted** (4,593 of 6,084 results agree with the unflushed exact sum; flushing the denormals fits 1,600): the simulator's flush is unchanged and unverified. `v_sqrt_f64` is not correctly rounded here either (4,015 of 4,017), no rule.
 - `s_max_*` / `s_min_*` SCC on gfx942 (one wave a case, 8 ties): "first source kept" on every non-tie and **0 on a tie** for max and min alike, the words of gfx950: gfx942 now sets SCC = S0 > S1 (the guide says >=); the scalar and the tier handler follow. The test `scalar_bit_fields_shifts_and_comparisons_give_what_the_isa_says` holds it.
 - Nothing here is enabled for gfx942 that the MI300X did not reproduce at 100%; where a rule fits gfx950 alone it stays gfx950's (the OCP fp8 forms, the OCP conversions).
@@ -333,11 +337,7 @@ Run on the words already in `amd/tests/data/card/` and `tools/amd-session/` only
   and every product on the group grid, C = 0** (does the one-ulp bias appear without C?), then the same with C of exponent E - 4, E and E + 4, a positive and a negative C each
   (does the bias follow C's sign or the sign of the group sums?), 256 vectors each, K = 32 and K = 16, fp8 and bf8, on an MI350X; with those 6 x 256 words per form the bias can be tabulated
   against sign and exponent. The directed set cannot show it: its products are one to three, so group sums never cancel.
-- **smfmac forms other than f16.** There are no saved words for them (only the f16 16x16x32 and 32x32x16 forms were run, on both cards), so nothing can be fitted. Probes needed, on an
-  MI350X and an MI300X: `v_smfmac_f32_16x16x32_bf16` and `32x32x16_bf16`, `v_smfmac_i32_16x16x64_i8` and `32x32x32_i8`, `v_smfmac_f32_16x16x64_fp8_fp8` (and the other three fp8 / bf8 pairs) and
-  the 32x32x32 forms (FNUZ on gfx942, OCP on gfx950, whose forms are 16x16x128 and 32x32x64), each with 24 full-wave vectors per CBSZ x ABID pair, random index words, and with indices
-  arranged so that two products land on the same k (duplicate indices; the f16 form adds them). The numerics of the sparse forms (sum order and truncation, compared with the dense
-  forms of the same type) are not covered by the f16 words either: add 720 random dense-value vectors per form.
+- **Sparse forms on an MI300X.** Settled on an MI350X (above); an MI300X's i8, bf16 and FNUZ fp8 / bf8 forms and the rounding of its f16 ones are not measured.
   The dense bfloat16 forms need nothing more: 720 of 720 on every shape on both cards.
 
 ### gfx950 OCP fp8 / bf8: the equal-exponent probe and the rule (2026-12-19 and 2026-12-24, an MI350X)
@@ -355,11 +355,11 @@ below it (so on the group grid, nothing is cut), and C = 0, or C of random manti
 - The two misses (o16 vector 366 and o26 vector 328 of the 2026-12-17 sets, K = 32) are explained (2026-12-24, no new card time): in both, C is far above the products and the first
   step lands within 0.004 of a result-ulp above a tie. The card rounds **the total down (toward minus infinity) to 31 bits below its leading bit** before the final rounding, which makes it the tie. It
   is the step the published CDNA3 model has for the FNUZ forms, and as there it does not apply when the products have the larger exponent. With it: **15,813 of 15,813** recorded words of the MI350X
-  (6 forms, the 471 NaN words among them). The recorded words do not separate 31 bits from 30; 32 fails.
+  (6 forms, the 471 NaN words among them). 1,536 more vectors made to tell the
+  widths apart, on an MI350X the same day: 31 bits gives every word (30: 1,313; 32: 1,128).
 - **The rule is the simulator's on gfx950** for `v_mfma_f32_16x16x32` and `32x32x16` with fp8, bf8 and mixed inputs (`khattak::Model::Cdna3Ocp`, `amd/src/mfma_models.hpp`; `VGPU_MFMA_MODEL=double` turns it
   off). Test: `test_amd_cdna3_card_matrix`.
-Not run: the smfmac forms other than f16 (raw words for 24 layout vectors x 16 CBSZ/ABID pairs plus 720 numerics vectors per form are some 30 MB before compression, over the 3 MB data budget: an analysis must run on the pod and
-keep only a table), and everything on an MI300X (none in stock).
+Not run: the sparse forms' rounding on an MI300X (none in stock).
 
 ### The opt-in MI250X rule and what the two papers say
 
