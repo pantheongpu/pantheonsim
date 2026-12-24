@@ -27,11 +27,13 @@
 
 namespace vgpu::amd::khattak {
 
-enum class Model { Cdna1, Cdna2, Cdna3 };
+// Cdna3Ocp: gfx950's fp8 and bf8 forms (OCP codes), which no paper describes: ocp8_block below, fitted to an MI350X's words.
+enum class Model { Cdna1, Cdna2, Cdna3, Cdna3Ocp };
 
 // An operand's format, in the letters of the executor's tile code: 'h' binary16, 'b' bfloat16, 'F' xf32, 'e' fp8 e4m3 and 'g' fp8
 // e5m2 (CDNA3's FNUZ forms). False for the forms a model does not describe.
 inline bool supports(Model m, char t) {
+  if (m == Model::Cdna3Ocp) return t == 'e' || t == 'g';
   switch (t) {
     case 'h': case 'b': return true;
     case 'F': case 'e': case 'g': return m == Model::Cdna3;
@@ -209,12 +211,58 @@ inline Part c_part(double c, int neab) {
   return Part{e, c < 0, static_cast<uint64_t>(sig * std::ldexp(1.0, 23 + neab))};
 }
 
+// Sixteen products of gfx950's OCP fp8 / bf8 forms and c (K = 32 is two such steps). Found from an MI350X's words (docs/matrix-numerics.md):
+//   1. two groups of 8 consecutive products; each product is cut toward zero at 2^(e - 13), e the group's largest sum of operand
+//      exponents (a subnormal operand has the format's lowest exponent, a zero product none), and the group is summed exactly;
+//   2. each group sum is rounded down (floor of the signed value) at 2^(G - 24), G the larger e;
+//   3. c is rounded down at 2^(max(G, c's exponent) - 24), and dropped when it is more than 25 binades below G;
+//   4. unless the products have the larger exponent, the total is rounded down to 31 bits below its leading bit, as the FNUZ forms' is;
+//   5. one rounding to nearest even.
+inline double ocp8_block(char ta, char tb, const double* a, const double* b, uint32_t n, double c) {
+  if (std::isinf(c)) return c;
+  const int ea = ta == 'e' ? -6 : -14, eb = tb == 'e' ? -6 : -14;
+  double sum[2] = {0.0, 0.0};
+  int top = -1024;
+  for (uint32_t g = 0; g < 2; ++g) {
+    int e[8], mx = -1024;
+    for (uint32_t i = 0; i < 8; ++i) {
+      const uint32_t t = 8 * g + i;
+      e[i] = t < n && a[t] != 0 && b[t] != 0 ? std::max(std::ilogb(a[t]), ea) + std::max(std::ilogb(b[t]), eb) : -1024;
+      mx = std::max(mx, e[i]);
+    }
+    if (mx == -1024) continue;
+    for (uint32_t i = 0; i < 8; ++i)
+      if (e[i] != -1024) sum[g] += std::trunc(std::ldexp(a[8 * g + i] * b[8 * g + i], 13 - mx));   // (whole numbers below 2^16 each)
+    sum[g] = std::ldexp(sum[g], mx - 13);
+    top = std::max(top, mx);
+  }
+  if (top == -1024) return c == 0 ? 0.0 : c;
+  const double s = std::ldexp(std::floor(std::ldexp(sum[0], 24 - top)) + std::floor(std::ldexp(sum[1], 24 - top)), top - 24);
+  double total = s;
+  if (c != 0) {
+    const int ec = std::ilogb(c);
+    if (ec >= top) {
+      // c is a multiple of the cut's unit, so only s is cut and the double below is exact, however far apart the two are.
+      const double lead = c + s;
+      if (lead == 0) return 0.0;
+      const int unit = std::ilogb(lead) - 31;
+      total = c + std::ldexp(std::floor(std::ldexp(s, -unit)), unit);
+    } else if (top - ec <= 25) {
+      total = s + std::ldexp(std::floor(std::ldexp(c, 24 - top)), top - 24);
+    }
+  }
+  if (total == 0) return 0.0;
+  const int low = std::ilogb(total) - 52;
+  return round32(total < 0, static_cast<uint64_t>(std::ldexp(std::fabs(total), -low)), low);
+}
+
 }  // namespace detail
 
 // One block of a model: `n` products a[i]*b[i] (n == block_size, padded with zeros) and the running sum c. Returns a binary32 value
 // as a double, or a NaN. `ea` and `eb` are the operands' emin_in. The caller has handled NaN and infinity in the whole row.
 inline double block(Model m, char ta, char tb, const double* a, const double* b, uint32_t n, double c) {
   using namespace detail;
+  if (m == Model::Cdna3Ocp) return ocp8_block(ta, tb, a, b, n, c);
   if (m == Model::Cdna1) {
     if (std::isinf(c)) return c;   // (an earlier block overflowed)
     double t[17];

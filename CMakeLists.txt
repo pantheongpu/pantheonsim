@@ -3657,8 +3657,14 @@ if(TARGET vgpucublas)
   # whole shard's tests beside it. It took 21.8 s in a ThreadSanitizer run on main (49156489523) and hit the 300 s default in
   # the ThreadSanitizer job of run 49117337130 (how long it needed is not known: ctest killed it at 300.1 s), so the
   # sanitizer builds get three times the default. A plain build keeps 300 s.
-  if(CMAKE_CXX_FLAGS MATCHES "fsanitize" AND TEST e2e_dnn_fp8_attention_frontend)
-    set_tests_properties(e2e_dnn_fp8_attention_frontend PROPERTIES TIMEOUT 900)
+  # e2e_dnn_attention and e2e_dnn_frontend_ops, 25 and 22 s there, hit the default the same way in run 51511797000, on a
+  # host short of memory.
+  if(CMAKE_CXX_FLAGS MATCHES "fsanitize")
+    foreach(_name dnn_fp8_attention_frontend dnn_attention dnn_frontend_ops)
+      if(TEST e2e_${_name})
+        set_tests_properties(e2e_${_name} PROPERTIES TIMEOUT 900)
+      endif()
+    endforeach()
   endif()
 
   # The same NVRTC program on the shim's nvcc path (no toolkit libnvrtc): NVRTC's include search, no host

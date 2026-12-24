@@ -33,6 +33,14 @@ double fp8(uint32_t c, char fmt) {
   const double v = ex == 0 ? std::ldexp(m / double(1 << mb), 1 - bias) : std::ldexp(1.0 + m / double(1 << mb), ex - bias);
   return (c & 0x80) ? -v : v;
 }
+// OCP fp8 (gfx950): e4m3 bias 7 (no infinity, 0x7f and 0xff NaN), e5m2 bias 15.
+double ocp8(uint32_t c, char fmt) {
+  const bool e = fmt == 'e';
+  const int mb = e ? 3 : 2, ex = static_cast<int>((c >> mb) & (e ? 15 : 31)), m = static_cast<int>(c & ((1 << mb) - 1)), bias = e ? 7 : 15;
+  if (e ? (c & 0x7f) == 0x7f : ex == 31 && m) return std::nan("");
+  const double v = !e && ex == 31 ? HUGE_VAL : ex == 0 ? std::ldexp(m / double(1 << mb), 1 - bias) : std::ldexp(1.0 + m / double(1 << mb), ex - bias);
+  return (c & 0x80) ? -v : v;
+}
 // bfloat16 ('b': the top half of a binary32) and xf32 ('F': the binary32 word itself, low bits zero).
 double bf16_or_xf32(uint32_t c, char fmt) { return static_cast<double>(from_bits(fmt == 'b' ? c << 16 : c)); }
 double half(uint32_t c) { const uint16_t u = static_cast<uint16_t>(c); _Float16 h; std::memcpy(&h, &u, 2); return static_cast<double>(h); }
@@ -50,7 +58,7 @@ bool is_nan(uint32_t w) { return (w & 0x7f800000u) == 0x7f800000u && (w & 0x7fff
 
 // path: relative to amd/tests/data/card. K products, binary16 inputs (the shapes' vectors are tools/fttn/gen_amd_model_vectors.py's, 720 each, NaN and infinity
 // inputs included: a NaN word is any NaN).
-size_t check_k(const std::string& vpath, const std::string& rpath, int K, char fmt = 'h', char fmt_b = 0) {
+size_t check_k(const std::string& vpath, const std::string& rpath, int K, char fmt = 'h', char fmt_b = 0, bool ocp = false) {
   if (!fmt_b) fmt_b = fmt;
   const auto v = lines(vpath), r = lines(rpath);
   VCHECK_EQ(v.size(), r.size());
@@ -63,11 +71,11 @@ size_t check_k(const std::string& vpath, const std::string& rpath, int K, char f
     for (int k = 0; k < 2 * K; ++k) {
       s >> w;
       const char f = k < K ? fmt : fmt_b;
-      (k < K ? a[k] : b[k - K]) = f == 'h' ? half(std::stoul(w, nullptr, 16)) : (f == 'b' || f == 'F') ? bf16_or_xf32(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f) : fp8(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f);
+      (k < K ? a[k] : b[k - K]) = f == 'h' ? half(std::stoul(w, nullptr, 16)) : (f == 'b' || f == 'F') ? bf16_or_xf32(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f) : (ocp ? ocp8 : fp8)(static_cast<uint32_t>(std::stoul(w, nullptr, 16)), f);
     }
     s >> w;
     const uint32_t c = static_cast<uint32_t>(std::stoul(w, nullptr, 16)), want = static_cast<uint32_t>(std::stoul(r[i], nullptr, 16));
-    const uint32_t got = bits(static_cast<float>(kh::dot(kh::Model::Cdna3, fmt, fmt_b, a.data(), b.data(), 1, K, from_bits(c))));
+    const uint32_t got = bits(static_cast<float>(kh::dot(ocp ? kh::Model::Cdna3Ocp : kh::Model::Cdna3, fmt, fmt_b, a.data(), b.data(), 1, K, from_bits(c))));
     if (got != want && !(is_nan(got) && is_nan(want))) {
       char buf[160];
       std::snprintf(buf, sizeof buf, "%s line %zu: the CDNA3 model gives 0x%08x, the card 0x%08x", rpath.c_str(), i + 1, got, want);
@@ -195,6 +203,37 @@ VTEST(the_cdna3_model_gives_the_mi300x_word_on_the_fp8_and_bf8_forms) {
   VCHECK_EQ(form300(15, 32, 'e'), size_t{720});   // v_mfma_f32_16x16x32_fp8_fp8
   VCHECK_EQ(form300(16, 32, 'g'), size_t{720});   // v_mfma_f32_16x16x32_bf8_bf8
   VCHECK_EQ(form300(17, 16, 'e'), size_t{720});   // v_mfma_f32_32x32x16_fp8_fp8
+}
+// gfx950's fp8 and bf8 forms (OCP codes): f<n> are the first session's 720 vectors a form (NaN inputs among them), x<n> a sample of the later sessions': random
+// ones, the mixed forms, vectors whose groups share one exponent, and the two (the first of x16 and of x26) that need the total rounded down below its leading bit.
+VTEST(the_ocp_model_gives_the_mi350x_word_on_the_fp8_and_bf8_forms) {
+  const auto ocp = [](const char* name, int K, char fa, char fb) {
+    return check_k(std::string("matrix-forms/") + name + ".txt", std::string("mi350x/matrix/forms/") + name + ".res", K, fa, fb, true);
+  };
+  VCHECK_EQ(ocp("f15", 32, 'e', 'e'), size_t{720});   // v_mfma_f32_16x16x32_fp8_fp8
+  VCHECK_EQ(ocp("f16", 32, 'g', 'g'), size_t{720});   // v_mfma_f32_16x16x32_bf8_bf8
+  VCHECK_EQ(ocp("f17", 16, 'e', 'e'), size_t{720});   // v_mfma_f32_32x32x16_fp8_fp8
+  VCHECK(ocp("x15", 32, 'e', 'e') >= 40);
+  VCHECK(ocp("x16", 32, 'g', 'g') >= 40);
+  VCHECK(ocp("x17", 16, 'e', 'e') >= 40);
+  VCHECK(ocp("x25", 32, 'e', 'g') >= 20);   // fp8 x bf8
+  VCHECK(ocp("x26", 32, 'g', 'e') >= 20);   // bf8 x fp8
+  VCHECK(ocp("x27", 16, 'g', 'g') >= 40);   // v_mfma_f32_32x32x16_bf8_bf8
+}
+// gfx950's sparse forms (v_smfmac_f32_*, 2026-12-24): the products of A's stored values, in the order they are stored, summed as a dense form of that length is.
+// s<form>: 24 sums a form, each A's stored values | the B values their indices name | C. (smfmac.gfx950 holds the instructions to the same rule.)
+VTEST(the_dense_rule_on_the_stored_values_gives_the_mi350x_word_on_the_sparse_forms) {
+  const auto sparse = [](const char* name, int stored, char fa, char fb) {
+    return check_k(std::string("matrix-forms/s") + name + ".txt", std::string("mi350x/matrix/forms/s") + name + ".res", stored, fa, fb, fa == 'e' || fa == 'g');
+  };
+  VCHECK_EQ(sparse("32x32x16_bf16", 8, 'b', 'b'), size_t{24});
+  VCHECK_EQ(sparse("16x16x64_bf16", 32, 'b', 'b'), size_t{24});
+  VCHECK_EQ(sparse("32x32x32_f16", 16, 'h', 'h'), size_t{24});
+  VCHECK_EQ(sparse("16x16x64_f16", 32, 'h', 'h'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_fp8_fp8", 64, 'e', 'e'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_fp8_bf8", 64, 'e', 'g'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_bf8_fp8", 64, 'g', 'e'), size_t{24});
+  VCHECK_EQ(sparse("16x16x128_bf8_bf8", 64, 'g', 'g'), size_t{24});
 }
 VTEST(the_mi300x_binary32_mfma_is_a_chain_of_fused_multiply_adds) {
   VCHECK_EQ(f32_chain_form(21, 2), size_t{720});   // v_mfma_f32_32x32x2_f32

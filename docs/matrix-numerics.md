@@ -220,7 +220,7 @@ none carries a class for its matrix arithmetic. The cards' own words are in `amd
 |---|---|---|---|---|---|
 | gfx90a (CDNA2) | mi250x | default: the K products and C summed in double, in order, rounded once. Opt-in `VGPU_MFMA_CDNA2=fttn`, or `VGPU_MFMA_MODEL=khattak`: see below | double sum of the instruction's K, rounded once | fused multiply-add chain | unmeasured; the two opt-in rules are from papers alone, and disagree |
 | gfx942 (CDNA3) | mi300x, mi325x | **every binary16 shape, every bfloat16 shape and both xf32 shapes: the CDNA3 model below, by default (measured)**; the other forms: double sum, rounded once. Opt-in `VGPU_MFMA_MODEL=khattak` (f16, bf16, xf32, fp8) | same | chain | **f16 16x16x16 measured on an MI300X: 3,316 of 3,316 recorded words**; the rest unmeasured (the model is from one paper) |
-| gfx950, gfx1250 | mi350x, mi455x | gfx950 **16x16x16 f16: the CDNA3 model, by default (measured)**; other forms: double sum, rounded once | same | chain | every binary16 and bfloat16 shape measured on an MI350X (below): the CDNA3 model by default; OCP fp8 and bf8 do not fit it there and stay the double sum (a partial fit below); no published model for gfx950 |
+| gfx950, gfx1250 | mi350x, mi455x | gfx950 **16x16x16 f16: the CDNA3 model, by default (measured)**; other forms: double sum, rounded once | same | chain | every binary16 and bfloat16 shape measured on an MI350X (below): the CDNA3 model by default; OCP fp8 and bf8 by a rule of their own, also measured and the default (below); no published model for gfx950 |
 | gfx1100, gfx1201 (RDNA3, RDNA4) | rx7900xtx, rx9070xt | WMMA: double sum, rounded once | - | - | unmeasured |
 
 The published bit-level models (MMA-Sim; Khattak, Mikaitis and Graziani) give CDNA1, CDNA2 and CDNA3 three different sums, none of
@@ -274,13 +274,13 @@ on an MI350X (gfx950); an MI300X was not in stock for this run (see the SUMMARY 
   The layout of `4x4x4_4b` differs from the guide's: D[b,i,j] is in lane `j + 4b + 16i`, not `j + 4i + 16b` (A: lane `i + 4b + 16k`, B: lane `j + 4b + 16k`, as the guide);
   gfx950 takes the measured layout (`khattak::f64_4x4x4_4b_gfx950_d_position`, test `the_mi350x_f64_4x4x4_4b_output_layout_is_lane_j_plus_4b_plus_16i`). The 16x16x4 layout is the
   simulator's (checked: row 4r + lane/16). gfx942 not measured.
-- **OCP fp8 / bf8 on gfx950 (16x16x32, 32x32x16, and the mixed fp8 x bf8 forms): a partial fit, not a default.** The structure the directed vectors (one to three products
+- **OCP fp8 / bf8 on gfx950 (16x16x32, 32x32x16, and the mixed fp8 x bf8 forms): a partial fit then; settled on 2026-12-24 (below).** The structure the directed vectors (one to three products
   at chosen positions, a C at a chosen gap) show: the 32 (16) products are **groups of 8 consecutive k** (one lane's values); each group is aligned to the largest *sum of operand
   exponents* in the group and every product is cut toward zero 13 bits below it (a grid of 2^(emax - 13)); the group sums are added exactly; C is cut toward minus infinity to the grid
   2^(E - 24), E the largest group exponent (or C's); the result is rounded to nearest even. That reproduces 800 of 800 (e4m3, K 32), 794 of 800 (e5m2), 799 of 800 (e4m3, K 16)
   directed vectors, and 555 of 618, 641 of 728, 713 of 726, 557 of 635, 578 of 639, 725 of 739 of the dense random ones (e4m3 K 32, e5m2, e4m3 K 16, fp8 x bf8, bf8 x fp8, e5m2 K 16):
   the dense vectors differ by 1 to 4 units in the last place, so the way the groups and C combine is not fixed yet. No claim; `fit/fp8_950.py`. The FNUZ model of the MI300X is
-  unchanged and the OCP forms keep the double sum.
+  unchanged at that time.
 - **smfmac (sparse), `v_smfmac_f32_16x16x32_f16` and `32x32x16_f16` on the MI350X: the guide's rule is the card's**, every vector (24 and 16 vectors of full waves, valid and invalid index words,
   each CBSZ 0-3 x ABID 0-3 for the first form, ABID 0-3 for the second): the compressed value j of lane L lands on k = 8 * (L / rows) + 4 * (j / 2) + (index bits 2j+1..2j), the index word
   being the lane's own, **byte ABID when CBSZ is zero and byte 0 otherwise** (the simulator's `(cbsz == 0 ? abid : 0) % sets`); duplicates add. The comparison table's U6
@@ -306,13 +306,17 @@ An MI300X (gfx942, ROCm 7.2) was in stock after the MI350X work; the same probes
 - **smfmac f16 (16x16x32, all 16 CBSZ x ABID pairs; 32x32x16, ABID 0-3): the guide's rule is the card's**, 16 of 16 and 4 of 4 configurations No replay in the tree (it needs a kernel object).
   An MI300X (gfx942, 2026-12-17, checked 2026-12-24) gives the same rule: all 384 vectors of the 16 CBSZ x ABID pairs and all 64 of the 4 ABIDs, every lane and register.
 - **The other `v_smfmac` forms, MI350X (2026-12-24): the same rule.** i8, bf16, the four fp8 / bf8 pairs, and gfx950's wide forms (f16 included): 26 forms x 5 settings of CBSZ and ABID x 24
-  vectors, 3,120 of 3,120. The inputs are whole numbers whose sums are exact, so this settles the indices and the layout, not the rounding. When both indices of a pair name the same place, the
+  vectors, 3,120 of 3,120. The inputs are whole numbers whose sums are exact, so this settles the indices and the layout; the rounding is the next item. When both indices of a pair name the same place, the
   card adds both values (1,560 of 1,560; the f16 vectors above had such pairs too, on both cards). The simulator kept only the second until 2026-12-24. Test: `amd/tests/hipcc/smfmac.cpp`.
+- **How the sparse forms round, MI350X (2026-12-24): the products of A's stored values, in the order they are stored, are summed as the dense form of that length is** (K / 2 products; the CDNA3 model
+  for f16 and bf16, the OCP rule below for fp8 and bf8). 24 random vectors of full waves a form, all 22 float forms, every output: 337,920 of 337,920. Summing over K with zeros at the pruned places
+  matches 0.5-83% of a form, the exact sum 0.1-82%. The simulator's rule on gfx950 (`sparse_card_sum`, `amd/src/gcn_exec.cpp`); gfx942 has only exact sums on record and keeps the double sum. Tests:
+  `test_amd_cdna3_card_matrix`, `amd/tests/hipcc/smfmac.cpp`.
 - **`v_dot2_f32_f16` / `dot2c`: as on gfx950, no rule fitted** (4,593 of 6,084 results agree with the unflushed exact sum; flushing the denormals fits 1,600): the simulator's flush is unchanged and unverified. `v_sqrt_f64` is not correctly rounded here either (4,015 of 4,017), no rule.
 - `s_max_*` / `s_min_*` SCC on gfx942 (one wave a case, 8 ties): "first source kept" on every non-tie and **0 on a tie** for max and min alike, the words of gfx950: gfx942 now sets SCC = S0 > S1 (the guide says >=); the scalar and the tier handler follow. The test `scalar_bit_fields_shifts_and_comparisons_give_what_the_isa_says` holds it.
 - Nothing here is enabled for gfx942 that the MI300X did not reproduce at 100%; where a rule fits gfx950 alone it stays gfx950's (the OCP fp8 forms, the OCP conversions).
 
-Not known: the OCP fp8 forms of gfx950 (a partial fit above); the sparse forms but f16 on gfx942; gfx950's behaviour on
+Not known: the sparse forms but f16 on gfx942; gfx950's behaviour on
 inputs the probe does not reach (one element row and column, K = 16); the probe's NaN and infinity cases; MI325X (the same architecture as the MI300X, not run).
 
 ### Offline re-analysis of the saved card words (2026-12-18; no new card time)
@@ -333,14 +337,10 @@ Run on the words already in `amd/tests/data/card/` and `tools/amd-session/` only
   and every product on the group grid, C = 0** (does the one-ulp bias appear without C?), then the same with C of exponent E - 4, E and E + 4, a positive and a negative C each
   (does the bias follow C's sign or the sign of the group sums?), 256 vectors each, K = 32 and K = 16, fp8 and bf8, on an MI350X; with those 6 x 256 words per form the bias can be tabulated
   against sign and exponent. The directed set cannot show it: its products are one to three, so group sums never cancel.
-- **smfmac forms other than f16.** There are no saved words for them (only the f16 16x16x32 and 32x32x16 forms were run, on both cards), so nothing can be fitted. Probes needed, on an
-  MI350X and an MI300X: `v_smfmac_f32_16x16x32_bf16` and `32x32x16_bf16`, `v_smfmac_i32_16x16x64_i8` and `32x32x32_i8`, `v_smfmac_f32_16x16x64_fp8_fp8` (and the other three fp8 / bf8 pairs) and
-  the 32x32x32 forms (FNUZ on gfx942, OCP on gfx950, whose forms are 16x16x128 and 32x32x64), each with 24 full-wave vectors per CBSZ x ABID pair, random index words, and with indices
-  arranged so that two products land on the same k (duplicate indices; the f16 form adds them). The numerics of the sparse forms (sum order and truncation, compared with the dense
-  forms of the same type) are not covered by the f16 words either: add 720 random dense-value vectors per form.
+- **Sparse forms on an MI300X.** Settled on an MI350X (above); an MI300X's i8, bf16 and FNUZ fp8 / bf8 forms and the rounding of its f16 ones are not measured.
   The dense bfloat16 forms need nothing more: 720 of 720 on every shape on both cards.
 
-### gfx950 OCP fp8 / bf8: the equal-exponent probe and a model that misses 2 of 6,485 words (2026-12-19, an MI350X)
+### gfx950 OCP fp8 / bf8: the equal-exponent probe and the rule (2026-12-19 and 2026-12-24, an MI350X)
 
 The probe the previous section asked for was run: 256 dense vectors a class, all four group exponents equal (the sum of operand exponents of the largest product of each group of 8 k is the same), every product within 6 binades
 below it (so on the group grid, nothing is cut), and C = 0, or C of random mantissa at exponent E - 4, E, E + 4 with each sign; forms 16x16x32 fp8, 16x16x32 bf8 (K = 32), 32x32x16 fp8, 32x32x16 bf8 (K = 16): 7,168 words in
@@ -352,10 +352,14 @@ below it (so on the group grid, nothing is cut), and C = 0, or C of random manti
 - With random exponents (the saved sets): C is dropped when its exponent is more than 25 below E (not floored to -1 grid unit), and each group's sum (after the 13-bit cut of its products) is cut toward minus infinity at 2^(G - 24), G
   the larger group exponent of the step. Result on every saved NaN-free dense and directed word (fp8, bf8, fp8 x bf8, bf8 x fp8, K = 16 and 32) together with the new 7,168: **7,168 of 7,168 new, 6,483 of 6,485 old**
   (before: 555-725 of 618-739 an old set; with only the chain and the C cut: 6,422).
-- The two misses (o16 vector 366 and o26 vector 328 of the 2026-12-17 sets, K = 32, group exponents 13, 7, 15, 7 and 9, 12, 7, 10 with a large C) are one result-ulp away and not explained. **Because of them nothing is
-  added to `amd/src`: the rule is not 100%.** A rule would be the chain and four steps above; the simulator's gfx950 fp8 / bf8 forms are still the grouped model it had.
-Not run: the smfmac forms other than f16 (raw words for 24 layout vectors x 16 CBSZ/ABID pairs plus 720 numerics vectors per form are some 30 MB before compression, over the 3 MB data budget: an analysis must run on the pod and
-keep only a table), and everything on an MI300X (none in stock).
+- The two misses (o16 vector 366 and o26 vector 328 of the 2026-12-17 sets, K = 32) are explained (2026-12-24, no new card time): in both, C is far above the products and the first
+  step lands within 0.004 of a result-ulp above a tie. The card rounds **the total down (toward minus infinity) to 31 bits below its leading bit** before the final rounding, which makes it the tie. It
+  is the step the published CDNA3 model has for the FNUZ forms, and as there it does not apply when the products have the larger exponent. With it: **15,813 of 15,813** recorded words of the MI350X
+  (6 forms, the 471 NaN words among them). 1,536 more vectors made to tell the
+  widths apart, on an MI350X the same day: 31 bits gives every word (30: 1,313; 32: 1,128).
+- **The rule is the simulator's on gfx950** for `v_mfma_f32_16x16x32` and `32x32x16` with fp8, bf8 and mixed inputs (`khattak::Model::Cdna3Ocp`, `amd/src/mfma_models.hpp`; `VGPU_MFMA_MODEL=double` turns it
+  off). Test: `test_amd_cdna3_card_matrix`.
+Not run: the sparse forms' rounding on an MI300X (none in stock).
 
 ### The opt-in MI250X rule and what the two papers say
 

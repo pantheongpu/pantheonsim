@@ -30,6 +30,8 @@
 // (digest lines 3081, 3147, 3471-3473, 3475, 3488 and 3491).
 // A hundred and forty-six more were recorded 2026-12-24 with the values CI printed: 144 v_smfmac_* lines, whose A values both count when two indices name
 // one place (an MI350X and an MI300X; amd/tests/hipcc/smfmac.cpp), and gfx950's v_sin_f32 and v_cos_f32, which are the RX 6800's (test_amd_gfx950_trans).
+// A hundred and eighteen more the same day, with the values CI printed: gfx950's fp8 / bf8 v_mfma_* (48) and float v_smfmac_* (70) lines, which round by the
+// rules fitted to an MI350X (test_amd_cdna3_card_matrix, docs/matrix-numerics.md).
 // Sixty-four more were recorded after the high-half fix (test_amd_gcn_hi16), from the tree that has it: gfx1030's 16-bit VOP1, VOP2 and VOP3
 // results (57 lines in 14869-16049: v_add_f16, v_fma_f16, v_add_nc_u16, v_cvt_f16_f32 and the rest), which keep the destination's high half as an RX
 // 6800 does where the baseline zeroed it, and gfx90a's v_fma_f16 and v_div_fixup_f16 (7 lines in 4930-4971), which keep it as the CDNA2 guide says.
