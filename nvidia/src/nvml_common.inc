@@ -141,6 +141,7 @@ bool allowed_cpus(std::vector<unsigned long>* words) {
     if (CPU_ISSET(c, &set)) (*words)[c / bits] |= 1ul << (c % bits);
   return true;
 }
+#if defined(VGPU_NVML_12_4)  // its one caller, nvmlDeviceGetNumaNodeId
 int numa_node_count() {
   int n = 0;
   std::error_code ec;
@@ -151,6 +152,7 @@ int numa_node_count() {
   }
   return n;
 }
+#endif
 // ---- setters ------------------------------------------------------------------
 
 // Whether this process may change a device's settings. The driver demands root

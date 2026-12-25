@@ -37,68 +37,6 @@ struct RetiredPage {
   int cause;   // 0 multiple single-bit errors, 1 double-bit error
 };
 
-std::vector<RetiredPage> retired_pages(const vgpu::telemetry::DeviceSample& d) {
-  std::vector<RetiredPage> out;
-  const vgpu::ras::State st = read_ras(d);
-  const uint64_t want[2] = {st.lifetime.retired_sbe, st.lifetime.retired_dbe};
-  const std::string text = setting(d.uuid, Life::Persistent, "retired_pages", "");
-  std::istringstream in(text);
-  for (std::string tok; std::getline(in, tok, ';');) {
-    unsigned long long a = 0, t = 0;
-    int c = 0;
-    if (std::sscanf(tok.c_str(), "%llx:%d:%llu", &a, &c, &t) == 3) out.push_back({a, t, c});
-  }
-  uint64_t have[2] = {0, 0};
-  for (const RetiredPage& p : out) ++have[p.cause & 1];
-  bool grew = false;
-  unsigned long long h = 1469598103934665603ull;
-  for (const char* c = d.uuid; *c; ++c) h = (h ^ static_cast<unsigned char>(*c)) * 1099511628211ull;
-  const unsigned long long pages = d.vram_total_bytes >= 4096 ? d.vram_total_bytes / 4096 : 1;
-  for (int cause = 0; cause < 2; ++cause)
-    while (have[cause] < want[cause] && out.size() < 4096) {
-      const unsigned long long k = out.size() + 1;
-      out.push_back({((h + k * 0x9e3779b97f4a7c15ull) % pages) * 4096, ras_now_us(), cause});
-      ++have[cause];
-      grew = true;
-    }
-  if (grew) {
-    std::string s;
-    char buf[80];
-    for (const RetiredPage& p : out) {
-      std::snprintf(buf, sizeof buf, "%llx:%d:%llu;", p.address, p.cause, p.timestamp);
-      s += buf;
-    }
-    overlay_set(d.uuid, Life::Persistent, "retired_pages", s);
-  }
-  return out;
-}
-
-nvmlReturn_t retired_pages_common(nvmlDevice_t device, nvmlPageRetirementCause_t cause, unsigned int* pageCount,
-                                  unsigned long long* addresses, unsigned long long* timestamps) {
-  NVML_DEV(device);
-  NVML_ARG(pageCount);
-  const int c = static_cast<int>(cause);
-  if (c < 0 || c >= 2) return NVML_ERROR_INVALID_ARGUMENT;
-  // Page retirement is what GDDR cards with ECC do; no ECC (the card: NOT_SUPPORTED)
-  // and HBM (which remaps rows) have none.
-  if (d->memory_retirement != 1) return NVML_ERROR_NOT_SUPPORTED;
-  std::vector<RetiredPage> mine;
-  for (const RetiredPage& p : retired_pages(*d))
-    if (p.cause == c) mine.push_back(p);
-  const unsigned have = static_cast<unsigned>(mine.size());
-  if (*pageCount < have) {
-    *pageCount = have;
-    return NVML_ERROR_INSUFFICIENT_SIZE;
-  }
-  if (have && !addresses) return NVML_ERROR_INVALID_ARGUMENT;
-  for (unsigned i = 0; i < have; ++i) {
-    addresses[i] = mine[i].address;
-    if (timestamps) timestamps[i] = mine[i].timestamp;
-  }
-  *pageCount = have;
-  return NVML_SUCCESS;
-}
-
 }  // namespace
 
 /* ---- row remapping (HBM cards) ---- */

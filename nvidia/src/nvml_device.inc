@@ -14,25 +14,6 @@
 
 namespace {
 
-// The graphics clocks nvmlDeviceGetSupportedGraphicsClocks lists for a memory
-// clock, highest first: from the profile's maximum in the card's step down to its
-// floor, and at the lowest memory clock only the idle range. Empty where the
-// profile has no table.
-std::vector<unsigned> graphics_clock_list(const vgpu::telemetry::DeviceSample& d, unsigned mem_clock) {
-  const vgpu::NvmlClass& n = nvml_facts(d);
-  std::vector<unsigned> out;
-  if (n.memory_clocks_mhz.empty() || !n.graphics_step_tenths_mhz || !d.sm_clock_max_mhz) return out;
-  const unsigned lowest = *std::min_element(n.memory_clocks_mhz.begin(), n.memory_clocks_mhz.end());
-  const unsigned long top10 = static_cast<unsigned long>(d.sm_clock_max_mhz) * 10;
-  for (unsigned long k = 0; top10 >= n.graphics_step_tenths_mhz * k; ++k) {
-    const unsigned mhz = static_cast<unsigned>((top10 - n.graphics_step_tenths_mhz * k) / 10);
-    if (mhz < n.graphics_list_floor_mhz) break;
-    if (mem_clock == lowest && n.idle_graphics_max_mhz && mhz > n.idle_graphics_max_mhz) continue;
-    out.push_back(mhz);
-  }
-  return out;
-}
-
 // The clock lock a setter recorded: {min, max} in MHz, or {0, 0}.
 struct Lock {
   unsigned lo = 0, hi = 0;
@@ -560,11 +541,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPowerMizerMode_v1(nvmlDevice_t device, nvm
 /* ---- PCIe ---- */
 
 namespace {
-// A PCIe generation as NVML's link speed, in Mb/s of raw rate.
-unsigned pcie_mbps(unsigned gen) {
-  static const unsigned kRate[] = {0, 2500, 5000, 8000, 16000, 32000, 64000};
-  return gen < 7 ? kRate[gen] : 0;
-}
 }  // namespace
 // The generation the GPU itself supports; the same here as the link's maximum
 // (the card, in a Gen3 slot, answers 4 here and 3 for the link).

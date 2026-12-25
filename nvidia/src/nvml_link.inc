@@ -16,11 +16,6 @@
 
 namespace {
 
-// NVML's NVLink version enumerator for a generation (3 is 3.0, 4 is 4.0, 5 is 5.0).
-unsigned nvlink_version_enum(unsigned generation) {
-  return generation == 3 ? 4 : generation == 4 ? 6 : generation == 5 ? 7 : 0;
-}
-
 // Device and link validation shared by the per-link queries: no ports at all is
 // NOT_SUPPORTED, a port number past the last INVALID_ARGUMENT.
 nvmlReturn_t link_checked(const vgpu::telemetry::DeviceSample& d, unsigned link) {
@@ -28,9 +23,6 @@ nvmlReturn_t link_checked(const vgpu::telemetry::DeviceSample& d, unsigned link)
   if (!ports) return NVML_ERROR_NOT_SUPPORTED;
   return link < ports ? NVML_SUCCESS : NVML_ERROR_INVALID_ARGUMENT;
 }
-
-// The topology between two devices, by index; -1 for a device and itself.
-int topology_between(unsigned a, unsigned b) { return a == b ? -1 : NVML_TOPOLOGY_HOSTBRIDGE; }
 
 }  // namespace
 
