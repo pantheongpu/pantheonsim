@@ -113,6 +113,7 @@ A source build that links the shared runtime works:
 python3 -m venv venv && . venv/bin/activate
 /path/to/pantheonsim/scripts/build-cupy.sh 13.6.0 wheels
 pip install wheels/cupy-*.whl
+export CUDA_PATH=/usr/local/cuda-12.9   # your toolkit
 vgpu run --preload --gpu nvidia/h100 python your_program.py
 ```
 
@@ -121,7 +122,10 @@ The script needs NVIDIA's toolkit packages (not Ubuntu's
 the toolkit through a directory of links in which `libcudart_static.a` is a
 linker script naming `libcudart.so`. `--preload` is required because CuPy's
 modules carry an RPATH to the toolkit, which would otherwise win over
-`LD_LIBRARY_PATH`.
+`LD_LIBRARY_PATH`. `CUDA_PATH` is needed because CuPy compiles kernels at run
+time and looks for the CUDA headers beside `nvcc`, which in a PantheonSim job is
+the simulator's. For CuPy 14 the script also sets `CUPY_USE_CUDA_PYTHON=0`, a
+switch CuPy marks as deprecated, so a later CuPy may need another way.
 
 Building takes several minutes, so cache the wheel in CI. A project's `pip
 install` can replace it with the pip wheel if the project depends on

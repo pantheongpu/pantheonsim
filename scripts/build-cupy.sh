@@ -8,7 +8,9 @@
 # script naming libcudart.so.
 #
 # Run the result under `vgpu run --preload`: CuPy gives its modules an RPATH to
-# the toolkit, which would otherwise win over the simulator's libraries.
+# the toolkit, which would otherwise win over the simulator's libraries. Set
+# CUDA_PATH to the toolkit too: CuPy compiles kernels at run time and looks for
+# the CUDA headers beside `nvcc`, which on PATH is the simulator's.
 #
 # The toolkit is $CUDA_PATH, or else the first nvcc on PATH that has a static
 # runtime beside it (NVIDIA's packages; Ubuntu's nvidia-cuda-toolkit is laid out
@@ -46,8 +48,11 @@ ln -s lib64 "$view/lib"
 driver=$toolkit/lib64/stubs
 [[ -f "$driver/libcuda.so" ]] || driver=${VGPU_SHIM_DIR:?build-cupy: no libcuda.so to link against}
 
+# CuPy 14 goes through NVIDIA's cuda-bindings package by default, which carries
+# its own static runtime. CUPY_USE_CUDA_PYTHON=0 is CuPy's (deprecated) switch
+# for calling the runtime directly, as CuPy 13 does.
 echo "build-cupy: CuPy $version against $toolkit"
-env CUDA_PATH="$view" NVCC="$toolkit/bin/nvcc" \
+env CUPY_USE_CUDA_PYTHON=0 CUDA_PATH="$view" NVCC="$toolkit/bin/nvcc" \
   LIBRARY_PATH="$driver${LIBRARY_PATH:+:$LIBRARY_PATH}" LDFLAGS="-L$driver ${LDFLAGS:-}" \
   CUPY_NUM_BUILD_JOBS="${CUPY_NUM_BUILD_JOBS:-$(nproc)}" \
   CUPY_NVCC_GENERATE_CODE="${CUPY_NVCC_GENERATE_CODE:-current}" \
@@ -67,3 +72,4 @@ if "libcudart.so" not in needed:
     sys.exit(f"build-cupy: {wheel} does not use the shared CUDA runtime")
 print(f"build-cupy: {wheel}")
 PY
+echo "build-cupy: run it with CUDA_PATH=$toolkit under vgpu run --preload"

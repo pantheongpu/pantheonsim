@@ -25,6 +25,10 @@ jobs:
     name: CuPy ${{ matrix.cupy }} on a simulated H100
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +50,8 @@ jobs:
           PATH="$RUNNER_TEMP/venv/bin:$PATH" scripts/build-cupy.sh '${{ matrix.cupy }}' "$RUNNER_TEMP/cupy"
 
       - name: Use it on the simulated GPU
+        env:
+          CUDA_PATH: /usr/local/cuda-12.9
         run: |
           pip install -q "$RUNNER_TEMP"/cupy/cupy-*.whl
           vgpu run --preload --gpu nvidia/h100 python tests/cupy/check.py
