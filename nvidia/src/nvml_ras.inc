@@ -9,6 +9,7 @@
 
 namespace {
 
+#if defined(VGPU_NVML_12_4)  // as its callers are
 vgpu::ras::State read_ras(const vgpu::telemetry::DeviceSample& d) {
   try {
     return vgpu::ras::read(d.uuid);
@@ -16,6 +17,7 @@ vgpu::ras::State read_ras(const vgpu::telemetry::DeviceSample& d) {
     return vgpu::ras::State{};
   }
 }
+#endif
 
 unsigned long long ras_now_us() {
   return static_cast<unsigned long long>(
