@@ -92,6 +92,9 @@ struct FuncRec {
   unsigned shared_bytes = 0;
   std::vector<uint8_t> params{};   // the parameter buffer, as written
   size_t param_size = 0;         // cuParamSetSize
+  // Whether the kernel launches graphs from the device (launches_graphs), looked up at its first launch. It is kept
+  // here, which goes with the module, and not by the address of `fn`, which a later module's kernel can take.
+  mutable std::optional<bool> graph_launcher{};
 };
 
 // A context-independent code library (CUDA 12+ cuLibrary API): holds PTX
@@ -2764,7 +2767,7 @@ namespace {
 // device function's. Such a kernel runs only in a graph, and this driver has
 // no graphs: an RTX 3060's runtime refused one launched on its own with
 // cudaErrorNotSupported, without running it.
-bool launches_graphs_uncached(const vgpu::ptx::EntryFn& fn) {
+bool launches_graphs(const vgpu::ptx::EntryFn& fn) {
   if (fn.sass)
     for (const std::string& f : vgpu::sass::reachable(*fn.sass, fn.name))
       if (f == "cudaGraphLaunch") return true;
@@ -2781,14 +2784,6 @@ bool launches_graphs_uncached(const vgpu::ptx::EntryFn& fn) {
       }
   }
   return false;
-}
-bool launches_graphs(const vgpu::ptx::EntryFn& fn) {
-  static std::mutex mu;
-  static std::unordered_map<const vgpu::ptx::EntryFn*, bool> known;
-  std::lock_guard<std::mutex> lock(mu);
-  const auto it = known.find(&fn);
-  if (it != known.end()) return it->second;
-  return known[&fn] = launches_graphs_uncached(fn);
 }
 
 constexpr CUresult kUnsupportedLimit = static_cast<CUresult>(215);   // kUnsupportedLimit = cudaErrorUnsupportedLimit
@@ -2989,7 +2984,8 @@ CUresult launch_kernel_common(const char* api_name, CUfunction f, unsigned int g
                                 p.limits.multiprocessors, " SMs = ", resident, ")");
     }
     cfg.nonportable_cluster = func_state(s, rec).non_portable != 0;
-    if (launches_graphs(*rec.fn)) return CUDA_ERROR_NOT_SUPPORTED;
+    if (!rec.graph_launcher) rec.graph_launcher = launches_graphs(*rec.fn);
+    if (*rec.graph_launcher) return CUDA_ERROR_NOT_SUPPORTED;
     // On a stream that is capturing (a CUDA graph PyTorch is recording; the
     // capture itself is the runtime's) the launch belongs to the graph: it
     // becomes a kernel node and runs, repeated with these arguments, at each
