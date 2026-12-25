@@ -27,6 +27,7 @@
 #include <fstream>
 #include <unistd.h>
 #include <iterator>
+#include <link.h>
 #include <sstream>
 #include <memory>
 #include <mutex>
@@ -7453,10 +7454,35 @@ static CUresult cuIpcOpenEventHandle_impl(CUevent* ev, CUipcEventHandle handle) 
 
 static CUresult cuGetExportTable_impl(const void** table, const void* uuid);
 VGPU_EXPORT CUresult cuGetExportTable(const void** table, const void* uuid) { return traced("cuGetExportTable", cuGetExportTable_impl, table, uuid); }
+
+// The path of a shared libcudart this process has loaded that is not VirtualGPU's (which exports vgpu_driver_dlsym_v1), or
+// an empty string.
+static std::string foreign_shared_runtime() {
+  std::vector<std::string> paths;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* out) {
+        const std::string path = info->dlpi_name ? info->dlpi_name : "";
+        if (path.compare(path.rfind('/') + 1, 12, "libcudart.so") == 0) static_cast<std::vector<std::string>*>(out)->push_back(path);
+        return 0;
+      },
+      &paths);
+  for (const std::string& path : paths) {
+    void* lib = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) continue;
+    const bool ours = dlsym(lib, "vgpu_driver_dlsym_v1") != nullptr;
+    dlclose(lib);
+    if (!ours) return path;
+  }
+  return {};
+}
+
 static CUresult cuGetExportTable_impl(const void** table, const void* uuid) {
   if (!table || !uuid) return CUDA_ERROR_INVALID_VALUE;
-  // Only a statically linked CUDA runtime asks for these: the shared runtime
-  // never touches them, because VirtualGPU's libcudart answers instead. A
+  // Only NVIDIA's own CUDA runtime asks for these: the shared runtime
+  // normally never touches them, because VirtualGPU's libcudart answers
+  // instead. NVIDIA's is there when a program links it statically, or when it
+  // asks for the libcudart.so.N of another CUDA major version than the one
+  // VirtualGPU was built with, which the loader then finds elsewhere. A
   // static runtime is NVIDIA's own, living inside the binary and reaching the
   // driver through this undocumented table -- it gets a little further and
   // then refuses with cudaErrorSoftwareValidityNotEstablished, which reaches
@@ -7468,6 +7494,15 @@ static CUresult cuGetExportTable_impl(const void** table, const void* uuid) {
   static std::once_flag warned;
   if (!nvrtc_probe) std::call_once(warned, [] {
     if (std::getenv("VGPU_QUIET") && std::getenv("VGPU_QUIET")[0] == '1') return;
+    if (const std::string runtime = foreign_shared_runtime(); !runtime.empty()) {
+      std::fprintf(stderr,
+                   "[vgpu] NVIDIA's own CUDA runtime is loaded, %s, and it cannot run on a simulated driver: the next\n"
+                   "       CUDA call fails with error 103, \"integrity checks failed\". VirtualGPU's runtime is called\n"
+                   "       libcudart.so.N, N being the major version of the CUDA toolkit it was built with. Build it with\n"
+                   "       the major version this program asks for, and keep its library directory first in LD_LIBRARY_PATH.\n",
+                   runtime.c_str());
+      return;
+    }
     // Two very different callers reach here, and telling someone to rebuild
     // their program when it was a profiler asking sends them somewhere useless.
     std::fprintf(stderr,

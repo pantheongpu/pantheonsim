@@ -3266,6 +3266,18 @@ if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
   add_test(NAME test_driver_gl_stubs COMMAND test_driver_gl_stubs)
   set_tests_properties(test_driver_gl_stubs PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/a100;VGPU_QUIET=1")
 endif()
+# What the driver says when a runtime other than ours asks for its export tables.
+if(TARGET vgpucuda AND CUDA_ABI_INCLUDE)
+  add_library(fake_cudart SHARED nvidia/tests/unit/fake_cudart.c)
+  set_target_properties(fake_cudart PROPERTIES OUTPUT_NAME cudart SUFFIX ".so.99" LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/fake-cudart")
+  add_executable(test_driver_export_table nvidia/tests/unit/test_driver_export_table.cpp)
+  add_dependencies(test_driver_export_table fake_cudart)
+  target_link_libraries(test_driver_export_table PRIVATE vgpucuda ${CMAKE_DL_LIBS})
+  target_include_directories(test_driver_export_table PRIVATE tests/framework ${CUDA_ABI_INCLUDE})
+  target_compile_definitions(test_driver_export_table PRIVATE FAKE_CUDART="$<TARGET_FILE:fake_cudart>")
+  add_test(NAME test_driver_export_table COMMAND test_driver_export_table)
+  set_tests_properties(test_driver_export_table PROPERTIES ENVIRONMENT "VGPU_GPU=nvidia/a100")
+endif()
 # cuGetProcAddress by name and CUDA version, against what an RTX 3060 answered for every name (pantheonsim #626),
 # and cuProfilerInitialize (pantheonsim #627). No toolkit header needed.
 if(TARGET vgpucuda)
