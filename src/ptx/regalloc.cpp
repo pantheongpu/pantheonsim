@@ -57,6 +57,8 @@ void collect(const Instr& ins, std::vector<uint32_t>& defs, std::vector<uint32_t
             for (const auto& s : op.src) use_operand(s);
         }
         if constexpr (requires { op.src_size; }) use_operand(op.src_size);
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpCpAsync>)
+          if (op.have_ignore_src) uses.push_back(K(op.ignore_src));
         if constexpr (requires { op.srcs; })
           for (const auto& s : op.srcs) use_operand(s);
         if constexpr (requires { op.a; }) {

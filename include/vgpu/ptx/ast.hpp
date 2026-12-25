@@ -1252,13 +1252,17 @@ struct OpStSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Ope
 //
 // `src_size` is optional and may be smaller than the copy: the bytes past it
 // are zero-filled rather than read, which is how kernels handle a tile that
-// runs off the end of a tensor without a branch.
+// runs off the end of a tensor without a branch. `ignore_src`, a predicate in
+// the same place, is the other spelling of that: true ignores the source and
+// copies zeros, false copies all of it (PTX ISA 9.7.10.28.3.1).
 struct OpCpAsync {
   uint32_t bytes = 16;                 // 4, 8 or 16
   Addr dst;                            // shared
   Addr src;                            // global
   bool have_src_size = false;
   Operand src_size;                    // bytes actually read; the rest is zeroed
+  bool have_ignore_src = false;
+  Reg ignore_src;                      // a predicate: true reads nothing
 };
 
 // The group operations. These carry no data: what they do is order the copies
