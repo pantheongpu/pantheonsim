@@ -4105,7 +4105,22 @@ static CUresult cuMemGetAddressRange_v2_impl(CUdeviceptr* base, size_t* size, CU
     // A device-heap block is no allocation of the host's: the card answers
     // NOT_FOUND for it.
     if (owner_memory(s, dptr).heap_contains(dptr)) return CUDA_ERROR_NOT_FOUND;
-    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) return CUDA_ERROR_INVALID_VALUE;
+    // Memory mapped with cuMemMap: the mapping that holds the address. Reserved space with nothing mapped, or
+    // mapped with no access granted yet, is NOT_FOUND, and so is an address that is no allocation at all (an A10G).
+    if (vgpu::MemoryManager::VmmInfo v; owner_memory(s, dptr).vmm_info(dptr, &v)) {
+      if (!v.mapped_size || !v.accessible) return CUDA_ERROR_NOT_FOUND;
+      if (base) *base = v.mapped_base;
+      if (size) *size = v.mapped_size;
+      return CUDA_SUCCESS;
+    }
+    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) {
+      // Pinned and registered host memory: what a card answers is not recorded, so this stays an error of its own.
+      void* host = nullptr;
+      if (host_range_at(pinned(s), reinterpret_cast<void*>(dptr), &host) ||
+          host_range_at(registrations(s), reinterpret_cast<void*>(dptr), &host))
+        return CUDA_ERROR_INVALID_VALUE;
+      return CUDA_ERROR_NOT_FOUND;
+    }
     if (base) *base = b;
     if (size) *size = sz;
     return CUDA_SUCCESS;
@@ -6705,8 +6720,9 @@ static CUresult cuMemcpyPeerAsync_impl(CUdeviceptr dst, CUcontext dctx, CUdevice
 /* ---- what a pointer is ----
  * cuPointerGetAttribute, cuPointerGetAttributes and cuPointerSetAttribute. A
  * pointer here is device memory (a live allocation in one device's window),
- * managed memory, pinned host memory, or registered host memory; anything else
- * is not a CUDA pointer, which these answer as the documentation says. */
+ * or a cuMemMap mapping of it), managed memory, pinned host memory, or registered
+ * host memory; anything else is not a CUDA pointer, which these answer as the
+ * documentation says. */
 
 namespace {
 
@@ -6714,7 +6730,9 @@ enum class PtrKind { None, Device, Managed, Pinned, Registered };
 struct PtrInfo {
   PtrKind kind = PtrKind::None;
   int device = 0;
-  uint64_t base = 0, size = 0;   // the allocation holding the pointer
+  uint64_t base = 0, size = 0;   // the allocation holding the pointer; for mapped memory, the reservation
+  bool mapped = false;           // memory mapped with cuMemMap, described by `vmm`
+  vgpu::MemoryManager::VmmInfo vmm{};
 };
 
 PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
@@ -6744,6 +6762,12 @@ PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
       uint64_t b = 0, sz = 0;
       if (mem.owns(ptr) && !mem.heap_contains(ptr) && mem.find_allocation(ptr, &b, &sz)) {
         pi = {PtrKind::Device, d, b, sz};
+        return pi;
+      }
+      // cuMemMap: RANGE_START_ADDR and RANGE_SIZE are documented as the reservation's (cuMemAddressReserve), the
+      // mapping's own extent being cuMemGetAddressRange's to tell. Reserved space with nothing mapped is no pointer.
+      if (vgpu::MemoryManager::VmmInfo v; mem.owns(ptr) && mem.vmm_info(ptr, &v)) {
+        if (v.mapped_size) pi = {PtrKind::Device, d, v.reserved_base, v.reserved_size, true, v};
         return pi;
       }
     }
@@ -6802,6 +6826,8 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
       *static_cast<unsigned int*>(data) = host ? 1 : 2;
       return CUDA_SUCCESS;
     case 3:   // DEVICE_POINTER: the address kernels reach it by, which under UVA is its own
+      // Mapped memory no device was granted yet is reached by none (an A10G).
+      if (pi.mapped && !pi.vmm.accessible) return CUDA_ERROR_INVALID_VALUE;
       *static_cast<CUdeviceptr*>(data) = ptr;
       return CUDA_SUCCESS;
     case 4:   // HOST_POINTER: none for device memory, which the host cannot address
@@ -6812,13 +6838,14 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
       *static_cast<int*>(data) = s.sync_memops.count(pi.base) ? 1 : 0;
       return CUDA_SUCCESS;
     case 7:   // BUFFER_ID: unique over the process and never reused. A device allocation's
-              // base is both, as the address space of a device is handed out once.
+              // base is both, as the address space of a device is handed out once. A mapping has a number
+              // of its own (small, so never a base): its address can be mapped again.
       if (pi.kind != PtrKind::Device) {
         report("cuPointerGetAttribute", "CU_POINTER_ATTRIBUTE_BUFFER_ID is implemented for device "
                                         "memory only");
         return CUDA_ERROR_INVALID_VALUE;
       }
-      *static_cast<unsigned long long*>(data) = pi.base;
+      *static_cast<unsigned long long*>(data) = pi.mapped ? pi.vmm.mapping_id : pi.base;
       return CUDA_SUCCESS;
     case 8:   // IS_MANAGED
       *static_cast<int*>(data) = managed ? 1 : 0;

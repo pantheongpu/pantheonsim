@@ -5164,6 +5164,15 @@ static cudaError_t cudaPointerGetAttributes_traced(cudaPointerAttributes* attr, 
         attr->devicePointer = const_cast<void*>(p);
         return cudaSuccess;
       }
+      // Memory mapped with cuMemMap is device memory too; until a device is granted access there is no pointer to
+      // reach it by, and devicePointer is documented as NULL then.
+      if (vgpu::MemoryManager::VmmInfo v; ord < static_cast<uint64_t>(st.rt->device_count()) &&
+                                          st.rt->device(static_cast<int>(ord)).memory().vmm_info(a, &v) && v.mapped_size) {
+        attr->type = cudaMemoryTypeDevice;
+        attr->device = static_cast<int>(ord);
+        attr->devicePointer = v.accessible ? const_cast<void*>(p) : nullptr;
+        return cudaSuccess;
+      }
       if (!quiet())
         std::fprintf(stderr,
                      "[vgpu] cudaPointerGetAttributes: %p is in the device address range but "
