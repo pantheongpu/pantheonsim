@@ -6,6 +6,7 @@
 //   cudaGLSetBufferObjectMapFlags                                                cudaErrorInvalidValue (1)
 //   cudaGLSetGLDevice                                                            cudaErrorInvalidDevice (101) for a
 //       device that does not exist, otherwise cudaErrorDevicesUnavailable (46).
+// The EGL and VDPAU interop functions are exports too, each cudaErrorNotSupported: there is neither on a simulated GPU.
 // cuda_gl_interop.h needs the GL headers, so the prototypes are declared here; when the header is at hand
 // (VGPU_CUDA_INCLUDE) every cudaGL* name it declares is also looked up, so a name a later toolkit adds shows up.
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <fstream>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "vtest.hpp"
 
@@ -29,6 +31,29 @@ cudaError_t cudaGLUnmapBufferObject(unsigned int);
 cudaError_t cudaGLUnmapBufferObjectAsync(unsigned int, cudaStream_t);
 cudaError_t cudaGLUnregisterBufferObject(unsigned int);
 cudaError_t cudaGLSetBufferObjectMapFlags(unsigned int, unsigned int);
+cudaError_t cudaEGLStreamConsumerConnect(void*, void*);
+cudaError_t cudaGraphicsEGLRegisterImage(cudaGraphicsResource_t*, void*, unsigned int);
+cudaError_t cudaVDPAUGetDevice(int*, unsigned int, void*);
+}
+
+// The functions a toolkit header declares whose names have one of `words` in them.
+static void add_declared(const char* header, const std::vector<std::string>& words, std::set<std::string>* names) {
+#ifdef VGPU_CUDA_INCLUDE
+  std::ifstream in(std::string(VGPU_CUDA_INCLUDE) + "/" + header);
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.compare(0, 6, "extern") != 0) continue;
+    const size_t open = line.find('(');
+    if (open == std::string::npos) continue;
+    size_t at = open;
+    while (at && (std::isalnum(static_cast<unsigned char>(line[at - 1])) || line[at - 1] == '_')) --at;
+    const std::string name = line.substr(at, open - at);
+    for (const std::string& w : words)
+      if (name.compare(0, 4, "cuda") == 0 && name.find(w) != std::string::npos) names->insert(name);
+  }
+#else
+  (void)header, (void)words, (void)names;
+#endif
 }
 
 VTEST(every_cudaGL_name_is_an_export) {
@@ -54,6 +79,30 @@ VTEST(every_cudaGL_name_is_an_export) {
     if (!found) std::fprintf(stderr, "missing export: %s\n", n.c_str());
     VCHECK(found);
   }
+}
+
+VTEST(every_egl_and_vdpau_name_is_an_export_and_says_not_supported) {
+  std::set<std::string> names = {
+      "cudaGraphicsEGLRegisterImage", "cudaEGLStreamConsumerConnect", "cudaEGLStreamConsumerConnectWithFlags",
+      "cudaEGLStreamConsumerDisconnect", "cudaEGLStreamConsumerAcquireFrame", "cudaEGLStreamConsumerReleaseFrame",
+      "cudaEGLStreamProducerConnect", "cudaEGLStreamProducerDisconnect", "cudaEGLStreamProducerPresentFrame",
+      "cudaEGLStreamProducerReturnFrame", "cudaGraphicsResourceGetMappedEglFrame", "cudaEventCreateFromEGLSync",
+      "cudaVDPAUGetDevice", "cudaVDPAUSetVDPAUDevice", "cudaGraphicsVDPAURegisterVideoSurface",
+      "cudaGraphicsVDPAURegisterOutputSurface"};
+  add_declared("cuda_egl_interop.h", {"EGL", "Egl"}, &names);
+  add_declared("cuda_vdpau_interop.h", {"VDPAU"}, &names);
+  for (const std::string& n : names) {
+    const bool found = dlsym(RTLD_DEFAULT, n.c_str()) != nullptr;
+    if (!found) std::fprintf(stderr, "missing export: %s\n", n.c_str());
+    VCHECK(found);
+  }
+  VCHECK_EQ(cudaEGLStreamConsumerConnect(nullptr, nullptr), cudaErrorNotSupported);
+  VCHECK_EQ(cudaGetLastError(), cudaErrorNotSupported);
+  VCHECK_EQ(cudaGraphicsEGLRegisterImage(nullptr, nullptr, 0), cudaErrorNotSupported);
+  int device = 7;
+  VCHECK_EQ(cudaVDPAUGetDevice(&device, 0, nullptr), cudaErrorNotSupported);
+  VCHECK_EQ(device, 7);
+  (void)cudaGetLastError();
 }
 
 VTEST(registering_and_listing_say_there_is_no_graphics_context) {

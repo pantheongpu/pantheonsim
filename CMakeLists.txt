@@ -3314,7 +3314,7 @@ if(TARGET vgpucudart)
   set_tests_properties(test_runtime_exports PROPERTIES
     ENVIRONMENT "VGPU_GPU=nvidia/rtx3060;VGPU_DEVICE_COUNT=2;VGPU_QUIET=1;ASAN_OPTIONS=detect_leaks=1:detect_odr_violation=0")
 endif()
-# The cudaGL* interop functions of libcudart: exported, and refused with no GL context (pantheonsim #528).
+# The cudaGL* interop functions of libcudart: exported, and refused with no GL context (pantheonsim #528). The EGL and VDPAU ones too.
 if(TARGET vgpucudart)
   add_executable(test_runtime_gl_exports nvidia/tests/unit/test_runtime_gl_exports.cpp)
   target_link_libraries(test_runtime_gl_exports PRIVATE vgpucudart ${CMAKE_DL_LIBS})
