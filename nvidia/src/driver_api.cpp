@@ -6818,6 +6818,11 @@ size_t pointer_attribute_size(int attribute) {
 CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const PtrInfo& pi, void* data) {
   const bool managed = pi.kind == PtrKind::Managed;
   const bool host = pi.kind == PtrKind::Pinned || pi.kind == PtrKind::Registered;
+  const auto refused = [&] {
+    report("cuPointerGetAttribute", "attribute " + std::to_string(attribute) + " is not implemented" + (attribute == 14 ? " for host memory" : "") +
+                                        " (P2P tokens, legacy IPC capability and pool handle are not modelled)");
+    return CUDA_ERROR_INVALID_VALUE;
+  };
   switch (attribute) {
     case 1:   // CONTEXT: the context the memory was allocated or registered in
       *static_cast<void**>(data) = reinterpret_cast<void*>(pointer_context(s, pi.device, pi.base));
@@ -6862,11 +6867,14 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
     case 13:  // MAPPED: in a valid address range with something behind it
       *static_cast<int*>(data) = 1;
       return CUDA_SUCCESS;
+    case 14: {  // ALLOWED_HANDLE_TYPES: the CUmemAllocationHandleType bits the memory can be exported as. Only
+                // cuMemCreate takes any; memory made another way has none (CU_MEM_HANDLE_TYPE_NONE).
+      if (host) return refused();
+      *static_cast<int*>(data) = pi.mapped ? s.rt->device(pi.device).memory().handle_types(pi.vmm.handle) : 0;
+      return CUDA_SUCCESS;
+    }
     default:
-      report("cuPointerGetAttribute", "attribute " + std::to_string(attribute) +
-                                          " is not implemented (P2P tokens, legacy IPC capability, "
-                                          "allowed handle types and pool handle are not modelled)");
-      return CUDA_ERROR_INVALID_VALUE;
+      return refused();
   }
 }
 

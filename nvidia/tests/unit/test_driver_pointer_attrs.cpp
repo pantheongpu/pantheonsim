@@ -315,6 +315,36 @@ VTEST(memory_mapped_with_cuMemMap_is_device_memory) {
   VCHECK_EQ(cuMemAddressFree(base, 4 * gran), CUDA_SUCCESS);
 }
 
+VTEST(allowed_handle_types_are_what_the_memory_was_created_with) {
+  Env e;
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = 0;
+  size_t gran = 0;
+  VCHECK_EQ(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), CUDA_SUCCESS);
+  CUdeviceptr base = 0;
+  VCHECK_EQ(cuMemAddressReserve(&base, 2 * gran, 0, 0, 0), CUDA_SUCCESS);
+  CUmemGenericAllocationHandle none = 0, fd = 0;
+  VCHECK_EQ(cuMemCreate(&none, gran, &prop, 0), CUDA_SUCCESS);
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  VCHECK_EQ(cuMemCreate(&fd, gran, &prop, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base, gran, 0, none, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base + gran, gran, 0, fd, 0), CUDA_SUCCESS);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), 0);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + gran + 64),
+            static_cast<int>(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+  // cuMemAlloc memory cannot be exported by handle.
+  CUdeviceptr plain = 0;
+  VCHECK_EQ(cuMemAlloc(&plain, 4096), CUDA_SUCCESS);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), 0);
+  VCHECK_EQ(cuMemFree(plain), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(none), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(fd), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemAddressFree(base, 2 * gran), CUDA_SUCCESS);
+}
+
 VTEST(an_address_of_no_allocation_has_no_range) {
   // CUDA_ERROR_NOT_FOUND, as an A10G answers: past the end of an allocation, a freed one, and plain host memory.
   Env e;
