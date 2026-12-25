@@ -47,8 +47,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceSetComputeMode(nvmlDevice_t device, nvmlCompu
 VGPU_EXPORT nvmlReturn_t nvmlDeviceClearAccountingPids(nvmlDevice_t device) {
   NVML_DEV(device);
   NVML_SETTER_PERMISSION();
-  if (accounting_on(*d)) accounting_clear(*d, true);   // the finished processes only
-  return NVML_SUCCESS;
+  return NVML_SUCCESS;   // no record outlives its process, so none is finished
 }
 // The deprecated families the card does not have.
 VGPU_EXPORT nvmlReturn_t nvmlDeviceSetAPIRestriction(nvmlDevice_t device, nvmlRestrictedAPI_t apiType,

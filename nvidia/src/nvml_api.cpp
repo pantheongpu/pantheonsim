@@ -639,10 +639,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetEccMode(nvmlDevice_t device, nvmlEnableSta
   const auto* d = sample(device);
   if (!d || !current || !pending) return bad(device);
   if (!d->ecc_enabled) return NVML_ERROR_NOT_SUPPORTED;
-  // The mode takes effect at the next reboot or GPU reset (not simulated): what
-  // nvmlDeviceSetEccMode set is the pending mode, the current one is as shipped.
   *current = NVML_FEATURE_ENABLED;
-  *pending = setting_int(d->uuid, Life::Persistent, "ecc_pending", 1) ? NVML_FEATURE_ENABLED : NVML_FEATURE_DISABLED;
+  *pending = NVML_FEATURE_ENABLED;   // ECC cannot be turned off, so nothing is ever pending
   return NVML_SUCCESS;
 }
 // MIG mode (the instance functions are in nvml_mig.inc). A part that has no MIG

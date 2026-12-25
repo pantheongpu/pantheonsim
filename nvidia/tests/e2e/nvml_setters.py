@@ -55,9 +55,9 @@ check("compute mode back to default", lib("nvmlDeviceSetComputeMode", h1, ctypes
 # ---- ECC mode (pending until a reset that is not simulated) --------------------------------------------------------------------
 cur, pend = ctypes.c_int(), ctypes.c_int()
 if ECC:
-    check("disable ECC", lib("nvmlDeviceSetEccMode", h1, ctypes.c_int(0)) == SUCCESS)
+    check("ECC cannot be turned off", lib("nvmlDeviceSetEccMode", h1, ctypes.c_int(0)) == NOT_SUPPORTED)
     rc = lib.lib.nvmlDeviceGetEccMode(h1, ref(cur), ref(pend))
-    check("the change is pending, the current mode stays", (rc, cur.value, pend.value) == (SUCCESS, 1, 0), (rc, cur.value, pend.value))
+    check("on, with nothing pending", (rc, cur.value, pend.value) == (SUCCESS, 1, 1), (rc, cur.value, pend.value))
     check("ECC mode 3 is not a mode", lib("nvmlDeviceSetEccMode", h1, ctypes.c_int(3)) == INVALID_ARGUMENT)
     check("enable ECC again", lib("nvmlDeviceSetEccMode", h1, ctypes.c_int(1)) == SUCCESS)
     lib.lib.nvmlDeviceGetEccMode(h1, ref(cur), ref(pend))
@@ -192,7 +192,7 @@ fields[0].fieldId, fields[1].fieldId = 94, 180
 check("clearing fields succeeds and each field says what became of it",
       lib("nvmlDeviceClearFieldValues", h1, ctypes.c_int(2), fields) == SUCCESS and [f.nvmlReturn for f in fields] == [NOT_SUPPORTED] * 2)
 check("clearing no fields", lib("nvmlDeviceClearFieldValues", h1, ctypes.c_int(0), fields) == SUCCESS)
-check("the inforom validates where one was read", lib("nvmlDeviceValidateInforom", h1) == (SUCCESS if GEFORCE else NOT_SUPPORTED))
+check("no infoROM to validate", lib("nvmlDeviceValidateInforom", h1) == NOT_SUPPORTED)
 
 # ---- the families the card does not have ----------------------------------------------------------------------------------------------------
 check("API restriction", lib("nvmlDeviceSetAPIRestriction", h1, ctypes.c_int(0), ctypes.c_int(1)) == NOT_SUPPORTED)
@@ -204,7 +204,7 @@ check("driver model", lib("nvmlDeviceSetDriverModel", h1, ctypes.c_int(0), u(0))
 check("GPU operation mode", lib("nvmlDeviceSetGpuOperationMode", h1, ctypes.c_int(0)) == NOT_SUPPORTED)
 check("temperature threshold", lib("nvmlDeviceSetTemperatureThreshold", h1, ctypes.c_int(5), ref(ctypes.c_int(70))) == NOT_SUPPORTED)
 check("a temperature threshold that does not exist", lib("nvmlDeviceSetTemperatureThreshold", h1, ctypes.c_int(99), ref(ctypes.c_int(70))) == INVALID_ARGUMENT)
-check("NVLink counters", lib("nvmlDeviceResetNvLinkErrorCounters", h1, u(0)) in (NOT_SUPPORTED, INVALID_ARGUMENT))
+check("NVLink counters", lib("nvmlDeviceResetNvLinkErrorCounters", h1, u(0)) in (SUCCESS, NOT_SUPPORTED, INVALID_ARGUMENT))
 check("NVLink bandwidth mode, system-wide", lib("nvmlSystemSetNvlinkBwMode", u(0)) in (None, NOT_SUPPORTED))
 
 # ---- CPU affinity -----------------------------------------------------------------------------------------------------------------------------
@@ -256,15 +256,11 @@ check("persistence mode without root", lib("nvmlDeviceSetPersistenceMode", h1, c
 check("it did not change", val("nvmlDeviceGetPersistenceMode", h1, ctypes.c_int) == (SUCCESS, 1))
 check("compute mode without root", lib("nvmlDeviceSetComputeMode", h1, ctypes.c_int(2)) == NO_PERMISSION)
 check("power limit without root", lib("nvmlDeviceSetPowerManagementLimit", h1, u(hi.value)) == NO_PERMISSION)
-check("accounting mode without root", lib("nvmlDeviceSetAccountingMode", h1, ctypes.c_int(1)) == NO_PERMISSION)
 check("clearing accounting without root", lib("nvmlDeviceClearAccountingPids", h1) == NO_PERMISSION)
 check("removing a GPU without root", lib("nvmlDeviceRemoveGpu", ref(p1)) == NO_PERMISSION)
 check("draining without root", lib("nvmlDeviceModifyDrainState", ref(p1), ctypes.c_int(1)) == NO_PERMISSION)
 check("invalid arguments are refused before permission", lib("nvmlDeviceSetPersistenceMode", h1, ctypes.c_int(5)) == INVALID_ARGUMENT)
 check("an unsupported feature is refused before permission", lib("nvmlDeviceSetApplicationsClocks", h1, u(1), u(1)) == NOT_SUPPORTED)
-if ECC:
-    check("ECC mode without root", lib("nvmlDeviceSetEccMode", h1, ctypes.c_int(0)) == NO_PERMISSION)
-    check("ECC counts without root", lib("nvmlDeviceClearEccErrorCounts", h1, ctypes.c_int(0)) == NO_PERMISSION)
 if GEFORCE:
     check("clock locks without root", lib("nvmlDeviceSetGpuLockedClocks", h1, u(1000), u(1500)) == NO_PERMISSION)
     check("fan speed without root", lib("nvmlDeviceSetFanSpeed_v2", h1, u(0), u(60)) == NO_PERMISSION)

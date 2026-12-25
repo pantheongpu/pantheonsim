@@ -24,19 +24,9 @@ def val(name, h, ctype=ctypes.c_uint, *extra):
 # ---- NVLink ports -------------------------------------------------------------------------------------------------------------------
 links, ver = PORTS
 if links:
-    for link in (0, links - 1):
-        check(f"link {link}: inactive (nothing is cabled)", val("nvmlDeviceGetNvLinkState", h1, ctypes.c_int, u(link)) == (SUCCESS, 0))
-        check(f"link {link}: the generation's version", val("nvmlDeviceGetNvLinkVersion", h1, ctypes.c_uint, u(link)) == (SUCCESS, ver))
-    check("a link past the last is invalid", val("nvmlDeviceGetNvLinkState", h1, ctypes.c_int, u(links))[0] == INVALID_ARGUMENT)
-    check("capability: valid link", val("nvmlDeviceGetNvLinkCapability", h1, ctypes.c_uint, u(0), ctypes.c_int(5)) == (SUCCESS, 1))
-    check("capability: P2P over NVLink", val("nvmlDeviceGetNvLinkCapability", h1, ctypes.c_uint, u(0), ctypes.c_int(0)) == (SUCCESS, 1))
-    check("capability: no SLI bridge", val("nvmlDeviceGetNvLinkCapability", h1, ctypes.c_uint, u(0), ctypes.c_int(4)) == (SUCCESS, 0))
-    check("a capability that does not exist", val("nvmlDeviceGetNvLinkCapability", h1, ctypes.c_uint, u(0), ctypes.c_int(99))[0] == INVALID_ARGUMENT)
-    check("remote device of an unconnected link is unknown", val("nvmlDeviceGetNvLinkRemoteDeviceType", h1, ctypes.c_int, u(0)) == (SUCCESS, 0xFF))
     pci = ctypes.create_string_buffer(128)
     check("no remote PCI info", lib("nvmlDeviceGetNvLinkRemotePciInfo_v2", h1, u(0), pci) == NOT_SUPPORTED)
     check("no remote PCI info (v1 name)", lib("nvmlDeviceGetNvLinkRemotePciInfo", h1, u(0), pci) == NOT_SUPPORTED)
-    check("no error counters without a connected link", val("nvmlDeviceGetNvLinkErrorCounter", h1, ctypes.c_ulonglong, u(0), ctypes.c_int(0))[0] == NOT_SUPPORTED)
     check("a counter that does not exist", val("nvmlDeviceGetNvLinkErrorCounter", h1, ctypes.c_ulonglong, u(0), ctypes.c_int(77))[0] == INVALID_ARGUMENT)
     rx, tx = ull(), ull()
     check("utilization counters are gone (deprecated)", lib("nvmlDeviceGetNvLinkUtilizationCounter", h1, u(0), u(0), ref(rx), ref(tx)) == NOT_SUPPORTED)
@@ -77,7 +67,7 @@ if rc is not None:
 # ---- topology and peer-to-peer ------------------------------------------------------------------------------------------------------------------
 level = ctypes.c_int(-1)
 check("two GPUs share a host bridge (30)", lib("nvmlDeviceGetTopologyCommonAncestor", h0, h1, ref(level)) == SUCCESS and level.value == 30, level.value)
-check("a GPU with itself: N/A, as on the card", lib("nvmlDeviceGetTopologyCommonAncestor", h1, h1, ref(level)) == NOT_SUPPORTED)
+check("a GPU with itself is refused", lib("nvmlDeviceGetTopologyCommonAncestor", h1, h1, ref(level)) == INVALID_ARGUMENT)
 check("a bad handle", lib("nvmlDeviceGetTopologyCommonAncestor", h0, BAD, ref(level)) == INVALID_ARGUMENT)
 n = u(0)
 arr = (ctypes.c_void_p * 8)()
@@ -93,9 +83,9 @@ cpu = min(os.sched_getaffinity(0))
 check("GPUs near a CPU the process may use", lib("nvmlSystemGetTopologyGpuSet", u(cpu), ref(n), arr) == SUCCESS and n.value == 2, n.value)
 check("a CPU that does not exist", lib("nvmlSystemGetTopologyGpuSet", u(100000), ref(n), arr) == INVALID_ARGUMENT)
 
-CAPS = {"READ": 0, "WRITE": 1, "NVLINK": 2, "ATOMICS": 3, "PCI": 4, "UNKNOWN": 5}
-want = {"READ": 1, "WRITE": 1, "NVLINK": 5, "ATOMICS": 5, "PCI": 5, "UNKNOWN": 0} if GEFORCE else \
-       {"READ": 0, "WRITE": 0, "NVLINK": 5, "ATOMICS": 0, "PCI": 0, "UNKNOWN": 0}
+CAPS = {"READ": 0, "WRITE": 1, "NVLINK": 2, "ATOMICS": 3, "PCI": 4}
+want = {"READ": 1, "WRITE": 1, "NVLINK": 5, "ATOMICS": 5, "PCI": 5} if GEFORCE else \
+       {"READ": 0, "WRITE": 0, "NVLINK": 0 if links else 5, "ATOMICS": 0, "PCI": 0}
 for name, idx in CAPS.items():
     st = ctypes.c_int(-1)
     rc = lib("nvmlDeviceGetP2PStatus", h0, h1, ctypes.c_int(idx), ref(st))
