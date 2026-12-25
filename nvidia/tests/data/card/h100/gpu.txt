@@ -1,0 +1,4 @@
+NVIDIA H100 80GB HBM3, 570.148.08, 9.0
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+2026-12-15

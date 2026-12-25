@@ -5,6 +5,7 @@
 
 #include "vgpu/error.hpp"
 #include "vgpu/exec/launch.hpp"
+#include "vgpu/exec/tc_ampere.hpp"
 #include "vgpu/exec/texture.hpp"
 #include "vgpu/exec/scheduler.hpp"
 #include "vgpu/memory.hpp"
@@ -12,6 +13,7 @@
 #include "vgpu/registry.hpp"
 #include "vgpu/runtime/runtime.hpp"
 #include <array>
+#include <utility>
 #include <cmath>
 #include "vtest.hpp"
 
@@ -684,6 +686,51 @@ VTEST(wmma_m16n16k16_matmul) {
     VCHECK_EQ(as_f32(e.mem.load_scalar(out + l * 4, 4)), 96.0f);  // 16 * 2 * 3
 }
 
+// tiny-cuda-nn's fused backward pass loads the "forward activations" fragment of its last layer from a null pointer and reads nothing of
+// it (that layer has no activation function): ptxas removes the load as dead code, so on a card the address is never touched. Run as
+// written, the PTX engine read address 0 and stopped the program (an invalid-pointer error). A wmma.load whose registers nothing reads
+// is a nop; one whose registers are read still faults on a bad address.
+static std::string wmma_load_null_ptx(bool use_result) {
+  return std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<24>;
+    .reg .f32 %f<10>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u64 %rd5, 0;                  // a null base
+    mov.u32 %r20, 16;
+    wmma.load.a.sync.aligned.row.m16n16k16.f16 {%r1, %r2, %r3, %r4, %r5, %r6, %r7, %r8}, [%rd5], %r20;
+    mov.u32 %r10, 7;
+)" + (use_result ? "    add.u32 %r10, %r10, %r1;\n" : "") + R"(
+    mov.u32 %r11, %laneid;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r10;
+    ret;
+}
+)";
+}
+VTEST(a_wmma_load_nothing_reads_is_dead_code_and_never_touches_its_address) {
+  Env e;
+  auto m = ptx::parse(wmma_load_null_ptx(false));
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  for (uint32_t l = 0; l < 32; ++l) VCHECK_EQ(e.mem.load_scalar(out + l * 4, 4), uint64_t{7});
+}
+VTEST(a_wmma_load_whose_registers_are_read_still_faults_on_a_bad_address) {
+  Env e;
+  auto m = ptx::parse(wmma_load_null_ptx(true));
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof));
+  VCHECK_CONTAINS(err.what(), "read at 0x0");
+}
+
 VTEST(wmma_accumulator_is_added) {
   // Same as above but with a non-zero C: D = A*B + C = 96 + 10 = 106.
   std::string ptx = std::string(kHeader) + R"(
@@ -722,6 +769,338 @@ VTEST(wmma_accumulator_is_added) {
   exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
   for (uint32_t l = 0; l < 32; ++l)
     VCHECK_EQ(as_f32(e.mem.load_scalar(out + l * 4, 4)), 106.0f);
+}
+
+// ---- The tensor-core sum of every NVIDIA profile, pinned -------------------------------------------------------------------------
+//
+// The model comes from the profile (numerics.tensor_sum, numerics.tensor_sum_published). Until the profiles carried it, it came from
+// a table keyed on the compute capability; legacy_device_sum_model and legacy_published_sum_model below are that table, kept here word
+// for word, and kTensorSumPins is what it gave each of the 38 profiles that existed then (nvidia/v100, 2026-12-08, is a 39th with a pin of its own). Moving the property into the profiles changed no result:
+// tc_model_devices holds every profile to its pin and to the old table, in each VGPU_TC_EXACT mode. (A pin changes only with a card
+// run that says so: docs/matrix-numerics.md.)
+namespace {
+using vgpu::exec::tc86::SumModel;
+SumModel legacy_device_sum_model(int cc_major, int cc_minor) {
+  if ((cc_major == 7 && cc_minor == 5) || (cc_major == 8 && (cc_minor == 0 || cc_minor == 6 || cc_minor == 9))) return SumModel::Ampere;
+  if (cc_major == 9 && cc_minor == 0) return SumModel::Hopper;
+  return SumModel::Sequential;
+}
+SumModel legacy_published_sum_model(int cc_major, int cc_minor) {
+  return (cc_major == 10 || cc_major == 12) && cc_minor == 0 ? SumModel::Hopper : SumModel::Sequential;
+}
+// (The old sum_model: the switch, then the device.)
+SumModel legacy_sum_model(int mode, int cc_major, int cc_minor) {
+  using namespace vgpu::exec::tc86;
+  if (mode == kModeOff) return SumModel::Sequential;
+  const SumModel m = legacy_device_sum_model(cc_major, cc_minor);
+  if (m != SumModel::Sequential) return m;
+  return mode == kModeForce ? SumModel::Ampere : mode == kModePublished ? legacy_published_sum_model(cc_major, cc_minor) : m;
+}
+// RE-RECORDED PINS (2026-11-16): nvidia/b200 and nvidia/gb200 (compute capability 10.0) went from {Sequential, published Hopper} to
+// {Hopper, nothing published}. Reason: the 20,000 test vectors Khattak and Mikaitis recorded on a B200 are reproduced bit for bit by the
+// Hopper rule (0 mismatches) and not by the sequential sum (8,020 mismatches); docs/numerics/tcpapers.md. The class is `inferred`: data
+// recorded by others, not a card run by us. No other pin moved. The two names below are the only places the pin may differ from the old
+// compute-capability table (legacy_device_sum_model), and legacy_sum_model is held to that in every mode.
+// RE-RECORDED PINS (2026-11-17): the five compute capability 12.0 profiles (rtx5090, rtx-pro-4500, rtx-pro-6000, rtx-pro-6000-server,
+// rtx-pro-6000-max-q) went from {Sequential, published Hopper} to {Hopper, nothing published}. Reason: a card of ours, an RTX PRO 6000
+// Blackwell Server Edition, was run (driver 595.112.07, nvcc 13.0 and 13.2): both probes print the H100's lines, FTTN and all six corners
+// are the Hopper rule's, and a dump of 8,388,608 wmma results is reproduced by it bit for bit (tools/fttn/tc_dump_check.cpp). The class is
+// `measured` on rtx-pro-6000-server (this model's card) and `inferred` on the other four. No other pin moved.
+bool is_b200_class(const std::string& id) { return id == "nvidia/b200" || id == "nvidia/gb200"; }
+bool is_sm120_class(const std::string& id) {
+  return id == "nvidia/rtx5090" || id == "nvidia/rtx-pro-4500" || id == "nvidia/rtx-pro-6000" || id == "nvidia/rtx-pro-6000-server" ||
+         id == "nvidia/rtx-pro-6000-max-q";
+}
+bool is_hopper_blackwell(const std::string& id) { return is_b200_class(id) || is_sm120_class(id); }
+// RE-RECORDED PINS (2026-12-08): nvidia/v100 (compute capability 7.0) went from no profile (the old table gave 7.0 the sequential sum) to {Volta, nothing
+// published}. Reason: a Tesla V100-SXM2-32GB was run on 2026-12-07 and 4,194,304 of 4,194,304 wmma f16 results are chunks of 4 cut at 2^(top - 24)
+// (nvidia/tests/data/card/v100/dump/fit-volta.txt). The class is `measured` (this model's card). No other pin moved.
+bool is_volta(const std::string& id) { return id == "nvidia/v100"; }
+SumModel expected_by_old_table(const std::string& id, int mode, int cc_major, int cc_minor) {
+  if (is_volta(id)) return mode == vgpu::exec::tc86::kModeOff ? SumModel::Sequential : SumModel::Volta;   // the deliberate departure of 7.0
+  if (is_hopper_blackwell(id)) return mode == vgpu::exec::tc86::kModeOff ? SumModel::Sequential : SumModel::Hopper;   // the deliberate departures
+  return legacy_sum_model(mode, cc_major, cc_minor);
+}
+struct TensorSumPin {
+  const char* gpu;
+  SumModel model;       // in force by default
+  SumModel published;   // with VGPU_TC_EXACT=published, where the device has none of its own (Sequential: nothing published)
+};
+constexpr SumModel kSeq = SumModel::Sequential, kAmp = SumModel::Ampere, kHop = SumModel::Hopper, kVol = SumModel::Volta;
+constexpr TensorSumPin kTensorSumPins[] = {
+    {"nvidia/v100", kVol, kSeq},                                                                                              // 7.0: Volta since 2026-12-08, see below
+    {"nvidia/t4", kAmp, kSeq},           {"nvidia/rtx2080ti", kAmp, kSeq},                                                    // 7.5
+    {"nvidia/a100", kAmp, kSeq},         {"nvidia/a100-80gb-pcie", kAmp, kSeq}, {"nvidia/a100-sxm4-40gb", kAmp, kSeq},        // 8.0
+    {"nvidia/a30", kAmp, kSeq},
+    {"nvidia/rtx3060", kAmp, kSeq},      {"nvidia/rtx3070", kAmp, kSeq},        {"nvidia/rtx3080ti", kAmp, kSeq},             // 8.6
+    {"nvidia/rtx3090", kAmp, kSeq},      {"nvidia/a10", kAmp, kSeq},            {"nvidia/a10g", kAmp, kSeq},
+    {"nvidia/a40", kAmp, kSeq},          {"nvidia/rtx-a5000", kAmp, kSeq},      {"nvidia/rtx-a6000", kAmp, kSeq},
+    {"nvidia/l4", kAmp, kSeq},           {"nvidia/l40", kAmp, kSeq},            {"nvidia/l40s", kAmp, kSeq},                  // 8.9
+    {"nvidia/rtx4080", kAmp, kSeq},      {"nvidia/rtx4090", kAmp, kSeq},        {"nvidia/rtx6000-ada", kAmp, kSeq},
+    {"nvidia/h100", kHop, kSeq},         {"nvidia/h100-pcie", kHop, kSeq},      {"nvidia/h100-nvl", kHop, kSeq},              // 9.0
+    {"nvidia/h200", kHop, kSeq},         {"nvidia/h200-nvl", kHop, kSeq},       {"nvidia/gh200-480gb", kHop, kSeq},
+    {"nvidia/b200", kHop, kSeq},         {"nvidia/gb200", kHop, kSeq},                                                        // 10.0: Hopper by default since 2026-11-16, see below
+    {"nvidia/b300", kSeq, kSeq},         {"nvidia/vr200", kSeq, kSeq},          {"nvidia/thor", kSeq, kSeq},                  // 10.3, 10.7, 11.0
+    {"nvidia/rtx5090", kHop, kSeq},      {"nvidia/rtx-pro-4500", kHop, kSeq},   {"nvidia/rtx-pro-6000", kHop, kSeq},          // 12.0: Hopper by default since 2026-11-17, see below
+    {"nvidia/rtx-pro-6000-server", kHop, kSeq}, {"nvidia/rtx-pro-6000-max-q", kHop, kSeq},
+    {"nvidia/gb10", kSeq, kSeq}};                                                                                             // 12.1
+}  // namespace
+
+// VGPU_TC_EXACT=0 returns the tensor cores' sums to the earlier sequential f32 one, and changes nothing else: the f16 wmma of random
+// operands with spread exponents (so that the chunked, truncating sum of a Turing, Ampere or Ada tensor core and the sequential one
+// differ) prints different words in the two modes on the profiles whose cards sum that way (compute capability 7.5, 8.0, 8.6, 8.9;
+// 9.0 by an H100's numbers: the profile's numerics.tensor_sum, tc86::device_sum_model), and the same words on every other profile; and an f32 loop is the same in both.
+// VGPU_TC_EXACT=force puts the RTX 3060's sum on the profiles without a model of their own (a b300 profile since 2026-11-16: b200 and gb200 have the Hopper rule).
+VTEST(tc_exact_switch_changes_only_sm86_tensor_sums) {
+  const std::string ptx = std::string(kHeader) + R"(
+.visible .entry mma(.param .u64 out)
+{
+    .reg .f32 %f<40>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r5, %laneid;
+    mad.lo.u32 %r6, %r5, 0x9E3779B1, 12345;
+    mad.lo.u32 %r7, %r6, 0x85EBCA6B, 777;
+    xor.b32 %r8, %r7, %r6;
+    shr.u32 %r9, %r8, 3;
+    and.b32 %r10, %r8, 0x83FF83FF;
+    and.b32 %r11, %r9, 0x1C001C00;
+    or.b32 %r10, %r10, %r11;
+    or.b32 %r1, %r10, 0x20002000;          // A: random signs and mantissas, exponents 8 to 15
+    mad.lo.u32 %r12, %r7, 0xC2B2AE35, 99;
+    shr.u32 %r13, %r12, 5;
+    and.b32 %r14, %r12, 0x83FF83FF;
+    and.b32 %r15, %r13, 0x1C001C00;
+    or.b32 %r14, %r14, %r15;
+    or.b32 %r2, %r14, 0x20002000;          // B
+    mov.f32 %f3, 0f3F800000;               // C = 1.0
+    wmma.mma.sync.aligned.row.col.m16n16k16.f32.f32
+        {%f10, %f11, %f12, %f13, %f14, %f15, %f16, %f17},
+        {%r1, %r2, %r1, %r2, %r1, %r2, %r1, %r2},
+        {%r2, %r1, %r2, %r1, %r2, %r1, %r2, %r1},
+        {%f3, %f3, %f3, %f3, %f3, %f3, %f3, %f3};
+    // A plain f32 sum in the same kernel, which the switch must not touch.
+    cvt.rn.f32.u32 %f20, %r8;
+    cvt.rn.f32.u32 %f21, %r12;
+    fma.rn.f32 %f22, %f20, %f21, %f10;
+    add.f32 %f23, %f22, %f20;
+    mul.wide.u32 %rd3, %r5, 36;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.f32 [%rd4], %f10;
+    st.global.f32 [%rd4+4], %f11;
+    st.global.f32 [%rd4+8], %f12;
+    st.global.f32 [%rd4+12], %f13;
+    st.global.f32 [%rd4+16], %f14;
+    st.global.f32 [%rd4+20], %f15;
+    st.global.f32 [%rd4+24], %f16;
+    st.global.f32 [%rd4+28], %f17;
+    st.global.f32 [%rd4+32], %f23;
+    ret;
+}
+)";
+  const auto m = ptx::parse(ptx);
+  const auto run_mode = [&](const char* gpu, const char* mode, bool plain_only) {
+    if (mode) setenv("VGPU_TC_EXACT", mode, 1); else unsetenv("VGPU_TC_EXACT");
+    MemoryManager mem{1 << 20};
+    DeviceProfile prof = load_gpu(gpu);
+    const uint64_t out = mem.alloc(32 * 36);
+    LaunchConfig cfg;
+    cfg.block = {32, 1, 1};
+    exec::launch(m.entries[0], cfg, {arg_u64(out)}, mem, prof);
+    std::vector<uint32_t> words;
+    for (uint32_t l = 0; l < 32; ++l)
+      for (uint32_t k = plain_only ? 8 : 0; k < (plain_only ? 9u : 8u); ++k) words.push_back(static_cast<uint32_t>(mem.load_scalar(out + l * 36 + k * 4, 4)));
+    unsetenv("VGPU_TC_EXACT");
+    return words;
+  };
+  const auto run = [&](const char* gpu, bool exact, bool plain_only) { return run_mode(gpu, exact ? nullptr : "0", plain_only); };
+  const auto card = run("nvidia/rtx3060", true, false), sequential = run("nvidia/rtx3060", false, false), hopper = run("nvidia/h100", true, false),
+             volta = run("nvidia/v100", true, false);
+  VCHECK(card != sequential);
+  VCHECK(hopper != sequential);
+  VCHECK(hopper != card);
+  VCHECK(volta != sequential);   // (this program's operands spread exponents widely, so chunks of 4 cut at 2^(top-24) differ from the three others)
+  VCHECK(volta != card);
+  // Every NVIDIA profile, by its pin (kTensorSumPins: 7.5, 8.0, 8.6 and 8.9 Ampere; 9.0 Hopper; the rest sequential, 10.0 and 12.0 with a published model).
+  for (const TensorSumPin& c : kTensorSumPins) {
+    const auto on = run(c.gpu, true, false), off = run(c.gpu, false, false), forced = run_mode(c.gpu, "force", false);
+    VCHECK(off == sequential);   // off, every profile prints the sequential sum
+    // By default each profile sums as its cards do; forced, a profile without a measured model takes the RTX 3060's.
+    VCHECK(on == (c.model == SumModel::Ampere ? card : c.model == SumModel::Hopper ? hopper : c.model == SumModel::Volta ? volta : sequential));
+    VCHECK(forced == (c.model == SumModel::Hopper ? hopper : c.model == SumModel::Volta ? volta : card));
+    // `published`: no profile has a published model left to opt in to (b200 and gb200 since 2026-11-16, the compute capability 12.0 profiles
+    // since 2026-11-17: their Hopper rule is in force by default), so the mode moves nothing.
+    VCHECK(c.published == SumModel::Sequential);
+    VCHECK(run_mode(c.gpu, "published", false) == on);
+    VCHECK(run(c.gpu, true, true) == run(c.gpu, false, true));   // and no other arithmetic moves
+    VCHECK(run_mode(c.gpu, "force", true) == run(c.gpu, false, true));
+  }
+  // A profile is asked, not its compute capability: the same h100 profile with another model in its numerics sums by that model.
+  {
+    const auto run_profile = [&](DeviceProfile prof) {
+      MemoryManager mem{1 << 20};
+      const uint64_t out = mem.alloc(32 * 36);
+      LaunchConfig cfg;
+      cfg.block = {32, 1, 1};
+      exec::launch(m.entries[0], cfg, {arg_u64(out)}, mem, prof);
+      std::vector<uint32_t> words;
+      for (uint32_t l = 0; l < 32; ++l)
+        for (uint32_t k = 0; k < 8u; ++k) words.push_back(static_cast<uint32_t>(mem.load_scalar(out + l * 36 + k * 4, 4)));
+      return words;
+    };
+    DeviceProfile prof = load_gpu("nvidia/h100");
+    VCHECK(run_profile(prof) == hopper);
+    prof.numerics.tensor_sum = SumModel::Ampere;
+    VCHECK(run_profile(prof) == card);
+    prof.numerics.tensor_sum = SumModel::Sequential;
+    VCHECK(run_profile(prof) == sequential);
+    prof = load_gpu("nvidia/rtx3060");
+    prof.numerics.tensor_sum = SumModel::Hopper;
+    VCHECK(run_profile(prof) == hopper);
+  }
+}
+
+// The Blackwell profiles by default (2026-11-16, 2026-11-17). b200 and gb200 (sm_100) sum by the Hopper rule, `measured` on a B200 (b200) and `inferred` (gb200) from the 20,000 vectors
+// recorded on a B200 (docs/numerics/tcpapers.md); the compute capability 12.0 profiles sum by it too, `measured` on rtx-pro-6000-server (an
+// RTX PRO 6000 Blackwell Server Edition was run, test below) and `inferred` on the other four; b300, vr200, thor and gb10 keep the
+// sequential sum, `unknown`, because nothing covers them. VGPU_TC_EXACT=0 is the opt-out that gives the earlier sequential sum back everywhere.
+// MUTATION: set b200.yaml back to `tensor_sum: sequential` (and drop the chunk keys) and this test fails at the first VCHECK.
+VTEST(blackwell_b200_gb200_default_to_the_hopper_rule_and_the_rest_do_not) {
+  using namespace vgpu::exec::tc86;
+  refresh_exact(nullptr);
+  for (const char* gpu : {"nvidia/b200", "nvidia/gb200"}) {
+    const DeviceProfile p = load_gpu(gpu);
+    if (p.numerics.tensor_sum != vgpu::TensorSum::Hopper) throw vtest::Failure(std::string(gpu) + ": numerics.tensor_sum is not hopper");
+    VCHECK(p.numerics.tensor_sum_chunk == 16 && p.numerics.tensor_sum_chunk_tf32 == 8 && p.numerics.tensor_sum_grid == 26);
+    // b200: measured by us on a RunPod B200 (2026-12-17, profile b200.yaml); gb200: the same rule inferred from the B200's data
+    VCHECK(p.provenance_of("numerics.tensor_sum") == (std::string(gpu) == "nvidia/b200" ? vgpu::Provenance::Measured : vgpu::Provenance::Inferred));
+    VCHECK(p.numerics.tensor_sum_published == vgpu::TensorSum::Sequential);        // nothing is left to opt in to
+    VCHECK(sum_model(p) == SumModel::Hopper && sum_rule(p) == &kHopperRule);
+    for (const char* mode : {"published", "force", "1"}) { refresh_exact(mode); VCHECK(sum_model(p) == SumModel::Hopper); }
+    refresh_exact("0");   // the way back to the earlier results
+    VCHECK(sum_model(p) == SumModel::Sequential && sum_rule(p) == nullptr);
+    refresh_exact(nullptr);
+  }
+  for (const char* gpu : {"nvidia/b300", "nvidia/vr200", "nvidia/thor", "nvidia/gb10"}) {
+    const DeviceProfile p = load_gpu(gpu);
+    if (p.numerics.tensor_sum != vgpu::TensorSum::Sequential) throw vtest::Failure(std::string(gpu) + ": numerics.tensor_sum is not sequential: nothing covers it");
+    VCHECK(p.provenance_of("numerics.tensor_sum") == vgpu::Provenance::Unknown);
+    VCHECK(sum_model(p) == SumModel::Sequential);
+  }
+}
+
+// The compute capability 12.0 profiles (2026-11-17): the Hopper rule by default. An RTX PRO 6000 Blackwell Server Edition (AWS g7e.2xlarge,
+// driver 595.112.07, nvcc 13.0.88 and 13.2.51) was run: simd_lane_forms and float_half_forms print the H100's lines (60 of 60, 169 of 169),
+// FTTN prints width 16 and the motivating example 191.875, the six corners of the subnormal range are the Hopper rule's, and 8,388,608 wmma
+// results are reproduced by it bit for bit (the Ampere rule: 8,366,093). So rtx-pro-6000-server is `measured`; the other four profiles of
+// the compute capability are `inferred` from it. VGPU_TC_EXACT=0 is the way back to the earlier sequential sum.
+// MUTATION: set rtx-pro-6000-server.yaml back to `tensor_sum: sequential` (and drop the chunk keys) and this test fails at the first check.
+VTEST(compute_capability_12_0_blackwell_sums_by_the_hopper_rule_measured_on_the_rtx_pro_6000_server) {
+  using namespace vgpu::exec::tc86;
+  refresh_exact(nullptr);
+  for (const char* gpu : {"nvidia/rtx-pro-6000-server", "nvidia/rtx-pro-6000", "nvidia/rtx-pro-6000-max-q", "nvidia/rtx-pro-4500", "nvidia/rtx5090"}) {
+    const DeviceProfile p = load_gpu(gpu);
+    VCHECK_EQ(p.cc_major, 12);
+    VCHECK_EQ(p.cc_minor, 0);
+    if (p.numerics.tensor_sum != vgpu::TensorSum::Hopper) throw vtest::Failure(std::string(gpu) + ": numerics.tensor_sum is not hopper");
+    VCHECK(p.numerics.tensor_sum_chunk == 16 && p.numerics.tensor_sum_chunk_tf32 == 8 && p.numerics.tensor_sum_grid == 26);
+    VCHECK(p.numerics.tensor_sum_published == vgpu::TensorSum::Sequential);   // nothing is left to opt in to
+    const bool card = std::string(gpu) == "nvidia/rtx-pro-6000-server" || std::string(gpu) == "nvidia/rtx5090";   // this model's card was run (the RTX PRO 6000 Server; the RTX 5090 on 2026-12-17, nvidia/tests/data/card/rtx5090/fttn/fit.txt); the others are its compute capability
+    VCHECK(p.provenance_of("numerics.tensor_sum") == (card ? vgpu::Provenance::Measured : vgpu::Provenance::Inferred));
+    VCHECK(sum_model(p) == SumModel::Hopper && sum_rule(p) == &kHopperRule);
+    for (const char* mode : {"published", "force", "1"}) { refresh_exact(mode); VCHECK(sum_model(p) == SumModel::Hopper); }
+    refresh_exact("0");
+    VCHECK(sum_model(p) == SumModel::Sequential && sum_rule(p) == nullptr);
+    refresh_exact(nullptr);
+  }
+  // What the card was held to: the evidence names the card, the driver, the toolkit and the date, and the files of the probes it printed.
+  const std::string ev = load_gpu("nvidia/rtx-pro-6000-server").evidence_of("numerics.tensor_sum");
+  VCHECK_CONTAINS(ev, "card: NVIDIA RTX PRO 6000 Blackwell Server Edition (this model)");
+  VCHECK_CONTAINS(ev, "driver: 595.112.07");
+  VCHECK_CONTAINS(ev, "date: 2026-11-17");
+  VCHECK_CONTAINS(ev, "8,388,608");
+  // The card's six corners are the Hopper rule's, and R3 tells the two rules apart (the Ampere rule gives 0x00411fcd, the card 0x00411fcc).
+  VCHECK_CONTAINS(ev, "0x00411fcc");
+}
+
+// The table itself: which profile takes which model. It is read from the profiles (numerics.tensor_sum), and every profile is held to
+// what the compute-capability table gave it before the property moved there. (A pin changed here needs a card that says so: docs/matrix-numerics.md.)
+VTEST(tc_model_devices) {
+  using namespace vgpu::exec::tc86;
+  // The old table, as it was.
+  for (const auto& cc : {std::pair{7, 5}, std::pair{8, 0}, std::pair{8, 6}, std::pair{8, 9}}) VCHECK(legacy_device_sum_model(cc.first, cc.second) == SumModel::Ampere);
+  VCHECK(legacy_device_sum_model(9, 0) == SumModel::Hopper);
+  for (const auto& cc : {std::pair{7, 0}, std::pair{7, 2}, std::pair{8, 7}, std::pair{10, 0}, std::pair{10, 3}, std::pair{11, 0}, std::pair{12, 0}, std::pair{12, 1}, std::pair{6, 1}})
+    VCHECK(legacy_device_sum_model(cc.first, cc.second) == SumModel::Sequential);
+  // Every NVIDIA profile in the binary has a pin, and its profile says the pin, which is what the old table said of its compute capability:
+  // by default and in each mode of the switch (the four functions the engines call).
+  int nvidia = 0;
+  for (const std::string& id : available_gpus()) {
+    const DeviceProfile p = load_gpu(id);
+    if (p.vendor != "nvidia") {
+      VCHECK(device_sum_model(p) == SumModel::Sequential && published_sum_model(p) == SumModel::Sequential);   // (the AMD engine does not ask)
+      continue;
+    }
+    ++nvidia;
+    const TensorSumPin* pin = nullptr;
+    for (const TensorSumPin& c : kTensorSumPins)
+      if (id == c.gpu) pin = &c;
+    if (!pin) throw vtest::Failure(id + " has no pin in kTensorSumPins");
+    if (device_sum_model(p) != pin->model) throw vtest::Failure(id + ": numerics.tensor_sum is not the pinned model");
+    if (published_sum_model(p) != pin->published) throw vtest::Failure(id + ": numerics.tensor_sum_published is not the pinned model");
+    if (pin->model != (is_volta(id) ? SumModel::Volta : is_hopper_blackwell(id) ? SumModel::Hopper : legacy_device_sum_model(p.cc_major, p.cc_minor))) throw vtest::Failure(id + ": the pin is not what the compute-capability table gave");
+    if (pin->published != (pin->model == SumModel::Sequential ? legacy_published_sum_model(p.cc_major, p.cc_minor) : SumModel::Sequential))
+      throw vtest::Failure(id + ": the published pin is not what the compute-capability table gave");
+    // The numbers written in the profile are the model's.
+    if (const SumRule* r = rule_of(pin->model)) {
+      VCHECK(p.numerics.tensor_sum_chunk == r->chunk && p.numerics.tensor_sum_chunk_tf32 == r->chunk_tf32 && p.numerics.tensor_sum_grid == r->grid);
+    } else {
+      VCHECK(p.numerics.tensor_sum_chunk == 0 && p.numerics.tensor_sum_chunk_tf32 == 0 && p.numerics.tensor_sum_grid == 0);
+    }
+    for (const char* mode : {static_cast<const char*>(nullptr), "0", "force", "published", "1"}) {
+      refresh_exact(mode);
+      const SumModel want = expected_by_old_table(id, parse_mode(mode), p.cc_major, p.cc_minor);
+      if (sum_model(p) != want) throw vtest::Failure(id + ": sum_model differs from the compute-capability table with VGPU_TC_EXACT=" + (mode ? mode : "(unset)"));
+      VCHECK(sum_rule(p) == rule_of(want));
+      VCHECK(applies(p) == (want != SumModel::Sequential));
+      VCHECK_EQ(kernel_kind_bits(p), want == SumModel::Ampere ? 16u : want == SumModel::Hopper ? 32u : want == SumModel::Volta ? 64u : 0u);
+    }
+    refresh_exact(nullptr);
+  }
+  VCHECK_EQ(nvidia, 39);
+  VCHECK_EQ(static_cast<int>(std::size(kTensorSumPins)), 39);
+  // A profile with no numerics section (an Intel part on the PTX engine, a profile built in a test) has the sequential sum, as a
+  // compute capability outside the table had; forced, the RTX 3060's, as before.
+  {
+    const DeviceProfile bare{};
+    refresh_exact(nullptr);
+    VCHECK(sum_model(bare) == SumModel::Sequential && sum_rule(bare) == nullptr && kernel_kind_bits(bare) == 0u);
+    refresh_exact("published");
+    VCHECK(sum_model(bare) == SumModel::Sequential);
+    refresh_exact("force");
+    VCHECK(sum_model(bare) == SumModel::Ampere);
+    refresh_exact(nullptr);
+  }
+  VCHECK(rule_of(SumModel::Sequential) == nullptr);
+  VCHECK(rule_of(SumModel::Ampere)->chunk == 8 && rule_of(SumModel::Ampere)->chunk_tf32 == 4 && rule_of(SumModel::Ampere)->grid == 25);
+  VCHECK(rule_of(SumModel::Hopper)->chunk == 16 && rule_of(SumModel::Hopper)->chunk_tf32 == 8 && rule_of(SumModel::Hopper)->grid == 26);
+  VCHECK(rule_of(SumModel::Volta)->chunk == 4 && rule_of(SumModel::Volta)->chunk_tf32 == 4 && rule_of(SumModel::Volta)->grid == 24);
+  VCHECK_EQ(parse_mode(nullptr), static_cast<int>(kModeDevice));
+  VCHECK_EQ(parse_mode("1"), static_cast<int>(kModeDevice));
+  VCHECK_EQ(parse_mode(""), static_cast<int>(kModeDevice));
+  VCHECK_EQ(parse_mode("0"), static_cast<int>(kModeOff));
+  VCHECK_EQ(parse_mode("force"), static_cast<int>(kModeForce));
+  VCHECK_EQ(parse_mode("published"), static_cast<int>(kModePublished));
+  // What the literature gives the devices we have not measured: Blackwell the Hopper numbers, nothing for the rest.
+  VCHECK(legacy_published_sum_model(10, 0) == SumModel::Hopper && legacy_published_sum_model(12, 0) == SumModel::Hopper);
+  for (const auto& cc : {std::pair{7, 0}, std::pair{8, 7}, std::pair{10, 3}, std::pair{10, 7}, std::pair{11, 0}, std::pair{12, 1}})
+    VCHECK(legacy_published_sum_model(cc.first, cc.second) == SumModel::Sequential);
+  // (The old table's published Hopper numbers for 10.0 and 12.0 are in force by default now: no profile has one left to opt in to.)
+  for (const char* gpu : {"nvidia/b200", "nvidia/gb200", "nvidia/rtx-pro-6000", "nvidia/rtx-pro-6000-server", "nvidia/rtx5090", "nvidia/b300", "nvidia/vr200",
+                          "nvidia/thor", "nvidia/gb10", "nvidia/h100", "nvidia/rtx3060"})
+    VCHECK(published_sum_model(load_gpu(gpu)) == SumModel::Sequential);
 }
 
 // Blocks run on several host threads by default, so an atomic that is only
@@ -2355,6 +2734,57 @@ DONE:
     VCHECK_EQ(e.mem.load_scalar(out + l * 4, 4), uint64_t{0xFFFF0000});
 }
 
+VTEST(group_ballots_at_two_sites_rendezvous_and_reach_the_barrier) {
+  // Groups of 4 lanes vote with their own mask, but the lanes of one group sit at two copies of the
+  // ballot (the compiler tail-duplicates it into both arms of an if). On an RTX 3060 (sm_86, CUDA 13.0)
+  // every lane gets its whole group's ballot, and the bar.sync after them is reached. The simulator ran
+  // the first copy for its lanes alone, then the barrier found the other lanes parked at a ballot that
+  // nothing could complete: "bar.sync cannot be reached by every lane of the warp" (issue #574).
+  std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<6>;
+    .reg .pred %p<6>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %laneid;
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    and.b32 %r2, %r1, 28;
+    mov.u32 %r3, 15;
+    shl.b32 %r4, %r3, %r2;
+    mul.lo.u32 %r5, %r1, 7;
+    add.u32 %r5, %r5, 3;
+    rem.u32 %r5, %r5, 5;
+    setp.gt.u32 %p1, %r5, 1;
+    setp.gt.u32 %p2, %r5, 1;
+    and.b32 %r6, %r1, 1;
+    setp.ne.u32 %p3, %r6, 0;
+    @%p3 bra ODD;
+    vote.sync.ballot.b32 %r7, %p1, %r4;
+    bra.uni JOIN;
+ODD:
+    vote.sync.ballot.b32 %r7, %p2, %r4;
+JOIN:
+    st.global.u32 [%rd4], %r7;
+    bar.sync 0;
+    ret;
+}
+)";
+  Env e;
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  // Card output, lane group by group (probe in the issue's shape, run on the 3060).
+  const uint32_t want[8] = {0x0000000d, 0x000000a0, 0x00000500, 0x0000b000,
+                            0x00060000, 0x00d00000, 0x0a000000, 0x50000000};
+  for (uint32_t l = 0; l < 32; ++l)
+    VCHECK_EQ(e.mem.load_scalar(out + l * 4, 4), uint64_t{want[l / 4]});
+}
+
 // ---- counters derived from the addresses themselves ----
 //
 // Every expected number below is worked out by hand from the access pattern,
@@ -2708,6 +3138,10 @@ static const char* kGlobalRaceKernel = R"(
     // Every thread does a non-atomic increment of the same word, 8 times.
     // With any interleaving at all, updates are lost.
     mov.u32 %r5, 0;
+    // A warp's first global store ends its turn (see run_warp_until_yield),
+    // which would interleave the warps by itself. A store to another word
+    // spends it, so the loop below runs as the deterministic order always ran it.
+    st.global.u32 [%rd2+8], %r5;
 LOOP:
     ld.global.u32 %r1, [%rd2];
     add.s32 %r2, %r1, 1;
@@ -2729,6 +3163,38 @@ static uint64_t run_global_race(Env& e, const ptx::Module& m, vgpu::exec::Schedu
   cfg.scheduler_seed = seed;
   exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
   return e.mem.load_scalar(out, 4);
+}
+
+// Every thread of a block adds one to the same word in place, as Triton's
+// `step += 1` on a one-element tensor does. The warps race by the letter of
+// the memory model, but on a card they all issue their loads before the first
+// store lands, so the word goes up by one. Run to the end one warp at a time,
+// warp k would load what warps 0..k-1 stored and the word would go up by the
+// number of warps; a compiled Adam step then used step 8 for its bias
+// corrections (the PyTorch sweep's torch.compile optimizer-step check).
+VTEST(every_thread_adding_one_to_the_same_word_adds_one_not_one_per_warp) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    ld.global.u32 %r1, [%rd2];
+    add.s32 %r2, %r1, 1;
+    st.global.u32 [%rd2], %r2;
+    ret;
+}
+)");
+  for (uint32_t threads : {32u, 64u, 256u, 1024u}) {
+    uint64_t out = e.mem.alloc(16);
+    e.mem.store_scalar(out, 4, 5);
+    LaunchConfig cfg;
+    cfg.block = {threads, 1, 1};
+    exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+    VCHECK_EQ(e.mem.load_scalar(out, 4), uint64_t{6});
+  }
 }
 
 VTEST(the_same_seed_replays_the_same_execution) {
@@ -4005,7 +4471,11 @@ VTEST(approximate_division_and_ftz_as_documented) {
       {"div.approx.f32 %r4, %r1, %r2", 0x3cae08fc, 0x41e66e7d, 0x3a415888},
       {"div.approx.ftz.f32 %r4, %r1, %r2", 0xbdbe23cc, 0xc0585d1d, 0x3ce0f8db},
       {"div.approx.f32 %r4, %r1, %r2", 0xbc8141ad, 0x439d254c, 0xb852911f},
-      {"div.full.f32 %r4, %r1, %r2", 0x3cae08fc, 0x41e66e7d, 0x3a415887},
+      // div.full.f32 is a * MUFU.RCP(b) too in what ptxas 13.0 makes of it (FMUL after MUFU.RCP, the operands scaled only where
+      // |b| is above 2^126 or subnormal): an RTX 3060 gives 0x3a415888 here (tools/numerics/mufu_forms.cu's kernel, run
+      // 2026-11-15), as for div.approx. The value pinned before, 0x3a415887, was the exact quotient, which the interpreter
+      // computed while it took div.full's documented error bound as licence to divide exactly (and computes with VGPU_MUFU_EXACT=0).
+      {"div.full.f32 %r4, %r1, %r2", 0x3cae08fc, 0x41e66e7d, 0x3a415888},
       // 2^126 < |b| < 2^128: a zero signed as the quotient, NaN for an infinite a.
       {"div.approx.f32 %r4, %r1, %r2", 0x3f800000, 0x7ec00000, 0},
       {"div.approx.f32 %r4, %r1, %r2", 0x3f800000, 0xff000000, 0x80000000},
@@ -4609,7 +5079,7 @@ VTEST(a_cluster_that_does_not_tile_the_grid_is_refused) {
   cfg.block = {1, 1, 1};
   cfg.cluster = {2, 1, 1};
   auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {}, e.mem, e.prof));
-  VCHECK(err.code() == Err::LaunchConfig);
+  VCHECK(err.code() == Err::LaunchCluster);
   VCHECK_CONTAINS(err.what(), "not a multiple of the cluster");
 }
 
@@ -4626,7 +5096,7 @@ VTEST(clusters_need_hopper) {
   cfg.block = {1, 1, 1};
   cfg.cluster = {2, 1, 1};
   auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {}, e.mem, e.prof));
-  VCHECK(err.code() == Err::LaunchConfig);
+  VCHECK(err.code() == Err::LaunchCluster);
   VCHECK_CONTAINS(err.what(), "compute capability 9.0");
 }
 
@@ -5301,7 +5771,7 @@ struct SurfCase {
 // is the instruction up to its operands, e.g. "suld.b.2d.b32.clamp"; loads
 // write their first component to out[thread].
 std::vector<uint32_t> surf_run(const std::string& access, const TextureDesc& d, const std::vector<SurfCase>& cs,
-                               Env& e, uint64_t data) {
+                               Env& e, uint64_t data, bool bare = false) {
   const bool load = access.rfind("suld", 0) == 0;
   const bool layered = access.find(".a1d") != std::string::npos || access.find(".a2d") != std::string::npos;
   const bool v4 = access.find(".v4") != std::string::npos;
@@ -5309,7 +5779,8 @@ std::vector<uint32_t> surf_run(const std::string& access, const TextureDesc& d, 
   std::string coords = layered ? "%r13, %r10" : "%r10";
   if (dims >= 2) coords += ", %r11";
   if (dims == 3 || (layered && dims == 2)) coords += ", %r12, %r12";
-  const std::string regs = v4 ? "{%r20, %r21, %r22, %r23}" : "{%r20}";
+  // `bare`: the scalar access with no vector suffix writes its register with no braces, as NVRTC does.
+  const std::string regs = v4 ? "{%r20, %r21, %r22, %r23}" : bare ? "%r20" : "{%r20}";
   std::string ptx = std::string(kHeader) + R"(
 .visible .entry k(.param .u64 s, .param .u64 c, .param .u64 out)
 {
@@ -5400,6 +5871,65 @@ VTEST(surface_clamp_and_zero_2d_as_an_rtx_3060_reads_them) {
   std::vector<uint32_t> b8 = surf_run("suld.b.2d.b8.clamp", d, c8, e, data);
   for (uint32_t& v : b8) v &= 0xFF;
   VCHECK_EQ(hex_list(b8), hex_list({0, 0, 0, 0x10, 0x10, 0, 0, 0, 0, 0, 0}));
+}
+
+// A scalar access (no .v2/.v4 suffix) names its one register without braces -- NVRTC writes
+// `suld.b.2d.b32.zero %f1, [...]` and `sust.b.2d.b32.zero [...], %f1`, as LuisaCompute's CUDA backend
+// emits them for a read or write of one 32-bit channel -- and means what the braced one-element list means.
+VTEST(scalar_surface_accesses_without_braces_match_the_braced_form) {
+  Env e;
+  const uint64_t data = e.mem.alloc(128);
+  for (uint32_t i = 0; i < 32; ++i) e.mem.store_scalar(data + 4 * i, 4, 0x1000u * (i / 8) + i % 8);
+  const TextureDesc d = surf_desc(8, 4);
+  const SurfCase cs[] = {{-4, 1, 0, 0}, {0, 0, 0, 0}, {4, 3, 0, 0}, {28, 2, 0, 0}, {32, 1, 0, 0}, {20, 9, 0, 0}};
+  const std::vector<SurfCase> all(std::begin(cs), std::end(cs));
+  for (const char* policy : {".clamp", ".zero"}) {
+    const std::string load = std::string("suld.b.2d.b32") + policy;
+    VCHECK_EQ(hex_list(surf_run(load, d, all, e, data, /*bare=*/true)), hex_list(surf_run(load, d, all, e, data)));
+  }
+  // The store writes the same texel either way.
+  for (int bare = 0; bare < 2; ++bare) {
+    Env e2;
+    const uint64_t at = e2.mem.alloc(128);
+    for (uint32_t i = 0; i < 32; ++i) e2.mem.store_scalar(at + 4 * i, 4, 0x1000u * (i / 8) + i % 8);
+    surf_run("sust.b.2d.b32.zero", surf_desc(8, 4), {{28, 1, 0, 0}}, e2, at, bare != 0);
+    for (uint32_t i = 0; i < 32; ++i) {
+      const bool here = i == 8 + 7;
+      VCHECK_EQ(e2.mem.load_scalar(at + 4 * i, 4), here ? uint64_t{0xABCD0000u} : uint64_t{0x1000u * (i / 8) + i % 8});
+    }
+  }
+}
+
+// A vector suffix and the registers named must agree.
+VTEST(a_surface_access_whose_registers_disagree_with_its_vector_suffix_is_refused) {
+  for (const char* body : {"suld.b.2d.v4.b32.zero %r1, [%rd1, {%r2, %r3}];",
+                           "suld.b.2d.b32.zero {%r1, %r2}, [%rd1, {%r2, %r3}];",
+                           "sust.b.2d.v2.b32.zero [%rd1, {%r2, %r3}], %r1;",
+                           "sust.b.2d.b32.zero [%rd1, {%r2, %r3}], {%r1, %r2};"}) {
+    std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 s)
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [s];
+    mov.u32 %r2, 0;
+    mov.u32 %r3, 0;
+    )" + body + R"(
+    ret;
+}
+)";
+    bool refused = false;
+    try {
+      auto m = ptx::parse(ptx);
+      Env e;
+      LaunchConfig cfg;
+      cfg.block = {1, 1, 1};
+      exec::launch(m.entries[0], cfg, {arg_u64(9)}, e.mem, e.prof);
+    } catch (const Error&) {
+      refused = true;
+    }
+    VCHECK(refused);
+  }
 }
 
 // Stores land where a load would read (.clamp) or not at all (.zero).
@@ -5637,16 +6167,21 @@ VTEST(tex_linear_filtering_matches_hardware) {
 }
 
 // Signed 8-bit normalized texels are refused under a linear filter, by name.
-VTEST(tex_linear_filtering_refuses_signed_8bit_normalized) {
+// Linear filtering of signed 8-bit normalized texels is implemented (it was
+// refused until the exact blend was fitted to an RTX 3060, see the blend in
+// interpreter.cpp). At a texel's centre all the weight is on that texel, and
+// the result is the texel's 16-bit form over 32767 -- the same figures the
+// card gathers with tld4 (64 is 16513/32767, -64 is -16512/32767).
+VTEST(tex_linear_filtering_of_signed_8bit_normalized_hits_the_card_figures) {
   std::string ptx = std::string(kHeader) + R"(
-.visible .entry k(.param .u64 t, .param .u64 out)
+.visible .entry k(.param .u64 t, .param .f32 x, .param .u64 out)
 {
     .reg .f32 %f<8>;
     .reg .b64 %rd<4>;
     ld.param.u64 %rd1, [t];
     ld.param.u64 %rd2, [out];
     cvta.to.global.u64 %rd3, %rd2;
-    mov.f32 %f5, 0f3FC00000;
+    ld.param.f32 %f5, [x];
     tex.1d.v4.f32.f32 {%f1, %f2, %f3, %f4}, [%rd1, {%f5}];
     st.global.f32 [%rd3], %f1;
     ret;
@@ -5655,6 +6190,8 @@ VTEST(tex_linear_filtering_refuses_signed_8bit_normalized) {
   Env e;
   auto m = ptx::parse(ptx);
   const uint64_t out = e.mem.alloc(16), data = e.mem.alloc(16);
+  const int8_t s8[4] = {64, -64, 64, -64};
+  e.mem.write(data, s8, 4);
   TextureTable tex;
   TextureDesc d;
   d.base = data;
@@ -5667,8 +6204,14 @@ VTEST(tex_linear_filtering_refuses_signed_8bit_normalized) {
   tex[0x42] = d;
   LaunchConfig cfg;
   cfg.textures = &tex;
-  auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {arg_u64(0x42), arg_u64(out)}, e.mem, e.prof));
-  VCHECK_CONTAINS(err.message(), "signed 8-bit normalized");
+  auto run = [&](float x) {
+    std::vector<uint8_t> xa(4);
+    std::memcpy(xa.data(), &x, 4);
+    exec::launch(m.entries[0], cfg, {arg_u64(0x42), xa, arg_u64(out)}, e.mem, e.prof);
+    return static_cast<uint32_t>(e.mem.load_scalar(out, 4));
+  };
+  VCHECK_EQ(run(0.5f), 0x3f010302u);   // texel 0: 64
+  VCHECK_EQ(run(1.5f), 0xbf010102u);   // texel 1: -64
 }
 
 // Wrap and mirror are defined for normalized coordinates only; with
@@ -5981,21 +6524,90 @@ VTEST(tex_mipmapped_level_of_detail_matches_hardware) {
   }
 }
 
-// tex.grad is refused by name: the level of detail comes from the GPU's
-// approximate log2 and length units, which are not documented.
-VTEST(tex_grad_is_refused_by_name) {
+// tex.grad is implemented for 1D, 2D and 3D textures of any size (the level of detail the card derives from
+// gradients: nvidia/docs/textures.md, texture_grad.hpp). What is still refused, each by name: gradient vectors
+// shorter than the texture's dimensions (when the PTX is read), a texture with maxAnisotropy above 1 and a
+// mipmapped cube texture (when the fetch is made).
+VTEST(tex_grad_refuses_gradients_shorter_than_the_texture_when_read) {
   const std::string ptx = std::string(kHeader) + R"(
 .visible .entry k(.param .u64 t)
 {
     .reg .f32 %f<12>;
     .reg .b64 %rd<2>;
     ld.param.u64 %rd1, [t];
-    tex.grad.2d.v4.f32.f32 {%f1, %f2, %f3, %f4}, [%rd1, {%f5, %f6}], {%f7, %f8}, {%f9, %f10};
+    tex.grad.2d.v4.f32.f32 {%f1, %f2, %f3, %f4}, [%rd1, {%f5, %f6}], {%f7}, {%f9, %f10};
     ret;
 }
 )";
   auto err = VCAPTURE(Error, ptx::parse(ptx));
   VCHECK_CONTAINS(err.message(), "tex.grad");
+}
+
+namespace {
+// A kernel that does one tex.grad fetch of a 2D texture, and one of a cube texture.
+const char* const kTexGradKernels = R"(
+.visible .entry k2d(.param .u64 t)
+{
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd1, [t];
+    mov.f32 %f5, 0f3F000000;
+    mov.f32 %f7, 0f3C000000;
+    tex.grad.2d.v4.f32.f32 {%f1, %f2, %f3, %f4}, [%rd1, {%f5, %f5}], {%f7, %f7}, {%f7, %f7};
+    ret;
+}
+.visible .entry kcube(.param .u64 t)
+{
+    .reg .f32 %f<12>;
+    .reg .b64 %rd<2>;
+    ld.param.u64 %rd1, [t];
+    mov.f32 %f5, 0f3F800000;
+    mov.f32 %f6, 0f00000000;
+    mov.f32 %f7, 0f3C000000;
+    tex.grad.cube.v4.f32.f32 {%f1, %f2, %f3, %f4}, [%rd1, {%f5, %f6, %f6, %f6}], {%f7, %f7, %f7, %f7}, {%f7, %f7, %f7, %f7};
+    ret;
+}
+)";
+
+TextureDesc grad_test_texture(Env& e, bool cube) {
+  TextureDesc d;
+  d.width = 8;
+  d.height = 8;
+  d.cubemap = cube;
+  d.kind = ChannelKind::Float;
+  d.channel_bits[0] = 32;
+  d.texel_bytes = 4;
+  d.pitch_bytes = 32;
+  d.normalized_coords = true;
+  d.mip_levels = 1;
+  d.level_base[0] = e.mem.alloc(8 * 8 * (cube ? 6 : 1) * 4);
+  d.base = d.level_base[0];
+  return d;
+}
+}  // namespace
+
+VTEST(tex_grad_refuses_a_texture_with_anisotropy_above_one_by_name) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + kTexGradKernels);
+  TextureDesc d = grad_test_texture(e, false);
+  d.max_anisotropy = 2;
+  TextureTable tex;
+  tex[0x97] = d;
+  LaunchConfig cfg;
+  cfg.textures = &tex;
+  auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {arg_u64(0x97)}, e.mem, e.prof));
+  VCHECK_CONTAINS(err.message(), "maxAnisotropy above 1");
+}
+
+VTEST(tex_grad_refuses_a_mipmapped_cube_texture_by_name) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + kTexGradKernels);
+  TextureTable tex;
+  tex[0x98] = grad_test_texture(e, true);
+  LaunchConfig cfg;
+  cfg.textures = &tex;
+  auto err = VCAPTURE(Error, exec::launch(m.entries[1], cfg, {arg_u64(0x98)}, e.mem, e.prof));
+  VCHECK_CONTAINS(err.message(), "tex.grad on a cube texture");
 }
 
 // tld4 (texture gather) against a table recorded on an RTX 3060: a 3x3
@@ -6784,6 +7396,101 @@ DONE:
   VCHECK(err.code() == Err::DataRace);
 }
 
+// Atomics from different warps on one word between two barriers are ordered by the hardware: not a race. An atomic against a plain
+// access of that word is one (issue #700). `body` runs between the barriers, in every thread; %r1 is the thread id, %r2 the word.
+static std::string atomics_kernel(const std::string& body) {
+  return std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<6>;
+    .reg .pred %p<3>;
+    .shared .align 4 .b8 tile[256];
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r2, tile;
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra SKIP0;
+    mov.u32 %r3, 0;
+    st.shared.u32 [%r2], %r3;
+SKIP0:
+    bar.sync 0;
+)" + body + R"(
+    bar.sync 0;
+    @%p1 bra DONE;
+    ld.shared.u32 %r4, [%r2];
+    st.global.u32 [%rd2], %r4;
+DONE:
+    ret;
+}
+)";
+}
+
+static uint64_t run_atomics_kernel(const std::string& body, const char* mode = "1") {
+  Env e;
+  auto m = ptx::parse(atomics_kernel(body));
+  uint64_t out = e.mem.alloc(64);
+  LaunchConfig cfg;
+  cfg.block = {64, 1, 1};   // two warps
+  setenv("VGPU_RACE", mode, 1);
+  try {
+    exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  } catch (...) {
+    unsetenv("VGPU_RACE");
+    throw;
+  }
+  unsetenv("VGPU_RACE");
+  return e.mem.load_scalar(out, 4);
+}
+
+VTEST(shared_atomics_from_two_warps_are_not_a_race) {
+  VCHECK_EQ(run_atomics_kernel("    atom.shared.max.s32 %r5, [%r2], %r1;\n"), uint64_t{63});
+  VCHECK_EQ(run_atomics_kernel("    red.shared.max.s32 [%r2], %r1;\n"), uint64_t{63});
+  VCHECK_EQ(run_atomics_kernel("    atom.shared.add.u32 %r5, [%r2], 1;\n", "2"), uint64_t{64});
+}
+
+VTEST(a_plain_store_or_load_beside_another_warps_atomic_is_still_a_race) {
+  // Warp 0 does the atomic, warp 1 the plain access, in the same phase.
+  const std::string guard0 = "    setp.gt.u32 %p2, %r1, 31;\n";
+  for (const char* plain : {"st.shared.u32 [%r2], %r1;", "ld.shared.u32 %r6, [%r2];"}) {
+    for (bool atomic_first : {true, false}) {
+      const std::string a = "    @!%p2 red.shared.add.u32 [%r2], 1;\n";
+      const std::string b = std::string("    @%p2 ") + plain + "\n";
+      auto err = VCAPTURE(Error, run_atomics_kernel(guard0 + (atomic_first ? a + b : b + a)));
+      VCHECK(err.code() == Err::DataRace);
+    }
+  }
+}
+
+VTEST(plain_stores_to_one_word_stay_a_race_when_atomics_are_exempt) {
+  auto err = VCAPTURE(Error, run_atomics_kernel("    st.shared.u32 [%r2], %r1;\n"));
+  VCHECK(err.code() == Err::DataRace);
+  VCHECK_CONTAINS(err.what(), "write-write race");
+}
+
+VTEST(atomics_after_the_barrier_that_ordered_a_plain_store_are_not_a_race) {
+  // The plain store before the first barrier is ordered by it, as before.
+  VCHECK_EQ(run_atomics_kernel("    red.shared.add.u32 [%r2], 1;\n"), uint64_t{64});
+}
+
+VTEST(race_continue_prints_the_race_and_lets_the_launch_finish) {
+  const std::string racy = "    st.shared.u32 [%r2], %r1;\n";
+  setenv("VGPU_RACE_CONTINUE", "1", 1);
+  uint64_t got = 0;
+  try {
+    got = run_atomics_kernel(racy);
+  } catch (...) {
+    unsetenv("VGPU_RACE_CONTINUE");
+    throw;
+  }
+  unsetenv("VGPU_RACE_CONTINUE");
+  VCHECK(got <= 63);   // one of the stores won
+  // And without it the same kernel stops, as before.
+  auto err = VCAPTURE(Error, run_atomics_kernel(racy));
+  VCHECK(err.code() == Err::DataRace);
+}
+
 VTEST(one_warp_reusing_its_own_shared_words_is_not_a_race) {
   // A warp racing with itself is impossible: its own accesses are ordered by
   // the program. A detector that keyed on the word alone would say otherwise.
@@ -7144,6 +7851,66 @@ VTEST(cvt_float_to_64bit_int_saturates_at_the_limits) {
   VCHECK_EQ(e.mem.load_scalar(out + 24, 8), 0xffffffffffffffffull);   // 2^64 -> u64 max
   VCHECK_EQ(e.mem.load_scalar(out + 32, 8), 0x8000000000000000ull);   // -inf -> s64 min
   VCHECK_EQ(e.mem.load_scalar(out + 40, 8), 0x8000000000000000ull);   // NaN -> the sign bit (an RTX 3060)
+}
+
+// PTX the parser must take: ld.weak/st.weak (the explicit spelling of the default semantics, GiMMiK's
+// loads and stores), and a .reg range past 65,536 (nvcc's unrolled field arithmetic declares 125,511;
+// ptxas allocates physical registers and counts only the ones a kernel uses).
+VTEST(weak_ld_st_and_huge_register_ranges_parse) {
+  const std::string body = std::string(kHeader) + ".visible .entry k(.param .u64 out)\n{\n"
+      "    .reg .b64 %rd<2>;\n    .reg .f64 %fd<2>;\n    .reg .b64 %big<125511>;\n"
+      "    ld.param.u64 %rd0, [out];\n"
+      "    ld.weak.global.cg.f64 %fd0, [%rd0];\n    st.weak.global.f64 [%rd0], %fd0;\n"
+      "    mov.u64 %big125510, 7;\n    ret;\n}\n";
+  const ptx::Module m = ptx::parse(body);
+  VCHECK_EQ(m.entries.size(), size_t(1));
+  // A word that is no directive is a syntax error (INVALID_PTX), not valid PTX this engine lacks.
+  auto err = VCAPTURE(Error, ptx::parse(std::string(kHeader) + "this is not valid ptx\n"));
+  VCHECK(err.code() == Err::PtxParse);
+}
+
+// The explicit .param state spaces (PTX ISA 8.3): ld.param::entry reads a kernel's parameter (jax 0.12's XLA writes it,
+// #589), ld.param::func and st.param::func a device function's, as ld.param and st.param do. A kernel's parameters are
+// read-only, so st.param::entry is refused (ptxas: "Illegal modifier '::entry' for instruction 'st'").
+VTEST(ld_param_entry_and_func_state_spaces) {
+  const std::string ptx = std::string(kHeader) + R"(
+.func (.param .b32 r) f(.param .b32 a)
+{
+    .reg .b32 %r<3>;
+    ld.param::func.b32 %r1, [a];
+    add.s32 %r2, %r1, 1;
+    st.param::func.b32 [r], %r2;
+    ret;
+}
+.visible .entry k(.param .u64 p, .param .u32 x)
+{
+    .reg .b64 %rd<3>;
+    .reg .b32 %r<4>;
+    ld.param::entry.u64 %rd1, [p];
+    ld.param::entry.u32 %r1, [x];
+    {
+    .param .b32 pa;
+    .param .b32 pr;
+    st.param.b32 [pa], %r1;
+    call (pr), f, (pa);
+    ld.param.b32 %r2, [pr];
+    }
+    st.global.u32 [%rd1], %r2;
+    ret;
+}
+)";
+  const ptx::Module m = ptx::parse(ptx);
+  Env e;
+  const uint64_t out = e.mem.alloc(4);
+  const uint32_t x = 41;
+  std::vector<uint8_t> ax(4);
+  std::memcpy(ax.data(), &x, 4);
+  exec::launch(m.entries[0], LaunchConfig{}, {arg_u64(out), ax}, e.mem, e.prof);
+  VCHECK_EQ(e.mem.load_scalar(out, 4), 42ull);
+  auto err = VCAPTURE(Error, ptx::parse(std::string(kHeader) +
+                                        ".visible .entry k(.param .u32 x)\n{\n    .reg .b32 %r<2>;\n"
+                                        "    mov.u32 %r1, 1;\n    st.param::entry.u32 [x], %r1;\n    ret;\n}\n"));
+  VCHECK_CONTAINS(err.what(), "param::entry");
 }
 
 // Malformed PTX gets a precise parse error, never a crash, a wrong register or
@@ -8058,6 +8825,448 @@ WAIT:
   cfg.block = {32, 1, 1};
   exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
   for (uint64_t lane = 0; lane < 32; ++lane) VCHECK_EQ(e.mem.load_scalar(out + lane * 4, 4), uint64_t{3000});
+}
+
+// ---- brx.idx and the lists it indexes ----
+
+namespace {
+// What nvcc writes for a dense switch: the table is a label with a
+// .branchtargets directive, and brx.idx takes the label. Each case computes a
+// different value and they meet again at DONE.
+const char* kSwitchPtx = R"(
+.visible .entry k(.param .u64 out, .param .u32 sel_mask)
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [out];
+    ld.param.u32 %r5, [sel_mask];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    and.b32 %r2, %r1, %r5;
+    mov.u32 %r3, 1000;
+$L__BRX_0:
+    .branchtargets
+    $L__CASE0, $L__CASE1, $L__CASE2, $L__CASE3;
+    brx.idx %r2, $L__BRX_0;
+$L__CASE0:
+    add.u32 %r3, %r3, 10;
+    bra.uni $L__DONE;
+$L__CASE1:
+    add.u32 %r3, %r3, 20;
+    bra.uni $L__DONE;
+$L__CASE2:
+    add.u32 %r3, %r3, 30;
+    bra.uni $L__DONE;
+$L__CASE3:
+    add.u32 %r3, %r3, 40;
+$L__DONE:
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r3;
+    ret;
+}
+)";
+}  // namespace
+
+VTEST(brx_idx_sends_each_lane_to_the_entry_its_index_picks) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + kSwitchPtx);
+  uint64_t out = e.mem.alloc(64 * 4);
+  LaunchConfig cfg;
+  cfg.block = {64, 1, 1};   // two warps, every lane choosing by tid & 3
+  std::vector<uint8_t> mask(4, 0);
+  mask[0] = 3;
+  exec::launch(m.entries[0], cfg, {arg_u64(out), mask}, e.mem, e.prof);
+  for (uint64_t t = 0; t < 64; ++t)
+    VCHECK_EQ(e.mem.load_scalar(out + t * 4, 4), 1000 + 10 * ((t & 3) + 1));
+}
+
+VTEST(brx_idx_with_one_index_for_the_whole_warp_does_not_diverge) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + kSwitchPtx);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  std::vector<uint8_t> mask(4, 0);   // tid & 0 == 0: every lane takes entry 0
+  exec::launch(m.entries[0], cfg, {arg_u64(out), mask}, e.mem, e.prof);
+  for (uint64_t t = 0; t < 32; ++t) VCHECK_EQ(e.mem.load_scalar(out + t * 4, 4), uint64_t{1010});
+}
+
+VTEST(a_predicated_brx_idx_leaves_the_other_lanes_to_fall_through) {
+  std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r3, 7;
+    setp.lt.u32 %p1, %r1, 8;
+    shr.u32 %r2, %r1, 2;
+tbl:
+    .branchtargets A, B;
+    @%p1 brx.idx %r2, tbl;
+    mov.u32 %r3, 99;     // lanes 8 and up come here, then skip the cases
+    bra.uni DONE;
+A:
+    mov.u32 %r3, 100;
+    bra.uni DONE;
+B:
+    mov.u32 %r3, 200;
+DONE:
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r3;
+    ret;
+}
+)";
+  Env e;
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  for (uint64_t t = 0; t < 32; ++t)
+    VCHECK_EQ(e.mem.load_scalar(out + t * 4, 4), t < 4 ? 100u : t < 8 ? 200u : 99u);
+}
+
+VTEST(brx_idx_drives_a_loop_through_a_backward_entry) {
+  // A state machine: each lane runs its own number of trips round the loop
+  // by indexing back to the top until its counter is spent.
+  std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<6>;
+    .reg .pred %p<2>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    mov.u32 %r3, 0;
+    mov.u32 %r4, 0;
+tbl:
+    .branchtargets EXIT, TOP;
+TOP:
+    add.u32 %r3, %r3, 5;
+    add.u32 %r4, %r4, 1;
+    setp.lt.u32 %p1, %r4, %r1;
+    selp.u32 %r2, 1, 0, %p1;
+    brx.idx %r2, tbl;
+EXIT:
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r3;
+    ret;
+}
+)";
+  Env e;
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  for (uint64_t t = 0; t < 32; ++t) VCHECK_EQ(e.mem.load_scalar(out + t * 4, 4), 5 * (t ? t : 1));
+}
+
+VTEST(brx_idx_past_the_end_of_its_list_is_refused_by_name) {
+  Env e;
+  auto m = ptx::parse(std::string(kHeader) + kSwitchPtx);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  std::vector<uint8_t> mask(4, 0);
+  mask[0] = 7;   // tid & 7 reaches 4 on lane 4: the list has four entries
+  auto err = VCAPTURE(Error, exec::launch(m.entries[0], cfg, {arg_u64(out), mask}, e.mem, e.prof));
+  VCHECK(err.code() == Err::OutOfBounds);
+  VCHECK_CONTAINS(err.what(), "brx.idx index 4");
+  VCHECK_CONTAINS(err.what(), "$L__BRX_0");
+}
+
+VTEST(brx_idx_needs_a_declared_list_of_defined_labels) {
+  const std::string head = std::string(kHeader) + ".visible .entry k()\n{\n .reg .b32 %r<2>;\n mov.u32 %r1, 0;\n";
+  auto e1 = VCAPTURE(Error, ptx::parse(head + " brx.idx %r1, nowhere;\n ret;\n}\n"));
+  VCHECK(e1.code() == Err::PtxParse);
+  VCHECK_CONTAINS(e1.what(), "no .branchtargets declares");
+  auto e2 = VCAPTURE(Error, ptx::parse(head + "tbl:\n .branchtargets A, MISSING;\nA:\n brx.idx %r1, tbl;\n ret;\n}\n"));
+  VCHECK(e2.code() == Err::PtxParse);
+  VCHECK_CONTAINS(e2.what(), "undefined label 'MISSING'");
+  auto e3 = VCAPTURE(Error, ptx::parse(head + " .branchtargets A;\nA:\n ret;\n}\n"));
+  VCHECK(e3.code() == Err::PtxParse);
+  VCHECK_CONTAINS(e3.what(), "must follow the label");
+  auto e4 = VCAPTURE(Error, ptx::parse(head + "tbl:\n .branchtargets A;\n A:\n brx.idx.foo %r1, tbl;\n ret;\n}\n"));
+  VCHECK(e4.code() == Err::UnsupportedPtx);
+}
+
+VTEST(brx_idx_works_inside_a_device_function) {
+  std::string ptx = std::string(kHeader) + R"(
+.func (.param .b32 r) pick(.param .b32 a)
+{
+    .reg .b32 %r<4>;
+    ld.param.b32 %r1, [a];
+    and.b32 %r1, %r1, 1;
+    mov.u32 %r2, 0;
+tbl:
+    .branchtargets ODD, EVEN;
+    brx.idx %r1, tbl;
+ODD:
+    mov.u32 %r2, 11;
+    bra.uni OUT;
+EVEN:
+    mov.u32 %r2, 22;
+OUT:
+    st.param.b32 [r], %r2;
+    ret;
+}
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<6>;
+    ld.param.u64 %rd1, [out];
+    cvta.to.global.u64 %rd2, %rd1;
+    mov.u32 %r1, %tid.x;
+    {
+    .param .b32 a0;
+    st.param.b32 [a0], %r1;
+    .param .b32 r0;
+    call (r0), pick, (a0);
+    ld.param.b32 %r2, [r0];
+    }
+    mul.wide.u32 %rd3, %r1, 4;
+    add.s64 %rd4, %rd2, %rd3;
+    st.global.u32 [%rd4], %r2;
+    ret;
+}
+)";
+  Env e;
+  auto m = ptx::parse(ptx);
+  const ptx::EntryFn* k = nullptr;
+  for (const auto& f : m.entries) if (f.name == "k") k = &f;
+  VCHECK(k != nullptr);
+  uint64_t out = e.mem.alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(*k, cfg, {arg_u64(out)}, e.mem, e.prof);
+  for (uint64_t t = 0; t < 32; ++t) VCHECK_EQ(e.mem.load_scalar(out + t * 4, 4), t & 1 ? 22u : 11u);
+}
+
+VTEST(a_calltargets_list_names_the_functions_an_indirect_call_may_reach) {
+  std::string ptx = std::string(kHeader) + R"(
+.func (.param .b32 r) twice(.param .b32 a)
+{
+  .reg .b32 %r<3>;
+  ld.param.b32 %r1, [a];
+  shl.b32 %r2, %r1, 1;
+  st.param.b32 [r], %r2;
+  ret;
+}
+.func (.param .b32 r) plus100(.param .b32 a)
+{
+  .reg .b32 %r<3>;
+  ld.param.b32 %r1, [a];
+  add.u32 %r2, %r1, 100;
+  st.param.b32 [r], %r2;
+  ret;
+}
+.global .align 8 .u64 table[2] = {twice, plus100};
+.visible .entry k(.param .u64 p)
+{
+  .reg .b32 %r<8>;
+  .reg .b64 %rd<10>;
+  ld.param.u64 %rd1, [p];
+  cvta.to.global.u64 %rd2, %rd1;
+  mov.u32 %r1, %tid.x;
+  and.b32 %r2, %r1, 1;
+  mov.u64 %rd3, table;
+  mul.wide.u32 %rd4, %r2, 8;
+  add.u64 %rd5, %rd3, %rd4;
+  ld.global.u64 %rd6, [%rd5];
+  {
+  .param .b32 a0;
+  st.param.b32 [a0], %r1;
+  .param .b32 r0;
+  FT: .calltargets twice, plus100;
+  call (r0), %rd6, (a0), FT;
+  ld.param.b32 %r3, [r0];
+  }
+  mul.wide.u32 %rd7, %r1, 4;
+  add.u64 %rd8, %rd2, %rd7;
+  st.global.u32 [%rd8], %r3;
+  ret;
+}
+)";
+  runtime::Runtime rt(load_gpu("nvidia/a10"));
+  auto& dev = rt.device(0);
+  uint64_t mod = dev.load_module(ptx);
+  const ptx::EntryFn* fn = dev.get_function(mod, "k");
+  uint64_t out = dev.memory().alloc(32 * 4);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  dev.launch(*fn, cfg, {arg_u64(out)}, dev.symbols(mod));
+  for (uint32_t t = 0; t < 32; ++t)
+    VCHECK_EQ(dev.memory().load_scalar(out + 4 * t, 4), uint64_t{t & 1 ? t + 100 : 2 * t});
+}
+
+VTEST(txq_answers_the_size_of_a_texture_and_of_each_mipmap_level_as_a_card_does) {
+  // txq.{width,height,depth} and txq.level.* on texture objects, with the answers an RTX 3060 gave for each kind of
+  // array and resource (a probe over cudaCreateTextureObject; levels 0 to 5, 255 and 2^32-1): the sizes halve per
+  // level to 1, a level past the last (any level above 0 of an unmipmapped texture) is 0 0 0, 1D linear memory is
+  // (w, 0, 0) and a 1D array (w, 1, 0), a layered 1D texture has its layers as the height, a layered 2D texture
+  // or cubemap its layer count as the depth.
+  std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 t, .param .u64 out)
+{
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+    ld.param.u64 %rd1, [t];
+    ld.param.u64 %rd2, [out];
+    cvta.to.global.u64 %rd3, %rd2;
+    mov.u32 %r1, %tid.x;
+    txq.width.b32 %r2, [%rd1];
+    txq.height.b32 %r3, [%rd1];
+    txq.depth.b32 %r4, [%rd1];
+    txq.level.width.b32 %r5, [%rd1], %r1;
+    txq.level.height.b32 %r6, [%rd1], %r1;
+    txq.level.depth.b32 %r7, [%rd1], %r1;
+    mul.wide.u32 %rd4, %r1, 24;
+    add.s64 %rd5, %rd3, %rd4;
+    st.global.u32 [%rd5], %r2;
+    st.global.u32 [%rd5+4], %r3;
+    st.global.u32 [%rd5+8], %r4;
+    st.global.u32 [%rd5+12], %r5;
+    st.global.u32 [%rd5+16], %r6;
+    st.global.u32 [%rd5+20], %r7;
+    ret;
+}
+)";
+  Env e;
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(8 * 24);
+  struct Case {
+    const char* name;
+    uint32_t w, h, d, layers, mips;
+    bool cube, array;
+    // The size at levels 0..3: width, height, depth.
+    uint32_t want[4][3];
+  };
+  const Case cases[] = {
+      {"2d array 8x4", 8, 4, 0, 0, 0, false, true, {{8, 4, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"1d array 16", 16, 0, 0, 0, 0, false, true, {{16, 1, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"1d linear 100", 100, 0, 0, 0, 0, false, false, {{100, 0, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"pitch 2d 32x8", 32, 8, 0, 0, 0, false, false, {{32, 8, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"3d 8x4x2", 8, 4, 2, 0, 0, false, true, {{8, 4, 2}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"1d layered 8 x3", 8, 0, 0, 3, 0, false, true, {{8, 3, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"2d layered 8x4 x3", 8, 4, 0, 3, 0, false, true, {{8, 4, 3}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"cube 8", 8, 8, 0, 0, 0, true, true, {{8, 8, 0}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"cube layered 8 x2", 8, 8, 0, 2, 0, true, true, {{8, 8, 2}, {0, 0, 0}, {0, 0, 0}, {0, 0, 0}}},
+      {"mip 16x8, 4 levels", 16, 8, 0, 0, 4, false, true, {{16, 8, 0}, {8, 4, 0}, {4, 2, 0}, {2, 1, 0}}},
+      {"mip 3d 16x8x4, 3 levels", 16, 8, 4, 0, 3, false, true, {{16, 8, 4}, {8, 4, 2}, {4, 2, 1}, {0, 0, 0}}},
+      {"mip 2d layered 16x8 x3", 16, 8, 0, 3, 3, false, true, {{16, 8, 3}, {8, 4, 3}, {4, 2, 3}, {0, 0, 0}}},
+      {"mip 1d layered 16 x3", 16, 0, 0, 3, 3, false, true, {{16, 3, 0}, {8, 3, 0}, {4, 3, 0}, {0, 0, 0}}},
+      {"mip cube 16", 16, 16, 0, 0, 3, true, true, {{16, 16, 0}, {8, 8, 0}, {4, 4, 0}, {0, 0, 0}}},
+      {"mip cube layered 16 x2", 16, 16, 0, 2, 3, true, true, {{16, 16, 2}, {8, 8, 2}, {4, 4, 2}, {0, 0, 0}}},
+  };
+  for (const Case& c : cases) {
+    TextureTable tex;
+    TextureDesc d;
+    d.base = e.mem.alloc(64);
+    d.width = c.w;
+    d.height = c.h;
+    d.depth = c.d;
+    d.layers = c.layers;
+    d.mip_levels = c.mips;
+    d.cubemap = c.cube;
+    d.from_array = c.array;
+    d.channel_bits[0] = 32;
+    d.texel_bytes = 4;
+    tex[0x77] = d;
+    LaunchConfig cfg;
+    cfg.block = {4, 1, 1};
+    cfg.textures = &tex;
+    exec::launch(m.entries[0], cfg, {arg_u64(0x77), arg_u64(out)}, e.mem, e.prof);
+    for (uint32_t l = 0; l < 4; ++l) {
+      const uint64_t row = out + l * 24;
+      // The plain queries are level 0's (measured: they equal txq.level at 0 for every kind); the level ones are level l's.
+      for (uint32_t q = 0; q < 3; ++q) {
+        const uint64_t got_base = e.mem.load_scalar(row + 4 * q, 4), got_level = e.mem.load_scalar(row + 12 + 4 * q, 4);
+        VCHECK_EQ(got_base, uint64_t{c.want[0][q]});
+        VCHECK_EQ(got_level, uint64_t{c.want[l][q]});
+      }
+    }
+  }
+}
+
+VTEST(txq_queries_a_card_cannot_run_are_refused_by_name) {
+  // channel_data_type, array_size and the rest assemble, but a kernel using one for a texture object does not launch on an
+  // RTX 3060 (CUDA_ERROR_NOT_FOUND), so the module is refused when it is parsed or run, naming the query.
+  std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 t)
+{
+    .reg .b32 %r<4>;
+    .reg .b64 %rd<4>;
+    ld.param.u64 %rd1, [t];
+    txq.array_size.b32 %r1, [%rd1];
+    ret;
+}
+)";
+  Env e;
+  bool refused = false;
+  try {
+    auto m = ptx::parse(ptx);
+    LaunchConfig cfg;
+    cfg.block = {1, 1, 1};
+    exec::launch(m.entries[0], cfg, {arg_u64(1)}, e.mem, e.prof);
+  } catch (const Error& err) {
+    refused = std::string(err.what()).find("array_size") != std::string::npos;
+  }
+  VCHECK(refused);
+}
+
+// elect.sync waits for the lanes its member mask names (PTX ISA, elect.sync: ".sync" makes the executing thread wait until all threads in
+// membermask execute the same instruction). Lanes 1-31 reach it long before lane 0, which spins first; each used to elect itself
+// among the lanes present, so the warp had two leaders (reported in #777).
+VTEST(elect_sync_waits_for_diverged_warp_members) {
+  std::string ptx = std::string(kHeader90) + R"(
+.visible .entry k(.param .u64 out)
+{
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<4>;
+    .reg .pred %p<4>;
+    ld.param.u64 %rd1, [out];
+    mov.u32 %r1, %tid.x;
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra ELECT;
+    mov.u32 %r2, 0;
+WAIT:
+    add.u32 %r2, %r2, 1;
+    setp.lt.u32 %p2, %r2, 4096;
+    @%p2 bra WAIT;
+ELECT:
+    elect.sync %r3|%p3, 0xffffffff;
+    selp.u32 %r4, 1, 0, %p3;
+    mul.wide.u32 %rd2, %r1, 8;
+    add.u64 %rd3, %rd1, %rd2;
+    st.global.u32 [%rd3], %r3;
+    st.global.u32 [%rd3+4], %r4;
+    ret;
+}
+)";
+  Env e;
+  e.prof = load_gpu("nvidia/h100");
+  auto m = ptx::parse(ptx);
+  uint64_t out = e.mem.alloc(32 * 8);
+  LaunchConfig cfg;
+  cfg.block = {32, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(out)}, e.mem, e.prof);
+  // Every lane is told the same leader, and only that lane has the predicate.
+  const uint64_t leader = e.mem.load_scalar(out, 4);
+  VCHECK(leader < 32);
+  for (uint32_t lane = 0; lane < 32; ++lane) {
+    VCHECK_EQ(e.mem.load_scalar(out + lane * 8, 4), leader);
+    VCHECK_EQ(e.mem.load_scalar(out + lane * 8 + 4, 4), uint64_t{lane == leader ? 1u : 0u});
+  }
 }
 
 VTEST_MAIN

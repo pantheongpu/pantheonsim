@@ -1,0 +1,66 @@
+
+========================================================
+Test subnormals' features.
+========================================================
+
+---------- Test subnormals' inputs for A and B.  ----------
+Support subnormal inputs for A. 
+Support subnormal inputs for B. 
+
+---------- Test subnormals' (outputs for D and) inputs for C. ----------
+Support subnormal inputs for D. 
+Support subnormal inputs for C. 
+
+========================================================
+Testing Rounding mode and Extra bits. 
+========================================================
+
+---------- Test initial rounding mode for inner product addition.(a11b11+a12b12) ----------
+inner product addition rounding down or rounding to zero.
+inner product addition rounding up or rounding to zero. 
+
+---------- Test initial rounding mode for accumulation.(a11b11+c11) ----------
+accumulation rounding down or rounding to zero. 
+accumulation rounding up or rounding to zero. 
+
+---------- Test extra bits ----------
+Use one extra bit (guard bit), and this can ensure the relative error is less than 2ulp
+Only one extra bit
+
+---------- Test if tie to even (only show results if three extra bits and rounding to nearest mode) ----------
+
+---------- Test if third bit is a sticky bit (only show results if three extra bits) ----------
+
+========================================================
+Test FMA features for a11b11+a12b21+c11
+========================================================
+
+---------- Test if extra bits are preserved and round at the end ----------
+Change the order of four elements won't change the value, and the final result counting the ldexp(1., -24) . This will fall one of the two cases
+(1) Extra bits are not preserved in the intermediate values but accumulate the smallest numbers together firstly.
+(2) Extra bits are preserved in the intermediate values and rounding at the end.
+Not accumulate from the smallest number together firstly, meaning Extra bits are preserved in the intermediate values
+
+---------- Test FMA unit width (the minumum unit to preserve precision). ----------
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800001
+h_c[0] = 3f800000
+The FMA unit width is 8
+
+---------- Test if normalize once at the end or normalize the partial sum. ----------
+Normalize once at the end. 
+
+========================================================
+Test if the monotonicity is preserved for multi-term addition
+========================================================
+smaller_c = 4c000001
+Monotonicity is not preserved.
+
+GPU                           Subnormals                    Extra Bits                    Rounding Mode                 Tie-to-Even                   Sticky Bit                    FMA Unit Width                Rounding Mode (Special Case)  
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+NVIDIA GeForce RTX 3080 Ti    Yes                           1                             Trucate                       N.A.                          N.A.                          8                             N.A.                          

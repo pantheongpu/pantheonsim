@@ -125,7 +125,8 @@ uint32_t device_index(const vgpu::telemetry::DeviceSample* d) {
 
 // The memory bus width. One accessor, so the profile field it reads can change.
 uint32_t memory_bus_width(const vgpu::telemetry::DeviceSample& d) {
-  return nvml_facts(d).memory_bus_width_bits;
+  const vgpu::DeviceProfile* p = profile_of(d);
+  return p ? p->cuda.memory_bus_width_bits : 0;  // the same fact CUDA reports
 }
 
 // The CPUs this process may run on, the way `vgpu smi topo` prints them: the part

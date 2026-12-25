@@ -22,8 +22,8 @@ root="$(cd "$(dirname "$0")/../.." && pwd)"
 build="$(cd "${1:-${VGPU_BUILD_DIR:-$root/build}}" && pwd)" || { echo "FAIL: no build directory"; exit 1; }
 shim="$build/shim"
 
-if ! grep -q VGPU_SASS_LOG "$root/nvidia/src/fatbin.cpp" 2>/dev/null; then
-  echo "SKIP: this simulator has no SASS path (no VGPU_SASS_LOG in nvidia/src/fatbin.cpp); nothing to compare"
+if ! grep -rq VGPU_SASS_LOG "$root/nvidia/src" 2>/dev/null; then
+  echo "SKIP: this simulator has no SASS path (no VGPU_SASS_LOG in nvidia/src); nothing to compare"
   exit 0
 fi
 shopt -s nullglob
@@ -62,7 +62,7 @@ done
 
 export nvcc_bin root out
 export san="${san_flags[*]}"
-printf '%s\n' "${jobs[@]}" | xargs -P "${VGPU_DIGEST_JOBS:-$(nproc)}" -L 1 bash -c '
+printf '%s\n' "${jobs[@]}" | xargs -P "${VGPU_DIGEST_JOBS:-$("$root/ci/jobs.sh" -p sass)}" -L 1 bash -c '
   "$nvcc_bin" -std=c++17 -arch="$1" -cudart shared -w -Wno-deprecated-gpu-targets -Xlinker --as-needed $san \
     -I"$root/nvidia/tests/e2e" "$root/nvidia/tests/e2e/$0.cu" -o "$out/$0.$1" -lcuda > "$out/$0.$1.build" 2>&1 ||
     echo "build failed" >> "$out/$0.$1.build"'

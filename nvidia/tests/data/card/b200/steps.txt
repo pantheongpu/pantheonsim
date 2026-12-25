@@ -1,0 +1,14 @@
+[19:31:39] start
+[19:31:39] toolkit Build cuda_13.0.r13.0/compiler.36260728_0 cc=100
+[19:33:52] fttn rc=0
+[19:47:36] fit rc=143
+[20:12:20] pip too slow; restarting without wheels
+[20:12:20] start
+[20:12:20] toolkit Build cuda_13.0.r13.0/compiler.36260728_0 cc=100
+[20:16:41] session rc=0
+[20:16:46] rowwise rc=0
+[20:16:56] fp8sweep rc=1
+[20:17:09] mma_forms hashes rc=0 123 lines
+[20:17:18] fp8 rc=0
+[20:17:26] splitk survey rc=0 48 lines
+[20:17:26] done

@@ -8,16 +8,20 @@ name: ROCm libraries
 # hipSPARSELt are built ahead of time and checked in.
 #
 # The wheel is some 13 GB installed, so this is a workflow of its own: on
-# changes to the AMD side or to what it is built on, weekly, and by hand.
+# changes to the AMD side, nightly (the PyTorch models weekly), and by hand.
+#
+# A pull request that changes only the shared code (src/, include/, CMakeLists.txt) no longer starts it
+# (2026-12): ci.yml's ml job runs the same tests (amd_pytorch*, amd_rocblas, amd_hipsparselt*, and amd_libraries
+# in its rest-of-the-suite step) on every pull request against an installed ROCm, so what this adds is the wheel's
+# copies of the libraries, which only an AMD-side change or a new wheel can break between two nightly runs. It
+# was 35 minutes at the median and ran on most pull requests (45 in 2026-12-09..13). docs/ci/ci-review.md.
 
 on:
-  push:
-    branches: [main]
-    paths: ["amd/**", "src/**", "include/**", "CMakeLists.txt", ".github/workflows/rocm-libraries.yml"]
   pull_request:
-    paths: ["amd/**", "src/**", "include/**", "CMakeLists.txt", ".github/workflows/rocm-libraries.yml"]
+    paths: ["amd/**", ".github/workflows/rocm-libraries.yml"]
   schedule:
     - cron: "17 6 * * 1"
+    - cron: "37 5 * * *"
   workflow_dispatch:
 
 concurrency:
@@ -34,8 +38,10 @@ jobs:
     name: PyTorch, rocBLAS and hipSPARSELt on simulated AMD GPUs
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
 
       - name: Make room for the wheel
         # The runner's image keeps SDKs this job has no use for; the wheel
@@ -47,8 +53,9 @@ jobs:
 
       - name: Install toolchain
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build python3-venv
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build python3-venv
           cmake --version | head -1
 
       - name: Install PyTorch for ROCm
@@ -63,7 +70,7 @@ jobs:
       - name: Build the HIP shim
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)" --target vgpuhip vgpu_cli
+          cmake --build build -j"$(ci/jobs.sh -p release)" --target vgpuhip vgpu_cli vgpursmi
 
       - name: PyTorch on every simulated AMD GPU, and rocBLAS, hipSPARSELt, hipFFT, hipRAND, hipSOLVER and hipSPARSE
         # The libraries from the wheel, as nothing of ROCm is installed. A test
@@ -73,6 +80,109 @@ jobs:
           VGPU_ROCBLAS_FROM_WHEEL: "1"
           VGPU_LIBRARIES_FROM_WHEEL: "1"
         run: |
+          set -o pipefail
+          # The models tests (a model each, 45 minutes and more) run in the pytorch-models job below, weekly and by hand.
           ctest --test-dir build --output-on-failure --timeout 1800 \
-            -R '^amd_(pytorch.*|rocblas|hipsparselt.*|libraries)$' 2>&1 | tee ctest.log
+            -R '^amd_(pytorch.*|rocblas|hipsparselt.*|libraries)$' -E '^amd_pytorch_models' 2>&1 | tee ctest.log
           if grep -q 'Skipped' ctest.log; then echo "a test skipped: something it needs is missing"; exit 1; fi
+
+  pytorch-models:
+    name: PyTorch models on ${{ matrix.test }}
+    # Weekly and by hand only: one runner per test, as each takes 45 minutes or more.
+    if: github.event.schedule == '17 6 * * 1' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [amd_pytorch_models, amd_pytorch_models_mi350x, amd_pytorch_models_mi250x, amd_pytorch_models_rx7900xtx, amd_pytorch_models_rx9070xt]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: Make room for the wheel
+        # The runner's image keeps SDKs this job has no use for; the wheel
+        # needs the space.
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/.ghcup /usr/share/swift
+          df -h / | tail -1
+
+      - name: Install toolchain
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build python3-venv
+          cmake --version | head -1
+
+      - name: Install PyTorch for ROCm
+        # Where the tests look for it: a venv under ~/.local/share/torch-rocm*.
+        run: |
+          python3 -m venv "$HOME/.local/share/torch-rocm7.0"
+          "$HOME/.local/share/torch-rocm7.0/bin/pip" install --no-cache-dir -q "$TORCH" numpy --index-url "$TORCH_INDEX" \
+            --extra-index-url https://pypi.org/simple
+          "$HOME/.local/share/torch-rocm7.0/bin/python" -c "import torch; print(torch.__version__, torch.version.hip)"
+          df -h / | tail -1
+
+      - name: Build the HIP shim
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(ci/jobs.sh -p release)" --target vgpuhip vgpu_cli vgpursmi
+
+      - name: PyTorch model checks
+        # The libraries from the wheel, as nothing of ROCm is installed. A test
+        # missing what it needs skips; here a skip fails the job, so a wheel
+        # that did not install is a red job, not a quietly green one.
+        env:
+          VGPU_ROCBLAS_FROM_WHEEL: "1"
+          VGPU_LIBRARIES_FROM_WHEEL: "1"
+        run: |
+          set -o pipefail
+          ctest --test-dir build --output-on-failure --timeout 7200 -R '^${{ matrix.test }}$' 2>&1 | tee ctest.log
+          if grep -q 'Skipped' ctest.log; then echo "a test skipped: something it needs is missing"; exit 1; fi
+
+  models:
+    name: OpenMP offload and OpenCL on every simulated AMD GPU
+    # LLVM's libomptarget talks to the HSA runtime directly, and ROCm's OpenCL
+    # runtime is built on the same CLR as HIP. ROCm's LLVM (compiler, OpenMP
+    # runtime, device bitcode) and its OpenCL runtime and compiler library are
+    # unpacked from AMD's apt repository, with nothing installed; the HSA
+    # runtime they load is the shim's.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: Install toolchain
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build ocl-icd-opencl-dev
+
+      - name: Unpack ROCm's LLVM and OpenCL runtime
+        run: |
+          amd/tests/openmp/fetch-rocm-llvm.sh "$HOME/rocm-llvm"
+          amd/tests/opencl/fetch-rocm-opencl.sh "$HOME/rocm-opencl" 7.2.4
+
+      - name: Build the HIP shim
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(ci/jobs.sh -p release)" --target vgpuhip
+
+      - name: OpenMP target offloading
+        # A skip fails the job: an LLVM that did not unpack is a red job.
+        run: |
+          set -o pipefail
+          VGPU_ROCM_PATH="$HOME/rocm-llvm/opt/rocm-7.1.0" \
+            ctest --test-dir build --output-on-failure --timeout 1800 -R '^amd_openmp$' 2>&1 | tee ctest.log
+          if grep -q 'Skipped' ctest.log; then echo "the test skipped: something it needs is missing"; exit 1; fi
+
+      - name: OpenCL
+        run: |
+          set -o pipefail
+          VGPU_ROCM_PATH="$HOME/rocm-opencl/opt/rocm-7.2.4" \
+            ctest --test-dir build --output-on-failure --timeout 1800 -R '^amd_opencl$' 2>&1 | tee ctest.log
+          if grep -q 'Skipped' ctest.log; then echo "the test skipped: something it needs is missing"; exit 1; fi

@@ -48,40 +48,6 @@ struct Lock {
 
 /* ---- identity ---- */
 
-// Brand: the profile's. A GeForce board is NVML_BRAND_GEFORCE; every datacenter
-// part since Ampere is NVML_BRAND_NVIDIA (the card reports 5 for the RTX 3060;
-// the datacenter value is NVIDIA's documented one and has no card behind it).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetBrand(nvmlDevice_t device, nvmlBrandType_t* type) {
-  NVML_DEV(device);
-  NVML_ARG(type);
-  const std::string& b = nvml_facts(*d).brand;
-  *type = b == "geforce" ? NVML_BRAND_GEFORCE : b == "nvidia" ? NVML_BRAND_NVIDIA : NVML_BRAND_UNKNOWN;
-  return NVML_SUCCESS;
-}
-// Every simulated GPU is on PCIe (NVML_BUS_TYPE_PCIE = 2, as the card answers).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetBusType(nvmlDevice_t device, nvmlBusType_t* type) {
-  NVML_DEV(device);
-  NVML_ARG(type);
-  *type = NVML_BUS_TYPE_PCIE;
-  return NVML_SUCCESS;
-}
-// The board id groups GPUs behind one PLX switch; the card answers bus << 8
-// (0x600 for 06:00.0). Each simulated device has its own bus, hence its own id.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetBoardId(nvmlDevice_t device, unsigned int* boardId) {
-  NVML_DEV(device);
-  NVML_ARG(boardId);
-  unsigned int domain = 0, bus = 0, dev_id = 0;
-  std::sscanf(d->bus_id, "%x:%x:%x", &domain, &bus, &dev_id);
-  *boardId = (bus << 8) | (dev_id << 3);
-  return NVML_SUCCESS;
-}
-// One GPU per board: not a multi-GPU board (the card answers 0).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMultiGpuBoard(nvmlDevice_t device, unsigned int* multiGpuBool) {
-  NVML_DEV(device);
-  NVML_ARG(multiGpuBool);
-  *multiGpuBool = 0;
-  return NVML_SUCCESS;
-}
 // The card answers NOT_SUPPORTED for a device compared with itself: the query is
 // for multi-GPU boards. Both handles are validated first.
 VGPU_EXPORT nvmlReturn_t nvmlDeviceOnSameBoard(nvmlDevice_t device1, nvmlDevice_t device2, int* onSameBoard) {
@@ -141,26 +107,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetHandleByUUIDV(const nvmlUUID_t* uuid, nvml
 VGPU_NVML_NS_DEV(nvmlDeviceGetAttributes, device, (nvmlDevice_t device, nvmlDeviceAttributes_t*))
 VGPU_NVML_NS_DEV(nvmlDeviceGetAttributes_v2, device, (nvmlDevice_t device, nvmlDeviceAttributes_t*))
 
-// The inforom versions, from the profile where a card was read: object 0 (OEM) and
-// the image version; the ECC, power and DEN objects the card lacks.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomVersion(nvmlDevice_t device, nvmlInforomObject_t object,
-                                                     char* version, unsigned int length) {
-  NVML_DEV(device);
-  NVML_ARG(version);
-  const int o = static_cast<int>(object);
-  if (o < 0 || o >= 4) return NVML_ERROR_INVALID_ARGUMENT;   // the card: 4 is invalid, 1..3 not supported
-  const vgpu::NvmlClass& n = nvml_facts(*d);
-  if (o != 0 || n.inforom_oem.empty()) return NVML_ERROR_NOT_SUPPORTED;
-  return copy_string(n.inforom_oem.c_str(), version, length);
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomImageVersion(nvmlDevice_t device, char* version,
-                                                          unsigned int length) {
-  NVML_DEV(device);
-  NVML_ARG(version);
-  const vgpu::NvmlClass& n = nvml_facts(*d);
-  if (n.inforom_image.empty()) return NVML_ERROR_NOT_SUPPORTED;
-  return copy_string(n.inforom_image.c_str(), version, length);
-}
 // The checksum of the inforom's configuration: the card answers 0 (a board
 // whose configuration section is empty).
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomConfigurationChecksum(nvmlDevice_t device,
@@ -276,38 +222,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAdaptiveClockInfoStatus(nvmlDevice_t devic
 
 /* ---- clocks ---- */
 
-// Clock domains: 0 graphics, 1 SM, 2 memory, 3 video. The card answers the
-// current clock (id 0) for all four and NOT_SUPPORTED for the application,
-// default-application and customer-boost ids (applications clocks are deprecated
-// and VirtualGPU keeps none), and for the counting enumerator (4).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetClock(nvmlDevice_t device, nvmlClockType_t clockType,
-                                            nvmlClockId_t clockId, unsigned int* clockMHz) {
-  NVML_DEV(device);
-  NVML_ARG(clockMHz);
-  const int type = static_cast<int>(clockType), id = static_cast<int>(clockId);
-  if (type < 0 || type > 4 || id < 0 || id > 3) return NVML_ERROR_INVALID_ARGUMENT;
-  if (type == 4 || id != 0) return NVML_ERROR_NOT_SUPPORTED;
-  return nvmlDeviceGetClockInfo(device, clockType, clockMHz);
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMaxCustomerBoostClock(nvmlDevice_t device, nvmlClockType_t clockType,
-                                                            unsigned int* clockMHz) {
-  NVML_DEV(device);
-  NVML_ARG(clockMHz);
-  return static_cast<int>(clockType) < 0 || static_cast<int>(clockType) > 4 ? NVML_ERROR_INVALID_ARGUMENT
-                                                                           : NVML_ERROR_NOT_SUPPORTED;
-}
-// Applications clocks and auto boost: deprecated, absent on the card, not simulated.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetApplicationsClock(nvmlDevice_t device, nvmlClockType_t clockType,
-                                                        unsigned int* clockMHz) {
-  NVML_DEV(device);
-  NVML_ARG(clockMHz);
-  return static_cast<int>(clockType) < 0 || static_cast<int>(clockType) > 4 ? NVML_ERROR_INVALID_ARGUMENT
-                                                                           : NVML_ERROR_NOT_SUPPORTED;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDefaultApplicationsClock(nvmlDevice_t device, nvmlClockType_t clockType,
-                                                               unsigned int* clockMHz) {
-  return nvmlDeviceGetApplicationsClock(device, clockType, clockMHz);
-}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAutoBoostedClocksEnabled(nvmlDevice_t device, nvmlEnableState_t* isEnabled,
                                                                nvmlEnableState_t* defaultIsEnabled) {
   NVML_DEV(device);
@@ -325,51 +239,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAPIRestriction(nvmlDevice_t device, nvmlRe
   return NVML_ERROR_NOT_SUPPORTED;
 }
 
-// The memory clocks and the graphics clocks at each: from the profile's table
-// (the card's, for the RTX 3060); NOT_SUPPORTED where none was read. The count
-// is in/out: INSUFFICIENT_SIZE with the needed count when the buffer is small.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedMemoryClocks(nvmlDevice_t device, unsigned int* count,
-                                                            unsigned int* clocksMHz) {
-  NVML_DEV(device);
-  NVML_ARG(count);
-  const vgpu::NvmlClass& n = nvml_facts(*d);
-  if (n.memory_clocks_mhz.empty()) return NVML_ERROR_NOT_SUPPORTED;
-  const unsigned need = static_cast<unsigned>(n.memory_clocks_mhz.size());
-  if (!clocksMHz) {
-    // Measured: a NULL buffer with a count of 0 is INSUFFICIENT_SIZE with the
-    // needed count; a NULL buffer with a count that claims room is INVALID_ARGUMENT.
-    if (*count != 0) return NVML_ERROR_INVALID_ARGUMENT;
-    *count = need;
-    return NVML_ERROR_INSUFFICIENT_SIZE;
-  }
-  if (*count < need) {
-    *count = need;
-    return NVML_ERROR_INSUFFICIENT_SIZE;
-  }
-  std::copy(n.memory_clocks_mhz.begin(), n.memory_clocks_mhz.end(), clocksMHz);
-  *count = need;
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedGraphicsClocks(nvmlDevice_t device, unsigned int memoryClockMHz,
-                                                              unsigned int* count, unsigned int* clocksMHz) {
-  NVML_DEV(device);
-  NVML_ARG(count);
-  const vgpu::NvmlClass& n = nvml_facts(*d);
-  if (n.memory_clocks_mhz.empty()) return NVML_ERROR_NOT_SUPPORTED;
-  // Measured: a memory clock the GPU does not list is INVALID_ARGUMENT for 0 and
-  // NOT_FOUND for any other number.
-  if (std::find(n.memory_clocks_mhz.begin(), n.memory_clocks_mhz.end(), memoryClockMHz) == n.memory_clocks_mhz.end())
-    return memoryClockMHz == 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_FOUND;
-  const std::vector<unsigned> list = graphics_clock_list(*d, memoryClockMHz);
-  const unsigned need = static_cast<unsigned>(list.size());
-  if (!clocksMHz || *count < need) {
-    *count = need;
-    return NVML_ERROR_INSUFFICIENT_SIZE;
-  }
-  std::copy(list.begin(), list.end(), clocksMHz);
-  *count = need;
-  return NVML_SUCCESS;
-}
 // The performance states the GPU runs in. The card requires room for all of
 // NVML_MAX_GPU_PERF_PSTATES (16): a smaller non-zero size is INSUFFICIENT_SIZE and
 // a zero size INVALID_ARGUMENT.
@@ -531,55 +400,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMemClkVfOffset(nvmlDevice_t device, int* o
   return NVML_SUCCESS;
 }
 
-// Clock-event reasons: every reason NVML defines is one a GPU can report (the
-// card answers 0x1ff, bits 0 to 8). The current reasons are what
-// nvmlDeviceGetCurrentClocksThrottleReasons reports, under its newer name.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedClocksThrottleReasons(nvmlDevice_t device,
-                                                                     unsigned long long* reasons) {
-  NVML_DEV(device);
-  NVML_ARG(reasons);
-  *reasons = 0x1ff;
-  return NVML_SUCCESS;
-}
 #if defined(VGPU_NVML_12_4)
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedClocksEventReasons(nvmlDevice_t device,
-                                                                  unsigned long long* reasons) {
-  return nvmlDeviceGetSupportedClocksThrottleReasons(device, reasons);
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetCurrentClocksEventReasons(nvmlDevice_t device,
-                                                                unsigned long long* reasons) {
-  return nvmlDeviceGetCurrentClocksThrottleReasons(device, reasons);
-}
 #endif
-// How long the clocks were held below their application clocks, by policy, in
-// nanoseconds, against a CPU timestamp in microseconds. What VirtualGPU counts is
-// what `vgpu fault throttle` injected (vgpu/ras.hpp): power, thermal and board
-// limits from the matching reasons; nothing it simulates ever idles a clock down
-// on its own account, so the low-utilization and reliability policies read 0, as
-// does sync boost. Policies 0 to 5 are the ones the card answers; 6 and above
-// are invalid.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetViolationStatus(nvmlDevice_t device, nvmlPerfPolicyType_t perfPolicyType,
-                                                      nvmlViolationTime_t* violTime) {
-  NVML_DEV(device);
-  NVML_ARG(violTime);
-  const int p = static_cast<int>(perfPolicyType);
-  if (p < 0 || p > 5) return NVML_ERROR_INVALID_ARGUMENT;
-  unsigned long long us = 0;
-  try {
-    using namespace vgpu::ras;
-    switch (p) {
-      case 0: us = throttle_time_us(d->uuid, kSwPowerCap); break;
-      case 1: us = throttle_time_us(d->uuid, kSwThermalSlowdown) + throttle_time_us(d->uuid, kHwThermalSlowdown); break;
-      case 3: us = throttle_time_us(d->uuid, kHwSlowdown) + throttle_time_us(d->uuid, kHwPowerBrakeSlowdown); break;
-      default: break;
-    }
-  } catch (const std::exception&) {
-  }
-  violTime->referenceTime = static_cast<unsigned long long>(
-      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-  violTime->violationTime = us * 1000ull;
-  return NVML_SUCCESS;
-}
 
 /* ---- fans, coolers ---- */
 
@@ -671,16 +493,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetCoolerInfo(nvmlDevice_t device, nvmlCooler
 /* ---- thermals, power, performance state ---- */
 
 #if defined(VGPU_NVML_12_8)
-// The versioned temperature: the GPU sensor (the only one, NVML_TEMPERATURE_GPU
-// = 0); the card refuses any other sensor type as an invalid argument.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetTemperatureV(nvmlDevice_t device, nvmlTemperature_t* temperature) {
-  NVML_DEV(device);
-  NVML_ARG(temperature);
-  NVML_VERSION(temperature, nvmlTemperature_v1);
-  if (enum_value(temperature->sensorType) != NVML_TEMPERATURE_GPU) return NVML_ERROR_INVALID_ARGUMENT;
-  temperature->temperature = static_cast<int>(d->temperature_c);
-  return NVML_SUCCESS;
-}
 // Margin to the slowdown threshold; Hopper-generation and newer datacenter GPUs
 // report it (the card, a GeForce, says NOT_SUPPORTED).
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMarginTemperature(nvmlDevice_t device, nvmlMarginTemperature_t* margin) {
@@ -724,17 +536,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDynamicPstatesInfo(nvmlDevice_t device, nv
   info->utilization[1].percentage = d->utilization_mem;
   return NVML_SUCCESS;
 }
-// The deprecated names of nvmlDeviceGetPerformanceState and of the power
-// management query; the card answers both.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPowerState(nvmlDevice_t device, nvmlPstates_t* pState) {
-  return nvmlDeviceGetPerformanceState(device, pState);
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPowerManagementMode(nvmlDevice_t device, nvmlEnableState_t* mode) {
-  NVML_DEV(device);
-  NVML_ARG(mode);
-  *mode = NVML_FEATURE_ENABLED;
-  return NVML_SUCCESS;
-}
 // AC power: a simulated board is on the wall (NVML_POWER_SOURCE_AC = 0, the card's answer).
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPowerSource(nvmlDevice_t device, nvmlPowerSource_t* powerSource) {
   NVML_DEV(device);
@@ -765,22 +566,6 @@ unsigned pcie_mbps(unsigned gen) {
   return gen < 7 ? kRate[gen] : 0;
 }
 }  // namespace
-// The link's current speed in Mb/s (the card, at idle on a Gen3 link: 8000).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPcieSpeed(nvmlDevice_t device, unsigned int* pcieSpeed) {
-  REQUIRE_INIT();
-  NVML_ARG(pcieSpeed);
-  unsigned int gen = 0;
-  const nvmlReturn_t rc = pcie_link(device, &gen, true, true);
-  if (rc != NVML_SUCCESS) return rc;
-  *pcieSpeed = pcie_mbps(gen);
-  return *pcieSpeed ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;
-}
-// The enumerator for the link's maximum speed: 1 for 2.5 GT/s up to 6 for 64.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPcieLinkMaxSpeed(nvmlDevice_t device, unsigned int* maxSpeed) {
-  REQUIRE_INIT();
-  NVML_ARG(maxSpeed);
-  return pcie_link(device, maxSpeed, true, false);
-}
 // The generation the GPU itself supports; the same here as the link's maximum
 // (the card, in a Gen3 slot, answers 4 here and 3 for the link).
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuMaxPcieLinkGeneration(nvmlDevice_t device, unsigned int* gen) {
@@ -788,33 +573,9 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuMaxPcieLinkGeneration(nvmlDevice_t devi
   NVML_ARG(gen);
   return pcie_link(device, gen, true, false);
 }
-// The replay counter is the PCIe transport counter nvmlDeviceGetFieldValues
-// reports (vgpu/ras.hpp), zero until a replay is injected.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetPcieReplayCounter(nvmlDevice_t device, unsigned int* value) {
-  NVML_DEV(device);
-  NVML_ARG(value);
-  uint64_t n = 0;
-  try {
-    n = vgpu::ras::read(d->uuid).since_load.pcie[static_cast<uint32_t>(vgpu::ras::Pcie::Replay)];
-  } catch (const std::exception&) {
-  }
-  *value = static_cast<unsigned>(n);
-  return NVML_SUCCESS;
-}
 
 /* ---- the host's CPUs and memory nodes ---- */
 
-// The ideal CPUs for a GPU: all the CPUs the process may use. The card (WSL) has
-// no affinity to report; on Linux a GPU's NUMA node holds them.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetCpuAffinity(nvmlDevice_t device, unsigned int cpuSetSize,
-                                                  unsigned long* cpuSet) {
-  NVML_DEV(device);
-  if (cpuSetSize == 0 || !cpuSet) return NVML_ERROR_INVALID_ARGUMENT;
-  std::vector<unsigned long> words;
-  if (!allowed_cpus(&words)) return NVML_ERROR_NOT_SUPPORTED;
-  for (unsigned i = 0; i < cpuSetSize; ++i) cpuSet[i] = i < words.size() ? words[i] : 0ul;
-  return NVML_SUCCESS;
-}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetCpuAffinityWithinScope(nvmlDevice_t device, unsigned int cpuSetSize,
                                                              unsigned long* cpuSet, nvmlAffinityScope_t scope) {
   if (scope != NVML_AFFINITY_SCOPE_NODE && scope != NVML_AFFINITY_SCOPE_SOCKET) {
@@ -822,17 +583,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetCpuAffinityWithinScope(nvmlDevice_t device
     return NVML_ERROR_INVALID_ARGUMENT;
   }
   return nvmlDeviceGetCpuAffinity(device, cpuSetSize, cpuSet);
-}
-// One NUMA node (node 0) where the host has exactly one; with several, which one
-// holds a simulated GPU is not something a simulator can say, as `vgpu smi topo`.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMemoryAffinity(nvmlDevice_t device, unsigned int nodeSetSize,
-                                                     unsigned long* nodeSet, nvmlAffinityScope_t scope) {
-  NVML_DEV(device);
-  if (nodeSetSize == 0 || !nodeSet || (scope != NVML_AFFINITY_SCOPE_NODE && scope != NVML_AFFINITY_SCOPE_SOCKET))
-    return NVML_ERROR_INVALID_ARGUMENT;
-  if (numa_node_count() != 1) return NVML_ERROR_NOT_SUPPORTED;
-  for (unsigned i = 0; i < nodeSetSize; ++i) nodeSet[i] = i == 0 ? 1ul : 0ul;
-  return NVML_SUCCESS;
 }
 #if defined(VGPU_NVML_12_4)
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNumaNodeId(nvmlDevice_t device, unsigned int* node) {

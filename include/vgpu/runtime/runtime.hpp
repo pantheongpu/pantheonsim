@@ -17,13 +17,20 @@
 #include <string>
 #include <list>
 #include <map>
+#include <unordered_map>
 #include <vector>
 
 #include "vgpu/exec/launch.hpp"
+#include "vgpu/memo.hpp"
 #include "vgpu/memory.hpp"
 #include "vgpu/profile.hpp"
 #include "vgpu/ptx/ast.hpp"
 #include "vgpu/telemetry.hpp"
+
+namespace vgpu::memo {
+class DeviceMemo;
+struct Config;
+}  // namespace vgpu::memo
 
 namespace vgpu::runtime {
 
@@ -47,6 +54,11 @@ class Device {
   void set_device_count(int n) { device_count_ = n; }
   MemoryManager& memory() { return mem_; }
 
+  // Launch-level result caching (vgpu/runtime/memo.hpp): opt-in, made from VGPU_MEMO and its knobs when the device is
+  // made; this makes (or replaces) it with a configuration of a test's own. Null when it is off.
+  void enable_memo(const memo::Config& cfg);
+  memo::DeviceMemo* memo() { return memo_.get(); }
+
   // Reports device-busy time to telemetry without running a kernel. Used by
   // `vgpu serve` to present a rack under a chosen synthetic load.
   void note_busy(double seconds) {
@@ -54,8 +66,27 @@ class Device {
   }
 
   // Reports host<->device traffic to telemetry (bytes and the time it took).
-  void note_transfer(uint64_t bytes, double seconds) {
-    if (telemetry_) telemetry_->note_transfer(static_cast<uint32_t>(physical_), bytes, seconds);
+  // `now_ns`: the steady clock in nanoseconds, if the caller has just read it (telemetry::Publisher::note_transfer).
+  void note_transfer(uint64_t bytes, double seconds, int64_t now_ns = -1) {
+    if (telemetry_) telemetry_->note_transfer(static_cast<uint32_t>(physical_), bytes, seconds, now_ns);
+  }
+
+  // Reports a peer copy from this device to the device `dst_physical` (its machine ordinal) to telemetry.
+  void note_peer_copy(int dst_physical, uint64_t bytes) {
+    if (telemetry_ && dst_physical >= 0)
+      telemetry_->note_peer_copy(static_cast<uint32_t>(physical_), static_cast<uint32_t>(dst_physical), bytes);
+  }
+
+  // Hands the bytes this device's kernels loaded from and stored to other devices' memory through peer pointers since the last call to
+  // telemetry as peer traffic (MemoryManager::take_peer_access): a load moves bytes from the owner to this device, a store the other
+  // way. Called when a launch ends; one relaxed load when no kernel touched a peer.
+  void flush_peer_access() {
+    uint64_t rd[kDeviceVaWindows], wr[kDeviceVaWindows];
+    if (!telemetry_ || !mem_.take_peer_access(rd, wr)) return;
+    for (uint32_t w = 0; w < kDeviceVaWindows; ++w) {
+      if (rd[w]) telemetry_->note_peer_copy(w, static_cast<uint32_t>(physical_), rd[w]);
+      if (wr[w]) telemetry_->note_peer_copy(static_cast<uint32_t>(physical_), w, wr[w]);
+    }
   }
 
   // Destroys everything this device holds -- loaded modules and their globals,
@@ -67,6 +98,14 @@ class Device {
   // Loads a PTX module; returns a module handle valid for this device.
   // PTX errors are augmented with the device's profile id.
   uint64_t load_module(const std::string& ptx_src);
+  // Loads a module a frontend built without PTX text (ptx::KernelBuilder and
+  // ptx::ModuleBuilder, vgpu/ptx/builder.hpp): its globals are given device
+  // memory, its kernels and device functions addresses, and the module a
+  // handle, exactly as for a parsed one. The kernels are then found with
+  // get_function and run with launch. Module::target is not checked against the
+  // device (there is no PTX version to be too new); the module is as portable
+  // as the lowering that made it.
+  uint64_t load_built_module(ptx::Module module);
   // Loads a cubin (the SASS a fatbin carries for this architecture). Its
   // kernels are looked up and launched like a PTX module's.
   uint64_t load_cubin(const uint8_t* image, size_t size);
@@ -81,8 +120,31 @@ class Device {
   // a kernel policy, so it has to be an architecture and not an ISA version.
   int module_arch(uint64_t module_id) const;
 
+  // The bytes of constant memory a kernel of the module has, which cudaFuncGetAttributes calls constSizeBytes:
+  // the module's __constant__ variables (.const globals laid out in order with their alignment; a cubin's
+  // .nv.constant3) and, from a cubin, the constants ptxas made for the kernel (.nv.constant2.<kernel>).
+  // Zero for a module that is not loaded.
+  uint64_t module_const_bytes(uint64_t module_id, const std::string& kernel) const;
+
   // The module's global-variable addresses (valid while the module is loaded).
   const exec::SymbolTable* symbols(uint64_t module_id) const;
+
+  // Whether this device remembers what it works out for a launch (the table of every loaded kernel, and, in the
+  // API shims, which function a kernel handle names) instead of working it out again at every launch. On unless
+  // VGPU_LAUNCH_CACHE=0; the answer must not depend on it, which is what turning it off is for (A/B timing, and
+  // tests/unit/test_launch_cache.cpp, which runs one sequence both ways and requires the same results).
+  bool launch_cache() const { return launch_cache_; }
+  void set_launch_cache(bool on) {
+    launch_cache_ = on;
+    forget_kernel_table();
+  }
+
+  // Counts the modules this device has unloaded. A caller that keeps what
+  // get_function returned for a module id may keep it for as long as this has
+  // not changed: module ids are never reused, so a function of a module that is
+  // still loaded stays where it is, and an unload anywhere on the device is
+  // the one thing that can take one away.
+  uint64_t unload_epoch() const { return unload_epoch_.load(std::memory_order_acquire); }
   // A module's global variable by name: its address and its declared size.
   // False when the module declares no global of that name.
   bool global(uint64_t module_id, const std::string& name, uint64_t* addr, uint64_t* size) const;
@@ -97,10 +159,17 @@ class Device {
   std::vector<std::string> managed_globals(uint64_t module_id) const;
   // Whether the module defines a kernel of that name.
   bool has_kernel(uint64_t module_id, const std::string& name) const;
+  // The names of the kernels the module defines, in the order it declares them.
+  // Empty for a module that is not loaded.
+  std::vector<std::string> kernel_names(uint64_t module_id) const;
 
   void launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
               const std::vector<std::vector<uint8_t>>& args,
               const exec::SymbolTable* syms = nullptr);
+  // The checks launch() makes on the configuration before anything runs (grid, block, cluster, shared memory,
+  // registers), throwing Err::LaunchConfig and the like exactly as launch() would. A caller that runs the
+  // launch later (the runtime's asynchronous launches) calls this first, so those refusals stay the launch's own.
+  void check_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg) const;
 
   // Texture and surface objects live for as long as the device, not the
   // module: the host creates them, kernels receive them as parameters, and
@@ -114,7 +183,7 @@ class Device {
   // own fault raises.
   void install_fault_hook();
   void run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
-                  const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms);
+                  const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms, exec::LaunchStats* stats_out = nullptr);
   struct LoadedModule;
   const ptx::EntryFn* lazy_function(LoadedModule& lm, const std::string& name) const;
   std::unique_ptr<class FaultHook> fault_;
@@ -130,6 +199,7 @@ class Device {
   // A large module is not parsed whole (see load_module): its kernels are
   // parsed one at a time, the first time each is looked up.
   struct LazyModule;
+  uint64_t install_module(std::shared_ptr<ptx::Module> mod, std::shared_ptr<LazyModule> lazy, const memo::Hash128* code = nullptr);
   struct LoadedModule {
     uint64_t id = 0;
     std::shared_ptr<ptx::Module> mod;   // the whole module, or only its declarations when lazy
@@ -139,6 +209,9 @@ class Device {
     std::vector<std::pair<uint64_t, const ptx::EntryFn*>> kernels;
     std::shared_ptr<LazyModule> lazy;
     std::shared_ptr<sass::Module> sass;   // a cubin's: its code, banks and variables
+    // A cubin's kernels by name, to the first entry of that name (ptx::Module::find_entry's answer).
+    // A cubin can carry thousands, and looking one up by name was a search of all of them.
+    std::unordered_map<std::string, size_t> entry_index;
   };
   // A list, not a vector: a function handle keeps a pointer to its module's
   // symbol table, and a vector moved every module whenever another loaded, so
@@ -146,6 +219,39 @@ class Device {
   // loads a module per kernel and launches earlier ones again).
   // mutable: a lazy module parses kernels on lookup.
   mutable std::list<LoadedModule> modules_;
+  // modules_ by module id (list elements do not move), so the per-launch lookups are not a walk of every
+  // module the program has loaded. Kept with modules_: load_module, load_cubin and unload_module.
+  std::unordered_map<uint64_t, std::list<LoadedModule>::iterator> module_index_;
+  LoadedModule* find_module(uint64_t module_id) const {
+    const auto it = module_index_.find(module_id);
+    return it == module_index_.end() ? nullptr : &*it->second;
+  }
+  // Every kernel loaded on the device, by address, which a launch hands the
+  // kernel for the child grids it launches (LaunchConfig::kernels). It was
+  // rebuilt, a node per kernel, at every launch, so a launch cost as much as
+  // the number of kernels the program had loaded. Now it is built when
+  // something has changed what it holds -- a module loaded or unloaded, or a
+  // lazy module's kernel parsed -- and a launch takes a reference to the
+  // current one (a snapshot: a launch running while another thread loads a
+  // module keeps the table it started with).
+  std::shared_ptr<const exec::KernelTable> kernel_table() const;
+  void forget_kernel_table() const;
+  std::atomic<uint64_t> unload_epoch_{0};
+  bool launch_cache_ = true;
+  mutable std::mutex kernel_table_mu_;
+  mutable std::shared_ptr<const exec::KernelTable> kernel_table_;
+  // What launch-level result caching knows of each loaded module, by its symbol table (which a launch passes): a hash of
+  // the module's source or image, and the addresses of its global variables (built when first asked for).
+  struct MemoModule {
+    memo::Hash128 code;
+    bool ok = false;
+    std::vector<uint64_t> globals;
+    bool globals_built = false;
+  };
+  std::unordered_map<const exec::SymbolTable*, MemoModule> memo_modules_;
+  std::mutex memo_modules_mu_;
+  // Last: destroyed first, while the memory it reports on is whole.
+  std::unique_ptr<memo::DeviceMemo> memo_;
 };
 
 // A range of host memory CUDA knows about, and the device that was current
@@ -178,6 +284,10 @@ class Runtime {
 
   int device_count() const { return static_cast<int>(devices_.size()); }
   Device& device(int ordinal);
+  // Registers a module built without PTX text on a device (Device::load_built_module).
+  uint64_t load_built_module(int ordinal, ptx::Module module) {
+    return device(ordinal).load_built_module(std::move(module));
+  }
 
   // Host memory registered with cudaHostRegister or cuMemHostRegister, by its
   // base. One record for both libraries, as the card keeps one: memory either
@@ -197,6 +307,12 @@ class Runtime {
   // fails with that code until a reset -- whichever library launched the
   // kernel and whichever is asked, since they share one context. Atomic: it is
   // read without the API lock.
+  // The error every CUDA call answers when CUDA_VISIBLE_DEVICES shows the
+  // program no device (cudaErrorNoDevice) or a bad list (cudaErrorInvalidDevice):
+  // 0 otherwise (runtime/visible_devices.hpp). A machine still exists then,
+  // one device of it, so the calls that report the error have something to ask.
+  int visibility_error() const { return visibility_error_; }
+  void set_visibility_error(int code) { visibility_error_ = code; }
   int context_fault() const { return context_fault_.load(); }
   void set_context_fault(int code) { context_fault_.store(code); }
 
@@ -208,6 +324,11 @@ class Runtime {
   std::map<void*, HostRange> host_registrations_;
   std::map<void*, HostRange> host_allocations_;
   std::atomic<int> context_fault_{0};
+  int visibility_error_ = 0;
 };
+
+// The "by opcode" line of the VGPU_COUNTERS report for per-opcode issue counts
+// indexed by opcode id (ptx::opcode_names()): empty when nothing was issued.
+std::string opcode_summary(const std::vector<uint64_t>& issues, const std::vector<std::string>& names);
 
 }  // namespace vgpu::runtime

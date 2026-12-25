@@ -78,6 +78,27 @@ VTEST(memory_usage_is_real_and_live) {
   rt.device(0).memory().free(q);
 }
 
+// The segment's sequence number is the seqlock a reader retries on: two steps for each update, even when none is in
+// progress, so a snapshot taken between updates is whole whatever order the writers' threads ran in.
+VTEST(each_update_steps_the_sequence_number_by_two_and_leaves_it_even) {
+  TempSegment seg("seq");
+  runtime::Runtime rt(load_gpu("nvidia/a10"), 1);
+  telemetry::Shared before{};
+  VCHECK(telemetry::read_snapshot(&before, seg.path));
+  VCHECK_EQ(before.update_seq % 2, uint64_t{0});
+  constexpr int kPairs = 50;
+  for (int i = 0; i < kPairs; ++i) {
+    const uint64_t p = rt.device(0).memory().alloc(1 << 20);
+    rt.device(0).memory().free(p);
+  }
+  telemetry::Shared after{};
+  VCHECK(telemetry::read_snapshot(&after, seg.path));
+  VCHECK_EQ(after.update_seq % 2, uint64_t{0});
+  // (a window of half a second passing adds a pair for the derived columns; a test of this length does not reach it)
+  VCHECK_EQ(after.update_seq - before.update_seq, uint64_t{4} * kPairs);
+  VCHECK_EQ(after.devices[0].vram_used_bytes, 0ull);
+}
+
 VTEST(idle_device_reports_idle_not_zero) {
   // A device that has done no work must look idle (ambient temperature, a
   // small idle draw), not powered off.
@@ -127,6 +148,50 @@ VTEST(amd_profiles_are_discoverable) {
   VCHECK_EQ(std::string(snap.devices[0].architecture), "cdna3");
   VCHECK_EQ(snap.devices[0].pci_device_id & 0xFFFFu, 0x1002u);          // AMD
   VCHECK_EQ((snap.devices[0].pci_device_id >> 16) & 0xFFFFu, 0x74A1u);  // MI300X
+}
+
+// How a card takes failing memory out of service, and what NVLink it has, are
+// facts about the profile that NVML's health queries answer from. NVIDIA's
+// memory-error documentation has page retirement on Turing and earlier and row
+// remapping from Ampere on, whatever the memory type.
+VTEST(memory_retirement_and_nvlink_follow_the_profile) {
+  struct Case {
+    const char* gpu;
+    uint32_t retirement;   // 0 none, 1 pages, 2 rows
+    uint32_t nvlink_version, nvlink_count;
+  };
+  const Case cases[] = {
+      {"nvidia/t4", 1, 0, 0},       // Turing, GDDR, ECC: retires pages
+      {"nvidia/l4", 2, 0, 0},       // Ada, GDDR, ECC: remaps rows
+      {"nvidia/a10", 2, 0, 0},      // Ampere, GDDR, ECC: remaps rows
+      {"nvidia/rtx3060", 0, 0, 0},  // GeForce: no ECC, neither
+      {"nvidia/h100", 2, 4, 18},    // Hopper SXM
+      {"nvidia/a100", 2, 3, 12},    // Ampere SXM4
+      {"nvidia/b200", 2, 5, 18},
+      {"nvidia/h100-pcie", 2, 0, 0},  // the optional bridge is not what clouds have
+  };
+  for (const Case& c : cases) {
+    const telemetry::Shared s = telemetry::idle_snapshot(load_gpu(c.gpu), 1);
+    VCHECK_EQ(s.devices[0].memory_retirement, c.retirement);
+    VCHECK_EQ(s.devices[0].nvlink_version, c.nvlink_version);
+    VCHECK_EQ(s.devices[0].nvlink_count, c.nvlink_count);
+  }
+}
+
+// `nvidia-smi topo -m` and NVML's NVLink peer status join two devices by NVLink only when both are of one
+// profile that names its links: the profile's count (an HGX board), else none.
+VTEST(nvlink_pair_links_need_one_profile_with_links) {
+  const telemetry::Shared h = telemetry::idle_snapshot(load_gpu("nvidia/h100"), 2);
+  const telemetry::Shared a = telemetry::idle_snapshot(load_gpu("nvidia/a100"), 2);
+  const telemetry::Shared t = telemetry::idle_snapshot(load_gpu("nvidia/t4"), 2);
+  const telemetry::Shared hp = telemetry::idle_snapshot(load_gpu("nvidia/h100-pcie"), 2);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], h.devices[1]), 18u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(a.devices[0], a.devices[1]), 12u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(t.devices[0], t.devices[1]), 0u);    // no NVLinks on the profile
+  VCHECK_EQ(telemetry::nvlink_pair_links(hp.devices[0], hp.devices[1]), 0u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], a.devices[0]), 0u);    // two profiles
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], t.devices[0]), 0u);
+  VCHECK_EQ(telemetry::nvlink_pair_links(h.devices[0], hp.devices[0]), 0u);
 }
 
 VTEST(no_publisher_means_no_snapshot) {

@@ -40,6 +40,9 @@ std::unique_ptr<Bundle> read_bundle(const uint8_t* b, const std::string& device 
 // names none runs either way). Of those, the one that names the most. Null
 // where none will do.
 const std::string_view* code_for(const Bundle& b, const std::string& device);
+// The generic target usable by a device, including its feature settings, or
+// empty if its processor has no generic family.
+std::string generic_target(const std::string& device);
 
 // The targets a bundle carries, for saying so: "gfx90a, gfx942:xnack-".
 std::string target_list(const Bundle& b);

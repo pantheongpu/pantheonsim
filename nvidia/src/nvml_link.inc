@@ -36,65 +36,6 @@ int topology_between(unsigned a, unsigned b) { return a == b ? -1 : NVML_TOPOLOG
 
 /* ---- NVLink ---- */
 
-// No link is connected: inactive (NVML_FEATURE_DISABLED).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkState(nvmlDevice_t device, unsigned int link, nvmlEnableState_t* isActive) {
-  NVML_DEV(device);
-  NVML_ARG(isActive);
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  *isActive = NVML_FEATURE_DISABLED;
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkVersion(nvmlDevice_t device, unsigned int link, unsigned int* version) {
-  NVML_DEV(device);
-  NVML_ARG(version);
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  *version = nvlink_version_enum(nvml_facts(*d).nvlink_version);
-  return NVML_SUCCESS;
-}
-// What the port can do: peer-to-peer and peer atomics over NVLink on every part
-// that has the port; access to system memory over it only where the CPU is
-// reached over NVLink (the GH200's C2C is a different link: its ports are the
-// GPU-to-GPU ones); no SLI bridge. The port is valid.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkCapability(nvmlDevice_t device, unsigned int link,
-                                                       nvmlNvLinkCapability_t capability, unsigned int* capResult) {
-  NVML_DEV(device);
-  NVML_ARG(capResult);
-  const int cap = static_cast<int>(capability);
-  if (cap < 0 || cap >= NVML_NVLINK_CAP_COUNT) return NVML_ERROR_INVALID_ARGUMENT;
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  *capResult = (cap == NVML_NVLINK_CAP_P2P_SUPPORTED || cap == NVML_NVLINK_CAP_P2P_ATOMICS || cap == NVML_NVLINK_CAP_VALID) ? 1 : 0;
-  return NVML_SUCCESS;
-}
-// Error counters, the remote end and the (deprecated, "no longer supported")
-// utilization counters need a connected link; none is.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkErrorCounter(nvmlDevice_t device, unsigned int link,
-                                                         nvmlNvLinkErrorCounter_t counter,
-                                                         unsigned long long* counterValue) {
-  NVML_DEV(device);
-  NVML_ARG(counterValue);
-  const int c = static_cast<int>(counter);
-  if (c < 0 || c >= NVML_NVLINK_ERROR_COUNT) return NVML_ERROR_INVALID_ARGUMENT;
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  return NVML_ERROR_NOT_SUPPORTED;
-}
-// The remote end of an unconnected link is unknown (NVML_NVLINK_DEVICE_TYPE_UNKNOWN).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkRemoteDeviceType(nvmlDevice_t device, unsigned int link,
-                                                             nvmlIntNvLinkDeviceType_t* type) {
-  NVML_DEV(device);
-  NVML_ARG(type);
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  *type = NVML_NVLINK_DEVICE_TYPE_UNKNOWN;
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkRemotePciInfo_v2(nvmlDevice_t device, unsigned int link, nvmlPciInfo_t* pci) {
-  NVML_DEV(device);
-  NVML_ARG(pci);
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  return NVML_ERROR_NOT_SUPPORTED;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkRemotePciInfo(nvmlDevice_t device, unsigned int link, nvmlPciInfo_t* pci) {
-  return nvmlDeviceGetNvLinkRemotePciInfo_v2(device, link, pci);
-}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetNvLinkUtilizationCounter(nvmlDevice_t device, unsigned int link,
                                                                unsigned int counter, unsigned long long* rxcounter,
                                                                unsigned long long* txcounter) {
@@ -193,21 +134,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuFabricInfoV(nvmlDevice_t device, nvmlGp
 
 /* ---- topology and peer-to-peer ---- */
 
-// Two GPUs of the simulated machine share a host bridge. A GPU and itself: the
-// card says NOT_SUPPORTED.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t device1, nvmlDevice_t device2,
-                                                             nvmlGpuTopologyLevel_t* pathInfo) {
-  REQUIRE_INIT();
-  refresh();
-  unsigned a = 0, b = 0;
-  if (!index_of(device1, &a)) return bad(device1);
-  if (!index_of(device2, &b)) return bad(device2);
-  NVML_ARG(pathInfo);
-  const int level = topology_between(a, b);
-  if (level < 0) return NVML_ERROR_NOT_SUPPORTED;
-  *pathInfo = static_cast<nvmlGpuTopologyLevel_t>(level);
-  return NVML_SUCCESS;
-}
 // The GPUs at a level or closer: with the host bridge between every pair, every
 // other GPU from the host-bridge level up, none below it. A count of 0 asks how
 // many; otherwise the array is filled up to the count. The levels are NVML's
@@ -254,26 +180,6 @@ VGPU_EXPORT nvmlReturn_t nvmlSystemGetTopologyGpuSet(unsigned int cpuNumber, uns
   const unsigned n = std::min<unsigned>(*count, static_cast<unsigned>(found.size()));
   for (unsigned i = 0; i < n; ++i) deviceArray[i] = found[i];
   *count = n;
-  return NVML_SUCCESS;
-}
-// Peer-to-peer capabilities. A GeForce card's answers are the card's own
-// (measured with the card asked about itself: read and write CHIPSET_NOT_SUPPORTED,
-// NVLink, atomics and PCI NOT_SUPPORTED, the unknown index OK -- consumer
-// boards do not do P2P over PCIe); a datacenter part does it over PCIe (read, write,
-// atomics, PCI OK) and not over NVLink, which is inactive.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t device1, nvmlDevice_t device2,
-                                                nvmlGpuP2PCapsIndex_t p2pIndex, nvmlGpuP2PStatus_t* p2pStatus) {
-  REQUIRE_INIT();
-  refresh();
-  const auto* a = sample(device1);
-  if (!a) return bad(device1);
-  if (!sample(device2)) return bad(device2);
-  NVML_ARG(p2pStatus);
-  const int idx = static_cast<int>(p2pIndex);
-  if (idx < 0 || idx > 5) return NVML_ERROR_INVALID_ARGUMENT;
-  static const int kConsumer[6] = {1, 1, 5, 5, 5, 0};
-  static const int kDatacenter[6] = {0, 0, 5, 0, 0, 0};
-  *p2pStatus = static_cast<nvmlGpuP2PStatus_t>(consumer(*a) ? kConsumer[idx] : kDatacenter[idx]);
   return NVML_SUCCESS;
 }
 

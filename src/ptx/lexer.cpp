@@ -59,6 +59,10 @@ std::vector<Token> lex(const std::string& src) {
     if (word_char(c)) {
       size_t start = i;
       while (i < n) {
+        // A '%' only opens a register name (identifiers cannot contain one), so
+        // "mov.u32%r1" is the opcode "mov.u32" and the operand "%r1": ptxas
+        // accepts the missing space, and nvcc emits it for "mov.u32%0" asm.
+        if (src[i] == '%' && i > start) break;
         if (word_char(src[i])) {
           ++i;
           continue;
@@ -71,13 +75,20 @@ std::vector<Token> lex(const std::string& src) {
           i += 2;
           continue;
         }
+        // A sparsity factor, .sp::2:4 -- a single colon between two digits
+        // (a label's colon is followed by white space).
+        if (src[i] == ':' && i > 0 && i + 1 < n && std::isdigit(static_cast<unsigned char>(src[i - 1])) &&
+            std::isdigit(static_cast<unsigned char>(src[i + 1]))) {
+          ++i;
+          continue;
+        }
         break;
       }
       out.push_back({Token::Kind::Word, src.substr(start, i - start), line});
       continue;
     }
     // '|' appears in shuffle/vote destinations ("d|p"); '%' only inside words.
-    static const std::string puncts = ",;:()[]{}@+<>!-=*|";
+    static const std::string puncts = ",;:()[]{}@+<>!-=*|~";
     if (puncts.find(c) != std::string::npos) {
       out.push_back({Token::Kind::Punct, std::string(1, c), line});
       ++i;

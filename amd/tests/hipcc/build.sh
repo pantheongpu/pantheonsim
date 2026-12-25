@@ -28,6 +28,13 @@ echo "wrote $(pwd)/chevron.O0.gfx942, chevron.O0.gfx942.o and its listing ($(wc 
 "$rocm/lib/llvm/bin/llvm-objdump" -d --mcpu=gfx942 printf.gfx942.o |
   sed -n 's/^\t\(.*\)\/\/ .*/\1/p' | sed 's/[[:space:]]*$//; s/  */ /g' > printf.gfx942.dis
 echo "wrote $(pwd)/printf.gfx942, printf.gfx942.o and its listing ($(wc -l < printf.gfx942.dis) instructions)"
+# What a kernel asks of the host while it runs: a host function, malloc and
+# free, printf's conversions and the library's fprintf. Wave64 (CDNA and CDNA2)
+# and wave32 (RDNA3).
+for arch in gfx942 gfx90a gfx1100; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch hostcall.cpp -o hostcall.$arch
+done
+echo "wrote $(pwd)/hostcall.gfx942, hostcall.gfx90a and hostcall.gfx1100"
 # Occupancy, device attributes, and a kernel reaching another device's memory.
 "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 runtime.cpp -o runtime.gfx942
 echo "wrote $(pwd)/runtime.gfx942"
@@ -41,6 +48,10 @@ echo "wrote $(pwd)/textures.gfx942"
 "$rocm/lib/llvm/bin/llvm-objdump" -d --mcpu=gfx942 cooperative.gfx942.o |
   sed -n 's/^\t\(.*\)\/\/ .*/\1/p' | sed 's/[[:space:]]*$//; s/  */ /g' > cooperative.gfx942.dis
 echo "wrote $(pwd)/cooperative.gfx942, cooperative.gfx942.o and its listing ($(wc -l < cooperative.gfx942.dis) instructions)"
+
+# Work-groups that wait on one another: a grid barrier, flag chains, a producer, locks.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 lockstep.cpp -o lockstep.gfx942
+echo "wrote $(pwd)/lockstep.gfx942"
 
 # HIP's calls beyond the everyday ones -- device flags and UUIDs, contexts, the
 # reserved stream handles, callbacks, waiting on memory, every launch form --
@@ -100,6 +111,18 @@ echo "wrote $(pwd)/gfx950.gfx950"
 "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 smfmac.cpp -o smfmac.gfx942
 "$rocm/bin/hipcc" -O2 -std=c++17 -DVGPU_GFX950 --offload-arch=gfx950 smfmac.cpp -o smfmac.gfx950
 echo "wrote $(pwd)/smfmac.gfx942 and smfmac.gfx950"
+# What the CDNA3 and CDNA4 guides say beyond the matrix instructions' core: the
+# matrix modes (BLGP, EXEC, MODE, sparse pruning), instructions gfx942 and gfx950
+# added, and the vector and scalar ALU rules that differ from older chips.
+for t in mfma_modes gfx9_added gfx9_semantics gfx9_decode; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 -Wno-deprecated-declarations --offload-arch=gfx942 $t.cpp -o $t.gfx942
+  "$rocm/bin/hipcc" -O2 -std=c++17 -Wno-deprecated-declarations -DVGPU_GFX950 --offload-arch=gfx950 $t.cpp -o $t.gfx950
+done
+echo "wrote $(pwd)/{mfma_modes,gfx9_added,gfx9_semantics,gfx9_decode}.{gfx942,gfx950}"
+# gfx950's scaled narrowing conversions (v_cvt_scalef32_pk_fp8_f32 ... _pk32_bf6_bf16) and the single-half widening ones, called through the
+# builtins Composable Kernel and HIP use, against HIP's host reference (<hip/hip_ext_ocp.h>) and Composable Kernel's own expectations.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx950 scalef32_narrow.cpp -o scalef32_narrow.gfx950
+echo "wrote $(pwd)/scalef32_narrow.gfx950"
 # MODE's round and denormal modes: as hipcc builds by default, and built to
 # flush single-precision denormals.
 "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 numerics.cpp -o numerics.gfx942
@@ -118,6 +141,10 @@ echo "wrote $(pwd)/rdna4.gfx1201"
 "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx1030 rdna2.cpp -o rdna2.gfx1030
 "$rocm/bin/hipcc" -O2 -std=c++17 -DVGPU_W64 -mwavefrontsize64 --offload-arch=gfx1030 rdna2.cpp -o rdna2.w64.gfx1030
 echo "wrote $(pwd)/rdna2.gfx1030 and rdna2.w64.gfx1030"
+# The same for gfx1031 (Navi 22, the RX 6700 XT), built by ROCm 7.2 on a machine with the card.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx1031 rdna2.cpp -o rdna2.gfx1031
+"$rocm/bin/hipcc" -O2 -std=c++17 -DVGPU_W64 -mwavefrontsize64 --offload-arch=gfx1031 rdna2.cpp -o rdna2.w64.gfx1031
+echo "wrote $(pwd)/rdna2.gfx1031 and rdna2.w64.gfx1031"
 # hipCUB and rocThrust, which are headers compiled into the program, for a
 # wave64 target and a wave32 one in one program. Their headers come with
 # ROCm's hipcub-dev and rocthrust-dev, and need that ROCm's own hipcc
@@ -130,15 +157,20 @@ prim=${PRIM_ROCM:-$rocm}
 "$prim/bin/hipcc" -O2 -std=c++17 -isystem "$prim/include" --offload-arch=gfx942 --offload-arch=gfx1100 \
   --offload-compress -s prim.cpp -o prim.all
 echo "wrote $(pwd)/prim.all"
+# A kernel long enough for PC sampling at an interval of ten thousand
+# instructions, which run_rocprofiler_pcsampling.sh runs under AMD's sample tool.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 pcsampling.cpp -o pcsampling.gfx942
+echo "wrote $(pwd)/pcsampling.gfx942"
 # Where a work-group runs (__smid), on every target, in one program.
 "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 --offload-arch=gfx950 --offload-arch=gfx90a \
-  --offload-arch=gfx1030 --offload-arch=gfx1100 --offload-arch=gfx1201 smid.cpp -o smid.all
+  --offload-arch=gfx1030 --offload-arch=gfx1031 --offload-arch=gfx1100 --offload-arch=gfx1201 smid.cpp -o smid.all
 echo "wrote $(pwd)/smid.all"
 # Arrays, textures and surfaces, for each RDNA generation's image resources.
-for arch in gfx1030 gfx1100 gfx1201; do
+# and for the MI200's (gfx90a), which has MIMG too.
+for arch in gfx1030 gfx1031 gfx1100 gfx1201 gfx90a; do
   "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch images.cpp -o images.$arch
 done
-echo "wrote $(pwd)/images.gfx1030, images.gfx1100 and images.gfx1201"
+echo "wrote $(pwd)/images.gfx1030, images.gfx1031, images.gfx1100, images.gfx1201 and images.gfx90a"
 
 # The device code alone, for the decoder and the executor to be checked
 # against, and the listing of it from the same toolchain's llvm-objdump.
@@ -155,3 +187,96 @@ echo "wrote $(pwd)/ops.gfx942.o and its listing ($(wc -l < ops.gfx942.dis) instr
 "$rocm/lib/llvm/bin/llvm-objdump" -d --mcpu=gfx942 wmma.gfx942.o |
   sed -n 's/^\t\(.*\)\/\/ .*/\1/p' | sed 's/[[:space:]]*$//; s/  */ /g' > wmma.gfx942.dis
 echo "wrote $(pwd)/wmma.gfx942.o and its listing ($(wc -l < wmma.gfx942.dis) instructions)"
+# The binary16 and bfloat16 forms with the accumulator read from memory, and the FTTN paper's GEMM, for gfx90a (an MI250X, whose
+# sums of these forms the paper describes) and gfx942 (which keeps the earlier sum): amd/tests/unit/test_cdna2_matrix.cpp.
+for arch in gfx90a gfx942; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch --offload-device-only --no-gpu-bundle-output ${ROCWMMA_INCLUDE:+-I"$ROCWMMA_INCLUDE"} \
+    -c mfma_numerics.cpp -o mfma_numerics.$arch.o
+done
+echo "wrote $(pwd)/mfma_numerics.gfx90a.o and mfma_numerics.gfx942.o"
+
+# Memory-test patterns (walking bits, address in address, checkerboard, moving
+# inversions, seeded random, block copies, strides) for each architecture the
+# memory test runs on. The checked-in programs were built with the Ubuntu 24.04
+# `hipcc` (ROCm 5.7.1, clang 17), which is why they ask for libamdhip64.so.5
+# and why gfx950 and gfx1201 are absent: that compiler does not know them.
+# (amd/tests/e2e/run_memtest_patterns.sh maps the shim under that name.) With
+# ROCm 6 or 7 the same line builds those too.
+for arch in gfx942 gfx90a gfx1030 gfx1100; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch memtest.cpp -o memtest.$arch
+done
+echo "wrote $(pwd)/memtest.gfx942, .gfx90a, .gfx1030 and .gfx1100"
+# gfx1031 (the RX 6700 XT) is built by ROCm 7.2, on the machine with the card, and
+# asks for libamdhip64.so.7.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx1031 memtest.cpp -o memtest.gfx1031
+echo "wrote $(pwd)/memtest.gfx1031"
+
+# Work-group shapes (ids of every dimension, LDS between the waves of a group),
+# for the four architectures the e2e test runs. Built with the Ubuntu 24.04
+# hipcc (ROCm 5.7.1), whose code objects are version 4 -- the case where
+# gfx90a, gfx942 and gfx1100 still keep a work-item's ids packed in v0.
+for arch in gfx942 gfx90a gfx1030 gfx1100; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch workgroup.cpp -o workgroup.$arch
+done
+echo "wrote $(pwd)/workgroup.gfx942, .gfx90a, .gfx1030 and .gfx1100"
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx1031 workgroup.cpp -o workgroup.gfx1031
+echo "wrote $(pwd)/workgroup.gfx1031 (ROCm 7.2, like memtest.gfx1031)"
+
+# The same programs for gfx1250 (CDNA 5, MI455X; wave32), which the runner executes on a simulated MI455X. Built
+# by ROCm 7.2's hipcc, which knows gfx1250; no card has run them.
+for src in atomics memory graphs cooperative streams lockstep smid errors pointers runtime gfx1250 wmma1250 trload1250 async1250 permlane1250 barrier1250 alu1250 vgprs1250 block1250 tensor1250 ds1250 forms1250 scalef32_narrow1250; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 -Wno-deprecated-declarations --offload-arch=gfx1250 $src.cpp -o $src.gfx1250
+  echo "wrote $(pwd)/$src.gfx1250"
+done
+# Kernel arguments preloaded into SGPRs (the first 3 dwords, then 16), which gfx1250 has no compatibility prologue for.
+for n in 3 16; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx1250 -mllvm -amdgpu-kernarg-preload-count=$n preload1250.cpp -o preload1250.$n.gfx1250
+  echo "wrote $(pwd)/preload1250.$n.gfx1250"
+done
+# A kernel built for a cluster of 4 x 2 work-groups. ROCm 7.2's clang has no source attribute for it, so the kernel's IR gets the
+# "amdgpu-cluster-dims" function attribute (and loses the "no cluster id" ones its own inference added) before the backend, which
+# records it in the code object's metadata (.cluster_dims). The code object is embedded in the host program as a header.
+tmp=$(mktemp -d)
+"$rocm/bin/hipcc" -O2 --offload-arch=gfx1250 --cuda-device-only -emit-llvm -S cluster1250_kernel.cpp -o "$tmp/k.ll"
+sed 's/attributes #0 = { /attributes #0 = { "amdgpu-cluster-dims"="4,2,1" /; s/"amdgpu-no-cluster-id-[xyz]" //g' "$tmp/k.ll" > "$tmp/k2.ll"
+"$rocm/llvm/bin/llc" -mcpu=gfx1250 -O2 -filetype=obj "$tmp/k2.ll" -o "$tmp/k.o"
+"$rocm/llvm/bin/ld.lld" -shared "$tmp/k.o" -o "$tmp/cluster1250_kernel.hsaco"
+python3 - "$tmp/cluster1250_kernel.hsaco" cluster1250_kernel.h <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+out = ['// Generated by build.sh from cluster1250_kernel.cpp (a gfx1250 code object): do not edit.', 'static const unsigned char cluster1250_kernel_hsaco[] = {']
+for i in range(0, len(data), 16):
+    out.append('  ' + ', '.join('0x%02x' % b for b in data[i:i + 16]) + ',')
+out.append('};')
+open(sys.argv[2], 'w').write('\n'.join(out) + '\n')
+PY
+rm -rf "$tmp"
+"$rocm/bin/hipcc" -O2 -std=c++17 -Wno-deprecated-declarations --offload-arch=gfx1250 cluster1250.cpp -o cluster1250.gfx1250
+echo "wrote $(pwd)/cluster1250.gfx1250"
+
+# The waves of a work-group read a word right after a barrier before one of them overwrites it (the shape of
+# rocSOLVER's Cholesky kernel): wave_race.cpp.
+"$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 wave_race.cpp -o wave_race.gfx942
+echo "wrote $(pwd)/wave_race.gfx942"
+
+# `a / b` on float and double as the compiler writes it (v_div_scale, v_rcp, fused multiply-adds, v_div_fmas, v_div_fixup), over
+# edge and random operands, against the host's own IEEE division: divide.cpp.
+for arch in gfx942 gfx950 gfx90a gfx1100 gfx1201; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch divide.cpp -o divide.$arch
+done
+echo "wrote $(pwd)/divide.gfx942, divide.gfx950, divide.gfx90a, divide.gfx1100 and divide.gfx1201"
+
+# The half-precision multiply-adds: the MAD forms round the product, the FMA forms are fused: mad_f16.cpp.
+for arch in gfx90a gfx942 gfx950; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch mad_f16.cpp -o mad_f16.$arch
+done
+echo "wrote $(pwd)/mad_f16.gfx90a, mad_f16.gfx942 and mad_f16.gfx950"
+
+# MFMA A-matrix broadcast (CBSZ and ABID) of the multi-block shapes, against AMD's Matrix Instruction Calculator's tables:
+# mfma_broadcast.cpp reads mfma_broadcast_golden.h, which mfma_broadcast_gen.py writes from the calculator
+# (git clone https://github.com/ROCm/amd_matrix_instruction_calculator; mfma_broadcast_gen.py <calc>/matrix_calculator.py >
+# mfma_broadcast_golden.h).
+for arch in gfx90a gfx942 gfx950; do
+  "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=$arch mfma_broadcast.cpp -o mfma_broadcast.$arch
+done
+echo "wrote $(pwd)/mfma_broadcast.gfx90a, mfma_broadcast.gfx942 and mfma_broadcast.gfx950"

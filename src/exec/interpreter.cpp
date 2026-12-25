@@ -1,3 +1,5 @@
+asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection");
+// (The line above puts this unit's code on a 4096-byte boundary, then 2816 bytes in (the offset that measured best for the PTX interpreter's rows): where it starts modulo a page no longer depends on the units linked ahead of it. docs/perf-design/rounds/08-rounds-sp11-sp15.md, Round sp14, combined.)
 // The SIMT warp interpreter — VirtualGPU's CPU execution engine.
 //
 // Execution model (see ARCHITECTURE.md):
@@ -7,18 +9,19 @@
 //  - Divergence: a branch that splits the active mask parks the not-taken
 //    (pc, mask) on a per-warp divergence stack and continues with the taken
 //    side; a path that retires pops the next parked path. Paths reconverge
-//    implicitly at ret. Barriers inside divergent control flow are rejected
-//    with a clear error rather than deadlocking (IPDOM reconvergence is a
-//    planned upgrade — see TODO.md).
+//    implicitly at ret. Since then reconvergence is min-PC (paths at the same
+//    pc merge, the lowest pc runs next), so a bar.sync after a divergent region
+//    works; full IPDOM and irreducible control flow remain open (TODO.md,
+//    "Partially implemented").
 //  - Address spaces: device globals live in the MemoryManager VA range;
 //    per-thread .local frames live in a reserved window (kLocalVaBase) that
 //    generic loads/stores route to the executing lane's private buffer —
 //    which is exactly PTX .local semantics. cvta is identity everywhere.
-//  - Atomics are read-modify-write in fixed lane order — trivially atomic
-//    and deterministic in this sequential engine.
+//  - Atomics are read-modify-write in fixed lane order within a warp.
 //  - Warps in a block run under a pluggable Scheduler; a warp yields only at
-//    barriers or retirement. Blocks run sequentially in a fixed order.
-//    Everything is deterministic by construction.
+//    barriers or retirement. Blocks run on VGPU_THREADS host threads (default:
+//    every core); VGPU_THREADS=1 runs them in a fixed order, which is the
+//    deterministic schedule (ARCHITECTURE.md).
 #include <algorithm>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -44,17 +47,37 @@
 #include <optional>
 #include <unordered_map>
 
+#include "vgpu/clock_model.hpp"
+#include "vgpu/exec/host_fp.hpp"
 #include "vgpu/exec/host_atomic.hpp"
+#include "vgpu/exec/libm.hpp"
 #include "vgpu/exec/device_printf.hpp"
+#include "vgpu/exec/ldmatrix.hpp"
+#include "vgpu/exec/local_layout.hpp"
+#include "vgpu/exec/mufu_model.hpp"
+#include "vgpu/exec/mem_counters.hpp"
+#include "vgpu/exec/f32x2.hpp"
 #include "vgpu/exec/numerics.hpp"
+#include "vgpu/exec/sass_atomics.hpp"
+#include "vgpu/exec/tc_ampere.hpp"
+#include "vgpu/exec/tc_fp8.hpp"
+#include "vgpu/exec/tile_mma.hpp"
 #include "vgpu/exec/wgmma.hpp"
 #include "vgpu/exec/tensormap.hpp"
 #include "vgpu/exec/tma.hpp"
+#include "vgpu/exec/tc_forms.hpp"
 #include "vgpu/exec/tcgen05.hpp"
+#include "vgpu/exec/texture_grad.hpp"
 #include "vgpu/error.hpp"
 #include "vgpu/faults.hpp"
 #include "vgpu/host_cpus.hpp"
+#include "vgpu/exec/devrt.hpp"
+#include "vgpu/exec/worker_pool.hpp"
 #include "vgpu/exec/launch.hpp"
+#include "vgpu/exec/launch_env.hpp"
+#include "vgpu/exec/lockstep.hpp"
+#include "vgpu/ptx/regalloc.hpp"
+#include "vgpu/simd/simd.hpp"
 
 namespace vgpu::exec {
 namespace {
@@ -69,6 +92,31 @@ using namespace vgpu::ptx;
 // plain fixed-size member, which is the trade the alternative (a vector per
 // register, indexed at every access) loses badly.
 constexpr uint32_t kMaxWarpSize = 64;
+// The most warps a block can have: 1024 threads at the narrowest warp the engine
+// runs (8 lanes). validate() refuses a launch with more, so a per-warp bit set
+// (WarpSet) of this many bits is always enough.
+constexpr uint32_t kMaxWarpsPerBlock = 128;
+// The warp widths a launch may run at. 8, 16 and 32 are the widths of an Intel Xe
+// sub-group, 32 an NVIDIA warp and 64 a CDNA wavefront. Anything else is not a
+// width this engine has storage for.
+constexpr bool supported_warp_size(uint32_t w) { return w == 8u || w == 16u || w == 32u || w == 64u; }
+
+// A set of the warps of one block, a bit each.
+struct WarpSet {
+  uint64_t bits[kMaxWarpsPerBlock / 64] = {};
+  void add(size_t i) { bits[i >> 6] |= uint64_t{1} << (i & 63); }
+  bool has(size_t i) const { return (bits[i >> 6] >> (i & 63)) & 1; }
+  bool any() const {
+    for (uint64_t b : bits)
+      if (b) return true;
+    return false;
+  }
+  uint32_t count() const {
+    uint32_t n = 0;
+    for (uint64_t b : bits) n += static_cast<uint32_t>(__builtin_popcountll(b));
+    return n;
+  }
+};
 // Per-thread .local window: distinct from both host pointers and device
 // globals. Addresses here are lane-relative (each lane sees its own frame).
 constexpr uint64_t kLocalVaBase = 0x6fff'0000'0000ull;
@@ -111,7 +159,18 @@ using Lanes32 = std::array<uint32_t, kMaxWarpSize>;
 
 struct ParamBuffer {
   std::vector<uint8_t> bytes;
-  std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> layout;  // name -> (offset, size)
+  // Each parameter's (offset, size), by position in the kernel's parameter list (Addr::param_index),
+  // for a load that would otherwise look the parameter's name up.
+  std::vector<std::pair<uint32_t, uint32_t>> by_index;
+  const std::vector<ParamDecl>* decls = nullptr;   // the kernel's parameters, whose names by_index is in the order of
+  // A parameter by name (the later of two of one name, as a map filled in order gave): a lookup that a few accesses make (a
+  // parameter whose address a kernel takes, a load from a device function's slot), so it is a scan, not a table made for
+  // every launch.
+  const std::pair<uint32_t, uint32_t>* find(const std::string& name) const {
+    for (size_t i = by_index.size(); i-- > 0;)
+      if ((*decls)[i].name == name) return &by_index[i];
+    return nullptr;
+  }
 };
 
 // State for bar.red, which needs every warp in the block to arrive before it
@@ -129,6 +188,21 @@ struct BarrierReduction {
   uint32_t arrived = 0;    // warps that have voted in it
   uint64_t round = 0;      // its number
   uint64_t result = 0;     // the answer of the last round released
+};
+
+// A work-group collective in rounds (OpWgCollective), kept like BarrierReduction: contributions go into the round
+// being gathered, the release (every live warp has arrived) evaluates it in linear thread-id order and sets the
+// per-thread answers aside, and each warp collects the answers of the round it contributed to. A warp released
+// first cannot start the next round's contributions before the others collect, because completing that round needs
+// every warp's arrival.
+struct WgCollect {
+  std::vector<uint64_t> in, sel, out;   // by linear thread id: the operand, the broadcast source, the answer
+  std::vector<uint8_t> have;
+  uint32_t arrived = 0;                 // warps that contributed to the round being gathered
+  uint64_t round = 0;                   // its number
+  WgKind kind = WgKind::Reduce;         // the round's operation (every contribution must agree)
+  ReduxOp op = ReduxOp::Add;
+  Type ty;
 };
 
 // One mbarrier object. Lives in a side table keyed by its shared-memory
@@ -186,6 +260,10 @@ struct WgmmaSnapshot {
   std::vector<double> A;   // 64 x K when A is in shared memory, else empty
   std::vector<double> B;   // K x N
   uint8_t taken = 0;       // warp ranks within the group that have used it
+  // The SIMD form (exec_wgmma_fast) decodes the operands into float or int32 tiles instead; `fast` says which this snapshot is.
+  bool fast = false;
+  std::vector<float> Af, Bf;
+  std::vector<int32_t> Ai, Bi;
 };
 struct WgmmaSnapshots {
   std::map<std::pair<uint32_t, uint64_t>, WgmmaSnapshot> pending;   // (warpgroup, sequence)
@@ -201,13 +279,16 @@ struct WgmmaSnapshots {
 // small -- which is exactly why it is worth checking here.
 //
 // An epoch is the count of barriers the block has completed, so "no barrier
-// between them" is "same epoch". Warps per block cap at 32 (1024 threads), so
-// the set of warps that read a word in an epoch fits in a uint32_t exactly.
+// between them" is "same epoch". Warps per block cap at 128 (1024 threads of an
+// 8-lane warp), so the set of warps that read a word in an epoch is a WarpSet.
 struct WordShadow {
-  uint32_t readers = 0;             // bitmask of warps that read it this epoch
+  WarpSet readers;                  // the warps that read it this epoch
   uint32_t read_epoch = 0xFFFFFFFF;
   uint32_t write_epoch = 0xFFFFFFFF;
   uint16_t writer = 0xFFFF;         // warp that wrote it, 0xFFFF for none
+  // Atomics are ordered against each other, so they are kept apart from plain accesses: up to two different warps that did one this epoch.
+  uint32_t atomic_epoch = 0xFFFFFFFF;
+  uint16_t atomic_a = 0xFFFF, atomic_b = 0xFFFF;
 };
 
 struct SharedShadow {
@@ -222,27 +303,55 @@ struct Warp;
 // gets a parameter buffer for a kernel, fills it, and launches it; the child
 // runs after the parent grid has finished and before the launch as a whole
 // returns -- a schedule CUDA allows for every device-side stream, since it
-// promises no concurrency between a parent and its children, and one it
-// requires of a tail launch. Children run in the order they were launched,
-// parent block by parent block, which makes the order reproducible when
-// blocks run on several host threads.
-struct ChildLaunch {
-  KernelRef kernel;
-  std::array<uint32_t, 3> grid{}, block{};
-  uint32_t shared = 0;
-  uint64_t buffer = 0;     // the parameter buffer, in device memory
-  uint32_t size = 0;
-  uint64_t order = 0;      // parent block, then issue order within it
+// promises no concurrency between a parent and its children -- except a tail
+// launch, which waits for the grid's other children too. Children run in the
+// order they were launched, parent block by parent block, which makes the
+// order reproducible when blocks run on several host threads. The shared
+// half, with what each call does and returns, is vgpu/exec/devrt.hpp.
+using ChildLaunch = devrt::Child<KernelRef>;
+using DeviceLaunches = devrt::Launches<KernelRef>;
+
+LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                        MemoryManager& mem, const DeviceProfile& profile, const SymbolTable* symbols,
+                        const ProgressFn& progress, DeviceLaunches* dl);
+
+// A kernel's parameter space: each parameter at its alignment, in order --
+// the layout the parent writes a child's arguments in.
+uint32_t param_space_bytes(const EntryFn& fn);
+
+// Runs one child grid: what devrt::run_children calls for each. `base` is
+// the launch of the grid whose children these are (a child differs from it in
+// its shape); `sink` takes the counters.
+struct ChildRunner {
+  const LaunchConfig& base;
+  MemoryManager& mem;
+  const DeviceProfile& profile;
+  const ProgressFn& progress;
+  LaunchStats* sink;
+  void add_stats(const LaunchStats& s) { if (sink) sink->add(s); }
+  void operator()(ChildLaunch& c, DeviceLaunches& out) {
+    // The parameters back into one argument per parameter, at the offsets the
+    // parent wrote them to.
+    std::vector<std::vector<uint8_t>> args;
+    uint32_t off = 0;
+    for (const auto& p : c.kernel.fn->params) {
+      const uint32_t align = p.align ? p.align : (p.size < 8 ? std::max<uint32_t>(p.size, 1) : 8);
+      off = (off + align - 1) / align * align;
+      if (off + p.size > c.params.size()) c.params.resize(off + p.size, 0);
+      args.emplace_back(c.params.begin() + off, c.params.begin() + off + p.size);
+      off += p.size;
+    }
+    LaunchConfig cc = base;
+    cc.grid = c.grid;
+    cc.block = c.block;
+    cc.shared_bytes = c.shared;
+    cc.cluster = {0, 0, 0};
+    cc.cooperative = false;
+    cc.coop_workspace = 0;
+    cc.resident_blocks = 0;   // the parent's figure is for the parent's kernel
+    add_stats(launch_grid(*c.kernel.fn, cc, args, mem, profile, c.kernel.symbols, progress, &out));
+  }
 };
-struct DeviceLaunches {
-  std::mutex mu;
-  std::unordered_map<uint64_t, ChildLaunch> by_buffer;   // a buffer handed out, not launched yet
-  std::vector<ChildLaunch> queue;                       // launched, to run after the grid
-  std::unordered_map<uint64_t, uint64_t> per_block;     // launches each parent block has issued
-};
-// cudaLimitDevRuntimePendingLaunchCount's default, and CUDA's nesting limit.
-constexpr size_t kMaxPendingLaunches = 2048;
-constexpr uint32_t kMaxLaunchDepth = 24;
 
 // A kernel's parameter space: each parameter at its alignment, in order --
 // the layout the parent writes a child's arguments in.
@@ -262,7 +371,7 @@ uint32_t param_space_bytes(const EntryFn& fn) {
 // when every warp that has not exited is waiting (see step_block).
 struct NamedBarrier {
   uint32_t arrived = 0;
-  uint64_t waiting = 0;   // bit per warp of the block
+  WarpSet waiting;        // the warps of the block waiting at it
   // A bar.red with a thread count gathers its answer here; the warps it
   // releases each carry the answer away (Warp::bar_red_result), since the
   // barrier is reusable the moment it completes.
@@ -286,6 +395,7 @@ struct BlockCtx {
   // leaves it undefined, VirtualGPU makes it deterministic (documented).
   std::vector<uint8_t>* shared = nullptr;
   BarrierReduction* bar_red = nullptr;
+  WgCollect* wg = nullptr;
   NamedBarriers* bars = nullptr;
   std::vector<Warp>* warps = nullptr;   // the block's, for releasing a named barrier's waiters
   MbarrierTable* mbar = nullptr;
@@ -302,6 +412,9 @@ struct BlockCtx {
   // per block -- see the note at sreg_value() for why this is a counter and
   // not a time.
   uint64_t* clock = nullptr;
+  // Among the blocks a lockstep launch holds resident at once on this host thread: what makes %smid
+  // distinct for them (vgpu/exec/lockstep.hpp).
+  uint32_t slot = 0;
 };
 
 // One diverged execution path: a set of lanes sharing a program counter.
@@ -318,6 +431,8 @@ struct Path {
   // instructions it is owed after waiting too long (see select_path).
   uint64_t issued_at = 0;
   uint32_t boost = 0;
+  // The pc of an activemask this path stepped back from while it was in a boost (see OpActiveMask in step); npos when none.
+  size_t am_pc = static_cast<size_t>(-1);
 };
 
 // One cp.async copy that has been issued but not yet awaited.
@@ -368,6 +483,9 @@ struct Warp {
   // to collect rather than contribute a second time.
   bool bar_red_waiting = false;
   uint64_t bar_red_round = 0;   // the bar.red round this warp voted in
+  // The same for a work-group collective (OpWgCollective): contributed and waiting for the round to complete.
+  bool wg_waiting = false;
+  uint64_t wg_round = 0;
   // A bar.red with a thread count: the answer its completion handed this warp.
   uint64_t bar_red_result = 0;
   // At a barrier with a thread count, which that barrier's completion
@@ -380,6 +498,13 @@ struct Warp {
   // the deterministic scheduler a turn otherwise lasts until the warp blocks,
   // and a spin never blocks, so the first waiter would hold the block forever.
   bool yield_now = false;
+  // Armed until the warp reaches its first store to global memory, where its turn ends once
+  // (see run_warp_until_yield).
+  bool store_gate = true;
+  // Where the turn the gate cut short began, so that the rest of it counts toward kLongTurn as if it had
+  // not been cut: the warp then runs the same instructions in the same order whatever the gate does.
+  bool resumed_turn = false;
+  uint64_t resumed_turn_start = 0;
   // Set by an instruction that must run again rather than advance: a
   // tcgen05.alloc that found too few columns free waits by retrying, giving
   // up its turn each time so the warp that will free them can run.
@@ -445,20 +570,79 @@ struct Warp {
                     bytes.data() + static_cast<size_t>(lane) * size, size);
       *this = std::move(grown);
     }
+    // The sizes arguments come in are constants to the compiler this way, so each is one move, not a call to memcpy
+    // with a length (this runs once per lane for every st.param and ld.param of a call).
     uint64_t read(uint32_t lane, uint32_t off, uint32_t nbytes) const {
       uint64_t v = 0;
       const size_t base = static_cast<size_t>(lane) * size + off;
       if (base + nbytes > bytes.size()) return 0;
-      std::memcpy(&v, bytes.data() + base, nbytes);
-      return v;
+      const uint8_t* p = bytes.data() + base;
+      switch (nbytes) {
+        case 1: { uint8_t x; std::memcpy(&x, p, 1); return x; }
+        case 2: { uint16_t x; std::memcpy(&x, p, 2); return x; }
+        case 4: { uint32_t x; std::memcpy(&x, p, 4); return x; }
+        case 8: { uint64_t x; std::memcpy(&x, p, 8); return x; }
+        default: std::memcpy(&v, p, nbytes); return v;
+      }
     }
     void write(uint32_t lane, uint32_t off, uint32_t nbytes, uint64_t v) {
       const size_t base = static_cast<size_t>(lane) * size + off;
       if (base + nbytes > bytes.size()) return;
-      std::memcpy(bytes.data() + base, &v, nbytes);
+      uint8_t* p = bytes.data() + base;
+      switch (nbytes) {
+        case 1: { const uint8_t x = static_cast<uint8_t>(v); std::memcpy(p, &x, 1); return; }
+        case 2: { const uint16_t x = static_cast<uint16_t>(v); std::memcpy(p, &x, 2); return; }
+        case 4: { const uint32_t x = static_cast<uint32_t>(v); std::memcpy(p, &x, 4); return; }
+        case 8: std::memcpy(p, &v, 8); return;
+        default: std::memcpy(p, &v, nbytes); return;
+      }
     }
   };
-  std::unordered_map<std::string, Slot> slots;
+  // A warp's call slots, by intern_call_slots number. A call has a handful at most, so a short list searched from the
+  // front costs less than a hash table; each slot is its own heap node, so a reference to one stays valid while others
+  // are added (the device-runtime handlers hold several at once); and the nodes of a cleared map are kept for the next
+  // slot to take, with the capacity of their byte vectors, since every call fills and empties a map of them.
+  struct SlotEntry {
+    uint32_t first = 0;
+    Slot second;
+  };
+  class SlotMap {
+   public:
+    SlotEntry* find(uint32_t id) const {
+      for (const auto& e : live_)
+        if (e->first == id) return e.get();
+      return nullptr;
+    }
+    SlotEntry* end() const { return nullptr; }
+    Slot& operator[](uint32_t id) {
+      if (SlotEntry* e = find(id)) return e->second;
+      std::unique_ptr<SlotEntry> n;
+      if (!spare_.empty()) {
+        n = std::move(spare_.back());
+        spare_.pop_back();
+        n->second.size = 8;   // a new Slot, with the byte vector's capacity kept
+        n->second.bytes.clear();
+      } else {
+        n = std::make_unique<SlotEntry>();
+      }
+      n->first = id;
+      live_.push_back(std::move(n));
+      return live_.back()->second;
+    }
+    void clear() {
+      for (auto& e : live_)
+        if (spare_.size() < 32) spare_.push_back(std::move(e));
+      live_.clear();
+    }
+    void swap(SlotMap& o) {
+      live_.swap(o.live_);
+      spare_.swap(o.spare_);
+    }
+   private:
+    std::vector<std::unique_ptr<SlotEntry>> live_, spare_;
+  };
+  SlotMap slots;
+  SlotMap call_args;   // exec_user_call's scratch: the arguments, renamed, on their way to the callee
   // The device functions this warp is inside, innermost last. Each frame is
   // what its caller was doing: the paths (the calling one already past the
   // call), registers and slots it resumes with when the callee's last path
@@ -474,8 +658,8 @@ struct Warp {
     RegFile<Lanes> regs64;
     std::vector<Mask> preds;
     std::vector<uint8_t> written32, written64;
-    std::unordered_map<std::string, Slot> slots;
-    std::string retval_from, retval_to;   // callee's return slot -> caller's
+    SlotMap slots;
+    uint32_t retval_from = kNoSlot, retval_to = kNoSlot;   // callee's return slot -> caller's (kNoSlot: none)
     Mask lanes = 0;                        // the lanes that made the call
     // The caller's stack pointer: what the callee allocas is freed when it
     // returns (9.7.19.3).
@@ -483,6 +667,9 @@ struct Warp {
     bool sp_valid = false;
   };
   std::vector<Frame> frames;
+  // Frames a return has finished with, emptied but keeping the capacity of their vectors, for the next call to take:
+  // a call otherwise allocates and frees a register file, a path list and a slot map each time.
+  std::vector<Frame> spare_frames;
   // The function this warp is executing (null: the kernel) and where its
   // .local frame starts; the interpreter's cur_ and local_base_ follow the
   // warp it is running.
@@ -491,7 +678,10 @@ struct Warp {
   // Set by a call that pushed a frame, so the caller's pc is not advanced a
   // second time: the frame already holds it past the call.
   bool entered_call = false;
-  std::vector<std::vector<uint8_t>> local;       // per-lane .local frames (lazy)
+  // The lanes' .local frames in one array, interleaved by words (exec/local_layout.hpp), local_cap bytes for each lane;
+  // made on the first access and grown to the frame a call needs.
+  std::vector<uint8_t> local;
+  uint64_t local_cap = 0;
   // The alloca stack: each lane's bytes, and its stack pointer (a local-space
   // offset, from kStackOffset up to kStackOffset + the stack size); unset
   // until the warp first touches the stack.
@@ -517,9 +707,16 @@ struct ClusterState {
 };
 
 // %cluster_ctarank: x fastest within the cluster.
-uint32_t cluster_rank_of(const BlockCtx& ctx) {
+[[gnu::noinline]] uint32_t cluster_rank_in_cluster(const BlockCtx& ctx) {
   return ctx.ctaid[0] % ctx.cluster[0] + ctx.ctaid[1] % ctx.cluster[1] * ctx.cluster[0] +
          ctx.ctaid[2] % ctx.cluster[2] * ctx.cluster[0] * ctx.cluster[1];
+}
+[[gnu::always_inline]] inline uint32_t cluster_rank_of(const BlockCtx& ctx) {
+  // A launch with no cluster is clusters of one block: every remainder below is
+  // zero, and the three divisions it would take are paid on each shared access.
+  // (Inline, so a shared access does not pay a call for that answer either.)
+  if (ctx.cluster[0] == 1 && ctx.cluster[1] == 1 && ctx.cluster[2] == 1) return 0;
+  return cluster_rank_in_cluster(ctx);
 }
 
 // Strict mode, sampled once per launch: consulting it is a relaxed atomic load
@@ -535,25 +732,30 @@ std::atomic<bool> g_race{false};
 // default -- see the comment on `unobservable_write` for why those are not
 // races -- but the strict definition has its uses, so it stays reachable.
 std::atomic<bool> g_race_strict{false};
+// VGPU_RACE_CONTINUE=1: print each race and go on, instead of stopping the launch at the first.
+std::atomic<bool> g_race_continue{false};
 
 // Sampled together, once per launch. Caching either in a function-local static
 // makes it depend on which kernel in a process ran first -- which is how the
 // race detector's own test came to pass a racy kernel: an earlier launch had
 // already frozen the flag to false.
-void refresh_modes() {
-  faults::refresh();
-  const char* strict = std::getenv("VGPU_STRICT");
+void refresh_modes(const LaunchEnv& env) {
+  faults::refresh(env.fail_alloc, env.fail_launch, env.fail_memcpy);
+  const char* strict = env.strict;
   g_strict.store(strict && strict[0] == '1', std::memory_order_relaxed);
-  const char* race = std::getenv("VGPU_RACE");
+  const char* race = env.race;
   g_race.store(race && (race[0] == '1' || race[0] == '2'), std::memory_order_relaxed);
   g_race_strict.store(race && race[0] == '2', std::memory_order_relaxed);
-  const char* fast = std::getenv("VGPU_FASTPATH");
+  g_race_continue.store(env.race_continue && env.race_continue[0] == '1', std::memory_order_relaxed);
+  const char* fast = env.fastpath;
   g_fast_path.store(!(fast && fast[0] == '0'), std::memory_order_relaxed);
+  vgpu::exec::tc86::refresh_exact(env.tc_exact);   // VGPU_TC_EXACT=0: the earlier sequential tensor sums (include/vgpu/exec/tc_ampere.hpp)
+  vgpu::mufu::refresh(env.mufu_exact);             // VGPU_MUFU_EXACT=0: the .approx forms at the host's precision (include/vgpu/exec/mufu_model.hpp)
 }
 
 // IEEE 754 binary16 <-> double, implemented in software so the engine needs no
 // host f16 support. Round-to-nearest-even, with subnormals and inf/NaN.
-double f16_to_double_exact(uint64_t bits) {
+constexpr double f16_to_double_exact(uint64_t bits) {
   // Assembled field by field rather than through ldexp: every binary16 value
   // is exact in a double, so sign, exponent and mantissa carry straight across,
   // and the libm call this replaced was most of an f16 matrix kernel's time.
@@ -580,7 +782,10 @@ double f16_to_double_exact(uint64_t bits) {
 // Every binary16 value's double, computed once by the function above: f16
 // kernels convert every operand of every lane, and a load is cheaper than the
 // field assembly. The same values by construction.
-const std::array<double, 65536> kF16ToDouble = [] {
+//
+// Built by the compiler, into the library's read-only data: filled when the process starts, the two tables cost a quarter of
+// a millisecond of every process that loads the library (some 130 pages written, for a program that never converts a half).
+constexpr std::array<double, 65536> kF16ToDouble = [] {
   std::array<double, 65536> t{};
   for (uint32_t h = 0; h < 65536; ++h) t[h] = f16_to_double_exact(h);
   return t;
@@ -588,11 +793,46 @@ const std::array<double, 65536> kF16ToDouble = [] {
 
 // The same values as floats, for the f16 WMMA fast path: half the table, and
 // every binary16 value is exact in f32.
-const std::array<float, 65536> kF16ToFloat = [] {
+// (A NaN or an infinity is made from its bits: the compiler's own conversion of a NaN is not the host's.)
+constexpr std::array<float, 65536> kF16ToFloat = [] {
   std::array<float, 65536> t{};
-  for (uint32_t h = 0; h < 65536; ++h) t[h] = static_cast<float>(kF16ToDouble[h]);
+  for (uint32_t h = 0; h < 65536; ++h) {
+    const uint32_t sign = (h >> 15) << 31;
+    if (((h >> 10) & 0x1F) == 31) t[h] = std::bit_cast<float>(sign | 0x7F800000u | ((h & 0x3FF) ? 0x7FC00000u : 0u));
+    else t[h] = static_cast<float>(kF16ToDouble[h]);
+  }
   return t;
 }();
+
+// The tables against the format itself, worked out again from the fields in another way (the exponent and the leading bit found by
+// counting, not by the functions above), for every one of the 65536 halves: checked when the library is built.
+constexpr bool f16_tables_match_the_format() {
+  for (uint32_t h = 0; h < 65536; ++h) {
+    const uint32_t s = h >> 15, e = (h >> 10) & 0x1F, m = h & 0x3FF;
+    uint32_t fbits;
+    uint64_t dbits;
+    if (e == 31) {
+      fbits = (s << 31) | 0x7F800000u | (m ? 0x400000u : 0u);
+      dbits = (uint64_t{s} << 63) | 0x7FF0000000000000ull | (m ? 0x8000000000000ull : 0ull);
+    } else if (e != 0 || m != 0) {
+      int exp = static_cast<int>(e) - 15;   // value = 1.frac * 2^exp
+      uint32_t frac = m;
+      if (e == 0) {                         // a subnormal: m * 2^-24, its leading bit at t
+        const int t = 31 - std::countl_zero(m);
+        exp = t - 24;
+        frac = (m << (10 - t)) & 0x3FF;
+      }
+      fbits = (s << 31) | (static_cast<uint32_t>(exp + 127) << 23) | (frac << 13);
+      dbits = (uint64_t{s} << 63) | (uint64_t{static_cast<uint32_t>(exp + 1023)} << 52) | (uint64_t{frac} << 42);
+    } else {
+      fbits = s << 31;
+      dbits = uint64_t{s} << 63;
+    }
+    if (std::bit_cast<uint32_t>(kF16ToFloat[h]) != fbits || std::bit_cast<uint64_t>(kF16ToDouble[h]) != dbits) return false;
+  }
+  return true;
+}
+static_assert(f16_tables_match_the_format(), "kF16ToFloat / kF16ToDouble differ from the binary16 format");
 
 double f16_to_double(uint64_t bits) {
   if (!g_fast_path.load(std::memory_order_relaxed)) return f16_to_double_exact(bits);
@@ -727,7 +967,7 @@ struct Fp8Format {
 inline constexpr Fp8Format kE4M3{4, 3, 7, false, 448.0};
 inline constexpr Fp8Format kE5M2{5, 2, 15, true, 57344.0};
 
-double fp8_to_double(uint32_t byte, const Fp8Format& f) {
+double fp8_to_double_compute(uint32_t byte, const Fp8Format& f) {
   const uint32_t man_mask = (1u << f.man_bits) - 1u;
   const uint32_t exp_mask = (1u << f.exp_bits) - 1u;
   const bool sign = (byte >> (f.exp_bits + f.man_bits)) & 1u;
@@ -755,14 +995,33 @@ double fp8_to_double(uint32_t byte, const Fp8Format& f) {
   return sign ? -v : v;
 }
 
+// Every byte of both formats, decoded once by the function above: the decode is
+// a pair of ldexp calls, and a block-scaled or fp8 tensor-core instruction
+// decodes hundreds of operands. The tables are that function's own results.
+const std::array<double, 256> kE4M3Values = [] {
+  std::array<double, 256> t{};
+  for (uint32_t i = 0; i < 256; ++i) t[i] = fp8_to_double_compute(i, kE4M3);
+  return t;
+}();
+const std::array<double, 256> kE5M2Values = [] {
+  std::array<double, 256> t{};
+  for (uint32_t i = 0; i < 256; ++i) t[i] = fp8_to_double_compute(i, kE5M2);
+  return t;
+}();
+double fp8_to_double(uint32_t byte, const Fp8Format& f) {
+  if (&f == &kE4M3) return kE4M3Values[byte & 0xFF];
+  if (&f == &kE5M2) return kE5M2Values[byte & 0xFF];
+  return fp8_to_double_compute(byte, f);
+}
+
 // satfinite clamps to the largest finite value instead of producing infinity
 // or NaN, which is what every FP8 conversion nvcc emits actually asks for.
 uint32_t double_to_fp8(double d, const Fp8Format& f, bool satfinite) {
   const uint32_t man_mask = (1u << f.man_bits) - 1u;
   const uint32_t exp_mask = (1u << f.exp_bits) - 1u;
   const uint32_t sign_bit = 1u << (f.exp_bits + f.man_bits);
-  const uint32_t nan_bits = f.has_inf ? ((exp_mask << f.man_bits) | 1u)
-                                      : ((exp_mask << f.man_bits) | man_mask);
+  // Measured on an L4 (sm_89): a NaN converts to the all-ones code in both formats (0x7F for E5M2 too).
+  const uint32_t nan_bits = (exp_mask << f.man_bits) | man_mask;
   if (std::isnan(d)) return nan_bits;
   const uint32_t sign = std::signbit(d) ? sign_bit : 0u;
   double a = std::fabs(d);
@@ -805,11 +1064,36 @@ uint32_t double_to_fp8(double d, const Fp8Format& f, bool satfinite) {
 // and no NaN, so cvt's mandatory .satfinite sends a magnitude past the largest
 // normal, and infinity, to that normal with the sign kept. Rounds to nearest
 // even; the caller handles NaN.
-double small_float_value(uint32_t code, int eb, int mb, int bias) {
+double small_float_value_compute(uint32_t code, int eb, int mb, int bias) {
   const uint32_t mant = code & ((1u << mb) - 1), exp = (code >> mb) & ((1u << eb) - 1);
   const double mag = exp ? std::ldexp(1.0 + mant / double(1u << mb), int(exp) - bias)
                          : std::ldexp(mant / double(1u << mb), 1 - bias);
   return (code >> (eb + mb)) & 1 ? -mag : mag;
+}
+// The three formats the tensor cores read (e3m2, e2m3, e2m1), every code decoded once by the function above.
+template <int Eb, int Mb, int Bias>
+const std::array<double, (1u << (Eb + Mb + 1))> kSmallFloatValues = [] {
+  std::array<double, (1u << (Eb + Mb + 1))> t{};
+  for (uint32_t i = 0; i < t.size(); ++i) t[i] = small_float_value_compute(i, Eb, Mb, Bias);
+  return t;
+}();
+double small_float_value(uint32_t code, int eb, int mb, int bias) {
+  if (eb == 3 && mb == 2 && bias == 3) return kSmallFloatValues<3, 2, 3>[code & 63];
+  if (eb == 2 && mb == 3 && bias == 1) return kSmallFloatValues<2, 3, 1>[code & 63];
+  if (eb == 2 && mb == 1 && bias == 1) return kSmallFloatValues<2, 1, 1>[code & 15];
+  return small_float_value_compute(code, eb, mb, bias);
+}
+// `v` rounded toward zero onto the grid of a float format with `mb` mantissa bits and
+// the given exponent bias (subnormals included), for cvt's .rz; NaN and infinity pass.
+// Overflow is left to the encoder (it saturates).
+double trunc_to_grid(double v, int mb, int bias) {
+  if (!std::isfinite(v) || v == 0.0) return v;
+  const double a = std::fabs(v);
+  int e = 0;
+  std::frexp(a, &e);
+  const int E = std::max(e - 1, 1 - bias);
+  const double t = std::ldexp(std::floor(std::ldexp(a, mb - E)), E - mb);
+  return std::signbit(v) ? -t : t;
 }
 uint32_t double_to_small_float(double v, int eb, int mb, int bias) {
   const uint32_t sign = std::signbit(v) ? 1u << (eb + mb) : 0u;
@@ -826,18 +1110,6 @@ uint32_t double_to_small_float(double v, int eb, int mb, int bias) {
   }
   const uint32_t code = q < (1u << mb) ? q : (static_cast<uint32_t>(E + bias) << mb) | (q - (1u << mb));
   return sign | std::min(code, max_code);
-}
-
-// tf32 is f32's sign and exponent with the mantissa cut to 10 bits. Round to
-// nearest even rather than truncating: truncation biases every product toward
-// zero, which accumulates over a reduction into a visible error.
-float f32_to_tf32(float x) {
-  uint32_t b = std::bit_cast<uint32_t>(x);
-  if ((b & 0x7F800000u) == 0x7F800000u) return x;  // inf/NaN keep their payload
-  const uint32_t lsb = (b >> 13) & 1u;
-  b += 0x0FFFu + lsb;
-  b &= ~0x1FFFu;
-  return std::bit_cast<float>(b);
 }
 
 float f32(uint64_t bits) { return std::bit_cast<float>(static_cast<uint32_t>(bits)); }
@@ -869,6 +1141,17 @@ inline void for_active(Mask m, uint32_t width, F&& f) {
   }
 }
 
+// Every NaN among the active lanes of an f32 result becomes the canonical one,
+// 0x7FFFFFFF (see canon32). A NaN is a value whose magnitude bits are above
+// the infinity's; written as a select rather than a branch, because whether a
+// lane's result is a NaN is data and a branch on it mispredicts.
+inline void canon_nan32_lanes(uint32_t* d, Mask m, uint32_t width) {
+  for_active(m, width, [&](uint32_t l) {
+    const uint32_t v = d[l];
+    d[l] = (v & 0x7FFFFFFFu) > 0x7F800000u ? 0x7FFFFFFFu : v;
+  });
+}
+
 // Lane loops for fma on the host's FMA unit. The build targets baseline
 // x86-64, so std::fma is a call into libm per lane -- which glibc then routes
 // to the same vfmadd instruction through an ifunc on any CPU that has one.
@@ -895,7 +1178,15 @@ __attribute__((target("fma"))) void fma_lanes_f64_hw(uint64_t* d, const uint64_t
     std::memcpy(&z, &c[l], 8);
     const double r = __builtin_fma(x, y, z);
     std::memcpy(&d[l], &r, 8);
+    // A NaN operand: b's, else c's, else a's, quieted, as the general path's fma (an RTX 3060).
+    if (r != r && (x != x || y != y || z != z)) d[l] = (y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull;
   });
+}
+const bool g_avx2_f64 = simd::avx2_f64_available();
+inline bool use_avx2_f64(uint32_t width) { return g_avx2_f64 && width == 32 && simd::enabled(); }
+inline void fma_lanes_f64_best(uint64_t* d, const uint64_t* a, const uint64_t* b, const uint64_t* c, Mask m, uint32_t width) {
+  if (use_avx2_f64(width)) simd::fma_lanes_f64_avx2(d, a, b, c, m, 0);
+  else fma_lanes_f64_hw(d, a, b, c, m, width);
 }
 // fma.f16x2 lanes on the FMA unit, with the decode and the rounding inlined:
 // the same double fma and double_to_f16 as the general path, without two
@@ -915,12 +1206,56 @@ __attribute__((target("fma"))) void f16x2_fma_lanes_hw(uint32_t* d, const uint32
 }
 const bool g_hw_fma = __builtin_cpu_supports("fma");
 __attribute__((target("fma"))) double fma_hw(double a, double b, double c) { return __builtin_fma(a, b, c); }
+// Without -mpopcnt, __builtin_popcountll is a call into libgcc (a table walk, byte by byte). The baseline is not
+// told the CPU has POPCNT, so a function that is chooses it at run time, as g_hw_fma does for the FMA unit.
+const bool g_hw_popcnt = __builtin_cpu_supports("popcnt");
+__attribute__((target("popcnt"))) void popc_lanes_hw(uint64_t* r, const uint64_t* v, Mask m, uint32_t width,
+                                                      uint64_t keep) {
+  for_active(m, width, [&](uint32_t l) { r[l] = static_cast<uint64_t>(__builtin_popcountll(v[l] & keep)); });
+}
+__attribute__((target("popcnt"))) void popc32_lanes_hw(uint32_t* r, const uint32_t* v, Mask m, uint32_t width,
+                                                        uint32_t keep) {
+  for_active(m, width, [&](uint32_t l) { r[l] = static_cast<uint32_t>(__builtin_popcount(v[l] & keep)); });
+}
 #else
+inline bool use_avx2_f64(uint32_t) { return false; }
 constexpr bool g_hw_fma = false;
 double fma_hw(double a, double b, double c) { return std::fma(a, b, c); }
+constexpr bool g_hw_popcnt = false;
+void popc_lanes_hw(uint64_t*, const uint64_t*, Mask, uint32_t, uint64_t) {}
+void popc32_lanes_hw(uint32_t*, const uint32_t*, Mask, uint32_t, uint32_t) {}
 #endif
+// The number of set bits in x, by the bit-twiddling count (no table, no call).
+inline uint64_t popcount64_soft(uint64_t x) {
+  x = x - ((x >> 1) & 0x5555'5555'5555'5555ull);
+  x = (x & 0x3333'3333'3333'3333ull) + ((x >> 2) & 0x3333'3333'3333'3333ull);
+  x = (x + (x >> 4)) & 0x0F0F'0F0F'0F0F'0F0Full;
+  return (x * 0x0101'0101'0101'0101ull) >> 56;
+}
 // The correctly rounded fused multiply-add, without libm's per-call dispatch.
 inline double host_fma(double a, double b, double c) { return g_hw_fma ? fma_hw(a, b, c) : std::fma(a, b, c); }
+
+// Reads or writes the low `size` bytes of a value in memory, little-endian.
+// The sizes memory accesses come in are constants to the compiler this way,
+// so each is one move rather than a call to memcpy with a length.
+inline uint64_t load_bytes(const uint8_t* p, uint32_t size) {
+  switch (size) {
+    case 1: { uint8_t v; std::memcpy(&v, p, 1); return v; }
+    case 2: { uint16_t v; std::memcpy(&v, p, 2); return v; }
+    case 4: { uint32_t v; std::memcpy(&v, p, 4); return v; }
+    case 8: { uint64_t v; std::memcpy(&v, p, 8); return v; }
+    default: { uint64_t v = 0; std::memcpy(&v, p, size); return v; }
+  }
+}
+inline void store_bytes(uint8_t* p, uint32_t size, uint64_t value) {
+  switch (size) {
+    case 1: { const uint8_t v = static_cast<uint8_t>(value); std::memcpy(p, &v, 1); return; }
+    case 2: { const uint16_t v = static_cast<uint16_t>(value); std::memcpy(p, &v, 2); return; }
+    case 4: { const uint32_t v = static_cast<uint32_t>(value); std::memcpy(p, &v, 4); return; }
+    case 8: std::memcpy(p, &value, 8); return;
+    default: std::memcpy(p, &value, size); return;
+  }
+}
 
 // Per-element lanes for a vector load, store or register pack: up to four on
 // the stack, as the parser allows, instead of a heap allocation on every
@@ -940,148 +1275,22 @@ struct LaneSet {
 
 // The position of an instruction kind in the Op variant, for switching on
 // ins.op.index() instead of testing the alternatives one at a time.
+// (Counted from the variant's type list: building an Op in a constant expression, as this once did, is one clang with libstdc++ refuses.)
+template <class T, class V>
+struct variant_index_of;
+template <class T, class... Ts>
+struct variant_index_of<T, std::variant<Ts...>> {
+  static constexpr size_t value = [] {
+    constexpr bool same[] = {std::is_same_v<T, Ts>...};
+    for (size_t i = 0; i < sizeof...(Ts); ++i)
+      if (same[i]) return i;
+    return size_t{static_cast<size_t>(-1)};
+  }();
+  static_assert(value != static_cast<size_t>(-1), "not an alternative of the variant");
+};
 template <class T>
 constexpr size_t op_index() {
-  return Op(std::in_place_type<T>).index();
-}
-
-// D = A x B + C for a 16x16 tile, K deep, in f32: each element accumulates
-// its products in k order, one rounding for the product and one for the sum,
-// as exec_wmma_mma always has. A row is two 8-float vectors, built for AVX2 as
-// well as the baseline, and the CPU is asked which to use -- the way
-// g_hw_fma chooses. Not target_clones: that picks through an IFUNC resolver,
-// which the loader runs before main, and under ThreadSanitizer the resolver
-// runs instrumented before the sanitizer's runtime is up, so every program
-// linking the interpreter crashed at startup without a word. Contraction is
-// off here so that no build -- -march=native included -- fuses the multiply
-// and add into an FMA and changes the bits.
-#pragma GCC push_options
-#pragma GCC optimize("fp-contract=off")
-typedef float WmmaRow8 __attribute__((vector_size(32)));
-#define VGPU_WMMA_TILE_BODY                                          \
-  for (uint32_t i = 0; i < 16; ++i) {                                \
-    WmmaRow8 lo, hi;                                                 \
-    std::memcpy(&lo, &C[i][0], sizeof lo);                           \
-    std::memcpy(&hi, &C[i][8], sizeof hi);                           \
-    for (uint32_t k = 0; k < K; ++k) {                               \
-      const float aik = A[i][k];                                     \
-      const WmmaRow8 a = {aik, aik, aik, aik, aik, aik, aik, aik};   \
-      WmmaRow8 bl, bh;                                               \
-      std::memcpy(&bl, &B[k][0], sizeof bl);                         \
-      std::memcpy(&bh, &B[k][8], sizeof bh);                         \
-      const WmmaRow8 pl = a * bl, ph = a * bh;                       \
-      lo = lo + pl;                                                  \
-      hi = hi + ph;                                                  \
-    }                                                                \
-    std::memcpy(&D[i][0], &lo, sizeof lo);                           \
-    std::memcpy(&D[i][8], &hi, sizeof hi);                           \
-  }
-void wmma_tile_base(float (&D)[16][16], const float (&A)[16][16], const float (&B)[16][16],
-                    const float (&C)[16][16], uint32_t K) {
-  VGPU_WMMA_TILE_BODY
-}
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("avx2"))) void wmma_tile_avx2(float (&D)[16][16], const float (&A)[16][16],
-                                                    const float (&B)[16][16],
-                                                    const float (&C)[16][16], uint32_t K) {
-  VGPU_WMMA_TILE_BODY
-}
-const bool g_avx2 = __builtin_cpu_supports("avx2");
-#endif
-#undef VGPU_WMMA_TILE_BODY
-void wmma_tile(float (&D)[16][16], const float (&A)[16][16], const float (&B)[16][16],
-               const float (&C)[16][16], uint32_t K) {
-#if defined(__x86_64__) && defined(__GNUC__)
-  if (g_avx2) return wmma_tile_avx2(D, A, B, C, K);
-#endif
-  wmma_tile_base(D, A, B, C, K);
-}
-#pragma GCC pop_options
-
-// Sixteen binary16 values -- eight 32-bit words, low half first -- as floats:
-// one f16 WMMA fragment row. F16C converts eight at a time; it is used only
-// if it gives the table's bits for all 65536 inputs, NaNs included, which is
-// checked once rather than assumed.
-void f16x16_to_float_table(const uint32_t* w8, float* out) {
-  for (int i = 0; i < 8; ++i) {
-    out[2 * i] = kF16ToFloat[w8[i] & 0xFFFF];
-    out[2 * i + 1] = kF16ToFloat[w8[i] >> 16];
-  }
-}
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("avx,f16c"))) void f16x16_to_float_f16c(const uint32_t* w8, float* out) {
-  const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w8));
-  const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w8 + 4));
-  _mm256_storeu_ps(out, _mm256_cvtph_ps(lo));
-  _mm256_storeu_ps(out + 8, _mm256_cvtph_ps(hi));
-}
-const bool g_f16c = [] {
-  if (!__builtin_cpu_supports("avx") || !__builtin_cpu_supports("f16c")) return false;
-  for (uint32_t h = 0; h < 65536; h += 16) {
-    uint32_t w8[8];
-    for (uint32_t i = 0; i < 8; ++i) w8[i] = (h + 2 * i) | ((h + 2 * i + 1) << 16);
-    float got[16];
-    f16x16_to_float_f16c(w8, got);
-    if (std::memcmp(got, &kF16ToFloat[h], sizeof got) != 0) return false;
-  }
-  return true;
-}();
-#endif
-// 8x8 transposes of 32-bit values, for moving WMMA fragments between the
-// register file (one array of lanes per register) and tiles (one row per
-// element group). Shuffles only: the bits are moved, never interpreted.
-#if defined(__x86_64__) && defined(__GNUC__)
-__attribute__((target("avx2"))) inline void transpose8x8(__m256 r[8]) {
-  const __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
-  const __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
-  const __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
-  const __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
-  const __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44), u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
-  const __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44), u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
-  const __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44), u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
-  const __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44), u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
-  r[0] = _mm256_permute2f128_ps(u0, u4, 0x20);
-  r[1] = _mm256_permute2f128_ps(u1, u5, 0x20);
-  r[2] = _mm256_permute2f128_ps(u2, u6, 0x20);
-  r[3] = _mm256_permute2f128_ps(u3, u7, 0x20);
-  r[4] = _mm256_permute2f128_ps(u0, u4, 0x31);
-  r[5] = _mm256_permute2f128_ps(u1, u5, 0x31);
-  r[6] = _mm256_permute2f128_ps(u2, u6, 0x31);
-  r[7] = _mm256_permute2f128_ps(u3, u7, 0x31);
-}
-// out[l * 8 + k] = rows[k][first + l], for k, l < 8.
-__attribute__((target("avx2"))) void gather8x8(const uint32_t* const rows[8], uint32_t first, void* out) {
-  __m256 r[8];
-  for (int k = 0; k < 8; ++k)
-    r[k] = _mm256_castsi256_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(rows[k] + first)));
-  transpose8x8(r);
-  for (int l = 0; l < 8; ++l) _mm256_storeu_ps(static_cast<float*>(out) + l * 8, r[l]);
-}
-// rows[k][first + l] = in[l * 8 + k], for k, l < 8.
-__attribute__((target("avx2"))) void scatter8x8(const void* in, uint32_t* const rows[8], uint32_t first) {
-  __m256 r[8];
-  for (int l = 0; l < 8; ++l) r[l] = _mm256_loadu_ps(static_cast<const float*>(in) + l * 8);
-  transpose8x8(r);
-  for (int k = 0; k < 8; ++k)
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(rows[k] + first), _mm256_castps_si256(r[k]));
-}
-#else
-// Elsewhere the callers take their scalar paths; these keep the code compiling.
-void gather8x8(const uint32_t* const rows[8], uint32_t first, void* out) {
-  for (int l = 0; l < 8; ++l)
-    for (int k = 0; k < 8; ++k) std::memcpy(static_cast<uint32_t*>(out) + l * 8 + k, rows[k] + first + l, 4);
-}
-void scatter8x8(const void* in, uint32_t* const rows[8], uint32_t first) {
-  for (int l = 0; l < 8; ++l)
-    for (int k = 0; k < 8; ++k) std::memcpy(rows[k] + first + l, static_cast<const uint32_t*>(in) + l * 8 + k, 4);
-}
-#endif
-
-void f16x16_to_float(const uint32_t* w8, float* out) {
-#if defined(__x86_64__) && defined(__GNUC__)
-  if (g_f16c) return f16x16_to_float_f16c(w8, out);
-#endif
-  f16x16_to_float_table(w8, out);
+  return variant_index_of<T, Op>::value;
 }
 
 // tcgen05.mma's rows: acc[i] += a[k] * b[k * ldb + i] for k = 0..K-1 in order,
@@ -1163,11 +1372,127 @@ bool wrap_coord(TexAddress mode, int64_t v, uint32_t size, uint32_t* out) {
 
 // Reads one channel's raw bits out of a texel.
 uint64_t texel_channel_bits(const MemoryManager& mem, const TextureDesc& d, uint64_t texel_addr, uint32_t ch) {
+  if (d.packed_1010102) {   // 10:10:10:2, x in the low bits
+    const uint64_t w = mem.load_scalar(texel_addr, 4);
+    static constexpr uint32_t kShift[4] = {0, 10, 20, 30}, kBits[4] = {10, 10, 10, 2};
+    return (w >> kShift[ch & 3]) & ((1u << kBits[ch & 3]) - 1);
+  }
   uint32_t offset = 0;
   for (uint32_t i = 0; i < ch; ++i) offset += d.channel_bits[i] / 8;
   const uint32_t bytes = d.channel_bits[ch] / 8;
   if (bytes == 0) return 0;
   return mem.load_scalar(texel_addr + offset, bytes);
+}
+
+// ---- block-compressed textures ----
+//
+// The texel at (x, y, z) of a block-compressed texture is a texel of the decoded block that holds it; a
+// fetch looks at one or a few blocks (a filter's footprint), so the last block decoded is kept, for the
+// length of the fetch (texture_fetch clears it first, the texture's memory being free to change between
+// fetches).
+struct BcCache {
+  bool valid = false;
+  uint64_t addr = 0;
+  BlockFormat format = BlockFormat::None;
+  DecodedBlock block{};
+};
+// The host thread's table of bank passes by warp shape (made on the thread's first warp that needs it).
+[[gnu::noinline]] memcount::PtxBankMemo& thread_bank_memo() {
+  thread_local std::unique_ptr<memcount::PtxBankMemo> memo;
+  if (!memo) memo = std::make_unique<memcount::PtxBankMemo>();
+  return *memo;
+}
+
+thread_local BcCache t_bc;
+
+uint64_t bc_texel_bits(const MemoryManager& mem, const TextureDesc& d, uint32_t x, uint32_t y, uint32_t z, uint32_t ch) {
+  const uint64_t bb = block_bytes(d.block);
+  const uint64_t blocks_per_row = (uint64_t{d.width} + 3) / 4;
+  const uint64_t block_rows = ((d.height ? d.height : 1u) + 3u) / 4u;
+  const uint64_t addr = d.base + uint64_t{z} * blocks_per_row * block_rows * bb + (y / 4) * blocks_per_row * bb + (x / 4) * bb;
+  if (!t_bc.valid || t_bc.addr != addr || t_bc.format != d.block) {
+    uint8_t raw[16];
+    mem.read(addr, raw, bb);
+    if (!decode_block(d.block, raw, &t_bc.block)) tex_fail(Err::Unsupported, "a block-compressed texture of an unknown format");
+    t_bc.valid = true;
+    t_bc.addr = addr;
+    t_bc.format = d.block;
+  }
+  return t_bc.block.v[(y & 3) * 4 + (x & 3)][ch & 3];
+}
+
+// One channel of the texel at (x, y, z), whose address in a plain layout is `addr`.
+uint64_t texel_raw(const MemoryManager& mem, const TextureDesc& d, uint64_t addr, uint32_t x, uint32_t y, uint32_t z,
+                   uint32_t ch) {
+  if (d.block != BlockFormat::None) return ch < d.channels ? bc_texel_bits(mem, d, x, y, z, ch) : 0;
+  return texel_channel_bits(mem, d, addr, ch);
+}
+
+// `v` as a scalar load. A loop over the four results of a call that stored them one at a time, which the compiler makes one
+// wide load of the array, waits for those stores to retire (a store-forwarding stall: 20 or more cycles, a quarter of a
+// fetch); the empty asm wants the value in a register, so each is loaded alone.
+inline uint64_t scalar_read(const uint64_t& v) {
+  uint64_t x = v;
+  asm("" : "+r"(x));
+  return x;
+}
+
+// Whether the texel of `d` is `nch` (1 to 4) channels of `width` bytes (1, 2, 4 or 8) each, end to end from its address -- a
+// plain format, no block compression and no packing -- with the channels that exist the first ones.
+inline bool texel_layout(const TextureDesc& d, uint32_t* width, uint32_t* nch) {
+  if (d.block != BlockFormat::None || d.packed_1010102) return false;
+  uint32_t w = 0, n = 0;
+  for (uint32_t ch = 0; ch < 4; ++ch) {
+    const uint32_t b = d.channel_bits[ch] / 8;
+    if (b == 0) continue;
+    if (ch != n || (w && b != w)) return false;
+    w = b;
+    ++n;
+  }
+  if (w != 1 && w != 2 && w != 4 && w != 8) return false;
+  *width = w;
+  *nch = n;
+  return true;
+}
+
+// The channels of the texel at `addr` that `need` (a mask of channels) asks for, read together -- texel_raw for each of
+// them, with one lookup of the address (MemoryManager::load_fields) instead of one per channel. True with out[ch] set for
+// each channel in `need`; false, having read nothing, whenever reading them one at a time could differ -- a block-compressed
+// format, a channel the caller does not need but the layout would read, a fault armed, a field the memory manager declines
+// (misaligned, outside the allocation, a size it has no load for) -- and the caller then calls texel_raw per channel,
+// and meets any error in the channel where it did.
+[[gnu::noinline]] bool texel_channels(const MemoryManager& mem, const TextureDesc& d, uint32_t need, uint64_t addr, uint64_t out[4]) {
+  if (d.block != BlockFormat::None) return false;
+  if (d.packed_1010102) {   // one 32-bit word, read once instead of once per channel
+    if (!(need & 0xF)) return false;
+    uint64_t w;
+    const uint8_t four = 4;
+    if (!mem.load_fields(addr, &four, 1, &w)) return false;
+    static constexpr uint32_t kShift[4] = {0, 10, 20, 30}, kBits[4] = {10, 10, 10, 2};
+    for (uint32_t ch = 0; ch < 4; ++ch)
+      if (need & (1u << ch)) out[ch] = (w >> kShift[ch]) & ((1u << kBits[ch]) - 1);
+    return true;
+  }
+  // The usual texel: the channels one width, the first few of the four (load_texels' form, with its cheaper lookup).
+  uint32_t width = 0, nch = 0;
+  if (texel_layout(d, &width, &nch) && (need & ((1u << nch) - 1)) == (1u << nch) - 1) {
+    if (!mem.load_texels(&addr, 1, width, nch, out)) return false;
+    for (uint32_t ch = nch; ch < 4; ++ch) out[ch] = 0;   // (the channels the format does not have, which `need` may name)
+    return true;
+  }
+  uint8_t sizes[4];
+  uint32_t any = 0;
+  for (uint32_t ch = 0; ch < 4; ++ch) {
+    sizes[ch] = static_cast<uint8_t>(d.channel_bits[ch] / 8);
+    if (sizes[ch] && !(need & (1u << ch))) return false;   // would read a channel the caller does not
+    any |= sizes[ch];
+  }
+  if (!any) return false;
+  uint64_t v[4];
+  if (!mem.load_fields(addr, sizes, 4, v)) return false;
+  for (uint32_t ch = 0; ch < 4; ++ch)
+    if (need & (1u << ch)) out[ch] = v[ch];
+  return true;
 }
 
 // sRGB decoding, as an RTX 3060's texture unit does it: through a table, not
@@ -1266,7 +1591,10 @@ uint32_t convert_channel(const TextureDesc& d, uint32_t ch, uint64_t raw, bool f
   // A channel the format does not have reads 0 -- w too, measured on an RTX
   // 3060 for every format, read mode, filter and resource type (the
   // graphics APIs' w = 1 is not what CUDA's fetches return).
-  if (bits == 0) return 0;
+  if (bits == 0) {
+    // A block-compressed format without an alpha channel has alpha 1 (measured for BC4 and BC5).
+    return d.block != BlockFormat::None && ch == 3 ? f32bits(1.0f) : 0;
+  }
   if (d.kind == ChannelKind::Float) {
     if (bits == 32) return static_cast<uint32_t>(raw);
     if (bits == 16) {
@@ -1322,11 +1650,6 @@ uint32_t convert_channel(const TextureDesc& d, uint32_t ch, uint64_t raw, bool f
 //    and 16-bit signed ones as themselves, rounded half up and read out as
 //    K/65535 or K/32767 (clamped to -32767 after the blend).
 //
-// Signed 8-bit normalized texels are refused: their result is a function of
-// the blended sum alone, but not one this could reproduce, and a filter that
-// is off by one step in a few percent of samples is the difference testing
-// exists to catch.
-
 int tex_round_half_up(int64_t num, int64_t den) {   // floor(num/den + 1/2)
   const int64_t t = 2 * num + den, d = 2 * den;
   return static_cast<int>(t >= 0 ? t / d : -((-t + d - 1) / d));
@@ -1336,8 +1659,10 @@ int tex_round_half_up(int64_t num, int64_t den) {   // floor(num/den + 1/2)
 // along x, y, z; w[] is indexed x + 2y + 4z.
 void tex_weights(uint32_t dims, const int f[3], int w[8], int total = 256) {
   auto split = [](int total, int frac, bool round_upper, int* lo, int* hi) {
-    if (round_upper) { *hi = tex_round_half_up(int64_t{total} * frac, 256); *lo = total - *hi; }
-    else { *lo = tex_round_half_up(int64_t{total} * (256 - frac), 256); *hi = total - *lo; }
+    // (floor(n / 256 + 1/2), tex_round_half_up(n, 256): a shift, not its divide)
+    // (In 64 bits as tex_round_half_up does: a coordinate of infinity makes the fraction an arbitrary int, and the product must not wrap.)
+    if (round_upper) { *hi = static_cast<int>((int64_t{total} * frac + 128) >> 8); *lo = total - *hi; }
+    else { *lo = static_cast<int>((int64_t{total} * (256 - frac) + 128) >> 8); *hi = total - *lo; }
   };
   for (int i = 0; i < 8; ++i) w[i] = 0;
   if (dims == 1) {
@@ -1421,74 +1746,183 @@ float tex_round_sum(const ExactSum& sum, bool half) {
   return static_cast<float>(std::fabs(lo) > std::fabs(hi) ? lo : hi);
 }
 
+// The correctly rounded float of one double, to nearest with ties away from zero: what tex_round_sum finds for an
+// expansion of one term. When the result is a finite normal float it is the top 23 mantissa bits of the double plus its
+// round bit (whatever the bits below it: a round bit of 1 is a tie or more, and a tie goes up in magnitude too); the
+// rest -- zero, a subnormal result, the top of the range -- takes the general work.
+float tex_round_one(double x, bool half) {
+  if (!half) {
+    const uint64_t bits = std::bit_cast<uint64_t>(x);
+    const uint64_t mag = bits & 0x7FFF'FFFF'FFFF'FFFFull;
+    if (mag >= (uint64_t{1023 - 126} << 52) && mag < (uint64_t{1023 + 127} << 52)) {
+      const uint32_t f = ((static_cast<uint32_t>(mag >> 52) - 1023 + 127) << 23) |
+                         static_cast<uint32_t>((mag >> 29) & 0x7FFFFF);
+      return std::bit_cast<float>((f + static_cast<uint32_t>((mag >> 28) & 1)) |
+                                  static_cast<uint32_t>((bits >> 63) << 31));
+    }
+  }
+  ExactSum one;
+  one.add(x);
+  return tex_round_sum(one, half);
+}
+
+// Exact stand-ins for libm calls that cost a call each in the baseline x86-64 build, valid for every double: the
+// integer part by a conversion where |x| is below 2^52 (above that, and for a NaN or an infinity, x is its own
+// floor), a power of two built from its exponent field, and the exponent of a normal double from the same field.
+inline double floor_exact(double x) {
+  if (!(std::fabs(x) < 4503599627370496.0) || x == 0) return x;
+  const double t = static_cast<double>(static_cast<int64_t>(x));
+  return t > x ? t - 1.0 : t;
+}
+inline double trunc_exact(double x) {
+  if (!(std::fabs(x) < 4503599627370496.0)) return x;
+  const double t = static_cast<double>(static_cast<int64_t>(x));
+  return t == 0 ? std::copysign(0.0, x) : t;
+}
+inline double pow2_exact(int e) {
+  return e >= -1022 && e <= 1023 ? std::bit_cast<double>(static_cast<uint64_t>(e + 1023) << 52) : std::ldexp(1.0, e);
+}
+inline int ilogb_exact(double x) {
+  const int e = static_cast<int>((std::bit_cast<uint64_t>(x) >> 52) & 0x7FF);
+  return e != 0 && e != 0x7FF ? e - 1023 : std::ilogb(x);
+}
+
 // One texel's share of a filtered fetch, in 1/256ths: all the terms of a
 // fetch sum to 256. A border term reads the border colour.
+// (No member initializers: a fetch makes up to 16 of these, and the footprint functions set every member of the
+// ones they return -- zeroing 8 of them first was a visible part of a plain linear fetch.)
 struct TexTerm {
-  int w = 0;
-  uint64_t addr = 0;
-  bool border = false;
+  int w;
+  uint64_t addr;
+  // The texel's place, and the texture it is a texel of (a mip level of the fetched one): what a
+  // block-compressed texel is found by.
+  uint32_t x, y, z;
+  const TextureDesc* src;
+  bool border;
   // Which 2x2 footprint the texel belongs to -- a 3D fetch's z-slice, a mip
   // blend's level -- since the float blend aligns each on its own (see
   // tex_finish).
-  int group = 0;
+  int group;
 };
 
 void tex_check_filterable(const TextureDesc& d) {
   const uint32_t bits = d.channel_bits[0];
+  const bool packed = d.packed_1010102;   // 10:10:10:2 filters as 16-bit unsigned normalized
   const bool is_float = d.kind == ChannelKind::Float && (bits == 32 || bits == 16);
-  const bool unorm = d.kind == ChannelKind::Unsigned && (bits == 8 || bits == 16) && d.read_as_normalized_float;
-  const bool snorm16 = d.kind == ChannelKind::Signed && bits == 16 && d.read_as_normalized_float;
-  if (!is_float && !unorm && !snorm16)
+  const bool unorm = d.kind == ChannelKind::Unsigned && (bits == 8 || bits == 16 || packed) && d.read_as_normalized_float;
+  const bool snorm = d.kind == ChannelKind::Signed && (bits == 8 || bits == 16) && d.read_as_normalized_float;
+  if (!is_float && !unorm && !snorm)
     tex_fail(Err::Unsupported,
-             d.kind == ChannelKind::Signed && bits == 8
-                 ? "linear filtering of signed 8-bit normalized texels is not implemented: "
-                   "measured on hardware, the result is not the rounded weighted sum of the "
-                   "texels' 16-bit forms, and a filter that differs from the device in the last "
-                   "step would hide exactly what differential testing is for"
-                 : "linear filtering needs a float, half, or normalized 8/16-bit texture read as "
-                   "normalized float; this texture's format has no filtered form");
-  for (uint32_t ch = 1; ch < 4; ++ch)
-    if (d.channel_bits[ch] && d.channel_bits[ch] != bits)
-      tex_fail(Err::Unsupported, "linear filtering of a texture whose channels differ in width");
+             "linear filtering needs a float, half, or normalized 8/16-bit texture read as "
+             "normalized float; this texture's format has no filtered form");
+  // The channels of a block-compressed or packed format may differ in width (BC3's colour and alpha, 10:10:10:2).
+  if (d.block == BlockFormat::None && !packed)
+    for (uint32_t ch = 1; ch < 4; ++ch)
+      if (d.channel_bits[ch] && d.channel_bits[ch] != bits)
+        tex_fail(Err::Unsupported, "linear filtering of a texture whose channels differ in width");
+}
+
+// A normalized texture coordinate in texels of a level that is `size` wide. For a power of two that is the
+// coordinate times the size, exactly. For any other size the card first floors the coordinate to a fixed-point
+// number of 21 fractional bits (the integer part whole, negative coordinates toward minus infinity) and then
+// multiplies it by the size: a point fetch at 0.04 on a 25-texel level reads texel 0 where the exact product
+// (1.0000000708 for the float above 0.04) says 1, and the filter's weights follow the floored coordinate.
+// Measured on an RTX 3060 over 300,000 coordinates of five sizes (the switch from texel k-1 to k at
+// ceil(k 2^21 / size) / 2^21, and every 8-bit weight of a linear fetch).
+double texel_coordinate(float x, uint32_t size) {
+  if (size != 0 && (size & (size - 1)) == 0) return static_cast<double>(x * static_cast<float>(size));
+  return std::floor(static_cast<double>(x) * 2097152.0) / 2097152.0 * static_cast<double>(size);
+}
+
+// floor(v) as an integer, saturating (an infinite or huge coordinate lands past the edge: the address mode
+// decides, the clamp mode reads the edge texel, as the card does).
+int64_t floor_index(double v) {
+  const double f = std::floor(v);
+  if (f >= 4e18) return int64_t{4000000000000000000};
+  if (f <= -4e18) return int64_t{-4000000000000000000};
+  return static_cast<int64_t>(f);
+}
+
+// floor_index without the libm call, for the usual magnitudes (the same integer: truncate, and step down when that rounded up).
+inline int64_t floor_index_fast(double v) {
+  if (!(std::fabs(v) < 4503599627370496.0)) return floor_index(v);
+  const int64_t t = static_cast<int64_t>(v);
+  return t - (v < static_cast<double>(t) ? 1 : 0);
 }
 
 // The texels a linear filter reads and their weights, which sum to `total`.
 int tex_footprint_linear(const TextureDesc& d, uint32_t dims, const float coord[3], bool true_1d, int total,
-                         TexTerm* out) {
+                         TexTerm* out, const int32_t* offset = nullptr) {
+  if (!offset) offset = d.fetch_offset;   // (a fetch that carries its own offsets gives them here, rather than in a copy of d)
   // A 1D texture filters as 2D, height 1, at y = 0 -- all but a layer of a
   // 1D layered texture, which filters as 1D.
   const uint32_t fdims = dims == 1 && !true_1d ? 2 : dims;
   const uint32_t size[3] = {d.width, dims == 1 ? 1u : d.height, d.depth};
+  const bool fast = g_fast_path.load(std::memory_order_relaxed);
   int base[3] = {0, 0, 0}, frac[3] = {0, 0, 0};
+  TexAddress mode[3] = {TexAddress::Clamp, TexAddress::Clamp, TexAddress::Clamp};
   for (uint32_t i = 0; i < fdims; ++i) {
+    mode[i] = effective_address(d, i);
     float x = i < dims ? coord[i] : 0.0f;
-    if (d.normalized_coords) x *= static_cast<float>(size[i]);
-    double v = x;
-    if (effective_address(d, i) == TexAddress::Clamp) v = std::clamp(v, 0.5, size[i] - 0.5);
+    if (std::isnan(x)) x = 0.0f;   // a NaN coordinate reads as 0 (measured on an RTX 3060, clamp mode, all filters)
+    double xd = static_cast<double>(x);
+    if (d.normalized_coords) xd = texel_coordinate(x, size[i]);
+    // The offset moves the coordinate by whole texels before the clamp mode
+    // limits it (measured on an RTX 3060: clamp and linear filtering with
+    // offsets, where the weights show the difference).
+    double v = xd + offset[i];
+    if (mode[i] == TexAddress::Clamp) v = std::clamp(v, 0.5, size[i] - 0.5);
     const double xb = v - 0.5;
-    double fl = std::floor(xb);
-    int f = static_cast<int>(std::floor((xb - fl) * 256 + 0.5));
+    double fl = fast ? floor_exact(xb) : std::floor(xb);
+    int f = static_cast<int>(fast ? floor_exact((xb - fl) * 256 + 0.5) : std::floor((xb - fl) * 256 + 0.5));
     if (f >= 256) { fl += 1; f = 0; }
     base[i] = static_cast<int>(fl);
     frac[i] = f;
   }
-  int w[8];
-  tex_weights(fdims, frac, w, total);
   const uint64_t row = d.pitch_bytes ? d.pitch_bytes : uint64_t{d.width} * d.texel_bytes;
   const uint64_t plane = row * (d.height ? d.height : 1);
+  if (fast && !(frac[0] | frac[1] | frac[2])) {
+    // At a texel's centre the whole weight is the first texel's (what tex_weights gives), and it is the only term.
+    // (Three scalars, not an array: the compiler read two of an array's words back as one 8-byte load, a store-forwarding stall.)
+    uint32_t x = 0, y = 0, z = 0;
+    bool inside = wrap_coord(mode[0], int64_t{base[0]}, size[0], &x);
+    if (fdims > 1) inside &= wrap_coord(mode[1], int64_t{base[1]}, size[1], &y);
+    if (fdims > 2) inside &= wrap_coord(mode[2], int64_t{base[2]}, size[2], &z);
+    TexTerm& t = out[0];
+    t.w = total;
+    t.border = !inside;
+    t.group = 0;
+    t.src = &d;
+    t.x = x, t.y = y, t.z = z;
+    t.addr = inside ? d.base + z * plane + y * row + uint64_t{x} * d.texel_bytes : 0;
+    return 1;
+  }
+  int w[8];
+  tex_weights(fdims, frac, w, total);
+  const int count = fdims == 3 ? 8 : fdims == 2 ? 4 : 2;
+  // An axis's two candidate texels (base and base + 1), found once each rather than once per term that uses them, and the
+  // second only when some term with weight has it.
+  unsigned second = 0;
+  for (int k = 0; k < count; ++k)
+    if (w[k] != 0) second |= static_cast<unsigned>(k);
+  uint32_t idx[3][2] = {{0, 0}, {0, 0}, {0, 0}};
+  bool ok[3][2] = {{true, true}, {true, true}, {true, true}};
+  for (uint32_t i = 0; i < fdims; ++i) {
+    ok[i][0] = wrap_coord(mode[i], int64_t{base[i]}, size[i], &idx[i][0]);
+    if (second & (1u << i)) ok[i][1] = wrap_coord(mode[i], int64_t{base[i]} + 1, size[i], &idx[i][1]);
+  }
   int n = 0;
-  for (int k = 0; k < (fdims == 3 ? 8 : fdims == 2 ? 4 : 2); ++k) {
+  for (int k = 0; k < count; ++k) {
     if (w[k] == 0) continue;
-    uint32_t idx[3] = {0, 0, 0};
-    bool inside = true;
-    const int off[3] = {k & 1, (k >> 1) & 1, (k >> 2) & 1};
-    for (uint32_t i = 0; i < fdims; ++i)
-      if (!wrap_coord(effective_address(d, i), int64_t{base[i]} + off[i], size[i], &idx[i])) inside = false;
+    const int ox = k & 1, oy = (k >> 1) & 1, oz = (k >> 2) & 1;
+    const bool inside = ok[0][ox] && (fdims < 2 || ok[1][oy]) && (fdims < 3 || ok[2][oz]);
     TexTerm& t = out[n++];
     t.w = w[k];
     t.border = !inside;
-    t.group = off[2];
-    if (inside) t.addr = d.base + idx[2] * plane + idx[1] * row + uint64_t{idx[0]} * d.texel_bytes;
+    t.group = oz;
+    t.src = &d;
+    t.x = idx[0][ox], t.y = idx[1][oy], t.z = idx[2][oz];
+    t.addr = inside ? d.base + idx[2][oz] * plane + idx[1][oy] * row + uint64_t{idx[0][ox]} * d.texel_bytes : 0;
   }
   return n;
 }
@@ -1500,31 +1934,159 @@ int tex_footprint_point(const TextureDesc& d, uint32_t dims, const float coord[3
   uint32_t idx[3] = {0, 0, 0};
   bool inside = true;
   for (uint32_t i = 0; i < dims; ++i) {
-    float f = coord[i];
-    if (d.normalized_coords) f *= static_cast<float>(size[i]);
-    if (!wrap_coord(effective_address(d, i), static_cast<int64_t>(std::floor(f)), size[i], &idx[i])) inside = false;
+    const float xi = std::isnan(coord[i]) ? 0.0f : coord[i];   // a NaN coordinate reads as 0
+    double f = static_cast<double>(xi);
+    if (d.normalized_coords) f = texel_coordinate(xi, size[i]);
+    if (!wrap_coord(effective_address(d, i), floor_index(f) + d.fetch_offset[i], size[i], &idx[i]))
+      inside = false;
   }
   const uint64_t row = d.pitch_bytes ? d.pitch_bytes : uint64_t{d.width} * d.texel_bytes;
   const uint64_t plane = row * (d.height ? d.height : 1);
   out[0].w = total;
+  out[0].group = 0;
   out[0].border = !inside;
+  out[0].src = &d;
+  out[0].x = idx[0], out[0].y = idx[1], out[0].z = idx[2];
   out[0].addr = inside ? d.base + idx[2] * plane + idx[1] * row + uint64_t{idx[0]} * d.texel_bytes : 0;
   return 1;
 }
 
+// An unsigned normalized channel of `bits` bits as the 16-bit integer the filter works in: the code's bits
+// repeated to fill 16 (8-bit codes are u * 257, the 10 and 2 bits of 10:10:10:2 are (u << 6) | (u >> 4) and
+// u * 21845), 16-bit ones as they are. Measured on an RTX 3060 with all 1024 codes of 10 bits (linear
+// filtering at texel centres): bit replication, not a rounded scaling.
+uint32_t unorm16(uint64_t raw, uint32_t bits) {
+  if (bits >= 16) return static_cast<uint32_t>(raw);
+  uint32_t v = static_cast<uint32_t>(raw) << (16 - bits);
+  for (uint32_t s = bits; s < 16; s *= 2) v |= v >> s;
+  return v;
+}
+
+// A filtered fetch that reads one texel with the whole weight (a linear fetch at a texel's centre, where every other
+// term's weight is 0) of a plain float texture whose channels are all 32 bits: the blend below of one value `t` is exactly
+// t (each 24-bit value is its own truncation to 2^(E-27), the sum of 256 t is exact and its 8-bit shift too), so a finite
+// texel comes out as it is, a subnormal one as zero of its sign (the flush of the load, which a zero then keeps, a negative
+// one by the all-negative-zero rule), an infinity as it is and a NaN as the filter's own, 0x7FFFFFFF. False, with nothing
+// written, for any other format or a texel the memory manager would not hand over in one lookup.
+bool tex_finish_one_f32(const MemoryManager& mem, const TextureDesc& d, const TexTerm& t, uint32_t out[4]) {
+  if (d.kind != ChannelKind::Float || d.block != BlockFormat::None || d.packed_1010102 || t.border) return false;
+  const TextureDesc& at = t.src ? *t.src : d;
+  uint32_t need = 0;
+  for (uint32_t ch = 0; ch < 4; ++ch) {
+    if (d.channel_bits[ch] != 0 && d.channel_bits[ch] != 32) return false;
+    need |= d.channel_bits[ch] ? 1u << ch : 0u;
+  }
+  uint64_t pre[4];
+  if (!texel_channels(mem, at, need, t.addr, pre)) return false;
+  for (uint32_t ch = 0; ch < 4; ++ch) {
+    if (!d.channel_bits[ch]) { out[ch] = 0; continue; }
+    const uint32_t u = static_cast<uint32_t>(scalar_read(pre[ch]));
+    const uint32_t mag = u & 0x7FFFFFFFu;
+    out[ch] = mag > 0x7F800000u ? 0x7FFFFFFFu : mag < 0x00800000u ? (u & 0x80000000u) : u;
+  }
+  return true;
+}
+
+// The texels of a filtered fetch that carry weight and are not border, read with one lookup of the memory manager
+// (load_texels) instead of one each: out[k] holds the channels of term k, as texel_channels gives them. False, with
+// nothing read, for a format texel_channels would hand to the one-at-a-time road, for terms whose texels are not of one
+// layout, and whenever the memory manager declines the lot; the caller then reads term by term, and meets any error where
+// it would have.
+[[gnu::noinline]] bool texel_terms(const MemoryManager& mem, const TextureDesc& d, const TexTerm* terms, int n, uint64_t (*out)[4]) {
+  uint32_t width, nch;
+  if (!texel_layout(d, &width, &nch)) return false;
+  uint64_t addrs[16];
+  int index[16];
+  int m = 0;
+  for (int k = 0; k < n; ++k) {
+    if (terms[k].w == 0 || terms[k].border) continue;
+    if (terms[k].src && terms[k].src != &d) {   // (a mip level: the same format, or the batch does not apply)
+      uint32_t w2, n2;
+      if (!texel_layout(*terms[k].src, &w2, &n2) || w2 != width || n2 != nch) return false;
+    }
+    addrs[m] = terms[k].addr;
+    index[m++] = k;
+  }
+  if (m == 0) return true;
+  uint64_t v[16 * 4];
+  if (!mem.load_texels(addrs, static_cast<unsigned>(m), width, nch, v)) return false;
+  for (int i = 0; i < m; ++i)
+    for (uint32_t c = 0; c < nch; ++c) out[index[i]][c] = v[i * nch + c];
+  return true;
+}
+
+// The blend of a float texture of 32-bit channels over one 2x2 footprint (every term in group 0: a 1D or 2D fetch of one
+// level, no border term with weight) when every texel is finite: the float branch of tex_finish below, for the case where its
+// loops over groups and terms have one group to find. The same arithmetic in the same order -- the footprint's largest
+// exponent E, each value truncated to 2^(E - 27), the weighted sum floored to 2^(E - 28), one rounding -- so the same bits.
+// False, with nothing written, for any other case (the general code then runs), a non-finite texel included.
+[[gnu::noinline]] bool tex_finish_f32_one_group(const MemoryManager& mem, const TextureDesc& d, const TexTerm* terms, int n, uint32_t out[4]) {
+  if (d.kind != ChannelKind::Float) return false;
+  uint32_t width, nch;
+  if (!texel_layout(d, &width, &nch) || width != 4) return false;
+  for (int k = 0; k < n; ++k)
+    if (terms[k].group != 0 || (terms[k].w != 0 && terms[k].border)) return false;
+  uint64_t batch[16][4];
+  if (!texel_terms(mem, d, terms, n, batch)) return false;
+  uint32_t res[4] = {0, 0, 0, 0};
+  for (uint32_t ch = 0; ch < nch; ++ch) {
+    double fv[16];
+    int emax = INT_MIN;
+    bool finite = true, all_neg_zero = true;
+    for (int k = 0; k < n; ++k) {
+      if (terms[k].w == 0) continue;
+      double t = static_cast<double>(f32(batch[k][ch]));
+      if (std::fabs(t) < std::ldexp(1.0, -126)) t = std::copysign(0.0, t);   // flushed
+      fv[k] = t;
+      if (!std::isfinite(t)) finite = false;
+      else if (t != 0) emax = std::max(emax, ilogb_exact(t));
+      if (!(t == 0 && std::signbit(t))) all_neg_zero = false;
+    }
+    if (!finite) return false;
+    float r = 0.0f;   // (no texel but zeros: the general code's empty sum, +0)
+    if (emax != INT_MIN) {
+      const double q = pow2_exact(emax - 27), q_inv = pow2_exact(-(emax - 27));
+      const double q2 = pow2_exact(emax - 28), q2_inv = pow2_exact(-(emax - 28));
+      double sg = 0;
+      for (int k = 0; k < n; ++k)
+        if (terms[k].w) sg += terms[k].w * (trunc_exact(fv[k] * q_inv) * q);
+      r = tex_round_one(floor_exact(sg * q2_inv) * q2 * 0.00390625, false);
+    }
+    if (r == 0 && all_neg_zero) r = -0.0f;
+    if (std::fabs(r) < std::ldexp(1.0f, -126)) r = std::copysign(0.0f, r);
+    res[ch] = std::isnan(r) ? 0x7FFFFFFFu : static_cast<uint32_t>(f32bits(r));
+  }
+  for (uint32_t ch = 0; ch < 4; ++ch) out[ch] = res[ch];
+  return true;
+}
+
 // Sums weight x texel over the terms and rounds, by the format's rules.
 void tex_finish(const MemoryManager& mem, const TextureDesc& d, const TexTerm* terms, int n, uint32_t out[4]) {
-  const uint32_t bits = d.channel_bits[0];
+  const bool fast = g_fast_path.load(std::memory_order_relaxed);
+  if (fast && n == 1 && terms[0].w == 256 && tex_finish_one_f32(mem, d, terms[0], out)) return;
+  if (fast && tex_finish_f32_one_group(mem, d, terms, n, out)) return;
   const bool is_float = d.kind == ChannelKind::Float;
   const bool unorm = d.kind == ChannelKind::Unsigned;
   int64_t isum[4] = {0, 0, 0, 0};
   double fv[4][16];
-  uint32_t codes[4][16] = {};
+  uint32_t codes[4][16];   // (the sRGB channels' codes: set for every term with a weight, the only ones read)
+  uint32_t need = 0;
+  for (uint32_t ch = 0; ch < 4; ++ch) need |= d.channel_bits[ch] ? 1u << ch : 0u;
+  uint64_t batch[16][4];
+  const bool batched = fast && n > 1 && texel_terms(mem, d, terms, n, batch);
   for (int k = 0; k < n; ++k) {
+    uint64_t one[4];
+    uint64_t* pre = batched ? batch[k] : one;
+    const bool have = fast && terms[k].w != 0 && !terms[k].border &&
+                      (batched || texel_channels(mem, terms[k].src ? *terms[k].src : d, need, terms[k].addr, one));
     for (uint32_t ch = 0; ch < 4; ++ch) {
       if (!d.channel_bits[ch]) continue;
       if (terms[k].w == 0) { fv[ch][k] = 0; continue; }
-      const uint64_t raw = terms[k].border ? tex_border_raw(d, ch) : texel_channel_bits(mem, d, terms[k].addr, ch);
+      const uint32_t bits = d.channel_bits[ch];   // the channels of a block-compressed format differ in width
+      const TextureDesc& at = terms[k].src ? *terms[k].src : d;
+      const uint64_t raw = terms[k].border ? tex_border_raw(d, ch)
+                                           : have ? pre[ch]
+                                           : texel_raw(mem, at, terms[k].addr, terms[k].x, terms[k].y, terms[k].z, ch);
       if (is_float) {
         double t = bits == 32 ? static_cast<double>(f32(raw)) : f16_to_double(raw);
         if (bits == 32 && std::fabs(t) < std::ldexp(1.0, -126)) t = std::copysign(0.0, t);   // flushed
@@ -1532,7 +2094,9 @@ void tex_finish(const MemoryManager& mem, const TextureDesc& d, const TexTerm* t
       } else if (tex_srgb(d, ch)) {
         codes[ch][k] = static_cast<uint32_t>(raw & 0xFF);
       } else if (unorm) {
-        isum[ch] += int64_t{terms[k].w} * static_cast<int64_t>(bits == 8 ? raw * 257 : raw);
+        isum[ch] += int64_t{terms[k].w} * static_cast<int64_t>(unorm16(raw, bits));
+      } else if (bits == 8) {
+        isum[ch] += int64_t{terms[k].w} * static_cast<int8_t>(raw);   // the 8-bit codes, see the blend below
       } else {
         isum[ch] += int64_t{terms[k].w} * static_cast<int16_t>(raw);
       }
@@ -1540,8 +2104,9 @@ void tex_finish(const MemoryManager& mem, const TextureDesc& d, const TexTerm* t
   }
   for (uint32_t ch = 0; ch < 4; ++ch) {
     float r;
+    const uint32_t bits = d.channel_bits[ch];
     if (!d.channel_bits[ch]) {
-      r = 0.0f;
+      r = d.block != BlockFormat::None && ch == 3 ? 1.0f : 0.0f;   // a block-compressed format without alpha has alpha 1
     } else if (tex_srgb(d, ch)) {
       // An sRGB channel blends its table values (measured over 134,316
       // two-texel blends): the table holds codes in blocks of eight sharing
@@ -1595,35 +2160,61 @@ void tex_finish(const MemoryManager& mem, const TextureDesc& d, const TexTerm* t
         if (terms[k].w == 0) continue;
         const double t = fv[ch][k];
         if (!std::isfinite(t)) finite = false;
-        else if (t != 0) Eg[terms[k].group] = std::max(Eg[terms[k].group], std::ilogb(t));
+        else if (t != 0) Eg[terms[k].group] = std::max(Eg[terms[k].group], fast ? ilogb_exact(t) : std::ilogb(t));
         if (!(t == 0 && std::signbit(t))) all_neg_zero = false;
       }
       const int Emax = *std::max_element(Eg, Eg + 4);
-      ExactSum scaled;
       double plain = 0;
       for (int k = 0; k < n; ++k)
         if (terms[k].w) plain += terms[k].w * fv[ch][k];
+      // Each footprint's value, to be added exactly. (Dividing by a power of two is multiplying by its reciprocal,
+      // exactly, for the exponents a float or half gives: -176 to 113.)
+      double gv[4];
+      int ng = 0;
       if (finite && Emax != INT_MIN) {
-        const double q2 = std::ldexp(1.0, Emax - (M + 1));
+        const double q2 = fast ? pow2_exact(Emax - (M + 1)) : std::ldexp(1.0, Emax - (M + 1));
+        const double q2_inv = fast ? pow2_exact(-(Emax - (M + 1))) : 0.0;
         for (int g = 0; g < 4; ++g) {
           if (Eg[g] == INT_MIN) continue;
           // Exact in a double: at most 8 terms of a 9-bit weight times a
           // value of at most M + 1 bits, all multiples of q.
-          const double q = std::ldexp(1.0, Eg[g] - M);
+          const double q = fast ? pow2_exact(Eg[g] - M) : std::ldexp(1.0, Eg[g] - M);
+          const double q_inv = fast ? pow2_exact(-(Eg[g] - M)) : 0.0;
           double sg = 0;
           for (int k = 0; k < n; ++k)
-            if (terms[k].w && terms[k].group == g) sg += terms[k].w * (std::trunc(fv[ch][k] / q) * q);
-          scaled.add(std::floor(sg / q2) * q2 / 256);
+            if (terms[k].w && terms[k].group == g)
+              sg += terms[k].w * (fast ? trunc_exact(fv[ch][k] * q_inv) * q : std::trunc(fv[ch][k] / q) * q);
+          gv[ng++] = fast ? floor_exact(sg * q2_inv) * q2 * 0.00390625 : std::floor(sg / q2) * q2 / 256;
         }
       }
-      r = finite ? tex_round_sum(scaled, bits == 16) : static_cast<float>(plain / 256);
+      if (!finite) {
+        r = static_cast<float>(plain / 256);
+      } else if (fast && ng == 1) {
+        r = tex_round_one(gv[0], bits == 16);
+      } else {
+        ExactSum scaled;
+        for (int i = 0; i < ng; ++i) scaled.add(gv[i]);
+        r = tex_round_sum(scaled, bits == 16);
+      }
       if (finite && r == 0 && all_neg_zero) r = -0.0f;
       // A result below the smallest normal float is flushed, keeping its sign.
       if (bits == 32 && std::fabs(r) < std::ldexp(1.0f, -126)) r = std::copysign(0.0f, r);
       // A NaN comes out as the filter's own, all ones in the format.
       if (std::isnan(r)) { out[ch] = bits == 32 ? 0x7FFFFFFFu : 0x7FFFE000u; continue; }
     } else {
-      const int K = std::max(tex_round_half_up(isum[ch], 256), unorm ? 0 : -32767);
+      int K;
+      if (!unorm && bits == 8) {
+        // A signed 8-bit normalized blend: the weighted sum S of the 8-bit
+        // codes (weights summing to 256) comes out as S + (257 * (S >> 4) +
+        // 1024) >> 11, over 32767 -- the sum's 16-bit form being a function
+        // of S alone, found over all 65,281 sums an RTX 3060 can make of
+        // two texels (every sum from -32768 to 32512), where the fit is
+        // exact; clamped to -32767 after the blend.
+        const int64_t S = isum[ch];
+        K = static_cast<int>(std::max<int64_t>(S + ((257 * (S >> 4) + 1024) >> 11), -32767));
+      } else {
+        K = std::max(tex_round_half_up(isum[ch], 256), unorm ? 0 : -32767);
+      }
       r = static_cast<float>(static_cast<double>(K) / (unorm ? 65535.0 : 32767.0));
     }
     out[ch] = static_cast<uint32_t>(f32bits(r));
@@ -1638,15 +2229,44 @@ void tex_linear(const MemoryManager& mem, const TextureDesc& d, uint32_t dims, c
   tex_finish(mem, d, terms, n, out);
 }
 
+// An explicit level of detail through a texture whose descriptor has a
+// maxAnisotropy of 2 or more and whose mip filter is linear is blended between its
+// two levels with a sharper weight than the fraction of the level (measured on an
+// RTX 3060, every fraction of every geometry): the weight is 0 for the first part
+// of the fraction and 256 (the upper level alone) for the last, and goes up at 3/2,
+// 7/4 or 2 times the rate in between -- for a maxAnisotropy of 2-3, 4-7 and 8 or
+// more. The ramp starts at lo = 128 (1 - 1/rate) 256ths of a level: 128/3, 128 * 3/7
+// and 64. The bias is not added to the level of detail first, as it is without
+// anisotropy: the card takes lod + trunc(bias - lo) + trunc(lo), with the bias in
+// 256ths and not truncated, truncating toward zero both times -- so a bias of 0 starts
+// the ramp at the floor of lo (42, 54, 64), a bias above lo at the ceiling of it, and a
+// fractional bias moves the ramp a whole 256th when it passes lo's own fraction (checked
+// for biases from -300 to 300 256ths in steps of 1/8, and next to 128/3 and 3 * 128/7
+// to 1/2048). A texture whose mip filter is point, and a fetch with no explicit level,
+// are not affected; the level clamps apply to the level of detail this makes.
+int64_t tex_aniso_lod(const TextureDesc& d, int64_t lod256) {
+  const uint32_t n = d.max_anisotropy;
+  const double lo = n < 4 ? 128.0 / 3 : n < 8 ? 128.0 * 3 / 7 : 64.0;
+  const int64_t lo_floor = static_cast<int64_t>(std::trunc(lo));
+  const int64_t t = lod256 + static_cast<int64_t>(std::trunc(d.mip_bias_exact - lo)) + lo_floor;
+  const int64_t level = t >> 8, k = t & 255;
+  const int64_t num = n < 4 ? 3 : n < 8 ? 7 : 2, den = n < 4 ? 2 : n < 8 ? 4 : 1;
+  const int64_t weight = k <= lo_floor ? 0 : std::min<int64_t>(256, num * (k - lo_floor) / den);
+  return level * 256 + weight;
+}
+
 // A mipmapped fetch's level of detail, in 1/256ths of a level (measured on
 // an RTX 3060): an explicit lod is truncated toward zero to 1/256 and the
-// bias added, a plain fetch is level 0 without the bias; then the texture's
-// level clamps, then the levels that exist.
+// bias added, a plain fetch is level 0 without the bias; an anisotropic
+// texture with a linear mip filter instead sharpens the blend between the two
+// levels (tex_aniso_lod); then the texture's level clamps, then the levels
+// that exist.
 int32_t tex_mip_lod(const TextureDesc& d, bool explicit_lod, double lod) {
   int64_t q = 0;
   if (explicit_lod) {
     const double scaled = std::trunc(lod * 256);
-    q = static_cast<int64_t>(std::clamp(scaled, -1e9, 1e9)) + d.mip_bias;
+    q = static_cast<int64_t>(std::clamp(scaled, -1e9, 1e9));
+    q = d.max_anisotropy >= 2 && d.mip_filter == TexFilter::Linear ? tex_aniso_lod(d, q) : q + d.mip_bias;
   }
   q = std::clamp<int64_t>(q, d.mip_min, std::max(d.mip_min, d.mip_max));
   q = std::clamp<int64_t>(q, 0, int64_t{d.mip_levels - 1} * 256);
@@ -1678,6 +2298,8 @@ TextureDesc tex_level(const TextureDesc& d, uint32_t level) {
 // as the face coordinate; and filtering stays inside the face, under the
 // texture's address mode.
 uint64_t tex_slice_bytes(const TextureDesc& d) {
+  if (d.block != BlockFormat::None)   // a slice of blocks
+    return ((uint64_t{d.width} + 3) / 4) * (((d.height ? d.height : 1u) + 3u) / 4) * block_bytes(d.block);
   const uint64_t row = d.pitch_bytes ? d.pitch_bytes : uint64_t{d.width} * d.texel_bytes;
   return row * (d.height ? d.height : 1);
 }
@@ -1688,7 +2310,19 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
     tex_fail(Err::InvalidValue, std::string("the fetch's geometry does not match the texture: the texture is ") +
                                     (d.cubemap ? (d.layers ? "a layered cubemap" : "a cubemap")
                                                : (d.layers ? "layered" : "neither layered nor a cubemap")));
-  TextureDesc v = d;
+  // The descriptor is copied only when this fetch changes something in it -- the offsets, the layer, a cube face, a
+  // mip level; copying its 300 bytes was a tenth of the time of a plain fetch. `lp` is what those changes are
+  // made in, and `v` reads whichever applies. (It is copy-constructed in place in raw storage: a default-constructed
+  // descriptor, or the storage of a std::optional, is zeroed first, which was a tenth of the time of a plain fetch.)
+  const bool offsets_differ = d.fetch_offset[0] != f.offset[0] || d.fetch_offset[1] != f.offset[1] ||
+                              d.fetch_offset[2] != f.offset[2];
+  const bool changes = !g_fast_path.load(std::memory_order_relaxed) || offsets_differ || indexed || cube || d.mip_levels;
+  static_assert(std::is_trivially_destructible_v<TextureDesc>);
+  alignas(TextureDesc) unsigned char local[sizeof(TextureDesc)];   // (std::optional zeroes its storage first)
+  TextureDesc* const lp = changes ? new (local) TextureDesc(d) : nullptr;
+  if (changes)
+    for (int i = 0; i < 3; ++i) lp->fetch_offset[i] = f.offset[i];
+  const TextureDesc& v = changes ? *lp : d;
   uint32_t dims = f.dims;
   bool true_1d = false;
   float cf[3] = {0, 0, 0};
@@ -1699,12 +2333,12 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
   }
   if (indexed) {
     const uint64_t layer = std::min<uint64_t>(f.layer, d.layers - 1);
-    v.base += layer * (cube ? 6 : 1) * tex_slice_bytes(d);
-    v.mip_slice += static_cast<uint32_t>(layer * (cube ? 6 : 1));
-    v.layers = 0;
+    lp->base += layer * (cube ? 6 : 1) * tex_slice_bytes(d);
+    lp->mip_slice += static_cast<uint32_t>(layer * (cube ? 6 : 1));
+    lp->layers = 0;
     if (f.dims == 1 && !cube) {
       true_1d = true;   // a layer of a 1D layered texture filters as 1D
-      v.height = 0;
+      lp->height = 0;
     }
   }
   if (cube) {
@@ -1715,17 +2349,17 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
     if (az >= ax && az >= ay) { face = z >= 0 ? 4 : 5; sc = z >= 0 ? x : -x; tc = -y; ma = az; }
     else if (ay >= ax) { face = y >= 0 ? 2 : 3; sc = x; tc = y >= 0 ? z : -z; ma = ay; }
     else { face = x >= 0 ? 0 : 1; sc = x >= 0 ? -z : z; tc = -y; ma = ax; }
-    v.base += static_cast<uint64_t>(face) * tex_slice_bytes(d);
-    v.mip_slice += static_cast<uint32_t>(face);
-    v.cubemap = false;
-    v.normalized_coords = true;
+    lp->base += static_cast<uint64_t>(face) * tex_slice_bytes(d);
+    lp->mip_slice += static_cast<uint32_t>(face);
+    lp->cubemap = false;
+    lp->normalized_coords = true;
     // Point sampling clamps to the face whatever the address mode -- unless
     // the cubemap is mipmapped, when it applies the mode like linear
     // filtering does; linear filtering applies the mode inside the face --
     // wrap takes the texel from the face's far edge, border blends in the
     // border colour (measured).
-    if (v.filter != TexFilter::Linear && !d.mip_levels)
-      for (auto& a : v.address) a = TexAddress::Clamp;
+    if (v.filter != TexFilter::Linear && !d.mip_levels && f.gather < 0)
+      for (auto& a : lp->address) a = TexAddress::Clamp;
     cf[0] = (sc / ma + 1.0f) * 0.5f;
     cf[1] = (tc / ma + 1.0f) * 0.5f;
     dims = 2;
@@ -1741,12 +2375,13 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
     const uint32_t size[2] = {v.width, v.height ? v.height : 1};
     int64_t b[2];
     for (uint32_t i = 0; i < 2; ++i) {
-      float x = cf[i];
-      if (v.normalized_coords) x *= static_cast<float>(size[i]);
-      const double xb = static_cast<double>(x) - 0.5;
+      const float xi = std::isnan(cf[i]) ? 0.0f : cf[i];
+      double xd = static_cast<double>(xi);
+      if (v.normalized_coords) xd = texel_coordinate(xi, size[i]);
+      const double xb = xd - 0.5;
       double fl = std::floor(xb);
       if (std::floor((xb - fl) * 256 + 0.5) >= 256) fl += 1;
-      b[i] = static_cast<int64_t>(fl);
+      b[i] = static_cast<int64_t>(fl) + v.fetch_offset[i];
     }
     const uint64_t row = v.pitch_bytes ? v.pitch_bytes : uint64_t{v.width} * v.texel_bytes;
     static constexpr int kOrder[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
@@ -1755,7 +2390,7 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
       const bool inside = wrap_coord(effective_address(v, 0), b[0] + kOrder[k][0], size[0], &ix) &&
                           wrap_coord(effective_address(v, 1), b[1] + kOrder[k][1], size[1], &iy);
       const uint32_t ch = static_cast<uint32_t>(f.gather);
-      const uint64_t raw = inside ? texel_channel_bits(mem, v, v.base + iy * row + uint64_t{ix} * v.texel_bytes, ch)
+      const uint64_t raw = inside ? texel_raw(mem, v, v.base + iy * row + uint64_t{ix} * v.texel_bytes, ix, iy, 0, ch)
                                   : tex_border_raw(v, ch);
       uint32_t r = convert_channel(v, ch, raw, f.float_result);
       if (v.kind == ChannelKind::Signed && v.channel_bits[ch] == 8 && v.read_as_normalized_float) {
@@ -1784,9 +2419,9 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
     // without normalizedCoords wrap and mirror still act as clamp (measured:
     // x = 0.25 on an 8-wide level 0 reads texel 2).
     if (!v.normalized_coords) {
-      for (auto& a : v.address)
+      for (auto& a : lp->address)
         if (a == TexAddress::Wrap || a == TexAddress::Mirror) a = TexAddress::Clamp;
-      v.normalized_coords = true;
+      lp->normalized_coords = true;
     }
     const int32_t q = tex_mip_lod(d, f.explicit_lod, f.lod);
     if (d.mip_filter == TexFilter::Linear && (q & 255) != 0) {
@@ -1810,7 +2445,7 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
       tex_finish(mem, d, terms, n, out);
       return;
     }
-    v = tex_level(v, static_cast<uint32_t>(d.mip_filter == TexFilter::Linear ? q >> 8 : (q + 128) >> 8));
+    *lp = tex_level(v, static_cast<uint32_t>(d.mip_filter == TexFilter::Linear ? q >> 8 : (q + 128) >> 8));
   }
   // Integer coordinates name a texel, and the filter mode does not apply: an
   // RTX 3060 point-samples them even from a texture set up for linear
@@ -1827,17 +2462,18 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
   for (uint32_t i = 0; i < dims; ++i) {
     int64_t c;
     if (f.float_coords) {
-      float x = cf[i];
-      if (v.normalized_coords) x *= static_cast<float>(size[i]);
+      const float xi = std::isnan(cf[i]) ? 0.0f : cf[i];
+      double xd = static_cast<double>(xi);
+      if (v.normalized_coords) xd = texel_coordinate(xi, size[i]);
       // Point sampling takes the texel the coordinate falls in. CUDA's
       // sampled coordinates are texel-centred, so x+0.5 addresses texel x.
-      c = static_cast<int64_t>(std::floor(x));
+      c = floor_index(xd) + v.fetch_offset[i];
     } else {
       // An integer coordinate names a texel directly, and outside the extent
       // reads zero: an RTX 3060 applies neither the address mode nor the
       // border colour to it (clamp and border alike, with a border colour
       // of 7, give 0).
-      c = ci[i];
+      c = ci[i] + v.fetch_offset[i];
       if (c < 0 || c >= static_cast<int64_t>(size[i])) { inside = false; int_outside = true; break; }
       idx[i] = static_cast<uint32_t>(c);
       continue;
@@ -1845,6 +2481,12 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
     if (!wrap_coord(effective_address(v, i), c, size[i], &idx[i])) { inside = false; break; }
   }
 
+  // A 1D texture is a 2D one of height 1, and the offset the instruction carries is read as three
+  // nibbles -- x, y, z -- so a negative 1D offset, which ptxas sign-extends into the nibbles above
+  // x, moves the row to -1 (fetch_offset[1]): outside, under border addressing.
+  if (inside && !int_outside && dims == 1 && !true_1d && v.fetch_offset[1] != 0 &&
+      effective_address(v, 1) == TexAddress::Border)
+    inside = false;
   if (int_outside) {
     for (uint32_t ch = 0; ch < 4; ++ch) out[ch] = 0;
     return;
@@ -1857,8 +2499,67 @@ void fetch_texel(const MemoryManager& mem, const TextureDesc& d, const TexFetch&
   const uint64_t row = v.pitch_bytes ? v.pitch_bytes : uint64_t{v.width} * v.texel_bytes;
   const uint64_t plane = row * (v.height ? v.height : 1);
   const uint64_t addr = v.base + idx[2] * plane + idx[1] * row + uint64_t{idx[0]} * v.texel_bytes;
+  uint64_t pre[4];
+  const bool have = g_fast_path.load(std::memory_order_relaxed) && texel_channels(mem, v, 0xF, addr, pre);
   for (uint32_t ch = 0; ch < 4; ++ch)
-    out[ch] = convert_channel(v, ch, texel_channel_bits(mem, v, addr, ch), f.float_result);
+    out[ch] = convert_channel(v, ch, have ? pre[ch] : texel_raw(mem, v, addr, idx[0], idx[1], idx[2], ch), f.float_result);
+}
+
+// A fetch of a plain texture -- not layered, not a cube, not a gather, one mip level -- taken to the end in the one place, with
+// fetch_texel's rules for the same case (a linear one through tex_linear's three calls; a point one, or one by integer
+// coordinates, below its "Integer coordinates name a texel" comment, for a format of whole channels of one width) and none of its
+// set-up for the others. False, having read and written nothing, for anything else, or when the memory manager declines the
+// texel; the caller then runs fetch_texel. Only with the fast paths on: the general path is what they are checked against.
+[[gnu::noinline]] bool fetch_plain(const MemoryManager& mem, const TextureDesc& d, const TexFetch& f, uint32_t out[4]) {
+  if (!g_fast_path.load(std::memory_order_relaxed) || f.layered || f.cube || f.gather >= 0 || d.layers != 0 ||
+      d.cubemap || d.mip_levels != 0 || f.dims == 0 || f.dims > 3)
+    return false;
+  if (d.filter == TexFilter::Linear && f.float_coords) {
+    float cf[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < f.dims; ++i) cf[i] = std::bit_cast<float>(f.coord[i]);
+    tex_check_filterable(d);
+    TexTerm terms[8];
+    const int n = tex_footprint_linear(d, f.dims, cf, false, 256, terms, f.offset);
+    tex_finish(mem, d, terms, n, out);
+    return true;
+  }
+  uint32_t width, nch;
+  if (!texel_layout(d, &width, &nch)) return false;
+  const uint32_t dims = f.dims;
+  const uint32_t size[3] = {d.width, d.height, d.depth};
+  uint32_t idx[3] = {0, 0, 0};
+  bool inside = true;
+  for (uint32_t i = 0; i < dims; ++i) {
+    int64_t c;
+    if (f.float_coords) {
+      const float xi = std::bit_cast<float>(f.coord[i]);
+      double xd = std::isnan(xi) ? 0.0 : static_cast<double>(xi);
+      if (d.normalized_coords) xd = texel_coordinate(std::isnan(xi) ? 0.0f : xi, size[i]);
+      c = floor_index_fast(xd) + f.offset[i];
+    } else {
+      c = int64_t{static_cast<int32_t>(f.coord[i])} + f.offset[i];
+      if (c < 0 || c >= static_cast<int64_t>(size[i])) {   // outside the extent reads zero: neither the address mode nor the border colour
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return true;
+      }
+      idx[i] = static_cast<uint32_t>(c);
+      continue;
+    }
+    if (!wrap_coord(effective_address(d, i), c, size[i], &idx[i])) { inside = false; break; }
+  }
+  if (inside && dims == 1 && f.offset[1] != 0 && effective_address(d, 1) == TexAddress::Border) inside = false;
+  if (!inside) {
+    for (uint32_t ch = 0; ch < 4; ++ch) out[ch] = convert_channel(d, ch, tex_border_raw(d, ch), f.float_result);
+    return true;
+  }
+  const uint64_t row = d.pitch_bytes ? d.pitch_bytes : uint64_t{d.width} * d.texel_bytes;
+  const uint64_t plane = row * (d.height ? d.height : 1);
+  const uint64_t addr = d.base + idx[2] * plane + idx[1] * row + uint64_t{idx[0]} * d.texel_bytes;
+  uint64_t v[4] = {0, 0, 0, 0};
+  if (!mem.load_texels(&addr, 1, width, nch, v)) return false;
+  for (uint32_t ch = 0; ch < nch; ++ch) out[ch] = convert_channel(d, ch, v[ch], f.float_result);
+  for (uint32_t ch = nch; ch < 4; ++ch) out[ch] = 0;   // (a channel the format does not have reads 0, convert_channel's answer for it)
+  return true;
 }
 
 // suld/sust address a surface in *bytes* along x and in whole rows along y
@@ -1976,7 +2677,7 @@ uint32_t sparse_column(uint32_t bits, uint32_t K, uint32_t sel, const Lanes& met
 // group in shared memory, the 6- and 4-bit ones padded, and in 8-bit
 // containers in Tensor Memory -- fp6 in bits 0-5, fp4 in bits 2-5; under
 // .kind::mxf4/mxf4nvf4, fp4 is packed two to a byte in both.
-enum class TcType { F16, BF16, TF32, E4M3, E5M2, E2M3, E3M2, E2M1, S8, U8 };
+enum class TcType { F16, BF16, TF32, E4M3, E5M2, E2M3, E3M2, E2M1, S8, U8, TI16 };
 struct TcElem {
   TcType t = TcType::F16;
   uint32_t bits = 16;          // the element's own width
@@ -2005,10 +2706,179 @@ double tc_decode(TcType t, uint32_t raw) {
     case TcType::E2M1: return small_float(raw & 0xF, 2, 1, 1);
     case TcType::S8: return static_cast<double>(static_cast<int8_t>(raw & 0xFF));
     case TcType::U8: return static_cast<double>(raw & 0xFF);
+    // s1z4m11 (PTX ISA 9.4): a sign, four bits that are zero and eleven of
+    // magnitude -- the range -2047 to 2047 the ISA gives, so sign and magnitude.
+    case TcType::TI16: return (raw & 0x8000) ? -static_cast<double>(raw & 0x7FF) : static_cast<double>(raw & 0x7FF);
   }
   return 0.0;
 }
 
+
+// spcompress's choice (PTX ISA 9.7.10.30): the two of four elements a selection keeps, as
+// indices in ascending order. sel: 0 MAX, 1 MAXABS, 2 MIN, 3 MINABS. A NaN is always kept; -0.0 is
+// below +0.0; where the ISA leaves ties to the implementation, the lower index goes first.
+void sp24_pick(const double v[4], uint32_t sel, uint32_t pick[2]) {
+  bool nan[4];
+  for (uint32_t j = 0; j < 4; ++j) nan[j] = std::isnan(v[j]);
+  const auto better = [&](uint32_t a, uint32_t b) {   // is a strictly better than b
+    if (nan[a] != nan[b]) return nan[a];
+    if (nan[a]) return false;
+    double x = v[a], y = v[b];
+    if (sel == 1 || sel == 3) { x = std::fabs(x); y = std::fabs(y); }
+    if (x == y && (sel == 0 || sel == 2)) {
+      const bool sx = std::signbit(x), sy = std::signbit(y);
+      if (sx != sy) return sel == 0 ? sy : sx;
+    }
+    return (sel == 0 || sel == 1) ? x > y : x < y;
+  };
+  uint32_t order[4] = {0, 1, 2, 3};
+  std::stable_sort(order, order + 4, [&](uint32_t a, uint32_t b) { return better(a, b); });
+  pick[0] = std::min(order[0], order[1]);
+  pick[1] = std::max(order[0], order[1]);
+}
+
+// ---- kernels whose blocks wait on one another (vgpu/exec/lockstep.hpp) ----------------------------
+//
+// The same test the SASS engine makes (src/sass/exec.cpp, kernel_polls), on the PTX: a loop with an
+// atomic that returns its old value, or a volatile, relaxed or acquire load, from global or generic
+// memory, whose address and operands are the same on every turn of the loop, and no store to global
+// memory in it. See there for what "the same on every turn" means; here a register is variable when
+// the loop sets it from what a load, atomic, shuffle, vote or clock returned, from a variable
+// register, or when it is read before the loop sets it and the loop does set it.
+// `kinds`, when given, gets kPollLoad set when the poll is a load and kPollAtomic when it is an atomic that returns its old value
+// (a lock being taken): a launch whose waits are loads only may spread a small grid over host threads (exec/lockstep.hpp).
+bool ptx_loop_polls(const EntryFn& f, size_t first, size_t last, unsigned* kinds = nullptr) {
+  // (instr_registers keys a register as id * 2 + wide; an operand with no register has the largest id)
+  const uint32_t kMaxKey = 2 * (f.num_regs32 + f.num_regs64 + 8);
+  enum : uint8_t { Undef, Fixed, Variable };
+  std::vector<uint8_t> state;
+  std::vector<bool> set_in_loop;
+  const auto grow = [&](uint32_t k) {
+    if (k >= state.size()) {
+      state.resize(k + 1, Undef);
+      set_in_loop.resize(k + 1, false);
+    }
+  };
+  std::vector<uint32_t> defs, uses;
+  for (size_t i = first; i <= last; ++i) {
+    defs.clear();
+    uses.clear();
+    instr_registers(f.body[i], defs, uses);
+    for (uint32_t d : defs) {
+      if (d >= kMaxKey) continue;
+      grow(d);
+      set_in_loop[d] = true;
+    }
+  }
+  // The registers any instruction of the function reads, found once and only if the loop has an atom: nvcc writes
+  // `atom` even for an atomicAdd whose result the program ignores (ptxas turns it into a RED), and that is a
+  // reduction, which writes memory, not a poll. A result nothing ever reads is not an old value anyone waits on.
+  std::vector<bool> read_anywhere;
+  bool have_reads = false;
+  const auto result_unused = [&](const std::vector<uint32_t>& result) {
+    if (!have_reads) {
+      have_reads = true;
+      std::vector<uint32_t> d, u;
+      for (const Instr& x : f.body) {
+        d.clear();
+        u.clear();
+        instr_registers(x, d, u);
+        for (uint32_t k : u) {
+          if (k >= kMaxKey) continue;
+          if (k >= read_anywhere.size()) read_anywhere.resize(k + 1, false);
+          read_anywhere[k] = true;
+        }
+      }
+    }
+    for (uint32_t k : result)
+      if (k < kMaxKey && k < read_anywhere.size() && read_anywhere[k]) return false;
+    return true;
+  };
+  bool polls = false;
+  unsigned found = 0;
+  for (size_t i = first; i <= last; ++i) {
+    const Instr& ins = f.body[i];
+    defs.clear();
+    uses.clear();
+    instr_registers(ins, defs, uses);
+    bool var_src = false;
+    for (uint32_t u : uses) {
+      if (u >= kMaxKey) continue;
+      grow(u);
+      var_src = var_src || (state[u] == Undef ? set_in_loop[u] : state[u] == Variable);
+    }
+    bool generates = false, poll = false;
+    unsigned kind = 0;
+    if (const auto* ld = std::get_if<OpLd>(&ins.op)) {
+      generates = true;
+      poll = ld->ordered && (ld->space == Space::Global || ld->space == Space::Generic);
+      kind = kPollLoad;
+    } else if (const auto* at = std::get_if<OpAtom>(&ins.op)) {
+      generates = true;
+      if (at->space == Space::Global || at->space == Space::Generic) {
+        if (at->discards_result || result_unused(defs)) return false;   // red: a store
+        poll = at->vec <= 1;
+        kind = kPollAtomic;
+      }
+    } else if (const auto* st = std::get_if<OpSt>(&ins.op)) {
+      if (st->space == Space::Global || st->space == Space::Generic) return false;
+    } else if (std::holds_alternative<OpCall>(ins.op) || std::holds_alternative<OpBulkCopy>(ins.op) ||
+               std::holds_alternative<OpStAsync>(ins.op) || std::holds_alternative<OpCpAsync>(ins.op)) {
+      return false;
+    } else if (std::holds_alternative<OpShfl>(ins.op) || std::holds_alternative<OpVote>(ins.op) ||
+               std::holds_alternative<OpMatch>(ins.op) || std::holds_alternative<OpRedux>(ins.op) ||
+               std::holds_alternative<OpWgCollective>(ins.op)) {
+      generates = true;
+    } else if (const auto* mv = std::get_if<OpMov>(&ins.op)) {
+      if (const auto* sr = std::get_if<SregOperand>(&mv->src))
+        generates = sr->reg == Sreg::Clock || sr->reg == Sreg::ClockHi || sr->reg == Sreg::Clock64 ||
+                    sr->reg == Sreg::GlobalTimer || sr->reg == Sreg::GlobalTimerLo || sr->reg == Sreg::GlobalTimerHi;
+    }
+    if (poll && !var_src) {
+      polls = true;
+      found |= kind;
+    }
+    const uint8_t now = (generates || var_src) ? Variable : Fixed;
+    for (uint32_t d : defs)
+      if (d < kMaxKey) state[d] = now;
+  }
+  if (polls && kinds) *kinds |= found;
+  return polls;
+}
+
+// What a function's own body polls with (0, or kPollLoad / kPollAtomic, or both); remembered on the function. Every loop is looked at:
+// one that takes a lock decides what a small grid does, whatever the loops before it wait on.
+unsigned ptx_body_poll_kinds(const EntryFn& f) {
+  const int8_t cached = f.polls.v.load(std::memory_order_relaxed);
+  if (cached >= 0) return static_cast<unsigned>(cached);
+  unsigned kinds = 0;
+  for (size_t i = 0; i < f.body.size() && !(kinds & kPollAtomic); ++i) {
+    const auto* br = std::get_if<OpBra>(&f.body[i].op);
+    if (!br || br->target > i || i - br->target > 400) continue;
+    ptx_loop_polls(f, br->target, i, &kinds);
+  }
+  f.polls.v.store(static_cast<int8_t>(kinds), std::memory_order_relaxed);
+  return kinds;
+}
+
+// The kernel's body, and the functions it calls directly (an indirect call is not followed): what any of them polls with.
+unsigned ptx_kernel_poll_kinds(const EntryFn& fn) {
+  const int8_t cached = fn.polls_reach.v.load(std::memory_order_relaxed);
+  if (cached >= 0) return static_cast<unsigned>(cached);
+  unsigned kinds = 0;
+  std::set<const EntryFn*> seen;
+  std::vector<const EntryFn*> todo{&fn};
+  while (!todo.empty() && !(kinds & kPollAtomic)) {
+    const EntryFn* f = todo.back();
+    todo.pop_back();
+    if (!seen.insert(f).second) continue;
+    kinds |= ptx_body_poll_kinds(*f);
+    for (const Instr& ins : f->body)
+      if (const auto* c = std::get_if<OpCall>(&ins.op); c && c->target) todo.push_back(c->target);
+  }
+  fn.polls_reach.v.store(static_cast<int8_t>(kinds), std::memory_order_relaxed);
+  return kinds;
+}
 
 class Interpreter {
  public:
@@ -2028,6 +2898,7 @@ class Interpreter {
     // conversions that follow it, as before; see g_directed_rounding.
     host_directed_ = std::fegetround() != FE_TONEAREST;
     fast_enabled_ = g_fast_path.load(std::memory_order_relaxed);
+    alu_flag_ = mem_.alu_pending_flag();
     if (host_directed_) g_directed_rounding.fetch_add(1, std::memory_order_relaxed);
   }
   ~Interpreter() {
@@ -2050,10 +2921,15 @@ class Interpreter {
   }
 
   void set_concurrent(bool v) { concurrent_ = v; }
+  // Whether the process's atomics on device memory are the CPU's swaps (vgpu/exec/host_atomic.hpp); set by each launch from the thread
+  // setting, which is the process's.
+  static void set_lock_free_atomics(bool v) { lock_free_atomics_.store(v, std::memory_order_relaxed); }
   // Which of the launch's host threads this is, for %smid.
   void set_worker(unsigned t) { worker_ = t; }
   void set_device_launches(DeviceLaunches* dl) { dl_ = dl; }
   void set_grid_id(uint64_t v) { grid_id_ = v; }
+  // A trial of VGPU_PTX_EXACT (launch_grid): each block says which it is to the memory's shadow before it runs.
+  void set_spec_trial(bool v) { spec_trial_ = v; }
 
   void run_grid() {
     const uint64_t total = uint64_t{cfg_.grid[0]} * cfg_.grid[1] * cfg_.grid[2];
@@ -2198,6 +3074,65 @@ class Interpreter {
     }
   }
 
+  // One host thread's part of a lockstep launch (vgpu/exec/lockstep.hpp): up to `window` blocks of the
+  // grid resident, each given a short turn in order, the grid's next block taking the place of one
+  // that finishes. `worker` and the window number the blocks' SMs.
+  void run_lockstep(std::atomic<uint64_t>& ticket, std::atomic<uint64_t>& beat, uint64_t units, uint64_t window, uint64_t initial, uint64_t chunk, unsigned worker,
+                    const std::atomic<bool>* failed) {
+    struct Resident {
+      std::unique_ptr<BlockState> b;
+      ClusterState solo;   // a block with no explicit cluster is a cluster of one
+      std::unique_ptr<Scheduler> sched;
+      uint64_t stores = 0;   // the stores this interpreter made during the block's turns
+    };
+    lockstep_ = true;
+    const uint64_t gx = cfg_.grid[0], gy = cfg_.grid[1];
+    lockstep_worker<Resident>(
+        ticket, beat, units, window, initial, chunk,
+        [&](Resident& r, uint64_t i, size_t slot) {
+          r.b = std::make_unique<BlockState>();   // fresh each time: a block starts from nothing
+          BlockState& b = *r.b;
+          b.ctx.ctaid = {static_cast<uint32_t>(i % gx), static_cast<uint32_t>((i / gx) % gy),
+                         static_cast<uint32_t>(i / (gx * gy))};
+          b.ctx.ntid = cfg_.block;
+          b.ctx.nctaid = cfg_.grid;
+          b.ctx.cluster = cluster_shape();
+          b.ctx.explicit_cluster = has_explicit_cluster();
+          b.ctx.slot = static_cast<uint32_t>(uint64_t{worker} * window + slot);
+          setup_block(b);
+          r.solo = ClusterState{};
+          r.solo.blocks.push_back(&b.warps);
+          r.solo.ranks.push_back(&b.ctx);
+          b.ctx.cluster_state = &r.solo;
+          r.sched = make_scheduler(cfg_.scheduler, cfg_.scheduler_seed + i * 0x9E3779B97F4A7C15ull);
+        },
+        [&](Resident& r) {
+          const uint64_t s0 = stats_.global_stores + stats_.shared_stores;
+          const bool live = step_block(*r.b, *r.sched, kLockstepSlice);
+          r.stores += stats_.global_stores + stats_.shared_stores - s0;
+          return !live;
+        },
+        [](const Resident& r) { return r.stores; },
+        [](const Resident& r) {
+          // What the block's warps hold, to tell a block that waits from one that computes.
+          uint64_t h = 0xcbf29ce484222325ull;
+          for (const Warp& w : r.b->warps) {
+            h = lockstep_fold(h, w.regs32.data(), w.regs32.size() * sizeof(w.regs32[0]));
+            h = lockstep_fold(h, w.regs64.data(), w.regs64.size() * sizeof(w.regs64[0]));
+            h = lockstep_fold(h, w.preds.data(), w.preds.size() * sizeof(w.preds[0]));
+            for (const Path& p : w.paths) {
+              const uint64_t at[3] = {p.pc, p.mask, p.parked};
+              h = lockstep_fold(h, at, sizeof at);
+            }
+            const uint64_t st[2] = {static_cast<uint64_t>(w.state), w.exited};
+            h = lockstep_fold(h, st, sizeof st);
+          }
+          return lockstep_fold(h, r.b->shared.data(), r.b->shared.size());
+        },
+        [&](Resident&) { ++stats_.blocks; },
+        [&] { return failed && failed->load(std::memory_order_relaxed); });
+  }
+
   // Runs the blocks with linear indices [first, last). CUDA blocks are
   // independent -- that is the programming model's central promise -- so a
   // range can run on its own thread with nothing shared but device memory.
@@ -2216,6 +3151,7 @@ class Interpreter {
       ctx.nctaid = cfg_.grid;
       ctx.cluster = cluster_shape();
       ctx.explicit_cluster = has_explicit_cluster();
+      if (spec_trial_) [[unlikely]] mem_.spec_block(i);
       run_block(ctx, *sched);
       ++stats_.blocks;
     }
@@ -2233,6 +3169,8 @@ class Interpreter {
   // cancellation there fails, as it does on a device with nothing pending.
   uint64_t clc_next_ = 0, clc_last_ = 0;
   bool clc_clusters_ = false;
+  bool lockstep_ = false;   // this interpreter holds several resident blocks of a lockstep launch
+  bool spec_trial_ = false;   // its blocks run on trial (VGPU_PTX_EXACT, launch_grid)
 
   std::optional<std::array<uint32_t, 3>> clc_take() {
     if (clc_next_ >= clc_last_) return std::nullopt;
@@ -2320,15 +3258,80 @@ class Interpreter {
     BlockCtx ctx;
     std::vector<uint8_t> shared;
     BarrierReduction bar_red;
+    WgCollect wg;
     NamedBarriers bars;
     MbarrierTable mbar;
     WgmmaSnapshots wgmma;
     TensorMemory tmem;
     SharedShadow shadow;
     std::vector<Warp> warps;
+    // The memory of the vectors of the warps a block had, kept for the warps of the next one (see setup_block).
+    struct WarpBuffers {
+      RegFile<Lanes32> regs32;
+      RegFile<Lanes> regs64;
+      std::vector<Mask> preds;
+      std::vector<uint8_t> written32, written64;
+      std::vector<Path> paths;
+    };
+    std::vector<WarpBuffers> spare;
+    // The warps go; the memory of their vectors is kept in `spare`.
+    void keep_buffers() {
+      spare.resize(warps.size());
+      for (size_t w = 0; w < warps.size(); ++w) {
+        Warp& old = warps[w];
+        spare[w] = {std::move(old.regs32), std::move(old.regs64), std::move(old.preds),
+                    std::move(old.written32), std::move(old.written64), std::move(old.paths)};
+      }
+      warps.clear();
+    }
     uint64_t clock = 0;
     bool done = false;
     bool exited = false;   // every warp Done; see BlockCtx::exited
+    // Back to the state of a new block, keeping the memory it grew (shared memory, warps, tables). The rest of what a block starts
+    // from is set by setup_block, as for a new one.
+    void reset() {
+      bar_red = BarrierReduction{};
+      bars = NamedBarriers{};
+      mbar.bars.clear();
+      wgmma.pending.clear();
+      tmem.reset();
+      shadow.words.clear();
+      shadow.epoch = 0;
+      clock = 0;
+      done = false;
+      exited = false;
+    }
+  };
+
+  // A thread keeps a few BlockStates between blocks and launches: a launch of one small block built one (two deques, the
+  // shared memory, a warp's five vectors and paths: a dozen allocations) and threw it away. Taken for the length of a block, so a
+  // block that runs while another of this thread's is open (a launch from a block) takes its own.
+  struct PooledBlock {
+    std::unique_ptr<BlockState> b;
+    PooledBlock() {
+      std::vector<std::unique_ptr<BlockState>>& pool = free_blocks();
+      if (!pool.empty()) {
+        b = std::move(pool.back());
+        pool.pop_back();
+        b->reset();
+      } else {
+        b = std::make_unique<BlockState>();
+      }
+    }
+    ~PooledBlock() {
+      // Not a state that grew large: shared memory of a big kernel, a block of many warps.
+      constexpr size_t kMaxShared = size_t{256} << 10, kMaxWarps = 16;
+      std::vector<std::unique_ptr<BlockState>>& pool = free_blocks();
+      if (!b) return;
+      b->keep_buffers();   // (the warps' local memory and call frames are not kept)
+      if (pool.size() < 4 && b->shared.capacity() <= kMaxShared && b->spare.size() <= kMaxWarps) pool.push_back(std::move(b));
+    }
+    PooledBlock(const PooledBlock&) = delete;
+    PooledBlock& operator=(const PooledBlock&) = delete;
+    static std::vector<std::unique_ptr<BlockState>>& free_blocks() {
+      thread_local std::vector<std::unique_ptr<BlockState>> pool;
+      return pool;
+    }
   };
 
   // The kernel's own shared memory as the hardware allocates it: static
@@ -2376,10 +3379,12 @@ class Interpreter {
       b.shared.assign(std::max(fn_.static_shared_size, fn_.dynamic_shared_offset) + cfg_.shared_bytes, 0);
     b.ctx.shared = &b.shared;
     b.ctx.bar_red = &b.bar_red;
+    b.wg = WgCollect{};
+    b.ctx.wg = &b.wg;
     b.ctx.mbar = &b.mbar;
     b.wgmma.pending.clear();
     b.ctx.wgmma = &b.wgmma;
-    b.tmem = TensorMemory{};
+    b.tmem.reset();
     b.ctx.tmem = &b.tmem;
     b.ctx.bars = &b.bars;
     b.ctx.warps = &b.warps;
@@ -2391,11 +3396,22 @@ class Interpreter {
     }
     const uint64_t total = uint64_t{b.ctx.ntid[0]} * b.ctx.ntid[1] * b.ctx.ntid[2];
     const size_t nwarps = static_cast<size_t>((total + W_ - 1) / W_);
-    // resize, not assign: a Warp owns a unique_ptr and so is move-only.
-    b.warps.clear();
+    // resize, not assign: a Warp owns a unique_ptr and so is move-only. The warps start from nothing; the memory of the
+    // vectors they will fill is the old warps'.
+    b.keep_buffers();
     b.warps.resize(nwarps);
     for (size_t w = 0; w < nwarps; ++w) {
       Warp& warp = b.warps[w];
+      if (w < b.spare.size()) {
+        BlockState::WarpBuffers& s = b.spare[w];
+        warp.regs32 = std::move(s.regs32);
+        warp.regs64 = std::move(s.regs64);
+        warp.preds = std::move(s.preds);
+        warp.written32 = std::move(s.written32);
+        warp.written64 = std::move(s.written64);
+        warp.paths = std::move(s.paths);
+        warp.paths.clear();
+      }
       warp.regs32.clear();
       warp.regs32.resize(fn_.num_regs32);
       warp.regs64.clear();
@@ -2404,13 +3420,27 @@ class Interpreter {
       warp.written32.assign(fn_.num_regs32, 0);
       warp.written64.assign(fn_.num_regs64, 0);
       Mask live = 0;
+      // Thread ids by counting up from the warp's first thread: the division
+      // form (lin % nx, lin / nx % ny, lin / (nx * ny)) cost three 64-bit
+      // divisions a lane, and the ids it gives are exactly these.
+      const uint64_t first = uint64_t{static_cast<uint32_t>(w)} * W_;
+      uint32_t x = static_cast<uint32_t>(first % b.ctx.ntid[0]);
+      uint32_t y = static_cast<uint32_t>((first / b.ctx.ntid[0]) % b.ctx.ntid[1]);
+      uint32_t z = static_cast<uint32_t>(first / (uint64_t{b.ctx.ntid[0]} * b.ctx.ntid[1]));
       for (uint32_t lane = 0; lane < W_; ++lane) {
-        uint64_t lin = uint64_t{static_cast<uint32_t>(w)} * W_ + lane;
+        uint64_t lin = first + lane;
         if (lin >= total) break;
         live |= (Mask{1} << lane);
-        warp.tid_x[lane] = static_cast<uint32_t>(lin % b.ctx.ntid[0]);
-        warp.tid_y[lane] = static_cast<uint32_t>((lin / b.ctx.ntid[0]) % b.ctx.ntid[1]);
-        warp.tid_z[lane] = static_cast<uint32_t>(lin / (uint64_t{b.ctx.ntid[0]} * b.ctx.ntid[1]));
+        warp.tid_x[lane] = x;
+        warp.tid_y[lane] = y;
+        warp.tid_z[lane] = z;
+        if (++x == b.ctx.ntid[0]) {
+          x = 0;
+          if (++y == b.ctx.ntid[1]) {
+            y = 0;
+            ++z;
+          }
+        }
       }
       if (live) warp.paths.push_back({0, live});
       else warp.state = Warp::State::Done;
@@ -2428,7 +3458,10 @@ class Interpreter {
   // spin on a global flag another block has to set, and a warp spinning without
   // a bound would never give that block a turn.
   bool step_block(BlockState& b, Scheduler& sched, uint64_t slice) {
-    std::vector<size_t> runnable;
+    // Reused across turns: a block takes one per warp-turn, and a vector of
+    // its own made each of them an allocation.
+    std::vector<size_t>& runnable = runnable_;
+    runnable.clear();
     for (size_t i = 0; i < b.warps.size(); ++i)
       if (b.warps[i].state == Warp::State::Ready) runnable.push_back(i);
     if (runnable.empty()) {
@@ -2450,9 +3483,9 @@ class Interpreter {
         // Nothing can run and nothing more can arrive: a hang on hardware.
         std::string where;
         for (size_t i = 0; i < b.bars.bar.size(); ++i)
-          if (b.bars.bar[i].waiting)
+          if (b.bars.bar[i].waiting.any())
             where += "\n  barrier " + std::to_string(i) + ": " +
-                     std::to_string(__builtin_popcountll(b.bars.bar[i].waiting)) + " warp(s) waiting, " +
+                     std::to_string(b.bars.bar[i].waiting.count()) + " warp(s) waiting, " +
                      std::to_string(b.bars.bar[i].arrived) + " thread(s) arrived";
         throw Error::make(Err::LaunchConfig,
                           "deadlock: every warp of the block that has not exited is waiting at a "
@@ -2465,6 +3498,7 @@ class Interpreter {
         b.bar_red.arrived = 0;
         ++b.bar_red.round;
       }
+      if (any_waiting && b.wg.arrived) release_wg_collective(b);
       // ...and the barrier they arrived at orders everything before it
       // against everything after, which is what ends the epoch.
       if (any_waiting && b.ctx.shadow) ++b.ctx.shadow->epoch;
@@ -2503,7 +3537,8 @@ class Interpreter {
   }
 
   void run_block(BlockCtx& ctx, Scheduler& sched) {
-    BlockState b;
+    PooledBlock pooled;
+    BlockState& b = *pooled.b;
     b.ctx = ctx;
     setup_block(b);
     ClusterState solo;   // a block with no explicit cluster is a cluster of one
@@ -2514,8 +3549,28 @@ class Interpreter {
     }
   }
 
-  // Merges paths sitting at the same pc and returns the index of the one with
-  // the lowest pc, which is the path that runs next.
+  // How long a path may wait to issue before select_path gives it the turn.
+  static constexpr uint64_t kStarvedSteps = 1024;
+  // A path waiting at an activemask (a lane that left a data-dependent loop early, ahead of the lanes still in it) is owed its turn only after
+  // this many instructions: it is waiting for the warp to converge, as it does on a card (ptxas ends the loop with a convergence barrier), and a
+  // loop of a few thousand instructions per iteration must not hand the lanes that left it a partial mask (#759). The long wait is the bound on
+  // a spin that never lets the others reach it.
+  static constexpr uint64_t kStarvedActiveMaskSteps = uint64_t{1} << 24;
+
+  // How long a path at `pc` may wait to issue before select_path gives it the turn.
+  uint64_t starve_after(size_t pc) const {
+    return pc < cur_->body.size() && std::holds_alternative<OpActiveMask>(cur_->body[pc].op) ? kStarvedActiveMaskSteps : kStarvedSteps;
+  }
+
+  // Where a path at pc stands in the order paths run in: the pc itself, or the pc's place in EntryFn::order for a body that is not laid out
+  // with every forward branch going up.
+  size_t path_rank(size_t pc) const {
+    const auto& order = cur_->order;
+    return order.empty() ? pc : pc < order.size() ? order[pc] : order.size() + pc;
+  }
+
+  // Merges paths sitting at the same pc and returns the index of the one that
+  // runs next: the lowest pc, or the lowest place in the body's order.
   size_t select_path(Warp& w) {
     if (w.paths.size() == 1) {
       w.paths[0].parked = Path::kRunnable;   // alone: nothing left to wait for
@@ -2536,7 +3591,7 @@ class Interpreter {
     // Lowest pc first, among the paths not waiting at a barrier.
     size_t best = w.paths.size();
     for (size_t i = 0; i < w.paths.size(); ++i)
-      if (!w.paths[i].parked && (best == w.paths.size() || w.paths[i].pc < w.paths[best].pc))
+      if (!w.paths[i].parked && (best == w.paths.size() || path_rank(w.paths[i].pc) < path_rank(w.paths[best].pc)))
         best = i;
     if (best == w.paths.size()) best = 0;   // cannot happen: bar.sync keeps one runnable
     // Lowest pc first is what reconverges a warp promptly, but on its own it
@@ -2546,14 +3601,13 @@ class Interpreter {
     // warp-mates, so a path that has not issued for kStarvedSteps gets
     // kBoostSteps instructions in a row. Paths that reconverge normally never
     // wait that long, so ordinary code runs in the same order as before.
-    constexpr uint64_t kStarvedSteps = 1024;
     constexpr uint32_t kBoostSteps = 256;
     size_t pick = w.paths.size();
     for (size_t i = 0; i < w.paths.size() && pick == w.paths.size(); ++i)
       if (!w.paths[i].parked && w.paths[i].boost) pick = i;
     if (pick == w.paths.size()) {
       for (size_t i = 0; i < w.paths.size(); ++i)
-        if (!w.paths[i].parked && w.steps - w.paths[i].issued_at > kStarvedSteps &&
+        if (!w.paths[i].parked && w.steps - w.paths[i].issued_at > starve_after(w.paths[i].pc) &&
             (pick == w.paths.size() || w.paths[i].issued_at < w.paths[pick].issued_at))
           pick = i;
       if (pick != w.paths.size()) w.paths[pick].boost = kBoostSteps;
@@ -2569,10 +3623,12 @@ class Interpreter {
   // Runs one warp until it yields: a barrier, a return, or -- when `slice` is
   // non-zero -- that many instructions. Zero means no bound.
   void run_warp_until_yield(Warp& w, const BlockCtx& ctx, uint64_t slice = 0) {
+    ctx_ = &ctx;
     cur_ = w.fn ? w.fn : &fn_;
     local_base_ = w.local_base;
     uint64_t issued = 0;
-    turn_start_ = w.steps;
+    turn_start_ = w.resumed_turn ? w.resumed_turn_start : w.steps;
+    w.resumed_turn = false;
     for (Path& p : w.paths)
       if (p.parked == Path::kThisTurn) p.parked = Path::kRunnable;
     while (w.state == Warp::State::Ready) {
@@ -2590,11 +3646,45 @@ class Interpreter {
         exec_ret(w, ctx, implicit_ret(), idx, w.paths[idx].mask);
         continue;
       }
+      // A warp's first store to global memory ends its turn, once, so that the block's other warps issue
+      // the loads their prologues make before it lands. On a card the warps of a block start within a few
+      // cycles of each other and a store posts only after a load's round trip, so a warp never sees a
+      // warp-mate's store from the same start: Triton's `step += 1` on a one-element tensor has every warp
+      // load, add and store the same word, and is right only because of that. Run to the end one warp at
+      // a time, warp k would load what warps 0..k-1 stored and add one more each. Any order is legal for
+      // code with no synchronization; this is the one the hardware gives. (The SASS executor does the same.)
+      // Only a converged warp: a diverged one keeps the gate armed for a later store, so that the order its
+      // paths run in (and the counters that depend on it) is the one it always had.
+      if (w.store_gate && w.paths.size() == 1) {
+        if (const auto* st = std::get_if<OpSt>(&cur_->body[w.paths[idx].pc].op);
+            st && (st->space == Space::Global || st->space == Space::Generic)) {
+          w.store_gate = false;
+          if (ctx.warps && ctx.warps->size() > 1) {
+            w.resumed_turn = true;
+            w.resumed_turn_start = turn_start_;
+            return;
+          }
+        }
+      }
+      // The pre-decoded forms of the function's instructions, when it has them
+      // (see MicroOp).
+      if (cur_ != micro_owner_) {
+        micro_owner_ = cur_;
+        micro_ = cur_->micro.size() == cur_->body.size() ? cur_->micro.data() : nullptr;
+        micro_consts_ = cur_->micro_consts.data();
+      }
+      // A warp at a run of such instructions: run them together (all of one path's, while it stays the one select_path
+      // would pick).
+      if (micro_ && fast_enabled_ && run_micro_batch(w, idx, ctx, slice, issued) != 0)
+        continue;
       const Instr& ins = cur_->body[w.paths[idx].pc];
+      const MicroOp* const mu = micro_ ? &micro_[w.paths[idx].pc] : nullptr;
+      const uint16_t opcode_id = mu ? mu->opcode_id : ins.opcode_id;
       if (progress_ && (stats_.instructions & 0xFFFFF) == 0) report_progress();
       // Warp-level issue count, plus the per-lane total: their ratio is the
       // average lane utilisation, which is divergence measured directly.
-      const uint64_t lanes = static_cast<uint64_t>(popcount_mask(w.paths[idx].mask));
+      const Mask path_mask = w.paths[idx].mask;
+      const uint64_t lanes = path_mask == all_ ? W_ : static_cast<uint64_t>(popcount_mask(path_mask));
       stats_.thread_instructions += lanes;
       // Counted against the same mask as thread_instructions, so the classes
       // partition it exactly. Predication narrows the mask inside step(); it is
@@ -2605,10 +3695,10 @@ class Interpreter {
       if (ctx.clock) ++*ctx.clock;
       // Per-opcode issue count, alongside the class histogram. Counted per
       // warp-level issue like `instructions`, so the two are comparable.
-      if (ins.opcode_id) {
-        if (ins.opcode_id >= stats_.inst_by_opcode.size())
-          stats_.inst_by_opcode.resize(ins.opcode_id + 1u, 0);
-        ++stats_.inst_by_opcode[ins.opcode_id];
+      if (opcode_id) {
+        if (opcode_id >= stats_.inst_by_opcode.size())
+          stats_.inst_by_opcode.resize(opcode_id + 1u, 0);
+        ++stats_.inst_by_opcode[opcode_id];
       }
       ++stats_.instructions;
       // Named with the instruction the warp is on: in a hang, that is almost
@@ -2616,10 +3706,24 @@ class Interpreter {
       if (++w.steps > cfg_.max_steps)
         ctx_fail(ins, -1, Err::ExecLimit,
                  "exceeded the step budget (" + std::to_string(cfg_.max_steps) +
-                     " instructions in one warp) — possible infinite loop; block (" +
+                     " instructions in one warp) — possible infinite loop (or a long wait on %clock64, which counts one instruction"
+                     " per cycle, or on %globaltimer, which counts one per read plus 64 ns; --max-steps 0 lifts the budget); block (" +
                      std::to_string(ctx.ctaid[0]) + "," + std::to_string(ctx.ctaid[1]) + "," +
                      std::to_string(ctx.ctaid[2]) + "), warp " + std::to_string(cur_warp_) +
                      warp_positions(ctx));
+      // The simplest forms run from their pre-decoded MicroOp; one it declines
+      // (an unwritten predicate, an armed fault) changes nothing and falls
+      // through to the paths below.
+      if (mu && mu->kind != MicroOp::None && fast_enabled_ && exec_micro(w, *mu, w.paths[idx].mask)) {
+        ++w.paths[idx].pc;
+        continue;
+      }
+      // Loads and stores go straight to their handlers too (the chain of tests step() and dispatch() make to find them is a
+      // fifth of a load's cost).
+      if (fast_enabled_ && (ins.op.index() == op_index<OpLd>() || ins.op.index() == op_index<OpSt>())) {
+        step_mem(w, ctx, idx, ins);
+        continue;
+      }
       // The fast-path kinds go straight to their handler: no trip through
       // step() and dispatch(), whose frames cost more than the arithmetic.
       // A form the fast path declines falls through to step() as before.
@@ -2639,6 +3743,1066 @@ class Interpreter {
     }
   }
 
+  // Runs the pre-decoded instructions the warp's only path is at, one after
+  // another, until one is not of those forms (or declines), the slice or the
+  // step budget is used up, or the function ends; returns how many ran.
+  // Each is counted exactly as the loop in run_warp_until_yield counts an
+  // instruction -- issue, active lanes, class, opcode, clock, steps -- but the
+  // totals are kept in registers and added to the launch's counters once, since
+  // nothing reads them in between: only an instruction that is not one of these
+  // can (a clock read, a barrier, an error), and it ends the batch first. The
+  // caller has already taken `issued` for the first instruction; the slice is
+  // checked here for the rest. Nothing else the loop does between two
+  // instructions of a one-path warp changes: such an instruction cannot move
+  // the pc but by one, change the warp's state, ask it to yield, or add a path.
+  //
+  // A warp on several paths (diverged lanes) batches the path select_path picked, for as long as select_path, asked before
+  // each instruction, would pick that path again: no other path is at its pc (it would merge the two), or lower, or has gone
+  // unissued past kStarvedSteps; each such pick stamps the path, as select_path does. A path in a boost is not batched
+  // (select_path counts it down at every pick).
+  uint64_t run_micro_batch(Warp& w, size_t idx, const BlockCtx& ctx, uint64_t slice, uint64_t& issued) {
+    Path& path = w.paths[idx];
+    const Mask mask = path.mask;
+    size_t pc = path.pc;
+    const size_t end = cur_->body.size();
+    uint64_t steps = w.steps;
+    const uint64_t max_steps = cfg_.max_steps;
+    uint64_t n = 0;
+    // The other paths: every one's pc (a pc of ours that equals one merges the two) and, of those that could take the turn, the
+    // pc and the step at which each last issued (select_path's picks between instructions are worked out below).
+    constexpr size_t kMaxOthers = 7;
+    size_t others[kMaxOthers], live_pc[kMaxOthers];
+    uint64_t live_issued[kMaxOthers], live_after[kMaxOthers];
+    size_t nothers = 0, nlive = 0;
+    const bool multi = w.paths.size() > 1;
+    if (multi) {
+      if (w.paths.size() > kMaxOthers + 1) return 0;
+      for (size_t i = 0; i < w.paths.size(); ++i) {
+        if (w.paths[i].boost) return 0;
+        if (i == idx) continue;
+        others[nothers++] = w.paths[i].pc;
+        if (!w.paths[i].parked) {
+          live_pc[nlive] = w.paths[i].pc;
+          live_after[nlive] = starve_after(w.paths[i].pc);
+          live_issued[nlive++] = w.paths[i].issued_at;
+        }
+      }
+    }
+    uint64_t by_class[static_cast<size_t>(InstClass::Count)] = {};
+    uint32_t seen = 0;   // the classes in by_class that are not zero (a batch is often a few instructions of one or two)
+    while (pc < end) {
+      const MicroOp& u = micro_[pc];
+      if (u.kind == MicroOp::None) break;
+      if (n != 0 && slice && issued >= slice) break;
+      if (steps + 1 > max_steps) break;   // the loop reports it, with its message
+      if (multi && n != 0) {
+        // select_path before this instruction, with the paths as they are: it would not pick this one if another path is at
+        // this pc (it merges the two), or is lower, or has waited past kStarvedSteps. Otherwise it stamps this one.
+        bool other = false;
+        for (size_t i = 0; i < nothers; ++i) other |= others[i] == pc;
+        for (size_t i = 0; i < nlive; ++i) other |= path_rank(live_pc[i]) < path_rank(pc) || steps - live_issued[i] > live_after[i];
+        if (other) break;
+        path.issued_at = steps;
+      }
+      // The loop reports progress before the instruction that makes the count a
+      // multiple of 2^20; leave that one to it.
+      if (progress_ && ((stats_.instructions + n) & 0xFFFFF) == 0) break;
+      const InstClass cls = class_of_pc(pc);
+      if (cls == InstClass::Tensor) break;
+      // A branch every active lane takes, or none does, moves the pc; one that
+      // splits the warp is exec_bra's to do. A backward one after a long turn
+      // asks the warp to yield, as exec_bra does, and ends the batch.
+      size_t next = pc + 1;
+      bool yield = false;
+      if (u.kind == MicroOp::Bra) {
+        Mask fm;
+        if (!micro_guard(w, u, mask, fm) || (fm != 0 && fm != mask)) break;
+        if (fm != 0) {
+          next = u.src[0];
+          if (next <= pc && steps + 1 - turn_start_ >= kLongTurn) yield = true;
+        }
+      } else if (!exec_micro(w, u, mask)) {
+        break;
+      }
+      if (n != 0) ++issued;
+      ++n;
+      ++steps;
+      ++by_class[static_cast<size_t>(cls)];
+      seen |= 1u << static_cast<unsigned>(cls);
+      if (u.opcode_id) {
+        if (u.opcode_id >= stats_.inst_by_opcode.size()) stats_.inst_by_opcode.resize(u.opcode_id + 1u, 0);
+        ++stats_.inst_by_opcode[u.opcode_id];
+      }
+      pc = next;
+      if (yield) {
+        w.yield_now = true;
+        break;
+      }
+    }
+    if (n != 0) {
+      const uint64_t lanes = mask == all_ ? W_ : static_cast<uint64_t>(popcount_mask(mask));
+      stats_.instructions += n;
+      stats_.thread_instructions += n * lanes;
+      for (uint32_t bits = seen; bits; bits &= bits - 1) {
+        const size_t c = static_cast<size_t>(__builtin_ctz(bits));
+        stats_.inst_by_class[c] += by_class[c] * lanes;
+      }
+      if (ctx.clock) *ctx.clock += n;
+      w.steps = steps;
+      path.pc = pc;
+    }
+    return n;
+  }
+
+  // Runs one MicroOp for the lanes of `mask` that its guard lets through, with
+  // the same arithmetic, the same register writes and the same result as the
+  // fast handler for the Instr it was decoded from. Returns false -- with
+  // nothing changed -- for a case it leaves to the general path: a guard
+  // predicate nothing has written (which the general path reports) or an
+  // armed arithmetic fault (which it applies).
+  // The lanes of `mask` the instruction's guard lets through; false when the
+  // guard predicate is one nothing has written.
+  bool micro_guard(const Warp& w, const MicroOp& u, Mask mask, Mask& fm) const {
+    fm = mask;
+    if (u.flags & MicroOp::kHasPred) {
+      if (u.pred >= w.written32.size() || !w.written32[u.pred] || u.pred >= w.preds.size()) return false;
+      Mask p = w.preds[u.pred];
+      if (u.flags & MicroOp::kPredNeg) p = ~p;
+      fm &= p;
+    }
+    return true;
+  }
+
+  bool exec_micro(Warp& w, const MicroOp& u, Mask mask) {
+    Mask fm;
+    if (!micro_guard(w, u, mask, fm)) return false;
+    if (fm == 0 && u.kind != MicroOp::Bra) return true;
+    switch (u.kind) {
+      case MicroOp::Int32: return micro_int32(w, u, fm);
+      case MicroOp::MadLo32: return micro_mad_lo32(w, u, fm);
+      case MicroOp::Mov32: return micro_mov32(w, u, fm);
+      case MicroOp::Setp32: return micro_setp32(w, u, fm);
+      case MicroOp::Fma32: return micro_fma32(w, u, fm);
+      case MicroOp::Float32: return micro_float32(w, u, fm);
+      case MicroOp::Selp32: return micro_selp32(w, u, fm);
+      case MicroOp::Not32: return micro_not32(w, u, fm);
+      case MicroOp::Shf32: return micro_shf32(w, u, fm);
+      case MicroOp::Int64: return micro_int64(w, u, fm);
+      case MicroOp::Cvt: return micro_cvt(w, u, fm);
+      case MicroOp::MulWide32: return micro_mul_wide32(w, u, fm);
+      case MicroOp::Setp64: return micro_setp64(w, u, fm);
+      case MicroOp::MulHi32: return micro_mul_hi32(w, u, fm);
+      case MicroOp::Sign32: return micro_sign32(w, u, fm);
+      case MicroOp::CvtI2F: return micro_cvt_i2f(w, u, fm);
+      case MicroOp::Mov64: return micro_mov64(w, u, fm);
+      case MicroOp::MovSreg: return micro_mov_sreg(w, u, fm);
+      case MicroOp::LdParam: return micro_ld_param(w, u, fm);
+      case MicroOp::PredBin: return micro_pred_bin(w, u, fm);
+      case MicroOp::NotPred: return micro_not_pred(w, u, fm);
+      case MicroOp::Int16: return micro_int16(w, u, fm);
+      case MicroOp::Setp16: return micro_setp16(w, u, fm);
+      case MicroOp::Mov16: return micro_mov16(w, u, fm);
+      case MicroOp::PopcClz32: return micro_popc_clz32(w, u, fm);
+      case MicroOp::Shfl32: return micro_shfl32(w, u, fm);
+      case MicroOp::CarryAddSub32: return micro_carry_add_sub32(w, u, fm);
+      case MicroOp::CarryMadLo32: return micro_carry_mad_lo32(w, u, fm);
+      case MicroOp::Float64: return micro_float64(w, u, fm);
+      case MicroOp::Fma64: return micro_fma64(w, u, fm);
+      case MicroOp::MovImm64: return micro_mov_imm64(w, u, fm);
+      case MicroOp::CvtF2I: return micro_cvt_f2i(w, u, fm);
+      case MicroOp::CvtF2F: return micro_cvt_f2f(w, u, fm);
+      case MicroOp::Unpack64: return micro_unpack64(w, u, fm);
+      case MicroOp::Pack64: return micro_pack64(w, u, fm);
+      case MicroOp::Vote: return micro_vote(w, u, fm);
+      case MicroOp::Bra: return false;   // moves the pc: run_micro_batch's, or step()'s
+      case MicroOp::None: break;
+    }
+    return false;
+  }
+
+  // A source as 32-bit lanes: the register in place, zeros for one nothing
+  // has written (as read_narrow), an immediate spread across the lanes. The
+  // spread lives in the interpreter, not on the stack, and is refilled only
+  // when the constant changes -- a loop uses the same few over and over.
+  [[gnu::always_inline]] const uint32_t* micro_src(const Warp& w, const MicroOp& u, unsigned i) {
+    if (u.src_imm >> i & 1) {
+      if (!imm_valid_[i] || imm_value_[i] != u.src[i]) {
+        imm_lanes_[i].fill(u.src[i]);
+        imm_value_[i] = u.src[i];
+        imm_valid_[i] = true;
+      }
+      return imm_lanes_[i].data();
+    }
+    const uint32_t id = u.src[i];
+    if (id >= w.regs32.size() || !w.written32[id]) return zero_lanes_.data();
+    return w.regs32[id].data();
+  }
+
+  bool micro_int32(Warp& w, const MicroOp& u, Mask fm) {
+    // A division by zero is an error in strict mode, which the general path reports.
+    if ((u.sub == static_cast<uint8_t>(IntBinOp::Div) || u.sub == static_cast<uint8_t>(IntBinOp::Rem)) && strict())
+      return false;
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    if (!int_bin32_lanes(static_cast<IntBinOp>(u.sub), u.flags & MicroOp::kSigned, d, a, b, fm, W_)) return false;
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  bool micro_mad_lo32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = a[l] * b[l] + c[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  bool micro_mov32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_src(w, u, 0);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = v[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  bool micro_setp32(Warp& w, const MicroOp& u, Mask fm) {
+    if (u.flags & MicroOp::kFtz) return micro_setp32_ftz(w, u, fm);
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    Mask res = 0;
+    if (!setp32_lanes(static_cast<CmpOp>(u.sub), u.flags & MicroOp::kFloat, u.flags & MicroOp::kSigned, a, b, fm, W_,
+                      res))
+      return false;
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (res & fm);
+    return true;
+  }
+  // setp.ftz.f32: subnormal operands compare as signed zero.
+  [[gnu::noinline]] bool micro_setp32_ftz(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    flush_lanes(ftz_a_.data(), a, 0, fm, W_);
+    flush_lanes(ftz_b_.data(), b, 0, fm, W_);
+    Mask res = 0;
+    if (!setp32_lanes(static_cast<CmpOp>(u.sub), u.flags & MicroOp::kFloat, u.flags & MicroOp::kSigned, ftz_a_.data(),
+                      ftz_b_.data(), fm, W_, res))
+      return false;
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (res & fm);
+    return true;
+  }
+  // x with its sign flipped by `flip` (0x80000000 or 0), and -- the .ftz forms -- a subnormal flushed to the zero of its
+  // sign (the general path negates and then flushes, in that order). Over the active lanes.
+  static void flush_lanes(uint32_t* out, const uint32_t* in, uint32_t flip, Mask m, uint32_t width) {
+    for_active(m, width, [&](uint32_t l) {
+      const uint32_t x = in[l] ^ flip;
+      out[l] = (x & 0x7F800000u) == 0 ? (x & 0x80000000u) : x;
+    });
+  }
+  bool micro_fma32(Warp& w, const MicroOp& u, Mask fm) {
+    if (alu_armed()) return false;
+    if ((u.flags & MicroOp::kFtz) || u.sub) return micro_fma32_ftz(w, u, fm);
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    uint32_t* d = dst32(w, u.dst, fm);
+    fma32_lanes(d, a, b, c, fm, W_);
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // The .ftz fma and the contracted sub (an fma that negates its product or its addend): the operands negated and
+  // flushed first, in that order, as the general path does, and the result flushed after.
+  [[gnu::noinline]] bool micro_fma32_ftz(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    const bool ftz = u.flags & MicroOp::kFtz;
+    const uint32_t flip_a = u.sub & 1 ? 0x80000000u : 0u, flip_c = u.sub & 2 ? 0x80000000u : 0u;
+    if (ftz) {
+      flush_lanes(ftz_a_.data(), a, flip_a, fm, W_);
+      flush_lanes(ftz_b_.data(), b, 0, fm, W_);
+      flush_lanes(ftz_c_.data(), c, flip_c, fm, W_);
+      b = ftz_b_.data();
+    } else {
+      for_active(fm, W_, [&](uint32_t l) { ftz_a_[l] = a[l] ^ flip_a; ftz_c_[l] = c[l] ^ flip_c; });
+    }
+    uint32_t* d = dst32(w, u.dst, fm);
+    fma32_lanes(d, ftz_a_.data(), b, ftz_c_.data(), fm, W_);
+    if (ftz) flush_lanes(d, d, 0, fm, W_);   // (a NaN is the canonical one already, and is not touched)
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // selp: a where the predicate is set, b elsewhere. A predicate nothing has
+  // written is the general path's error to report (read_pred).
+  bool micro_selp32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t pid = u.src[2];
+    if (pid >= w.written32.size() || !w.written32[pid] || pid >= w.preds.size()) return false;
+    const Mask p = w.preds[pid];
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = (p >> l & 1) ? a[l] : b[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  bool micro_not32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_src(w, u, 0);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = ~v[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // shf: the 64-bit value b:a shifted by c (wrapped to 5 bits, or clamped to
+  // 32), the high word for a left shift and the low word for a right one.
+  bool micro_shf32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    uint32_t* d = dst32(w, u.dst, fm);
+    const bool left = u.flags & MicroOp::kLeft, wrap = u.flags & MicroOp::kWrap;
+    for_active(fm, W_, [&](uint32_t l) {
+      const uint64_t funnel = (uint64_t{b[l]} << 32) | a[l];
+      const uint32_t n = wrap ? (c[l] & 31u) : std::min<uint32_t>(c[l], 32u);
+      d[l] = left ? static_cast<uint32_t>((funnel << n) >> 32) : static_cast<uint32_t>(funnel >> n);
+    });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // Source i of a 64-bit form as 64-bit lanes: a register of the 64-bit file in place, a narrow one zero-extended into
+  // a scratch array (as widen does), zeros for one nothing has written, an immediate (its 32-bit value sign-extended)
+  // spread across the lanes and refilled only when the constant changes.
+  [[gnu::always_inline]] const uint64_t* micro_src64(const Warp& w, const MicroOp& u, unsigned i) {
+    if (u.src_imm >> i & 1) {
+      if (!imm64_valid_[i] || imm64_value_[i] != u.src[i]) {
+        imm64_lanes_[i].fill(static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(u.src[i]))));
+        imm64_value_[i] = u.src[i];
+        imm64_valid_[i] = true;
+      }
+      return imm64_lanes_[i].data();
+    }
+    const uint32_t id = u.src[i];
+    if (u.src_imm >> (3 + i) & 1) {
+      if (id >= w.regs64.size() || !w.written64[id]) return zero64_lanes_.data();
+      return w.regs64[id].data();
+    }
+    Lanes& out = wide_lanes_[i];
+    if (id >= w.regs32.size() || !w.written32[id]) {
+      out.fill(0);
+    } else {
+      const uint32_t* r = w.regs32[id].data();
+      for (uint32_t l = 0; l < W_; ++l) out[l] = r[l];
+    }
+    return out.data();
+  }
+
+  [[gnu::noinline]] bool micro_int64(Warp& w, const MicroOp& u, Mask fm) {
+    const uint64_t* a = micro_src64(w, u, 0);
+    const uint64_t* b = micro_src64(w, u, 1);
+    uint64_t* d = dst64(w, u.dst, fm);
+    if (!int_bin64_lanes(static_cast<IntBinOp>(u.sub), u.flags & MicroOp::kSigned, d, a, b, fm, W_)) return false;
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  // cvt between integer types, as fast_cvt_int: the source's width taken (sign-extended from it when it is signed),
+  // then cut to the destination's.
+  [[gnu::noinline]] bool micro_cvt(Warp& w, const MicroOp& u, Mask fm) {
+    const unsigned sb = u.sub, db = u.src[1];
+    const uint64_t src_mask = sb >= 64 ? ~uint64_t{0} : (uint64_t{1} << sb) - 1;
+    const uint64_t sign = sb >= 64 ? 0 : uint64_t{1} << (sb - 1);
+    const bool extend = (u.flags & MicroOp::kSigned) && sb < 64;
+    // (x ^ sign) - sign sets the bits above a set sign bit and changes nothing else.
+    auto value = [&](uint64_t in) {
+      const uint64_t x = in & src_mask;
+      return extend ? (x ^ sign) - sign : x;
+    };
+    const uint32_t id = u.src[0];
+    const bool src_wide = u.src_imm >> 3 & 1;
+    const uint64_t* v64 = nullptr;
+    const uint32_t* v32 = nullptr;
+    if (src_wide) v64 = (id >= w.regs64.size() || !w.written64[id]) ? zero64_lanes_.data() : w.regs64[id].data();
+    else v32 = (id >= w.regs32.size() || !w.written32[id]) ? zero_lanes_.data() : w.regs32[id].data();
+    if (u.flags & MicroOp::kDstWide) {
+      const uint64_t keep = db >= 64 ? ~uint64_t{0} : (uint64_t{1} << db) - 1;
+      uint64_t* d = dst64(w, u.dst, fm);
+      if (src_wide) for_active(fm, W_, [&](uint32_t l) { d[l] = value(v64[l]) & keep; });
+      else for_active(fm, W_, [&](uint32_t l) { d[l] = value(v32[l]) & keep; });
+      w.written64[u.dst] = 1;
+    } else {
+      const uint32_t keep = db >= 32 ? ~0u : (1u << db) - 1;
+      uint32_t* d = dst32(w, u.dst, fm);
+      if (src_wide) for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(value(v64[l])) & keep; });
+      else for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(value(v32[l])) & keep; });
+      w.written32[u.dst] = 1;
+    }
+    return true;
+  }
+  [[gnu::noinline]] bool micro_mul_wide32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint64_t* d = dst64(w, u.dst, fm);
+    if (u.flags & MicroOp::kSigned)
+      for_active(fm, W_, [&](uint32_t l) {
+        d[l] = static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[l])} * int64_t{static_cast<int32_t>(b[l])});
+      });
+    else
+      for_active(fm, W_, [&](uint32_t l) { d[l] = uint64_t{a[l]} * uint64_t{b[l]}; });
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  // 16-bit integer arithmetic: int_bin's cases, computed from the low 16 bits of the registers (whatever is above them
+  // takes no part, as narrow_u and narrow_s see to) and the result cut to 16 bits, as write_reg does.
+  [[gnu::noinline]] bool micro_int16(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    const bool sig = u.flags & MicroOp::kSigned;
+    auto run = [&](auto f) { for_active(fm, W_, [&](uint32_t l) { d[l] = f(a[l], b[l]) & 0xFFFFu; }); };
+    auto s16 = [](uint32_t v) { return static_cast<int32_t>(static_cast<int16_t>(static_cast<uint16_t>(v))); };
+    switch (static_cast<IntBinOp>(u.sub)) {
+      case IntBinOp::Add: run([](uint32_t x, uint32_t y) { return x + y; }); break;
+      case IntBinOp::Sub: run([](uint32_t x, uint32_t y) { return x - y; }); break;
+      case IntBinOp::Mul: run([](uint32_t x, uint32_t y) { return x * y; }); break;
+      case IntBinOp::And: run([](uint32_t x, uint32_t y) { return x & y; }); break;
+      case IntBinOp::Or: run([](uint32_t x, uint32_t y) { return x | y; }); break;
+      case IntBinOp::Xor: run([](uint32_t x, uint32_t y) { return x ^ y; }); break;
+      case IntBinOp::Min:
+        if (sig) run([&](uint32_t x, uint32_t y) { return static_cast<uint32_t>(std::min(s16(x), s16(y))); });
+        else run([](uint32_t x, uint32_t y) { return std::min(x & 0xFFFFu, y & 0xFFFFu); });
+        break;
+      case IntBinOp::Max:
+        if (sig) run([&](uint32_t x, uint32_t y) { return static_cast<uint32_t>(std::max(s16(x), s16(y))); });
+        else run([](uint32_t x, uint32_t y) { return std::max(x & 0xFFFFu, y & 0xFFFFu); });
+        break;
+      // The count is a .u32 whatever the type; past the width all bits are shifted out (or the sign fills).
+      case IntBinOp::Shl: run([](uint32_t x, uint32_t y) { return y >= 16 ? 0u : x << y; }); break;
+      case IntBinOp::Shr:
+        if (sig) run([&](uint32_t x, uint32_t y) {
+            const int32_t v = s16(x);
+            return static_cast<uint32_t>(y >= 16 ? (v < 0 ? -1 : 0) : v >> y);
+          });
+        else run([](uint32_t x, uint32_t y) { return y >= 16 ? 0u : (x & 0xFFFFu) >> y; });
+        break;
+      default: return false;
+    }
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  [[gnu::noinline]] bool micro_setp16(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    Mask res = 0;
+    auto cmp = [&](auto cast) {
+      auto run = [&](auto f) {
+        for_active(fm, W_, [&](uint32_t l) { res |= Mask{f(cast(a[l]), cast(b[l])) ? 1u : 0u} << l; });
+      };
+      switch (static_cast<CmpOp>(u.sub)) {
+        case CmpOp::Eq: run([](auto x, auto y) { return x == y; }); break;
+        case CmpOp::Ne: run([](auto x, auto y) { return x != y; }); break;
+        case CmpOp::Lt: run([](auto x, auto y) { return x < y; }); break;
+        case CmpOp::Le: run([](auto x, auto y) { return x <= y; }); break;
+        case CmpOp::Gt: run([](auto x, auto y) { return x > y; }); break;
+        case CmpOp::Ge: run([](auto x, auto y) { return x >= y; }); break;
+        default: return false;
+      }
+      return true;
+    };
+    const bool ok = (u.flags & MicroOp::kSigned)
+                        ? cmp([](uint32_t v) { return static_cast<int32_t>(static_cast<int16_t>(static_cast<uint16_t>(v))); })
+                        : cmp([](uint32_t v) { return v & 0xFFFFu; });
+    if (!ok) return false;
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (res & fm);
+    return true;
+  }
+  // popc.b32 and clz.b32, as the general path computes them.
+  [[gnu::noinline]] bool micro_popc_clz32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_src(w, u, 0);
+    uint32_t* d = dst32(w, u.dst, fm);
+    if (u.sub) {
+      if (g_hw_popcnt) popc32_lanes_hw(d, v, fm, W_, ~0u);
+      else for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(popcount64_soft(v[l])); });
+    } else {
+      for_active(fm, W_, [&](uint32_t l) { d[l] = v[l] ? static_cast<uint32_t>(__builtin_clz(v[l])) : 32u; });
+    }
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // shfl.sync over the 32 lanes: exec_shfl's arithmetic, on the narrow register file. A warp that is not 32 lanes
+  // wide is the general path's error to report.
+  [[gnu::noinline]] bool micro_shfl32(Warp& w, const MicroOp& u, Mask fm) {
+    // A warp on more than one path is step's: a *.sync instruction waits there for the lanes its mask names on the other
+    // paths (wait_for_members).
+    if (W_ != 32u || w.paths.size() != 1) return false;
+    const bool has_p = u.sub & 4;
+    if (has_p && u.pred >= w.preds.size()) return false;
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    const ShflMode mode = static_cast<ShflMode>(u.sub & 3);
+    uint32_t r[kMaxWarpSize];   // every result before any is written: the destination may be the source
+    Mask pred_out = 0;
+    uint32_t differ = 0;   // (the lane and the clamp, the bits that count, of every lane against the first's)
+    if (fm == 0xFFFFFFFFu && (u.src_imm & 6) != 6)
+      for (uint32_t lane = 0; lane < 32; ++lane) differ |= ((b[lane] ^ b[0]) & 0x1Fu) | ((c[lane] ^ c[0]) & 0x1F1Fu);
+    if (fm == 0xFFFFFFFFu && differ == 0) {
+      // Every lane runs it and all have the same lane and clamp (every __shfl_xor/down/up of a loop's offset): the
+      // arithmetic below with b, c and the mode taken out of the lane loop, and every source lane live.
+      const uint32_t bval = b[0] & 0x1F, cval = c[0] & 0x1F, segmask = (c[0] >> 8) & 0x1F, clamp = cval & ~segmask;
+      const auto each = [&](auto&& jump) {
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+          const uint32_t max_lane = (lane & segmask) | clamp;
+          uint32_t j;
+          const bool pred = jump(lane, max_lane, j);
+          r[lane] = a[(pred ? j : lane) & 0x1F];
+          pred_out |= Mask{pred} << lane;
+        }
+      };
+      switch (mode) {
+        case ShflMode::Up:
+          each([&](uint32_t lane, uint32_t max_lane, uint32_t& j) {
+            j = lane - bval;
+            return static_cast<int32_t>(lane - bval) >= static_cast<int32_t>(max_lane);
+          });
+          break;
+        case ShflMode::Down:
+          each([&](uint32_t lane, uint32_t max_lane, uint32_t& j) { j = lane + bval; return j <= max_lane; });
+          break;
+        case ShflMode::Bfly:
+          each([&](uint32_t lane, uint32_t max_lane, uint32_t& j) { j = lane ^ bval; return j <= max_lane; });
+          break;
+        case ShflMode::Idx:
+          each([&](uint32_t lane, uint32_t max_lane, uint32_t& j) {
+            j = (lane & segmask) | (bval & ~segmask);
+            return j <= max_lane;
+          });
+          break;
+      }
+      uint32_t* d = dst32(w, u.dst, fm);
+      std::memcpy(d, r, 32 * sizeof(uint32_t));
+      if (has_p) {
+        w.written32[u.pred] = 1;
+        Mask& p = w.preds[u.pred];
+        p = (p & ~fm) | (pred_out & fm);
+      }
+      return true;
+    }
+    for_active(fm, W_, [&](uint32_t lane) {
+      const uint32_t bval = b[lane] & 0x1F;
+      const uint32_t cval = c[lane] & 0x1F;
+      const uint32_t segmask = (c[lane] >> 8) & 0x1F;
+      const uint32_t min_lane = lane & segmask;
+      const uint32_t max_lane = (lane & segmask) | (cval & ~segmask);
+      uint32_t j = lane;
+      bool pred = false;
+      switch (mode) {
+        case ShflMode::Up:
+          j = lane - bval;
+          pred = static_cast<int32_t>(lane - bval) >= static_cast<int32_t>(max_lane);
+          break;
+        case ShflMode::Down:
+          j = lane + bval;
+          pred = j <= max_lane;
+          break;
+        case ShflMode::Bfly:
+          j = lane ^ bval;
+          pred = j <= max_lane;
+          break;
+        case ShflMode::Idx:
+          j = min_lane | (bval & ~segmask);
+          pred = j <= max_lane;
+          break;
+      }
+      if (!pred) j = lane;
+      r[lane] = (fm >> (j & 0x1F)) & 1 ? a[j & 0x1F] : 0;
+      if (pred) pred_out |= Mask{1} << lane;
+    });
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    if (has_p) {
+      w.written32[u.pred] = 1;
+      Mask& p = w.preds[u.pred];
+      p = (p & ~fm) | (pred_out & fm);
+    }
+    return true;
+  }
+  // vote.sync / ballot.sync over the lanes that run it.
+  [[gnu::noinline]] bool micro_vote(Warp& w, const MicroOp& u, Mask fm) {
+    if (W_ != 32u || w.paths.size() != 1) return false;   // (as for shfl)
+    const uint32_t sid = u.src[0];
+    if (sid >= w.written32.size() || !w.written32[sid] || sid >= w.preds.size()) return false;
+    const bool ballot = u.sub & 8;
+    if (!ballot && u.dst >= w.preds.size()) return false;
+    Mask p = w.preds[sid];
+    if (u.sub & 4) p = ~p;
+    const Mask voters = p & fm;
+    if (ballot) {
+      uint32_t* d = dst32(w, u.dst, fm);
+      const uint32_t v = static_cast<uint32_t>(voters);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = v; });
+      return true;
+    }
+    const bool all = (voters == fm), any = (voters != 0);
+    const VoteMode mode = static_cast<VoteMode>(u.sub & 3);
+    const bool val = mode == VoteMode::All   ? all
+                     : mode == VoteMode::Any ? any
+                                             : (voters == fm || voters == 0);   // uni
+    w.written32[u.dst] = 1;
+    Mask& dp = w.preds[u.dst];
+    dp = val ? (dp | fm) : (dp & ~fm);
+    return true;
+  }
+  // add/sub with the carry bit (exec_carry_add_sub), 32 bits wide. A subtraction is the addition of ~b with a carry-in
+  // that is 1 unless subc supplies the last carry-out.
+  [[gnu::noinline]] bool micro_carry_add_sub32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const bool sub = (u.sub & 63) == static_cast<uint8_t>(IntBinOp::Sub);
+    const bool carry_in = u.sub & 64, carry_out = u.sub & 128;
+    uint32_t r[kMaxWarpSize];   // the destination may be a source
+    Mask out = w.carry;
+    for_active(fm, W_, [&](uint32_t l) {
+      const uint64_t x = a[l];
+      const uint64_t cin = carry_in ? ((w.carry >> l) & 1u) : (sub ? 1u : 0u);
+      const uint64_t y = sub ? static_cast<uint32_t>(~b[l]) : b[l];
+      const uint32_t sum = static_cast<uint32_t>(x + y + cin);
+      r[l] = sum;
+      if (carry_out) {
+        const bool cout = (sum < x) || (cin && sum == x);
+        out = (out & ~(Mask{1} << l)) | (Mask{cout} << l);
+      }
+    });
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    if (carry_out) w.carry = out;
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // mad.lo.cc / madc.lo: the low half of a*b plus c, with the carry of that addition (exec_carry_mad).
+  [[gnu::noinline]] bool micro_carry_mad_lo32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    const bool carry_in = u.sub & 64, carry_out = u.sub & 128;
+    uint32_t r[kMaxWarpSize];
+    Mask out = w.carry;
+    for_active(fm, W_, [&](uint32_t l) {
+      const uint64_t p = static_cast<uint32_t>(a[l] * b[l]);
+      const uint64_t cin = carry_in ? ((w.carry >> l) & 1u) : 0u;
+      const uint32_t sum = static_cast<uint32_t>(p + c[l] + cin);
+      r[l] = sum;
+      if (carry_out) {
+        const bool cout = (sum < p) || (cin && sum == p);
+        out = (out & ~(Mask{1} << l)) | (Mask{cout} << l);
+      }
+    });
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    if (carry_out) w.carry = out;
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // Source i of an f64 form as 64-bit lanes: a register of the 64-bit file in place (zeros for one nothing has written),
+  // or a constant of the function's table spread across the lanes, refilled only when the constant changes.
+  [[gnu::always_inline]] const uint64_t* micro_srcf(const Warp& w, const MicroOp& u, unsigned i) {
+    if (u.src_imm >> i & 1) {
+      const uint64_t v = micro_consts_[u.src[i]];
+      if (!immf_valid_[i] || immf_value_[i] != v) {
+        immf_lanes_[i].fill(v);
+        immf_value_[i] = v;
+        immf_valid_[i] = true;
+      }
+      return immf_lanes_[i].data();
+    }
+    const uint32_t id = u.src[i];
+    if (id >= w.regs64.size() || !w.written64[id]) return zero64_lanes_.data();
+    return w.regs64[id].data();
+  }
+  static bool f64_is_nan(uint64_t x) { return (x & 0x7FFF'FFFF'FFFF'FFFFull) > 0x7FF0'0000'0000'0000ull; }
+  // f64 add, sub, mul and div to nearest. The host's result for an operation with two NaN operands depends on which
+  // register the compiler put each in, so an instruction with such a lane is left to the general path (nothing is
+  // written); one NaN operand, or none, gives the same bits however the compiler orders them. (An fma is not held
+  // back: its plain form is the fast path's own function, whatever it does with two NaNs, and its negated forms
+  // are the general path's own expression.)
+  [[gnu::noinline]] bool micro_float64(Warp& w, const MicroOp& u, Mask fm) {
+    if (alu_armed()) return false;
+    const uint64_t* a = micro_srcf(w, u, 0);
+    const uint64_t* b = micro_srcf(w, u, 1);
+    uint64_t r[kMaxWarpSize];   // computed before anything is written, so that the instruction can still be declined
+    bool nan_result = false;
+    auto run = [&](auto f) {
+      for_active(fm, W_, [&](uint32_t l) {
+        r[l] = simd::f64_result(f(f64(a[l]), f64(b[l])), f64(a[l]), f64(b[l]));
+        nan_result |= f64_is_nan(r[l]);
+      });
+    };
+    const FloatBinOp bop = static_cast<FloatBinOp>(u.sub);
+    bool vectored = false;
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (use_avx2_f64(W_) && (bop == FloatBinOp::Add || bop == FloatBinOp::Sub || bop == FloatBinOp::Mul || bop == FloatBinOp::Div)) {
+      nan_result = simd::f64_bin_lanes_avx2(bop == FloatBinOp::Add ? 0 : bop == FloatBinOp::Sub ? 1 : bop == FloatBinOp::Mul ? 2 : 3, r, a, b);
+      vectored = true;
+    }
+#endif
+    if (!vectored) {
+      switch (bop) {
+        case FloatBinOp::Add: run([](double x, double y) { return x + y; }); break;
+        case FloatBinOp::Sub: run([](double x, double y) { return x - y; }); break;
+        case FloatBinOp::Mul: run([](double x, double y) { return x * y; }); break;
+        case FloatBinOp::Div: run([](double x, double y) { return x / y; }); break;
+        default: return false;   // (min and max are never decoded)
+      }
+    }
+    // Two NaN operands always give a NaN, so only then is there anything to look for.
+    if (nan_result) {
+      bool two_nans = false;
+      for_active(fm, W_, [&](uint32_t l) { two_nans |= f64_is_nan(a[l]) & f64_is_nan(b[l]); });
+      if (two_nans) return false;
+    }
+    uint64_t* d = dst64(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  // f64 fma to nearest; a contracted sub negates the product or the addend by the multiplication the general path
+  // does it with.
+  [[gnu::noinline]] bool micro_fma64(Warp& w, const MicroOp& u, Mask fm) {
+    if (alu_armed()) return false;
+    const uint64_t* a = micro_srcf(w, u, 0);
+    const uint64_t* b = micro_srcf(w, u, 1);
+    const uint64_t* c = micro_srcf(w, u, 2);
+    uint64_t* d = dst64(w, u.dst, fm);
+    if (u.sub) {
+#if defined(__x86_64__) && defined(__GNUC__)
+      if (g_hw_fma && use_avx2_f64(W_)) {
+        simd::fma_lanes_f64_avx2(d, a, b, c, fm, u.sub);
+        w.written64[u.dst] = 1;
+        return true;
+      }
+#endif
+      const double sa = u.sub & 1 ? -1.0 : 1.0, sc = u.sub & 2 ? -1.0 : 1.0;
+      for_active(fm, W_, [&](uint32_t l) {
+        const double x = f64(a[l]), y = f64(b[l]), z = f64(c[l]);
+        // A NaN operand: b's, else c's, else a's, as the register holds it (the negations do not apply to a NaN), quieted
+        // (an RTX 3060; the general path's rule, whichever NaN the host's fma would have picked).
+        d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
+                                          : simd::f64_result(std::fma(sa * x, y, sc * z), x, y, z);
+      });
+    } else {
+#if defined(__x86_64__) && defined(__GNUC__)
+      if (g_hw_fma) {
+        fma_lanes_f64_best(d, a, b, c, fm, W_);
+        w.written64[u.dst] = 1;
+        return true;
+      }
+#endif
+      for_active(fm, W_, [&](uint32_t l) {
+        const double x = f64(a[l]), y = f64(b[l]), z = f64(c[l]);
+        d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
+                                          : simd::f64_result(std::fma(x, y, z), x, y, z);
+      });
+    }
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  // The source register of a float conversion as lanes of its width (zeros for a register nothing has written).
+  [[gnu::always_inline]] const uint32_t* micro_cvt_src32(const Warp& w, const MicroOp& u) {
+    const uint32_t id = u.src[0];
+    return (id >= w.regs32.size() || !w.written32[id]) ? zero_lanes_.data() : w.regs32[id].data();
+  }
+  [[gnu::always_inline]] const uint64_t* micro_cvt_src64(const Warp& w, const MicroOp& u) {
+    const uint32_t id = u.src[0];
+    return (id >= w.regs64.size() || !w.written64[id]) ? zero64_lanes_.data() : w.regs64[id].data();
+  }
+  // cvt of an f32 or f64 to a 32- or 64-bit integer: round_int, then float_to_int_bits -- the general path's own
+  // functions, applied to the same double.
+  [[gnu::noinline]] bool micro_cvt_f2i(Warp& w, const MicroOp& u, Mask fm) {
+    const Round rnd = static_cast<Round>(u.sub) == Round::None ? Round::Rzi : static_cast<Round>(u.sub);
+    const bool src64 = u.src_imm >> 3 & 1, sig = u.flags & MicroOp::kSigned;
+    const uint32_t db = u.src[1], sb = src64 ? 64 : 32;
+    uint64_t r[kMaxWarpSize];
+    if (src64) {
+      const uint64_t* v = micro_cvt_src64(w, u);
+      for_active(fm, W_, [&](uint32_t l) { r[l] = float_to_int_bits(round_int(f64(v[l]), rnd), sb, sig, db); });
+    } else {
+      const uint32_t* v = micro_cvt_src32(w, u);
+      for_active(fm, W_, [&](uint32_t l) {
+        r[l] = float_to_int_bits(round_int(static_cast<double>(f32(v[l])), rnd), sb, sig, db);
+      });
+    }
+    if (u.flags & MicroOp::kDstWide) {
+      uint64_t* d = dst64(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+      w.written64[u.dst] = 1;
+    } else {
+      uint32_t* d = dst32(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(r[l]); });
+      w.written32[u.dst] = 1;
+    }
+    return true;
+  }
+  // cvt between f32 and f64 to nearest, and rni/rzi/rmi/rpi of a float that keep its type (convert's real-to-real part).
+  [[gnu::noinline]] bool micro_cvt_f2f(Warp& w, const MicroOp& u, Mask fm) {
+    const Round rnd = static_cast<Round>(u.sub);
+    const bool integral = rnd == Round::Rni || rnd == Round::Rzi || rnd == Round::Rmi || rnd == Round::Rpi;
+    const bool src64 = u.src_imm >> 3 & 1, dst64_ = u.flags & MicroOp::kDstWide;
+    uint64_t r[kMaxWarpSize];
+    for_active(fm, W_, [&](uint32_t l) {
+      double x = src64 ? f64(micro_cvt_src64(w, u)[l]) : static_cast<double>(f32(micro_cvt_src32(w, u)[l]));
+      if (integral) x = round_int(x, rnd);
+      if (dst64_) {
+        r[l] = f64bits(x) | (x != x ? uint64_t{1} << 51 : 0);   // (a NaN that goes through an f64 rounding cvt is quieted)
+      } else {
+        const float f = static_cast<float>(x);
+        // f32 to f32 goes through the float pipeline, which writes the canonical NaN; a narrowing cvt.f32.f64 keeps
+        // the payload.
+        r[l] = (std::isnan(f) && !src64) ? 0x7FFF'FFFFu : f32bits(f);
+      }
+    });
+    if (dst64_) {
+      uint64_t* d = dst64(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+      w.written64[u.dst] = 1;
+    } else {
+      uint32_t* d = dst32(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(r[l]); });
+      w.written32[u.dst] = 1;
+    }
+    return true;
+  }
+  // mov.b64 {lo, hi}, %rd and mov.b64 %rd, {lo, hi}.
+  [[gnu::noinline]] bool micro_unpack64(Warp& w, const MicroOp& u, Mask fm) {
+    const uint64_t* v = micro_cvt_src64(w, u);
+    if (u.dst != kNoReg) {
+      uint32_t* d = dst32(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(v[l]); });
+      w.written32[u.dst] = 1;
+    }
+    if (u.src[1] != kNoReg) {
+      uint32_t* d = dst32(w, u.src[1], fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(v[l] >> 32); });
+      w.written32[u.src[1]] = 1;
+    }
+    return true;
+  }
+  [[gnu::noinline]] bool micro_pack64(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* lo = micro_src(w, u, 0);
+    const uint32_t* hi = micro_src(w, u, 1);
+    uint64_t* d = dst64(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = uint64_t{lo[l]} | (uint64_t{hi[l]} << 32); });
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  [[gnu::noinline]] bool micro_mov_imm64(Warp& w, const MicroOp& u, Mask fm) {
+    const uint64_t v = micro_consts_[u.src[0]];
+    uint64_t* d = dst64(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = v; });
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  [[gnu::noinline]] bool micro_mov16(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_src(w, u, 0);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = v[l] & 0xFFFFu; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // mov of 64 bits (and cvta to or from the generic space, which adds nothing to a global address).
+  [[gnu::noinline]] bool micro_mov64(Warp& w, const MicroOp& u, Mask fm) {
+    const uint64_t* v = micro_src64(w, u, 0);
+    uint64_t* d = dst64(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = v[l]; });
+    w.written64[u.dst] = 1;
+    return true;
+  }
+  // mov of the thread and block ids, the lane id, or the warp size (sreg_value's values).
+  [[gnu::noinline]] bool micro_mov_sreg(Warp& w, const MicroOp& u, Mask fm) {
+    const BlockCtx& ctx = *ctx_;
+    uint32_t* d = dst32(w, u.dst, fm);
+    auto fill = [&](uint32_t v) { for_active(fm, W_, [&](uint32_t l) { d[l] = v; }); };
+    switch (u.sub) {
+      case static_cast<uint8_t>(Sreg::TidX): for_active(fm, W_, [&](uint32_t l) { d[l] = w.tid_x[l]; }); break;
+      case static_cast<uint8_t>(Sreg::TidY): for_active(fm, W_, [&](uint32_t l) { d[l] = w.tid_y[l]; }); break;
+      case static_cast<uint8_t>(Sreg::TidZ): for_active(fm, W_, [&](uint32_t l) { d[l] = w.tid_z[l]; }); break;
+      case static_cast<uint8_t>(Sreg::LaneId): for_active(fm, W_, [&](uint32_t l) { d[l] = l; }); break;
+      case static_cast<uint8_t>(Sreg::NtidX): fill(ctx.ntid[0]); break;
+      case static_cast<uint8_t>(Sreg::NtidY): fill(ctx.ntid[1]); break;
+      case static_cast<uint8_t>(Sreg::NtidZ): fill(ctx.ntid[2]); break;
+      case static_cast<uint8_t>(Sreg::CtaidX): fill(ctx.ctaid[0]); break;
+      case static_cast<uint8_t>(Sreg::CtaidY): fill(ctx.ctaid[1]); break;
+      case static_cast<uint8_t>(Sreg::CtaidZ): fill(ctx.ctaid[2]); break;
+      case static_cast<uint8_t>(Sreg::NctaidX): fill(ctx.nctaid[0]); break;
+      case static_cast<uint8_t>(Sreg::NctaidY): fill(ctx.nctaid[1]); break;
+      case static_cast<uint8_t>(Sreg::NctaidZ): fill(ctx.nctaid[2]); break;
+      default: fill(W_); break;   // 255: WARP_SZ
+    }
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // ld.param of a scalar by the parameter's position, as exec_ld does it for the kernel's own body (a device function
+  // or an access the general path would refuse is left to it).
+  [[gnu::noinline]] bool micro_ld_param(Warp& w, const MicroOp& u, Mask fm) {
+    if (cur_ != &fn_ || u.src[0] >= params_.by_index.size()) return false;
+    const auto [off, psize] = params_.by_index[u.src[0]];
+    const int64_t at = int64_t{off} + static_cast<int32_t>(u.src[1]);
+    const uint32_t size = u.sub;
+    if (at < 0 || static_cast<uint64_t>(at) + size > uint64_t{off} + psize) return false;
+    uint64_t v = load_bytes(params_.bytes.data() + at, size);
+    const uint32_t bits = size * 8;
+    const bool wide = u.flags & MicroOp::kDstWide;
+    const uint32_t dst_bits = wide ? 64u : 32u;
+    if ((u.flags & MicroOp::kSigned) && bits < dst_bits) {   // write_loaded: a signed value is sign-extended
+      const uint64_t sign = uint64_t{1} << (bits - 1);
+      v = (v ^ sign) - sign;
+    } else if (bits < dst_bits) {
+      v &= (uint64_t{1} << bits) - 1;
+    }
+    if (wide) {
+      uint64_t* d = dst64(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = v; });
+      w.written64[u.dst] = 1;
+    } else {
+      uint32_t* d = dst32(w, u.dst, fm);
+      const uint32_t v32 = static_cast<uint32_t>(v);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = v32; });
+      w.written32[u.dst] = 1;
+    }
+    return true;
+  }
+  // The predicate a PredBin/NotPred source names; false for one nothing has written (the general path reports it).
+  bool micro_pred(const Warp& w, const MicroOp& u, unsigned i, Mask& out) const {
+    if (u.src_imm >> i & 1) {
+      out = u.src[i] ? ~Mask{0} : Mask{0};
+      return true;
+    }
+    const uint32_t id = u.src[i];
+    if (id >= w.written32.size() || !w.written32[id] || id >= w.preds.size()) return false;
+    out = w.preds[id];
+    return true;
+  }
+  [[gnu::noinline]] bool micro_pred_bin(Warp& w, const MicroOp& u, Mask fm) {
+    Mask a, b;
+    if (!micro_pred(w, u, 0, a) || !micro_pred(w, u, 1, b)) return false;
+    const PredBinOp o = static_cast<PredBinOp>(u.sub);
+    const Mask r = o == PredBinOp::And ? (a & b) : o == PredBinOp::Or ? (a | b) : (a ^ b);
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (r & fm);
+    return true;
+  }
+  [[gnu::noinline]] bool micro_not_pred(Warp& w, const MicroOp& u, Mask fm) {
+    Mask s;
+    if (!micro_pred(w, u, 0, s)) return false;
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (~s & fm);
+    return true;
+  }
+  // mul.hi: the high 32 bits of the 64-bit product, signed or not (mul_hi at 32 bits).
+  [[gnu::noinline]] bool micro_mul_hi32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    if (u.flags & MicroOp::kSigned)
+      for_active(fm, W_, [&](uint32_t l) {
+        d[l] = static_cast<uint32_t>(static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[l])} *
+                                                           int64_t{static_cast<int32_t>(b[l])}) >> 32);
+      });
+    else
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>((uint64_t{a[l]} * uint64_t{b[l]}) >> 32); });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // neg and abs of a 32-bit integer or f32 (float_sign_op's rules: a NaN is the canonical one, .ftz flushes a
+  // subnormal first).
+  [[gnu::noinline]] bool micro_sign32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_src(w, u, 0);
+    uint32_t* d = dst32(w, u.dst, fm);
+    const bool negate = u.sub != 0;
+    if (u.flags & MicroOp::kFloat) {
+      const bool ftz = u.flags & MicroOp::kFtz;
+      for_active(fm, W_, [&](uint32_t l) { d[l] = static_cast<uint32_t>(float_sign_op(32, v[l], ftz, negate)); });
+    } else if (negate) {
+      for_active(fm, W_, [&](uint32_t l) { d[l] = 0u - v[l]; });
+    } else {
+      for_active(fm, W_, [&](uint32_t l) {
+        const int32_t x = static_cast<int32_t>(v[l]);
+        d[l] = static_cast<uint32_t>(x < 0 ? -int64_t{x} : int64_t{x});
+      });
+    }
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // cvt of an integer of at most 32 bits to f32 or f64 (see build_micro).
+  [[gnu::noinline]] bool micro_cvt_i2f(Warp& w, const MicroOp& u, Mask fm) {
+    const unsigned sb = u.sub;
+    const uint32_t id = u.src[0];
+    const uint32_t* v = (id >= w.regs32.size() || !w.written32[id]) ? zero_lanes_.data() : w.regs32[id].data();
+    const uint64_t src_mask = (uint64_t{1} << sb) - 1;
+    const uint64_t sign = uint64_t{1} << (sb - 1);
+    const bool sig = u.flags & MicroOp::kSigned;
+    // The source cut to its width and, when signed, sign-extended: convert()'s sv.
+    auto value = [&](uint32_t in) {
+      const uint64_t x = in & src_mask;
+      return sig ? (x ^ sign) - sign : x;
+    };
+    if (u.flags & MicroOp::kDstWide) {
+      uint64_t* d = dst64(w, u.dst, fm);
+      if (sig) for_active(fm, W_, [&](uint32_t l) { d[l] = f64bits(static_cast<double>(static_cast<int64_t>(value(v[l])))); });
+      else for_active(fm, W_, [&](uint32_t l) { d[l] = f64bits(static_cast<double>(value(v[l]))); });
+      w.written64[u.dst] = 1;
+    } else {
+      uint32_t* d = dst32(w, u.dst, fm);
+      if (sig)
+        for_active(fm, W_, [&](uint32_t l) {
+          d[l] = static_cast<uint32_t>(f32bits(static_cast<float>(static_cast<double>(static_cast<int64_t>(value(v[l]))))));
+        });
+      else
+        for_active(fm, W_, [&](uint32_t l) {
+          d[l] = static_cast<uint32_t>(f32bits(static_cast<float>(static_cast<double>(value(v[l])))));
+        });
+      w.written32[u.dst] = 1;
+    }
+    return true;
+  }
+  [[gnu::noinline]] bool micro_setp64(Warp& w, const MicroOp& u, Mask fm) {
+    const bool f = u.flags & MicroOp::kFloat;
+    const uint64_t* a = f ? micro_srcf(w, u, 0) : micro_src64(w, u, 0);
+    const uint64_t* b = f ? micro_srcf(w, u, 1) : micro_src64(w, u, 1);
+    Mask res = 0;
+    if (!setp64_lanes(static_cast<CmpOp>(u.sub), u.flags & MicroOp::kFloat, u.flags & MicroOp::kSigned, a, b, fm, W_,
+                      res))
+      return false;
+    w.written32[u.dst] = 1;
+    Mask& p = w.preds[u.dst];
+    p = (p & ~fm) | (res & fm);
+    return true;
+  }
+  bool micro_float32(Warp& w, const MicroOp& u, Mask fm) {
+    if (alu_armed()) return false;
+    if (u.flags & MicroOp::kFtz) return micro_float32_ftz(w, u, fm);
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    float_bin32_lanes(static_cast<FloatBinOp>(u.sub), d, a, b, fm, W_);
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // The .ftz forms: subnormal inputs and results to signed zero.
+  [[gnu::noinline]] bool micro_float32_ftz(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    flush_lanes(ftz_a_.data(), a, 0, fm, W_);
+    flush_lanes(ftz_b_.data(), b, 0, fm, W_);
+    uint32_t* d = dst32(w, u.dst, fm);
+    float_bin32_lanes(static_cast<FloatBinOp>(u.sub), d, ftz_a_.data(), ftz_b_.data(), fm, W_);
+    flush_lanes(d, d, 0, fm, W_);
+    w.written32[u.dst] = 1;
+    return true;
+  }
+
   static bool fast_kind(const Instr& ins) {
     switch (ins.op.index()) {
       case op_index<OpIntBin>():
@@ -2656,11 +4820,25 @@ class Interpreter {
     }
   }
 
+  // A device function's classes are worked out once per function, the first time a warp is inside it.
+  [[gnu::noinline]] InstClass class_of_func_pc(size_t pc) const {
+    if (cur_ != func_class_fn_) {
+      auto it = func_classes_.find(cur_);
+      if (it == func_classes_.end()) {
+        std::vector<uint8_t> v(cur_->body.size());
+        for (size_t i = 0; i < v.size(); ++i) v[i] = static_cast<uint8_t>(classify(cur_->body[i]));
+        it = func_classes_.emplace(cur_, std::move(v)).first;
+      }
+      func_class_fn_ = cur_;
+      func_class_ = it->second.data();
+    }
+    return static_cast<InstClass>(func_class_[pc]);
+  }
+
   InstClass class_of_pc(size_t pc) const {
     // The cache is per kernel. Inside a device function the pc indexes a
-    // different body, so classify directly rather than reading another
-    // function's entry.
-    if (cur_ != &fn_) return classify(cur_->body[pc]);
+    // different body, so it has a cache of its own.
+    if (cur_ != &fn_) return class_of_func_pc(pc);
     if (class_by_pc_.empty()) {
       class_by_pc_.resize(fn_.body.size());
       for (size_t i = 0; i < fn_.body.size(); ++i)
@@ -2682,7 +4860,9 @@ class Interpreter {
     // Arithmetic that carries a type: float by width, otherwise integer.
     if (const auto* o = std::get_if<OpFloatBin>(&ins.op)) return by_width(o->ty);
     if (const auto* o = std::get_if<OpFma>(&ins.op)) return by_width(o->ty);
+    if (std::holds_alternative<OpFloatMinMax3>(ins.op)) return InstClass::Fp32;
     if (const auto* o = std::get_if<OpMath>(&ins.op)) return by_width(o->ty);
+    if (const auto* o = std::get_if<OpLibm>(&ins.op)) return by_width(o->ty);
     if (const auto* o = std::get_if<OpCopysign>(&ins.op)) return by_width(o->ty);
     if (std::holds_alternative<OpF16x2Bin>(ins.op) ||
         std::holds_alternative<OpF16x2Fma>(ins.op) ||
@@ -2709,8 +4889,9 @@ class Interpreter {
         std::holds_alternative<OpMovUnpack>(ins.op))
       return InstClass::BitConvert;
 
-    if (std::holds_alternative<OpBra>(ins.op) || std::holds_alternative<OpRet>(ins.op) ||
-        std::holds_alternative<OpBar>(ins.op) || std::holds_alternative<OpBarRed>(ins.op) ||
+    if (std::holds_alternative<OpBra>(ins.op) || std::holds_alternative<OpBrx>(ins.op) ||
+        std::holds_alternative<OpRet>(ins.op) ||
+        std::holds_alternative<OpBar>(ins.op) || std::holds_alternative<OpBarRed>(ins.op) || std::holds_alternative<OpWgCollective>(ins.op) ||
         std::holds_alternative<OpTrap>(ins.op) || std::holds_alternative<OpCall>(ins.op))
       return InstClass::Control;
 
@@ -2724,7 +4905,7 @@ class Interpreter {
         std::holds_alternative<OpLdSlot>(ins.op) || std::holds_alternative<OpStSlot>(ins.op))
       return InstClass::Memory;
 
-    if (std::holds_alternative<OpMma>(ins.op) || std::holds_alternative<OpWmmaMma>(ins.op) ||
+    if (std::holds_alternative<OpMma>(ins.op) || std::holds_alternative<OpWmmaMma>(ins.op) || std::holds_alternative<OpCoopMma>(ins.op) ||
         std::holds_alternative<OpWgmma>(ins.op) || std::holds_alternative<OpTcgen05>(ins.op) ||
         std::holds_alternative<OpMovMatrix>(ins.op))
       return InstClass::Tensor;
@@ -2751,8 +4932,7 @@ class Interpreter {
     // CUB's segmented sort does "mov.b64 %rd, kernel_param_10" and then loads
     // through the register. Parameters live in their own window so those loads
     // resolve back to the parameter buffer.
-    if (auto it = params_.layout.find(name); it != params_.layout.end())
-      return kParamVaBase + it->second.first;
+    if (const auto* p = params_.find(name)) return kParamVaBase + p->first;
     // Taking the address of a *kernel* means one thing in device code: a
     // device-side launch. Saying so is worth a branch, because "unknown
     // symbol" sends you looking for a typo in a name that is right there in
@@ -2815,9 +4995,35 @@ class Interpreter {
       return scratch;
     }
     const auto& sr = std::get<SregOperand>(op);
-    if (is_lanemask_sreg(sr.reg)) require_warp32(ins, "%lanemask_*");
-    for (uint32_t lane = 0; lane < W_; ++lane)
-      scratch[lane] = sreg_value(sr.reg, sr.index, w, ctx, lane);
+    if (is_lanemask_sreg(sr.reg)) require_warp_le32(ins, "%lanemask_*");
+    // The registers kernels read at every thread's start: the lanes' own ids, or one value for the whole block (what
+    // sreg_value returns for them, without its switch once a lane).
+    uint64_t same = 0;
+    switch (sr.reg) {
+      case Sreg::TidX: for (uint32_t lane = 0; lane < W_; ++lane) scratch[lane] = w.tid_x[lane]; return scratch;
+      case Sreg::TidY: for (uint32_t lane = 0; lane < W_; ++lane) scratch[lane] = w.tid_y[lane]; return scratch;
+      case Sreg::TidZ: for (uint32_t lane = 0; lane < W_; ++lane) scratch[lane] = w.tid_z[lane]; return scratch;
+      case Sreg::LaneId: for (uint32_t lane = 0; lane < W_; ++lane) scratch[lane] = lane; return scratch;
+      case Sreg::NtidX: same = ctx.ntid[0]; break;
+      case Sreg::NtidY: same = ctx.ntid[1]; break;
+      case Sreg::NtidZ: same = ctx.ntid[2]; break;
+      case Sreg::CtaidX: same = ctx.ctaid[0]; break;
+      case Sreg::CtaidY: same = ctx.ctaid[1]; break;
+      case Sreg::CtaidZ: same = ctx.ctaid[2]; break;
+      case Sreg::NctaidX: same = ctx.nctaid[0]; break;
+      case Sreg::NctaidY: same = ctx.nctaid[1]; break;
+      case Sreg::NctaidZ: same = ctx.nctaid[2]; break;
+      // A read of the global timer takes a card's time (vgpu/clock_model.hpp): the clock moves on once per warp read, not once per lane.
+      case Sreg::GlobalTimer:
+      case Sreg::GlobalTimerLo:
+        if (ctx.clock) *ctx.clock += kGlobalTimerReadNs;
+        [[fallthrough]];
+      default:
+        for (uint32_t lane = 0; lane < W_; ++lane)
+          scratch[lane] = sreg_value(sr.reg, sr.index, w, ctx, lane);
+        return scratch;
+    }
+    scratch.fill(same);
     return scratch;
   }
 
@@ -2830,9 +5036,21 @@ class Interpreter {
   // the kernel would run and be wrong. So they are refused by name, and the
   // message says which primitive and what the profile's width is.
   //
+  // Narrower than 32 is different: a warp of 8 or 16 lanes (an Intel sub-group)
+  // has a mask that is the low W_ bits of the same 32, nothing is lost, and the
+  // operations mean what they mean at 32 over fewer lanes. require_warp_le32
+  // admits those widths; require_warp32 (the tensor-core instructions, whose
+  // fragments are laid out over exactly 32 lanes) does not.
+  //
   // A CDNA wavefront has its own 64-bit equivalents. They belong to the AMD
   // front-end, which reads a different ISA; they are not these instructions
   // with a wider mask.
+  void require_warp_le32(const Instr& ins, const char* what) {
+    if (W_ > 32u)
+      ctx_fail(ins, -1, Err::UnsupportedPtx,
+               std::string(what) + " is defined by PTX over a warp of at most 32 lanes (its masks are .b32);"
+               " this launch's warp is " + std::to_string(W_) + " lanes wide");
+  }
   void require_warp32(const Instr& ins, const char* what) {
     if (W_ != 32u)
       ctx_fail(ins, -1, Err::UnsupportedPtx,
@@ -2918,13 +5136,13 @@ class Interpreter {
       case Sreg::IsExplicitCluster: return ctx.explicit_cluster ? 1u : 0u;
 
       case Sreg::LaneId: return lane;
+      // The masks are the low W_ bits of a .b32 (require_warp_le32): at W_ = 32 these
+      // are the usual ones, and a narrower warp's lanes 0 to W_ - 1 are the bits it has.
       case Sreg::LaneMaskEq: return Mask{1} << lane;
-      case Sreg::LaneMaskLt: return lane == 0 ? 0u : (~0u >> (W_ - lane));
-      case Sreg::LaneMaskLe: return static_cast<uint32_t>((uint64_t{2} << lane) - 1);
-      case Sreg::LaneMaskGt: return lane == W_ - 1
-                                        ? 0u
-                                        : ~static_cast<uint32_t>((uint64_t{2} << lane) - 1);
-      case Sreg::LaneMaskGe: return ~0u << lane;
+      case Sreg::LaneMaskLt: return (Mask{1} << lane) - 1;
+      case Sreg::LaneMaskLe: return (Mask{2} << lane) - 1;
+      case Sreg::LaneMaskGt: return all_ & ~((Mask{2} << lane) - 1);
+      case Sreg::LaneMaskGe: return all_ & ~((Mask{1} << lane) - 1);
       // Warps are numbered within the block, which is how a kernel uses this:
       // to index a per-warp slot in shared memory.
       case Sreg::WarpId: {
@@ -2984,9 +5202,15 @@ class Interpreter {
                                 uint64_t{ctx.ctaid[2]} * ctx.nctaid[0] * ctx.nctaid[1];
         const uint64_t blocks = uint64_t{ctx.nctaid[0]} * ctx.nctaid[1] * ctx.nctaid[2];
         if (cfg_.cooperative || blocks <= sms) return static_cast<uint32_t>(linear % sms);
+        if (lockstep_) return ctx.slot % sms;
         const auto c = cluster_shape();
         const uint64_t size = uint64_t{c[0]} * c[1] * c[2];
         const uint64_t rank = ctx.explicit_cluster ? cluster_rank_of(ctx) : 0;
+        if (spec_trial_) {   // (the number is the host thread's: in order it would be another)
+          mem_.spec_stop("%smid on a grid larger than the device");
+          throw MemoryManager::SpecStop{};
+        }
+        memo::g_smid_by_worker.store(true, std::memory_order_relaxed);
         return static_cast<uint32_t>((uint64_t{worker_} * size + rank) % sms);
       }
       case Sreg::NSmId: return profile_.limits.multiprocessors;
@@ -3010,8 +5234,23 @@ class Interpreter {
         return reserved_smem_base();
       case Sreg::ReservedSmemEnd: return reserved_smem_base() + kReservedSmemUsed;
       case Sreg::ReservedSmemCap: return reserved_smem_base() + reserved_smem_bytes();
-      case Sreg::GridId: return grid_id_;
+      case Sreg::GridId: memo::g_reads_gridid.store(true, std::memory_order_relaxed); return grid_id_;
       case Sreg::CurrentGraphExec: return cfg_.current_graph_exec;
+      // %locality_domain_id: "Returns the ID of the locality domain on which the calling thread's cluster was launched ...
+      // in the range [0, N) where N is the number of locality domains on the device", and
+      // %locality_domain_supplemental_sm: "Returns 0 if the SM on which the calling thread's CTA was launched belongs to the
+      // per-locality-domain guaranteed minimum set of SMs" (PTX ISA 9.5, 10.36-37). A simulated device is one domain whose
+      // guaranteed set is all of its SMs -- what an L4 reports (driver 620.70.10: CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT 1,
+      // CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_MULTIPROCESSOR_COUNT 58, its SM count) -- so both are 0. The SASS engine gives the
+      // same: ptxas reads them from a per-SM table in constant bank 0 (at 0x40 on sm_100) that a launch here leaves zero.
+      case Sreg::LocalityDomainId: return 0;
+      case Sreg::LocalityDomainSupplementalSm: return 0;
+      // Not PTX registers: the ones a SPIR-V / OpenCL frontend reads (see Sreg).
+      case Sreg::WarpSize: return W_;
+      case Sreg::GlobalOffsetX: return cfg_.global_offset[0];
+      case Sreg::GlobalOffsetY: return cfg_.global_offset[1];
+      case Sreg::GlobalOffsetZ: return cfg_.global_offset[2];
+      case Sreg::WorkDim: return cfg_.work_dim;
     }
     return 0;
   }
@@ -3086,11 +5325,31 @@ class Interpreter {
     return r.data();
   }
 
-  // Writes 32-bit lanes straight into the narrow file -- no widening, and half
-  // the memory traffic of the 64-bit path.
-  void write_narrow(Warp& w, const Reg& reg, Mask m, const Lanes32& vals) {
-    uint32_t* dst = dst32(w, reg.id, m);
-    for_active(m, W_, [&](uint32_t l) { dst[l] = vals[l]; });
+  // The 32 lanes of a 32-bit register copied out as they are -- the tensor-core forms take whole registers, and read_operand would widen each to 64
+  // bits and this narrow it again. A register nothing has written reads as zero, as read_operand has it; a 64-bit one takes the general read.
+  [[gnu::aligned(64)]] void gather_words(Warp& w, const BlockCtx& ctx, const Instr& ins, const Reg& r, uint32_t* dst) {
+    if (!r.wide) {
+      if (r.id < w.regs32.size() && w.written32[r.id]) std::memcpy(dst, w.regs32[r.id].data(), 32 * sizeof(uint32_t));
+      else std::memset(dst, 0, 32 * sizeof(uint32_t));
+      return;
+    }
+    Lanes _s;
+    const Lanes& v = read_operand(w, ctx, ins, Operand{RegOperand{r}}, _s);
+    for (uint32_t lane = 0; lane < 32; ++lane) dst[lane] = static_cast<uint32_t>(v[lane]);
+  }
+  // 32 words into the lanes of `m` of a 32-bit register (write_reg's result for the same values). `fault`: a result the ALU fault injector may
+  // corrupt (a float one), which takes the general write when one is armed.
+  [[gnu::aligned(64)]] void scatter_words(Warp& w, const Reg& reg, Mask m, const uint32_t* src, bool fault) {
+    if (reg.wide || (fault && alu_armed())) {
+      Lanes r;
+      for (uint32_t lane = 0; lane < 32; ++lane) r[lane] = src[lane];
+      if (fault) alu_fault(r, m, 32);
+      write_reg(w, reg, m, r, 32);
+      return;
+    }
+    uint32_t* d = dst32(w, reg.id, m);
+    if (m == all_lanes(W_)) std::memcpy(d, src, 32 * sizeof(uint32_t));
+    else for_active(m, W_, [&](uint32_t l) { d[l] = src[l]; });
   }
 
   void write_reg(Warp& w, const Reg& reg, Mask m, const Lanes& vals, uint32_t bits) {
@@ -3159,23 +5418,10 @@ class Interpreter {
       // access wider than a word touches consecutive words, which the hardware
       // takes in separate passes -- counting each word is what makes a
       // conflict-free 8-byte access come out as conflict-free.
-      uint32_t worst = 1;
-      for (uint32_t bank = 0; bank < 32; ++bank) {
-        std::array<uint64_t, kMaxWarpSize * 4> words{};
-        uint32_t distinct = 0;
-        for (uint32_t lane = 0; lane < W_; ++lane) {
-          if (!(m & (Mask{1} << lane))) continue;
-          for (uint64_t off = 0; off < span; off += 4) {
-            const uint64_t word = (addrs[lane] + off) / 4;
-            if (word % 32 != bank) continue;
-            bool seen = false;
-            for (uint32_t i = 0; i < distinct; ++i)
-              if (words[i] == word) { seen = true; break; }
-            if (!seen && distinct < words.size()) words[distinct++] = word;
-          }
-        }
-        if (distinct > worst) worst = distinct;
-      }
+      // (The closed forms first; a warp on no stride goes to the host thread's table of passes by shape.)
+      uint32_t worst;
+      if (!memcount::ptx_bank_passes_closed(addrs.data(), m, W_, span, worst))
+        worst = memcount::ptx_bank_passes_open(thread_bank_memo(), addrs.data(), m, W_, span);
       stats_.shared_bank_conflicts += worst - 1;
       ++stats_.shared_requests;
       if (is_store) {
@@ -3193,19 +5439,11 @@ class Interpreter {
     // Everything else moves in 32-byte sectors. Count the distinct ones the
     // warp touched: four for a coalesced 32-lane 4-byte load, up to 32 when
     // every lane lands in its own sector.
-    std::array<uint64_t, kMaxWarpSize * 8> sectors{};
-    uint32_t distinct = 0;
-    for (uint32_t lane = 0; lane < W_; ++lane) {
-      if (!(m & (Mask{1} << lane))) continue;
-      const uint64_t first = addrs[lane] / 32;
-      const uint64_t last = (addrs[lane] + (span ? span - 1 : 0)) / 32;
-      for (uint64_t sec = first; sec <= last; ++sec) {
-        bool seen = false;
-        for (uint32_t i = 0; i < distinct; ++i)
-          if (sectors[i] == sec) { seen = true; break; }
-        if (!seen && distinct < sectors.size()) sectors[distinct++] = sec;
-      }
-    }
+    count_sectors(space, memcount::distinct_sectors(addrs.data(), m, W_, span, kMaxWarpSize * 8), span, m, is_store);
+  }
+
+  // The counters of a local or global access that touched `distinct` sectors.
+  void count_sectors(Space space, uint32_t distinct, uint64_t span, Mask m, bool is_store) {
     if (space == Space::Local) {
       stats_.local_sectors += distinct;
       ++stats_.local_requests;
@@ -3337,15 +5575,25 @@ class Interpreter {
   static bool detect_races() { return g_race.load(std::memory_order_relaxed); }
   static bool races_strict() { return g_race_strict.load(std::memory_order_relaxed); }
 
-  [[noreturn]] void report_race(const Instr& ins, const char* what, uint64_t word,
-                                uint32_t other_warp) {
-    ctx_fail(ins, -1, Err::DataRace,
-             std::string(what) + " on shared memory at byte offset " +
-                 std::to_string(word * 4) + ": warp " + std::to_string(cur_warp_) +
-                 " and warp " + std::to_string(other_warp) +
-                 " both reach it with no bar.sync between them, so which one wins is not "
-                 "something the program decided. Hardware usually hides this because warps "
-                 "advance together; it is a real race either way");
+  // Stops the launch with the race, or with VGPU_RACE_CONTINUE=1 prints it once per place and goes on.
+  void report_race(const Instr& ins, const char* what, uint64_t word, uint32_t other_warp) {
+    const std::string msg = std::string(what) + " on shared memory at byte offset " + std::to_string(word * 4) + ": warp " +
+                            std::to_string(cur_warp_) + " and warp " + std::to_string(other_warp) +
+                            " both reach it with no bar.sync between them, so which one wins is not "
+                            "something the program decided. Hardware usually hides this because warps "
+                            "advance together; it is a real race either way";
+    if (!g_race_continue.load(std::memory_order_relaxed)) ctx_fail(ins, -1, Err::DataRace, msg);
+    static std::mutex m;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(m);
+    if (seen.size() >= 50) return;
+    if (!seen.insert(cur_->name + ":" + std::to_string(ins.line) + ":" + what).second) return;
+    try {
+      ctx_fail(ins, -1, Err::DataRace, msg);
+    } catch (const Error& e) {
+      std::fprintf(stderr, "%s\n", e.what());   // VGPU_RACE_CONTINUE: the launch goes on
+    }
+    if (seen.size() == 50) std::fprintf(stderr, "VirtualGPU: 50 races reported, the rest are not printed\n");
   }
 
   // True when the store leaves shared memory exactly as it found it.
@@ -3378,28 +5626,52 @@ class Interpreter {
                           bool is_write, uint64_t value = 0) {
     if (!ctx.shadow) return;
     SharedShadow& sh = *ctx.shadow;
-    const bool silent = is_write && unobservable_write(ctx, addr, bytes, value);
+    const bool atomic = in_atomic_;
+    const bool silent = !atomic && is_write && unobservable_write(ctx, addr, bytes, value);
     const uint64_t first = (addr - kSharedVaBase) / 4;
     const uint64_t last = (addr - kSharedVaBase + (bytes ? bytes - 1 : 0)) / 4;
     for (uint64_t w = first; w <= last && w < sh.words.size(); ++w) {
       WordShadow& s = sh.words[w];
+      // Another warp's atomic on the word this epoch: a plain access is not ordered against it.
+      if (!atomic && !silent && s.atomic_epoch == sh.epoch) {
+        const uint16_t other = s.atomic_a != cur_warp_ ? s.atomic_a : s.atomic_b;
+        if (other != 0xFFFF) report_race(ins, is_write ? "write-write race" : "write-read race", w, other);
+      }
       if (is_write) {
         if (!silent && s.write_epoch == sh.epoch && s.writer != 0xFFFF && s.writer != cur_warp_)
           report_race(ins, "write-write race", w, s.writer);
         if (!silent && s.read_epoch == sh.epoch) {
-          const uint32_t others = s.readers & ~(1u << cur_warp_);
-          if (others) report_race(ins, "read-write race", w, __builtin_ctzll(others));
+          WarpSet others = s.readers;
+          others.bits[cur_warp_ >> 6] &= ~(uint64_t{1} << (cur_warp_ & 63));
+          for (uint32_t i = 0; i < kMaxWarpsPerBlock; ++i)
+            if (others.has(i)) {
+              report_race(ins, "read-write race", w, i);
+              break;
+            }
         }
-        s.writer = static_cast<uint16_t>(cur_warp_);
-        s.write_epoch = sh.epoch;
+        if (!atomic) {
+          s.writer = static_cast<uint16_t>(cur_warp_);
+          s.write_epoch = sh.epoch;
+        }
       } else {
         if (s.write_epoch == sh.epoch && s.writer != 0xFFFF && s.writer != cur_warp_)
           report_race(ins, "write-read race", w, s.writer);
-        if (s.read_epoch != sh.epoch) {
-          s.readers = 0;
-          s.read_epoch = sh.epoch;
+        if (!atomic) {
+          if (s.read_epoch != sh.epoch) {
+            s.readers = WarpSet{};
+            s.read_epoch = sh.epoch;
+          }
+          s.readers.add(cur_warp_);
         }
-        s.readers |= (1u << cur_warp_);
+      }
+      if (atomic) {
+        if (s.atomic_epoch != sh.epoch) {
+          s.atomic_epoch = sh.epoch;
+          s.atomic_a = static_cast<uint16_t>(cur_warp_);
+          s.atomic_b = 0xFFFF;
+        } else if (s.atomic_a != cur_warp_ && s.atomic_b == 0xFFFF) {
+          s.atomic_b = static_cast<uint16_t>(cur_warp_);
+        }
       }
     }
   }
@@ -3421,12 +5693,15 @@ class Interpreter {
                    "-byte shared allocation for this block");
   }
 
-  std::vector<uint8_t>& lane_local(Warp& w, uint32_t lane) {
-    if (w.local.empty()) w.local.resize(W_);
-    auto& buf = w.local[lane];
+  // The warp's local array, big enough for the current function's frame (bytes added are zero); read and write it with
+  // exec::local_load / local_store (W_ lanes).
+  uint8_t* local_array(Warp& w) {
     const uint64_t top = local_top();
-    if (buf.size() < top) buf.resize(top, 0);
-    return buf;
+    if (w.local_cap < top) {
+      w.local.resize(exec::local_array_bytes(W_, top), 0);
+      w.local_cap = top;
+    }
+    return w.local.data();
   }
 
   // A lane's alloca stack (PTX ISA 9.7.19): its pointer starts at the top and
@@ -3515,7 +5790,7 @@ class Interpreter {
   // corruption. While nothing is armed this is one relaxed load per
   // instruction, not per lane.
   void alu_fault(Lanes& r, Mask m, uint32_t bits) {
-    if (!m || !mem_.alu_fault_armed()) return;
+    if (!m || !alu_armed()) return;
     const uint32_t lane = static_cast<uint32_t>(__builtin_ctzll(static_cast<unsigned long long>(m)));
     r[lane] = mem_.alu_result(r[lane], bits);
   }
@@ -3523,6 +5798,19 @@ class Interpreter {
   uint64_t load_routed(Warp& w, const BlockCtx& ctx, const Instr& ins, uint32_t lane, uint64_t addr,
                        uint32_t size) {
     if (is_shared(addr)) {
+      // The block's own shared memory, in bounds: nearly every access. It does
+      // what the general case below does for it, minus building a SharedRef.
+      if (const uint64_t rel = addr - kSharedVaBase, off = rel & kClusterOffsetMask;
+          fast_enabled_ && (rel >> kClusterRankShift) == cluster_rank_of(ctx) && ctx.shared &&
+          off + size <= ctx.shared->size()) {
+        if (ctx.shadow) note_shared_access(ctx, ins, kSharedVaBase + off, size, /*is_write=*/false);
+        const uint64_t v = load_bytes(ctx.shared->data() + off, size);
+        try {
+          return mem_.shared_loaded(off, size, v);
+        } catch (const Error& e) {
+          rethrow_with_context(e, ins, static_cast<int>(lane));
+        }
+      }
       const SharedRef r = shared_at(ctx, ins, static_cast<int>(lane), addr, size);
       // The race detector orders warps by their own block's barriers, which
       // say nothing about another block's, so a remote access is not noted.
@@ -3542,7 +5830,7 @@ class Interpreter {
         return v;
       }
       check_local(ins, static_cast<int>(lane), addr, size);
-      std::memcpy(&v, lane_local(w, lane).data() + (addr - kLocalVaBase), size);
+      v = exec::local_load(local_array(w), W_, lane, addr - kLocalVaBase, size);
       return v;
     }
     // A generic pointer to a kernel parameter -- a __grid_constant__ taken by
@@ -3565,6 +5853,14 @@ class Interpreter {
   void store_routed(Warp& w, const BlockCtx& ctx, const Instr& ins, uint32_t lane, uint64_t addr,
                     uint32_t size, uint64_t value) {
     if (is_shared(addr)) {
+      // As in load_routed: the block's own memory, in bounds, directly.
+      if (const uint64_t rel = addr - kSharedVaBase, off = rel & kClusterOffsetMask;
+          fast_enabled_ && (rel >> kClusterRankShift) == cluster_rank_of(ctx) && ctx.shared &&
+          off + size <= ctx.shared->size()) {
+        if (ctx.shadow) note_shared_access(ctx, ins, kSharedVaBase + off, size, /*is_write=*/true, value);
+        store_bytes(ctx.shared->data() + off, size, value);
+        return;
+      }
       const SharedRef r = shared_at(ctx, ins, static_cast<int>(lane), addr, size);
       if (r.owner == &ctx) note_shared_access(ctx, ins, kSharedVaBase + r.off, size, /*is_write=*/true, value);
       std::memcpy(r.owner->shared->data() + r.off, &value, size);
@@ -3576,7 +5872,7 @@ class Interpreter {
         return;
       }
       check_local(ins, static_cast<int>(lane), addr, size);
-      std::memcpy(lane_local(w, lane).data() + (addr - kLocalVaBase), &value, size);
+      exec::local_store(local_array(w), W_, lane, addr - kLocalVaBase, size, value);
       return;
     }
     if (addr >= kParamVaBase && addr < kParamVaBase + kParamVaSize)
@@ -3585,6 +5881,30 @@ class Interpreter {
     try {
       mem_.store_scalar(addr, size, value);
     } catch (const Error& e) {
+      rethrow_with_context(e, ins, static_cast<int>(lane));
+    }
+  }
+
+  // The memory side of an atomic on global memory -- load_routed, `compute`, store_routed -- with the address looked up
+  // once (MemoryManager::rmw_scalar). False, having done nothing, when the access is not plain global memory or the
+  // manager could not promise the same as the two calls (a fault armed, a host mapping, a bad address): the caller
+  // then makes the two calls, with their diagnostics. An error from `compute` is the caller's own and passes as it is.
+  template <class F>
+  bool rmw_global(const Instr& ins, uint32_t lane, uint64_t addr, uint32_t size, F&& compute, uint64_t* old) {
+    if (is_shared(addr) || is_local(addr) || (addr >= kParamVaBase && addr < kParamVaBase + kParamVaSize)) return false;
+    bool in_compute = false;
+    try {
+      return mem_.rmw_scalar(
+          addr, size,
+          [&](uint64_t o) {
+            in_compute = true;
+            const uint64_t nv = compute(o);
+            in_compute = false;
+            return nv;
+          },
+          old);
+    } catch (const Error& e) {
+      if (in_compute) throw;
       rethrow_with_context(e, ins, static_cast<int>(lane));
     }
   }
@@ -3605,8 +5925,16 @@ class Interpreter {
       exec_bra(w, idx, *op, m);
       return;
     }
+    if (const auto* op = std::get_if<OpBrx>(&ins.op)) {
+      exec_brx(w, ctx, ins, idx, *op, m);
+      return;
+    }
     if (std::holds_alternative<OpRet>(ins.op)) {
       exec_ret(w, ctx, ins, idx, m);
+      return;
+    }
+    if (const auto* op = std::get_if<OpWgCollective>(&ins.op)) {
+      exec_wg_collective(w, ctx, ins, idx, *op, m, active);
       return;
     }
     if (const auto* op = std::get_if<OpBarRed>(&ins.op)) {
@@ -3700,7 +6028,7 @@ class Interpreter {
         if (nb.arrived >= count) {
           const uint64_t result = nb.acc;
           for (size_t i = 0; i < ctx.warps->size(); ++i)
-            if (nb.waiting >> i & 1) {
+            if (nb.waiting.has(i)) {
               Warp& other = (*ctx.warps)[i];
               other.state = Warp::State::Ready;
               other.counted_barrier = false;
@@ -3711,7 +6039,7 @@ class Interpreter {
           deliver(result);
           return;
         }
-        nb.waiting |= uint64_t{1} << cur_warp_;
+        nb.waiting.add(cur_warp_);
         w.state = Warp::State::AtBarrier;
         w.counted_barrier = true;
         w.barrier_id = static_cast<uint8_t>(id);
@@ -3740,6 +6068,19 @@ class Interpreter {
                  "bar.sync on the same barrier?");
       deliver(red.result);
       return;
+    }
+    if (std::holds_alternative<OpActiveMask>(ins.op)) {
+      // A path that select_path boosted (it had waited past kStarvedSteps) must not read the mask while the lanes it left behind are still on
+      // their way here: on a card they reconverge at the end of the loop they split in, so the mask is the whole warp (#759). It steps back
+      // to wait at this instruction, which has the long wait (kStarvedActiveMaskSteps); the next boost there is the bound, and runs it.
+      Path& p = w.paths[idx];
+      if (p.boost && p.am_pc != p.pc && select_other_runnable(w, idx) != idx) {
+        p.am_pc = p.pc;
+        p.boost = 0;
+        p.issued_at = w.steps;
+        return;
+      }
+      p.am_pc = static_cast<size_t>(-1);
     }
     if (const auto* op = std::get_if<OpClusterBarrier>(&ins.op)) {
       if (!ctx.cluster_state)
@@ -3774,6 +6115,7 @@ class Interpreter {
     }
     if (const auto* bop = std::get_if<OpBar>(&ins.op)) {
       if (bop->warp) {   // bar.warp.sync: waits for its lanes (wait_for_members)
+        sync_mask_groups(w, ctx, ins, bop->id, m);   // a lane outside its own mask traps
         if (wait_for_members(w, ctx, ins, idx, bop->id, m)) return;
         ++w.paths[idx].pc;
         return;
@@ -3851,7 +6193,7 @@ class Interpreter {
       if (nb.arrived >= count) {
         // Complete: the waiters go, and the barrier is ready for reuse.
         for (size_t i = 0; i < ctx.warps->size(); ++i)
-          if (nb.waiting >> i & 1) {
+          if (nb.waiting.has(i)) {
             Warp& other = (*ctx.warps)[i];
             other.state = Warp::State::Ready;
             other.counted_barrier = false;
@@ -3861,7 +6203,7 @@ class Interpreter {
         return;
       }
       if (!bop->arrive) {
-        nb.waiting |= uint64_t{1} << cur_warp_;
+        nb.waiting.add(cur_warp_);
         w.state = Warp::State::AtBarrier;
         w.counted_barrier = true;
         w.barrier_id = static_cast<uint8_t>(id);
@@ -3883,10 +6225,14 @@ class Interpreter {
 
     if (const Operand* members = sync_members(ins); members && m != 0 && wait_for_members(w, ctx, ins, idx, *members, m))
       return;
+    if (w.paths.size() > 1 && m == active && needs_whole_warp(ins) && wait_for_warp(w, idx)) return;
 
     if (m != 0) {
       try {
-        dispatch(w, ctx, ins, m);
+        std::vector<Mask> groups;
+        if (const Operand* members = sync_members(ins)) groups = sync_mask_groups(w, ctx, ins, *members, m);
+        if (groups.empty()) dispatch(w, ctx, ins, m);
+        else for (Mask g : groups) dispatch(w, ctx, ins, g);
       } catch (const Error& e) {
         if (std::string(e.what()).find("in kernel") == std::string::npos)
           rethrow_with_context(e, ins, -1);
@@ -3904,8 +6250,124 @@ class Interpreter {
     ++w.paths[idx].pc;
   }
 
+  // step() for a load or a store: what it does for one (the guard, the counting, the memory fences, the error's context, the pc)
+  // without the tests for the instructions that are neither.
+  void step_mem(Warp& w, const BlockCtx& ctx, size_t idx, const Instr& ins) {
+    step_idx_ = idx;
+    Mask m = w.paths[idx].mask;
+    if (ins.has_pred) {
+      Mask p = read_pred(w, ins, ins.pred);
+      if (ins.pred_negated) p = ~p;
+      m &= p;
+    }
+    if (m != 0) {
+      try {
+        if (const auto* op = std::get_if<OpLd>(&ins.op)) {
+          count_memory(op->space, op->ty.bytes() * static_cast<uint32_t>(op->dsts.size()), popcount_mask(m), /*is_store=*/false);
+          exec_ld(w, ctx, ins, *op, m);
+          if (op->acquire) std::atomic_thread_fence(std::memory_order_acquire);
+        } else {
+          const auto& st = std::get<OpSt>(ins.op);
+          count_memory(st.space, st.ty.bytes() * static_cast<uint32_t>(st.srcs.size()), popcount_mask(m), /*is_store=*/true);
+          if (st.release) std::atomic_thread_fence(std::memory_order_release);
+          exec_st(w, ctx, ins, st, m);
+        }
+      } catch (const Error& e) {
+        if (std::string(e.what()).find("in kernel") == std::string::npos)
+          rethrow_with_context(e, ins, -1);
+        throw;
+      }
+    }
+    ++w.paths[idx].pc;
+  }
+
   // Whether every warp of w's warpgroup has issued the wgmma operations in the
   // groups a wait_group `keep` waits for, and if so forgets those groups.
+  // OpWgCollective: this warp's turn at a work-group collective. It contributes its lanes' operands and waits
+  // (the pc stays put); when every live warp of the block has arrived, step_block's release evaluates the round in
+  // linear thread-id order (release_wg_collective) and this re-executes to collect its lanes' answers.
+  void exec_wg_collective(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, const OpWgCollective& op, Mask m,
+                          Mask active) {
+    if (ins.has_pred && !w.wg_waiting) {
+      // As with bar.red: the collective is aligned, so a guard must be the same for the whole warp.
+      if (m == 0) {
+        ++w.paths[idx].pc;
+        return;
+      }
+      if (m != active)
+        ctx_fail(ins, -1, Err::UnsupportedPtx,
+                 "a guarded work-group collective that some lanes of the warp take and others skip; it is aligned, "
+                 "so the warp must agree");
+    }
+    if (!ctx.wg) ctx_fail(ins, -1, Err::UnsupportedPtx, "a work-group collective outside a block context");
+    WgCollect& g = *ctx.wg;
+    const bool arithmetic = op.kind != WgKind::Broadcast;
+    if (arithmetic) redux_check(ins, op.op, op.ty, "work-group collective");
+    else if (op.ty.is_bfloat() || (op.ty.bits != 8 && op.ty.bits != 16 && op.ty.bits != 32 && op.ty.bits != 64))
+      ctx_fail(ins, -1, Err::UnsupportedPtx, "a work-group broadcast of a " + std::to_string(op.ty.bits) + "-bit value");
+    const uint32_t wbits = op.ty.is_float() && op.ty.bits == 16 ? 32u : op.ty.bits;
+    const uint32_t n = ctx.ntid[0] * ctx.ntid[1] * ctx.ntid[2];
+    auto linear = [&](uint32_t lane) {
+      return w.tid_x[lane] + ctx.ntid[0] * (w.tid_y[lane] + ctx.ntid[1] * w.tid_z[lane]);
+    };
+    if (!w.wg_waiting && w.paths.size() > 1) {
+      // Like bar.sync and bar.red: lanes of this warp still on another path have to get here first.
+      if (select_other_runnable(w, idx) != idx) {
+        w.paths[idx].parked = Path::kAtBarrier;
+        return;
+      }
+      ctx_fail(ins, -1, Err::UnsupportedPtx,
+               "a work-group collective cannot be reached by every lane of the warp: some lanes are on a path that "
+               "never arrives at it");
+    }
+    if (!w.wg_waiting && !w.frames.empty()) refuse_barrier_outside_the_call(w, ins, "a work-group collective");
+    if (!w.wg_waiting) {
+      if (g.in.size() != n) {
+        g.in.assign(n, 0);
+        g.sel.assign(n, 0);
+        g.out.assign(n, 0);
+        g.have.assign(n, 0);
+      }
+      if (g.arrived == 0) {
+        g.kind = op.kind;
+        g.op = op.op;
+        g.ty = op.ty;
+      } else if (g.kind != op.kind || (arithmetic && (g.op != op.op || g.ty.kind != op.ty.kind || g.ty.bits != op.ty.bits))) {
+        ctx_fail(ins, -1, Err::UnsupportedPtx,
+                 "the warps of a block reached different work-group collectives (or the same one with different "
+                 "operations or types) in one round");
+      }
+      Lanes _s_a, _s_b;
+      const Lanes& a = read_operand(w, ctx, ins, op.a, _s_a);
+      const Lanes* b = op.kind == WgKind::Broadcast ? &read_operand(w, ctx, ins, op.b, _s_b) : nullptr;
+      const bool fl = op.ty.is_float();
+      for (uint32_t lane = 0; lane < W_; ++lane)
+        if (m & (Mask{1} << lane)) {
+          const uint32_t t = linear(lane);
+          g.in[t] = fl ? mask_to_bits(a[lane], op.ty.bits) : a[lane];
+          g.sel[t] = b ? static_cast<uint32_t>((*b)[lane]) : 0;
+          g.have[t] = 1;
+        }
+      w.wg_round = g.round;
+      ++g.arrived;
+      ++stats_.barriers;
+      w.wg_waiting = true;
+      w.state = Warp::State::AtBarrier;
+      return;
+    }
+    // Released: collect the answers of the round this warp contributed to.
+    w.wg_waiting = false;
+    if (w.wg_round + 1 != g.round)
+      ctx_fail(ins, -1, Err::UnsupportedPtx,
+               "a work-group collective released a warp whose round has not completed; were some warps at a "
+               "different barrier?");
+    Lanes r;
+    for (uint32_t lane = 0; lane < W_; ++lane)
+      if (m & (Mask{1} << lane)) r[lane] = g.out[linear(lane)];
+    write_reg(w, op.dst, m, r, wbits);
+    ++w.paths[idx].pc;
+  }
+
   bool wgmma_group_caught_up(Warp& w, const BlockCtx& ctx, uint32_t keep) {
     auto& marks = w.wgmma_commits;
     if (marks.size() <= keep || !ctx.warps) return true;
@@ -3922,13 +6384,79 @@ class Interpreter {
   // Is there another path that can still run -- one not itself waiting at a
   // barrier? Used to decide whether a barrier is merely waiting for stragglers.
   // The member mask of a warp instruction that synchronizes the lanes it
-  // names (shfl.sync, vote.sync, match.sync, redux.sync), or null.
+  // names (shfl.sync, vote.sync, match.sync, redux.sync, elect.sync), or null.
   static const Operand* sync_members(const Instr& ins) {
     if (const auto* op = std::get_if<OpShfl>(&ins.op); op && op->has_members) return &op->member_mask;
     if (const auto* op = std::get_if<OpMatch>(&ins.op)) return &op->membermask;
     if (const auto* op = std::get_if<OpRedux>(&ins.op)) return &op->members;
     if (const auto* op = std::get_if<OpVote>(&ins.op); op && op->has_members) return &op->members;
+    // elect.sync: the lanes of the mask wait for each other, so one leader is
+    // chosen for all of them, not one per group that arrives separately.
+    if (const auto* op = std::get_if<OpElect>(&ins.op)) return &op->membermask;
     return nullptr;
+  }
+
+  // The member masks of a *.sync warp instruction, as ptxas's code treats
+  // them. Measured on an RTX 3060 (sm_86, CUDA 13.0), with the mask a
+  // register -- one the compiler cannot see through, such as a lane-dependent
+  // value or a kernel argument; a constant mask compiles to the bare
+  // instruction, which ignores it:
+  //  - every lane the instruction runs for names the same mask: the
+  //    instruction runs once over the lanes that are there (vote, shfl and
+  //    match.sync ignore the mask, even one that leaves lanes of the warp
+  //    out -- __ballot_sync(0xffff, p) from all 32 lanes is the 32-lane
+  //    ballot); redux.sync's code waits with WARPSYNC.EXCLUSIVE first, which
+  //    a lane outside the mask traps on;
+  //  - lanes name different masks (for shfl, masks that disagree about which
+  //    lanes they share: see below): the code runs the instruction once for
+  //    each distinct mask value, over the lanes that named it (a lane's
+  //    __ballot_sync(1u << lane, p) is its own bit of p), and each of those
+  //    waits with WARPSYNC, which a lane outside its mask traps on: "an
+  //    illegal instruction was encountered" (715), whatever the instruction.
+  //    __ballot_sync((1u << lane) - 1, p), the exclusive prefix, is the common
+  //    way into it: lane 0's mask is 0.
+  // Returns the lane groups to run the instruction for one at a time, or
+  // empty to run it as it stands.
+  std::vector<Mask> sync_mask_groups(Warp& w, const BlockCtx& ctx, const Instr& ins, const Operand& members, Mask m) {
+    if (!std::holds_alternative<RegOperand>(members) || m == 0) return {};
+    Lanes _s_mm;
+    const Lanes& mm = read_operand(w, ctx, ins, members, _s_mm);
+    const uint32_t first = static_cast<uint32_t>(mm[first_set(m)]);
+    bool uniform = true;
+    for (uint32_t lane = 0; lane < W_; ++lane)
+      if ((m & (Mask{1} << lane)) && static_cast<uint32_t>(mm[lane]) != first) uniform = false;
+    // shfl's code asks something weaker than "one mask for all": that every
+    // lane its own mask names, among those here, names that same mask. Two
+    // halves of the warp with a mask each (0xffff and 0xffff0000) are
+    // consistent, and run as the plain 32-lane shuffle.
+    if (!uniform && std::holds_alternative<OpShfl>(ins.op)) {
+      uniform = true;
+      for (uint32_t lane = 0; lane < W_ && uniform; ++lane) {
+        if (!(m & (Mask{1} << lane))) continue;
+        for (uint32_t o = 0; o < W_; ++o)
+          if ((m & (Mask{1} << o)) && ((static_cast<uint32_t>(mm[lane]) >> o) & 1u) &&
+              static_cast<uint32_t>(mm[o]) != static_cast<uint32_t>(mm[lane]))
+            uniform = false;
+      }
+    }
+    if (uniform && !std::holds_alternative<OpRedux>(ins.op)) return {};
+    for (uint32_t lane = 0; lane < W_; ++lane)
+      if ((m & (Mask{1} << lane)) && !((static_cast<uint32_t>(mm[lane]) >> lane) & 1u))
+        ctx_fail(ins, -1, Err::IllegalInstruction,
+                 "a *.sync warp instruction run by lane " + std::to_string(lane) + ", which its member mask " +
+                 std::to_string(static_cast<uint32_t>(mm[lane])) + " leaves out");
+    if (uniform) return {};
+    std::vector<Mask> groups;
+    std::vector<uint32_t> values;
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      const uint32_t v = static_cast<uint32_t>(mm[lane]);
+      size_t g = 0;
+      while (g < values.size() && values[g] != v) ++g;
+      if (g == values.size()) { values.push_back(v); groups.push_back(0); }
+      groups[g] |= Mask{1} << lane;
+    }
+    return groups;
   }
 
   // On the hardware a *.sync warp instruction and bar.warp.sync wait for every
@@ -3940,17 +6468,189 @@ class Interpreter {
   // So a path that gets here while lanes it names are on another path parks,
   // as at bar.red, until they reach this pc and merge with it. Returns true
   // when it parked; if no other path can run, it goes on as before.
-  bool wait_for_members(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, const Operand& members, Mask m) {
+  bool wait_for_members(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, const Operand& members, Mask& m) {
     if (w.paths.size() < 2 || m == 0) return false;
     Lanes _s_members;
-    const Mask named = static_cast<Mask>(read_operand(w, ctx, ins, members, _s_members)[first_set(m)]) & 0xffffffffu;
-    for (size_t i = 0; i < w.paths.size(); ++i) {
-      if (i == idx || !(w.paths[i].mask & named)) continue;
-      if (select_other_runnable(w, idx) == idx) return false;
+    // Each lane that runs this names its own mask, and the masks may differ
+    // (two half-warp tiles, 0xffff and 0xffff0000, each shuffle among their
+    // own lanes). Reading only the first lane's let the other tile go on while
+    // one of its members was still in a long loop, and the shuffle read 0 for
+    // it. A lane waits for the lanes its own mask names that sit on another
+    // path; lanes whose members are all here go on without them.
+    const Lanes& mm = read_operand(w, ctx, ins, members, _s_members);
+    Mask elsewhere = 0;
+    for (size_t i = 0; i < w.paths.size(); ++i)
+      if (i != idx) elsewhere |= w.paths[i].mask;
+    Mask waiting = 0;
+    for (Mask rest = m; rest != 0; rest &= rest - 1) {
+      const uint32_t lane = first_set(rest);
+      if (static_cast<Mask>(mm[lane]) & 0xffffffffu & elsewhere) waiting |= Mask{1} << lane;
+    }
+    if (waiting == 0) return false;
+    if (vote_rendezvous(w, ctx, ins, idx, mm, m)) {
+      m = 0;   // done here: the caller only steps past it
+      return false;
+    }
+    if (select_other_runnable(w, idx) == idx) return false;
+    if (waiting == m && waiting == w.paths[idx].mask) {
       w.paths[idx].parked = Path::kAtBarrier;
       return true;
     }
+    // Only some lanes wait: they park as a path of their own at this pc (they
+    // merge with the lanes they wait for when those arrive, as a parked path
+    // does), and the rest run the instruction now.
+    Path parked{w.paths[idx].pc, waiting};
+    parked.parked = Path::kAtBarrier;
+    parked.issued_at = w.steps;
+    w.paths[idx].mask &= ~waiting;
+    m &= ~waiting;
+    w.paths.push_back(parked);
     return false;
+  }
+
+  // The tcgen05 operations and wgmma are .sync.aligned: the whole warp executes them together.
+  static bool tcgen05_collective(Tcgen05Kind k) {
+    return k != Tcgen05Kind::Mma && k != Tcgen05Kind::Cp && k != Tcgen05Kind::Shift && k != Tcgen05Kind::Commit &&
+           k != Tcgen05Kind::FenceBefore && k != Tcgen05Kind::FenceAfter;
+  }
+  static bool needs_whole_warp(const Instr& ins) {
+    if (const auto* t = std::get_if<OpTcgen05>(&ins.op)) return tcgen05_collective(t->kind);
+    return std::holds_alternative<OpWgmma>(ins.op);
+  }
+
+  // A path at such an instruction while lanes of its warp are on other paths waits for them, as at bar.sync: on a card the warp
+  // has reconverged by then, and here a path that select_path boosted gets there ahead of a lane still spinning (CUTLASS's stream-K,
+  // whose lane 0 waits for another block's partial sum). Returns true when it waits; false when no other path can come.
+  bool wait_for_warp(Warp& w, size_t idx) {
+    if (select_other_runnable(w, idx) != idx) {
+      w.paths[idx].parked = Path::kAtBarrier;
+      return true;
+    }
+    for (size_t i = 0; i < w.paths.size(); ++i)
+      if (i != idx && w.paths[i].parked == Path::kThisTurn) {   // (it waits for another warp, and runs again next turn)
+        w.paths[idx].parked = Path::kThisTurn;
+        w.yield_now = true;
+        return true;
+      }
+    return false;
+  }
+
+  // A vote.sync whose member mask names lanes that sit at another copy of the vote.
+  // The compiler tail-duplicates a ballot into both arms of an if, so the lanes of one
+  // group can be at two sites, each naming the whole group. A card runs them as one vote
+  // (every lane gets its group's ballot), and the lanes that arrived first are parked
+  // here waiting for lanes that will never come to their pc. When every lane the voters
+  // name is either here or parked at such a vote -- the same kind, on another pc --
+  // run the vote once over all of them: each lane reads its own site's predicate and
+  // writes its own site's destination, then the parked paths step past their vote and
+  // run again. Returns true when it did, with the current path's vote done too.
+  bool vote_rendezvous(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, const Lanes& mm, Mask m) {
+    const auto* me = std::get_if<OpVote>(&ins.op);
+    if (!me) return false;
+    const size_t here = w.paths[idx].pc;
+    std::vector<size_t> mates;   // paths parked at another copy of this vote
+    Mask others = 0;             // lanes on every other path that is not one of those
+    for (size_t i = 0; i < w.paths.size(); ++i) {
+      if (i == idx) continue;
+      const Path& q = w.paths[i];
+      const auto* qv = q.pc < cur_->body.size() ? std::get_if<OpVote>(&cur_->body[q.pc].op) : nullptr;
+      if (q.parked == Path::kAtBarrier && q.pc != here && qv && qv->has_members && qv->mode == me->mode &&
+          qv->ballot == me->ballot)
+        mates.push_back(i);
+      else
+        others |= q.mask;
+    }
+    if (mates.empty()) return false;
+    struct Part { Mask lanes; const OpVote* op; const Instr* ins; };
+    std::vector<Part> parts{{m, me, &ins}};
+    Lanes names{};     // each participating lane's member mask
+    Mask all = 0;
+    auto take = [&](const Part& pt, const Lanes& src) {
+      for (Mask r = pt.lanes; r != 0; r &= r - 1) {
+        const uint32_t lane = first_set(r);
+        names[lane] = src[lane];
+        all |= Mask{1} << lane;
+      }
+    };
+    take(parts[0], mm);
+    // A parked vote joins only if a lane already in names one of its lanes (a parked vote of an
+    // unrelated group is not part of this one, and keeps waiting for its own lanes); a joined
+    // path's own names may pull in more.
+    std::vector<size_t> joined;
+    for (bool grew = true; grew;) {
+      grew = false;
+      Mask named_all = 0;
+      for (Mask r = all; r != 0; r &= r - 1) named_all |= static_cast<Mask>(names[first_set(r)]) & 0xffffffffu;
+      for (size_t i : mates) {
+        if (std::find(joined.begin(), joined.end(), i) != joined.end() || !(w.paths[i].mask & named_all)) continue;
+        const Instr& qi = cur_->body[w.paths[i].pc];
+        Part pt{w.paths[i].mask, std::get_if<OpVote>(&qi.op), &qi};
+        Lanes _s;
+        take(pt, read_operand(w, ctx, qi, pt.op->members, _s));
+        parts.push_back(pt);
+        joined.push_back(i);
+        grew = true;
+      }
+    }
+    if (joined.empty()) return false;
+    for (size_t i : mates)
+      if (std::find(joined.begin(), joined.end(), i) == joined.end()) others |= w.paths[i].mask;
+    mates = joined;
+    // Only a vote that completes, with nothing it names left on a path that is not one of
+    // these, is run here; one still waiting on other lanes waits as before.
+    bool joins_a_mate = false;
+    for (Mask r = all; r != 0; r &= r - 1) {
+      const uint32_t lane = first_set(r);
+      const Mask named = static_cast<Mask>(names[lane]) & 0xffffffffu;
+      if (named & others) return false;
+      for (size_t k = 1; k < parts.size(); ++k)
+        if (named & parts[k].lanes) joins_a_mate = true;
+    }
+    if (!joins_a_mate) return false;
+    // One vote per distinct member mask, as dispatch does for lanes that name different ones.
+    std::vector<uint32_t> values;
+    for (Mask r = all; r != 0; r &= r - 1) {
+      const uint32_t v = static_cast<uint32_t>(names[first_set(r)]);
+      if (std::find(values.begin(), values.end(), v) == values.end()) values.push_back(v);
+    }
+    for (uint32_t v : values) {
+      Mask group = 0;
+      for (Mask r = all; r != 0; r &= r - 1)
+        if (static_cast<uint32_t>(names[first_set(r)]) == v) group |= Mask{1} << first_set(r);
+      if (values.size() > 1)
+        for (Mask r = group; r != 0; r &= r - 1)
+          if (!((v >> first_set(r)) & 1u))
+            ctx_fail(ins, -1, Err::IllegalInstruction,
+                     "a *.sync warp instruction run by lane " + std::to_string(first_set(r)) +
+                         ", which its member mask " + std::to_string(v) + " leaves out");
+      Mask voters = 0;
+      for (const Part& pt : parts) {
+        Mask p = read_pred(w, *pt.ins, pt.op->src);
+        if (pt.op->negate_src) p = ~p;
+        voters |= p & pt.lanes & group;
+      }
+      for (const Part& pt : parts) {
+        const Mask mine = pt.lanes & group;
+        if (mine == 0) continue;
+        if (me->ballot) {
+          Lanes r;
+          for (Mask l = mine; l != 0; l &= l - 1) r[first_set(l)] = voters;
+          write_reg(w, pt.op->dst, mine, r, 32);
+        } else {
+          const bool val = me->mode == VoteMode::All   ? voters == group
+                           : me->mode == VoteMode::Any ? voters != 0
+                                                       : (voters == group || voters == 0);
+          Mask& dp = pred_slot(w, pt.op->dst);
+          dp = val ? (dp | mine) : (dp & ~mine);
+        }
+      }
+    }
+    // The parked paths are past their vote; they merge or run on from the next pc.
+    for (size_t i : mates) {
+      ++w.paths[i].pc;
+      w.paths[i].parked = Path::kRunnable;
+    }
+    return true;
   }
 
   size_t select_other_runnable(Warp& w, size_t idx) {
@@ -3991,6 +6691,57 @@ class Interpreter {
     Path fall{fall_pc, fallthrough};
     fall.issued_at = w.steps;
     w.paths.push_back(fall);
+  }
+
+  // brx.idx: each lane goes where its own index points, so the warp splits
+  // into one path per distinct target (and one for the lanes a guard kept
+  // out). Lanes that pick the same entry stay together, and paths that reach
+  // a common pc merge again, exactly as after a divergent bra.
+  void exec_brx(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, const OpBrx& op, Mask m) {
+    if (m == 0) {
+      ++w.paths[idx].pc;
+      return;
+    }
+    Lanes scratch;
+    const Lanes& index = read_operand(w, ctx, ins, op.a, scratch);
+    std::vector<std::pair<size_t, Mask>> groups;   // target pc, lanes going there
+    for (Mask rest = m; rest != 0; rest &= rest - 1) {
+      const uint32_t lane = first_set(rest);
+      // The ISA defines no behaviour for an index outside the list, so none
+      // is chosen: the launch stops and names the lane and the value.
+      const uint32_t i = static_cast<uint32_t>(index[lane]);
+      if (i >= op.targets.size())
+        ctx_fail(ins, static_cast<int>(lane), Err::OutOfBounds,
+                 "brx.idx index " + std::to_string(i) + " is outside the branch target list '" + op.table +
+                     "' of " + std::to_string(op.targets.size()) +
+                     " entries; the PTX ISA does not define where it goes");
+      const size_t target = op.targets[i];
+      auto g = std::find_if(groups.begin(), groups.end(), [&](const auto& e) { return e.first == target; });
+      if (g == groups.end()) groups.emplace_back(target, Mask{0}), g = groups.end() - 1;
+      g->second |= Mask{1} << lane;
+    }
+    const size_t here = w.paths[idx].pc;
+    if (w.steps - turn_start_ >= kLongTurn)
+      for (const auto& g : groups)
+        if (g.first <= here) w.yield_now = true;
+    const Mask fallthrough = w.paths[idx].mask & ~m;
+    if (groups.size() == 1 && fallthrough == 0) {
+      w.paths[idx].pc = groups[0].first;
+      return;
+    }
+    ++stats_.divergent_branches;
+    w.paths[idx].pc = groups[0].first;
+    w.paths[idx].mask = groups[0].second;
+    for (size_t k = 1; k < groups.size(); ++k) {
+      Path p{groups[k].first, groups[k].second};
+      p.issued_at = w.steps;
+      w.paths.push_back(p);
+    }
+    if (fallthrough != 0) {
+      Path p{here + 1, fallthrough};
+      p.issued_at = w.steps;
+      w.paths.push_back(p);
+    }
   }
 
   void exec_ret(Warp& w, const BlockCtx& ctx, const Instr& ins, size_t idx, Mask m) {
@@ -4046,17 +6797,30 @@ class Interpreter {
     }
   }
 
-  bool fast_int_bin(Warp& w, const Instr& ins, const OpIntBin& op, Mask m) {
-    if (op.carry_in || op.carry_out || op.sat || op.ty.bits != 32 || op.dst.wide || !narrow_operand(op.a) ||
-        !narrow_operand(op.b) || op.op == IntBinOp::Div || op.op == IntBinOp::Rem)
-      return false;
-    Lanes32 sa, sb;
-    const Lanes32& a = read_narrow(w, ins, op.a, sa);
-    const Lanes32& b = read_narrow(w, ins, op.b, sb);
-    uint32_t* d = dst32(w, op.dst.id, m);
-    const bool sig = op.ty.is_signed();
-    auto run = [&](auto f) { for_active(m, W_, [&](uint32_t l) { d[l] = f(a[l], b[l]); }); };
-    switch (op.op) {
+  // The 32-bit integer operations of fast_int_bin, over the active lanes. False
+  // for an operation it does not do (division, remainder).
+  static bool int_bin32_lanes(IntBinOp o, bool sig, uint32_t* d, const uint32_t* a, const uint32_t* b, Mask m,
+                              uint32_t width) {
+    // The SIMD kernel (vgpu/simd/simd.hpp: ibin_m) for the operations the baseline's SSE2 has no instruction for --
+    // the low half of a product, min and max, shifts by a count per lane. Add, sub, and, or and xor stay with the loops
+    // below, which the compiler vectorises as well as the kernel does without the call.
+    if ((width == 32 || width == 64) && simd::enabled()) {
+      unsigned code = ~0u;
+      switch (o) {
+        case IntBinOp::Mul: code = static_cast<unsigned>(simd::IntBin::Mul); break;
+        case IntBinOp::Min: code = static_cast<unsigned>(simd::IntBin::Min); break;
+        case IntBinOp::Max: code = static_cast<unsigned>(simd::IntBin::Max); break;
+        case IntBinOp::Shl: code = static_cast<unsigned>(simd::IntBin::Shl); break;
+        case IntBinOp::Shr: code = static_cast<unsigned>(simd::IntBin::Shr); break;
+        default: break;
+      }
+      if (code != ~0u) {
+        simd::kernels().ibin_m(code, sig, d, a, b, m, width);
+        return true;
+      }
+    }
+    auto run = [&](auto f) { for_active(m, width, [&](uint32_t l) { d[l] = f(a[l], b[l]); }); };
+    switch (o) {
       case IntBinOp::Add: run([](uint32_t x, uint32_t y) { return x + y; }); break;
       case IntBinOp::Sub: run([](uint32_t x, uint32_t y) { return x - y; }); break;
       case IntBinOp::Mul: run([](uint32_t x, uint32_t y) { return x * y; }); break;
@@ -4075,6 +6839,22 @@ class Interpreter {
           });
         else run([](uint32_t x, uint32_t y) { return std::max(x, y); });
         break;
+      // As int_bin does them (a zero divisor gives all ones, quotient and remainder alike -- the strict-mode error is
+      // the caller's to take first; the one signed quotient that does not fit wraps and its remainder is zero).
+      case IntBinOp::Div:
+        run([sig](uint32_t x, uint32_t y) -> uint32_t {
+          if (y == 0) return ~0u;
+          if (sig) return y == 0xFFFFFFFFu ? 0u - x : static_cast<uint32_t>(static_cast<int32_t>(x) / static_cast<int32_t>(y));
+          return x / y;
+        });
+        break;
+      case IntBinOp::Rem:
+        run([sig](uint32_t x, uint32_t y) -> uint32_t {
+          if (y == 0) return ~0u;
+          if (sig) return y == 0xFFFFFFFFu ? 0u : static_cast<uint32_t>(static_cast<int32_t>(x) % static_cast<int32_t>(y));
+          return x % y;
+        });
+        break;
       // PTX clamps shift amounts: past the width, all bits shift out (or,
       // for a signed right shift, the sign fills).
       case IntBinOp::Shl: run([](uint32_t x, uint32_t y) { return y >= 32 ? 0u : x << y; }); break;
@@ -4085,8 +6865,20 @@ class Interpreter {
           });
         else run([](uint32_t x, uint32_t y) { return y >= 32 ? 0u : x >> y; });
         break;
-      default: return false;   // unreachable: Div and Rem were sent to the general path
+      default: return false;
     }
+    return true;
+  }
+
+  bool fast_int_bin(Warp& w, const Instr& ins, const OpIntBin& op, Mask m) {
+    if (op.carry_in || op.carry_out || op.sat || op.ty.bits != 32 || op.dst.wide || !narrow_operand(op.a) ||
+        !narrow_operand(op.b) || op.op == IntBinOp::Div || op.op == IntBinOp::Rem)
+      return false;
+    Lanes32 sa, sb;
+    const Lanes32& a = read_narrow(w, ins, op.a, sa);
+    const Lanes32& b = read_narrow(w, ins, op.b, sb);
+    uint32_t* d = dst32(w, op.dst.id, m);
+    if (!int_bin32_lanes(op.op, op.ty.is_signed(), d, a.data(), b.data(), m, W_)) return false;   // unreachable: Div and Rem were sent to the general path
     w.written32[op.dst.id] = 1;
     return true;
   }
@@ -4100,7 +6892,8 @@ class Interpreter {
     const Lanes32& b = read_narrow(w, ins, op.b, sb);
     const Lanes32& c = read_narrow(w, ins, op.c, sc);
     uint32_t* d = dst32(w, op.dst.id, m);
-    for_active(m, W_, [&](uint32_t l) { d[l] = a[l] * b[l] + c[l]; });
+    if ((W_ == 32 || W_ == 64) && simd::enabled()) simd::kernels().imad_m(d, a.data(), b.data(), c.data(), m, W_);
+    else for_active(m, W_, [&](uint32_t l) { d[l] = a[l] * b[l] + c[l]; });
     w.written32[op.dst.id] = 1;
     return true;
   }
@@ -4115,6 +6908,110 @@ class Interpreter {
     return true;
   }
 
+  // The lanes (of those in m) for which a 32-bit comparison holds. False for a
+  // comparison the fast path does not do (an integer one outside the six
+  // ordered ones).
+  static bool setp32_lanes(CmpOp cmp, bool is_float, bool sig, const uint32_t* a, const uint32_t* b, Mask m,
+                           uint32_t width, Mask& res) {
+    res = 0;
+    auto run = [&](auto f) {
+      for_active(m, width, [&](uint32_t l) { res |= Mask{f(a[l], b[l]) ? 1u : 0u} << l; });
+    };
+    if (!is_float && static_cast<unsigned>(cmp) <= static_cast<unsigned>(CmpOp::Ge) && (width == 32 || width == 64) &&
+        simd::enabled()) {
+      // The SIMD kernel (vgpu/simd/simd.hpp: icmp_mask): CmpOp's Eq..Ge are IntCmp's, in order.
+      res = simd::kernels().icmp_mask(static_cast<unsigned>(cmp), sig, a, b, width) & m;
+      return true;
+    }
+    if (is_float) {
+      // compare_float's table, with the comparison chosen once instead of once
+      // a lane: a float widens to the double it compares as without change, so
+      // comparing the floats gives the same answers, NaNs included.
+      auto runf = [&](auto f) {
+        run([&](uint32_t x, uint32_t y) {
+          const float fx = f32(x), fy = f32(y);
+          return f(fx, fy, fx != fx || fy != fy);
+        });
+      };
+      switch (cmp) {
+        case CmpOp::Eq: runf([](float x, float y, bool u) { return !u && x == y; }); break;
+        case CmpOp::Ne: runf([](float x, float y, bool u) { return !u && x != y; }); break;
+        case CmpOp::Lt: runf([](float x, float y, bool u) { return !u && x < y; }); break;
+        case CmpOp::Le: runf([](float x, float y, bool u) { return !u && x <= y; }); break;
+        case CmpOp::Gt: runf([](float x, float y, bool u) { return !u && x > y; }); break;
+        case CmpOp::Ge: runf([](float x, float y, bool u) { return !u && x >= y; }); break;
+        case CmpOp::Equ: runf([](float x, float y, bool u) { return u || x == y; }); break;
+        case CmpOp::Neu: runf([](float x, float y, bool u) { return u || x != y; }); break;
+        case CmpOp::Ltu: runf([](float x, float y, bool u) { return u || x < y; }); break;
+        case CmpOp::Leu: runf([](float x, float y, bool u) { return u || x <= y; }); break;
+        case CmpOp::Gtu: runf([](float x, float y, bool u) { return u || x > y; }); break;
+        case CmpOp::Geu: runf([](float x, float y, bool u) { return u || x >= y; }); break;
+        case CmpOp::Num: runf([](float, float, bool u) { return !u; }); break;
+        case CmpOp::Nan: runf([](float, float, bool u) { return u; }); break;
+      }
+      return true;
+    }
+    auto by = [&](auto cast) {
+      switch (cmp) {
+        case CmpOp::Eq: run([&](uint32_t x, uint32_t y) { return cast(x) == cast(y); }); return true;
+        case CmpOp::Ne: run([&](uint32_t x, uint32_t y) { return cast(x) != cast(y); }); return true;
+        case CmpOp::Lt: run([&](uint32_t x, uint32_t y) { return cast(x) < cast(y); }); return true;
+        case CmpOp::Le: run([&](uint32_t x, uint32_t y) { return cast(x) <= cast(y); }); return true;
+        case CmpOp::Gt: run([&](uint32_t x, uint32_t y) { return cast(x) > cast(y); }); return true;
+        case CmpOp::Ge: run([&](uint32_t x, uint32_t y) { return cast(x) >= cast(y); }); return true;
+        default: return false;
+      }
+    };
+    return sig ? by([](uint32_t v) { return static_cast<int32_t>(v); }) : by([](uint32_t v) { return v; });
+  }
+
+  // The lanes (of those in m) for which a 64-bit comparison holds: the six ordered integer ones, or any of the f64 ones
+  // (compare_float's table). False for an integer comparison outside the six.
+  static bool setp64_lanes(CmpOp cmp, bool is_float, bool sig, const uint64_t* a, const uint64_t* b, Mask m,
+                           uint32_t width, Mask& res) {
+    res = 0;
+    auto run = [&](auto f) {
+      for_active(m, width, [&](uint32_t l) { res |= Mask{f(a[l], b[l]) ? 1u : 0u} << l; });
+    };
+    if (is_float) {
+      auto runf = [&](auto f) {
+        run([&](uint64_t x, uint64_t y) {
+          const double fx = f64(x), fy = f64(y);
+          return f(fx, fy, fx != fx || fy != fy);
+        });
+      };
+      switch (cmp) {
+        case CmpOp::Eq: runf([](double x, double y, bool u) { return !u && x == y; }); break;
+        case CmpOp::Ne: runf([](double x, double y, bool u) { return !u && x != y; }); break;
+        case CmpOp::Lt: runf([](double x, double y, bool u) { return !u && x < y; }); break;
+        case CmpOp::Le: runf([](double x, double y, bool u) { return !u && x <= y; }); break;
+        case CmpOp::Gt: runf([](double x, double y, bool u) { return !u && x > y; }); break;
+        case CmpOp::Ge: runf([](double x, double y, bool u) { return !u && x >= y; }); break;
+        case CmpOp::Equ: runf([](double x, double y, bool u) { return u || x == y; }); break;
+        case CmpOp::Neu: runf([](double x, double y, bool u) { return u || x != y; }); break;
+        case CmpOp::Ltu: runf([](double x, double y, bool u) { return u || x < y; }); break;
+        case CmpOp::Leu: runf([](double x, double y, bool u) { return u || x <= y; }); break;
+        case CmpOp::Gtu: runf([](double x, double y, bool u) { return u || x > y; }); break;
+        case CmpOp::Geu: runf([](double x, double y, bool u) { return u || x >= y; }); break;
+        case CmpOp::Num: runf([](double, double, bool u) { return !u; }); break;
+        case CmpOp::Nan: runf([](double, double, bool u) { return u; }); break;
+      }
+      return true;
+    }
+    auto by = [&](auto cast) {
+      switch (cmp) {
+        case CmpOp::Eq: run([&](uint64_t x, uint64_t y) { return cast(x) == cast(y); }); return true;
+        case CmpOp::Ne: run([&](uint64_t x, uint64_t y) { return cast(x) != cast(y); }); return true;
+        case CmpOp::Lt: run([&](uint64_t x, uint64_t y) { return cast(x) < cast(y); }); return true;
+        case CmpOp::Le: run([&](uint64_t x, uint64_t y) { return cast(x) <= cast(y); }); return true;
+        case CmpOp::Gt: run([&](uint64_t x, uint64_t y) { return cast(x) > cast(y); }); return true;
+        case CmpOp::Ge: run([&](uint64_t x, uint64_t y) { return cast(x) >= cast(y); }); return true;
+        default: return false;
+      }
+    };
+    return sig ? by([](uint64_t v) { return static_cast<int64_t>(v); }) : by([](uint64_t v) { return v; });
+  }
+
   bool fast_setp(Warp& w, const Instr& ins, const OpSetp& op, Mask m) {
     if (op.ty.bits != 32 || op.ty.is_bfloat() || !narrow_operand(op.a) || !narrow_operand(op.b) ||
         op.has_bop || op.has_q || op.packed || op.ftz)
@@ -4123,35 +7020,33 @@ class Interpreter {
     const Lanes32& a = read_narrow(w, ins, op.a, sa);
     const Lanes32& b = read_narrow(w, ins, op.b, sb);
     Mask res = 0;
-    auto run = [&](auto f) {
-      for_active(m, W_, [&](uint32_t l) { res |= Mask{f(a[l], b[l]) ? 1u : 0u} << l; });
-    };
-    if (op.ty.is_float()) {
-      const CmpOp cmp = op.cmp;
-      run([cmp](uint32_t x, uint32_t y) { return compare_float(cmp, f32(x), f32(y)); });
-    } else {
-      auto by = [&](auto cast) {
-        switch (op.cmp) {
-          case CmpOp::Eq: run([&](uint32_t x, uint32_t y) { return cast(x) == cast(y); }); return true;
-          case CmpOp::Ne: run([&](uint32_t x, uint32_t y) { return cast(x) != cast(y); }); return true;
-          case CmpOp::Lt: run([&](uint32_t x, uint32_t y) { return cast(x) < cast(y); }); return true;
-          case CmpOp::Le: run([&](uint32_t x, uint32_t y) { return cast(x) <= cast(y); }); return true;
-          case CmpOp::Gt: run([&](uint32_t x, uint32_t y) { return cast(x) > cast(y); }); return true;
-          case CmpOp::Ge: run([&](uint32_t x, uint32_t y) { return cast(x) >= cast(y); }); return true;
-          default: return false;
-        }
-      };
-      const bool done = op.ty.is_signed() ? by([](uint32_t v) { return static_cast<int32_t>(v); })
-                                          : by([](uint32_t v) { return v; });
-      if (!done) return false;
-    }
+    if (!setp32_lanes(op.cmp, op.ty.is_float(), op.ty.is_signed(), a.data(), b.data(), m, W_, res)) return false;
     Mask& p = pred_slot(w, op.dst);
     p = (p & ~m) | (res & m);
     return true;
   }
 
+  // f32 fma over the active lanes, a NaN result the canonical one (see canon32). The SIMD kernel
+  // (vgpu/simd/simd.hpp: ffma_m) does the fma and the NaN canonicalisation in one pass; VGPU_SIMD=off runs the host
+  // FMA unit (or libm) and then the canonicalisation.
+  static void fma32_lanes(uint32_t* d, const uint32_t* a, const uint32_t* b, const uint32_t* c, Mask m,
+                          uint32_t width) {
+    if ((width == 32 || width == 64) && simd::enabled()) {
+      simd::kernels().ffma_m(d, a, b, c, m, width);
+      return;
+    }
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (g_hw_fma) {
+      fma_lanes_f32_hw(d, a, b, c, m, width);
+      canon_nan32_lanes(d, m, width);
+      return;
+    }
+#endif
+    for_active(m, width, [&](uint32_t l) { d[l] = canon32(std::fma(f32(a[l]), f32(b[l]), f32(c[l]))); });
+  }
+
   bool fast_fma(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpFma& op, Mask m) {
-    if (mem_.alu_fault_armed() || op.round != FRound::Nearest || op.sat || op.ftz || op.neg_ab || op.neg_c)
+    if (alu_armed() || op.round != FRound::Nearest || op.sat || op.ftz || op.neg_ab || op.neg_c)
       return false;
     if (op.ty.bits == 32) {
       if (op.dst.wide || !narrow_operand(op.a) || !narrow_operand(op.b) || !narrow_operand(op.c))
@@ -4161,74 +7056,68 @@ class Interpreter {
       const Lanes32& b = read_narrow(w, ins, op.b, sb);
       const Lanes32& c = read_narrow(w, ins, op.c, sc);
       uint32_t* d = dst32(w, op.dst.id, m);
-#if defined(__x86_64__) && defined(__GNUC__)
-      if (g_hw_fma) {
-        fma_lanes_f32_hw(d, a.data(), b.data(), c.data(), m, W_);
-        // A NaN result is the canonical one (see canon32).
-        for_active(m, W_, [&](uint32_t l) {
-          if ((d[l] & 0x7F800000u) == 0x7F800000u && (d[l] & 0x7FFFFFu)) d[l] = 0x7FFFFFFFu;
-        });
-        w.written32[op.dst.id] = 1;
-        return true;
-      }
-#endif
-      for_active(m, W_, [&](uint32_t l) { d[l] = canon32(std::fma(f32(a[l]), f32(b[l]), f32(c[l]))); });
+      fma32_lanes(d, a.data(), b.data(), c.data(), m, W_);
       w.written32[op.dst.id] = 1;
       return true;
     }
     if (op.ty.bits != 64 || !op.dst.wide) return false;
     Lanes sa, sb, sc;
-    const Lanes& a = read_wide(w, ctx, ins, op.a, sa);
-    const Lanes& b = read_wide(w, ctx, ins, op.b, sb);
+    // (The multiplicands in the order ptxas gives them, which decides a NaN; see OpFma::nan_swap_ab.)
+    const Lanes& a = read_wide(w, ctx, ins, op.nan_swap_ab ? op.b : op.a, sa);
+    const Lanes& b = read_wide(w, ctx, ins, op.nan_swap_ab ? op.a : op.b, sb);
     const Lanes& c = read_wide(w, ctx, ins, op.c, sc);
     uint64_t* d = dst64(w, op.dst.id, m);
 #if defined(__x86_64__) && defined(__GNUC__)
     if (g_hw_fma) {
-      fma_lanes_f64_hw(d, a.data(), b.data(), c.data(), m, W_);
+      fma_lanes_f64_best(d, a.data(), b.data(), c.data(), m, W_);
       w.written64[op.dst.id] = 1;
       return true;
     }
 #endif
-    for_active(m, W_, [&](uint32_t l) { d[l] = f64bits(std::fma(f64(a[l]), f64(b[l]), f64(c[l]))); });
+    for_active(m, W_, [&](uint32_t l) {
+      const double x = f64(a[l]), y = f64(b[l]), z = f64(c[l]);
+      d[l] = x != x || y != y || z != z ? ((y != y ? b[l] : z != z ? c[l] : a[l]) | 0x0008000000000000ull)
+                                        : simd::f64_result(std::fma(x, y, z), x, y, z);
+    });
     w.written64[op.dst.id] = 1;
     return true;
   }
 
+  static void float_bin32_lanes(FloatBinOp o, uint32_t* d, const uint32_t* a, const uint32_t* b, Mask m,
+                                uint32_t width) {
+    auto run = [&](auto f) {
+      for_active(m, width, [&](uint32_t l) { d[l] = canon32(f(f32(a[l]), f32(b[l]))); });
+    };
+    switch (o) {
+      case FloatBinOp::Add: run([](float x, float y) { return x + y; }); break;
+      case FloatBinOp::Sub: run([](float x, float y) { return x - y; }); break;
+      case FloatBinOp::Mul: run([](float x, float y) { return x * y; }); break;
+      case FloatBinOp::Div: run([](float x, float y) { return x / y; }); break;
+      case FloatBinOp::Min: for_active(m, width, [&](uint32_t l) { d[l] = ptx_min32(a[l], b[l]); }); break;
+      case FloatBinOp::Max: for_active(m, width, [&](uint32_t l) { d[l] = ptx_max32(a[l], b[l]); }); break;
+    }
+  }
+
   bool fast_float_bin(Warp& w, const Instr& ins, const OpFloatBin& op, Mask m) {
-    if (op.round != FRound::Nearest || op.nan_propagate || op.sat || op.xorsign_abs || op.ftz || op.approx || op.ty.bits != 32 || !op.ty.is_float() ||
-        op.dst.wide || !narrow_operand(op.a) || !narrow_operand(op.b) || mem_.alu_fault_armed())
+    if (op.round != FRound::Nearest || op.nan_propagate || op.sat || op.xorsign_abs || op.ftz || op.approx || op.full || op.ty.bits != 32 || !op.ty.is_float() ||
+        op.dst.wide || !narrow_operand(op.a) || !narrow_operand(op.b) || alu_armed())
       return false;
     Lanes32 sa, sb;
     const Lanes32& a = read_narrow(w, ins, op.a, sa);
     const Lanes32& b = read_narrow(w, ins, op.b, sb);
     uint32_t* d = dst32(w, op.dst.id, m);
-    auto run = [&](auto f) {
-      for_active(m, W_, [&](uint32_t l) { d[l] = canon32(f(f32(a[l]), f32(b[l]))); });
-    };
-    switch (op.op) {
-      case FloatBinOp::Add: run([](float x, float y) { return x + y; }); break;
-      case FloatBinOp::Sub: run([](float x, float y) { return x - y; }); break;
-      case FloatBinOp::Mul: run([](float x, float y) { return x * y; }); break;
-      case FloatBinOp::Div: run([](float x, float y) { return x / y; }); break;
-      case FloatBinOp::Min: for_active(m, W_, [&](uint32_t l) { d[l] = ptx_min32(a[l], b[l]); }); break;
-      case FloatBinOp::Max: for_active(m, W_, [&](uint32_t l) { d[l] = ptx_max32(a[l], b[l]); }); break;
-    }
+    float_bin32_lanes(op.op, d, a.data(), b.data(), m, W_);
     w.written32[op.dst.id] = 1;
     return true;
   }
 
   // 64-bit integer arithmetic: the address computations around every memory
   // access. 64-bit registers are read in place, never widened.
-  bool fast_int_bin64(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpIntBin& op, Mask m) {
-    if (op.carry_in || op.carry_out || op.sat || !op.dst.wide || op.op == IntBinOp::Div || op.op == IntBinOp::Rem)
-      return false;
-    Lanes sa, sb;
-    const Lanes& a = read_operand(w, ctx, ins, op.a, sa);
-    const Lanes& b = read_operand(w, ctx, ins, op.b, sb);
-    uint64_t* d = dst64(w, op.dst.id, m);
-    const bool sig = op.ty.is_signed();
-    auto run = [&](auto f) { for_active(m, W_, [&](uint32_t l) { d[l] = f(a[l], b[l]); }); };
-    switch (op.op) {
+  // The 64-bit integer operations of fast_int_bin64, over the active lanes. False for one it does not do.
+  static bool int_bin64_lanes(IntBinOp o, bool sig, uint64_t* d, const uint64_t* a, const uint64_t* b, Mask m,
+                              uint32_t width) {
+    auto run = [&](auto f) { for_active(m, width, [&](uint32_t l) { d[l] = f(a[l], b[l]); }); };
+    switch (o) {
       case IntBinOp::Add: run([](uint64_t x, uint64_t y) { return x + y; }); break;
       case IntBinOp::Sub: run([](uint64_t x, uint64_t y) { return x - y; }); break;
       case IntBinOp::Mul: run([](uint64_t x, uint64_t y) { return x * y; }); break;
@@ -4257,8 +7146,19 @@ class Interpreter {
           });
         else run([](uint64_t x, uint64_t y) { y = static_cast<uint32_t>(y); return y >= 64 ? 0 : x >> y; });
         break;
-      default: return false;
+      default: return false;   // Div and Rem
     }
+    return true;
+  }
+
+  bool fast_int_bin64(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpIntBin& op, Mask m) {
+    if (op.carry_in || op.carry_out || op.sat || !op.dst.wide || op.op == IntBinOp::Div || op.op == IntBinOp::Rem)
+      return false;
+    Lanes sa, sb;
+    const Lanes& a = read_operand(w, ctx, ins, op.a, sa);
+    const Lanes& b = read_operand(w, ctx, ins, op.b, sb);
+    uint64_t* d = dst64(w, op.dst.id, m);
+    if (!int_bin64_lanes(op.op, op.ty.is_signed(), d, a.data(), b.data(), m, W_)) return false;
     w.written64[op.dst.id] = 1;
     return true;
   }
@@ -4337,7 +7237,11 @@ class Interpreter {
       });
 #if defined(__x86_64__) && defined(__GNUC__)
     } else if (g_hw_fma) {
-      f16x2_fma_lanes_hw(d, a.data(), b.data(), c.data(), m, W_, halves);
+      // Nearest-even rounding only (as double_to_f16's bit path is): a directed mode somewhere takes the old lanes.
+      if ((W_ == 32 || W_ == 64) && simd::enabled() && g_directed_rounding.load(std::memory_order_relaxed) == 0)
+        simd::kernels().hfma2_m(d, a.data(), b.data(), c.data(), m, W_, static_cast<unsigned>(halves));
+      else
+        f16x2_fma_lanes_hw(d, a.data(), b.data(), c.data(), m, W_, halves);
 #endif
     } else {
       for_active(m, W_, [&](uint32_t l) {
@@ -4352,6 +7256,80 @@ class Interpreter {
       });
     }
     w.written32[op.dst.id] = 1;
+    return true;
+  }
+
+  // What a call's callee name makes it: one of the interpreter's builtins, or (Plain) a call to a device function,
+  // direct or indirect, or to vprintf. Decided by name alone, once per call instruction; the order of the tests is
+  // the order the dispatch of a call has always had.
+  enum class CallKind : uint8_t {
+    Unclassified = 0, AssertFail, Heap, Devrt, GetDevice, GetDeviceCount, GetLastError, SetLastError,
+    GraphSetConditional, GraphLaunch, HandleCreate, Succeeds, Plain
+  };
+  static uint8_t call_kind(const OpCall& op) {
+    const std::string& c = op.callee;
+    CallKind k = CallKind::Plain;
+    if (c == "__assertfail") k = CallKind::AssertFail;
+    else if (c == "malloc" || c == "free") k = CallKind::Heap;
+    else if (devrt::lookup(c) != devrt::Fn::None) k = CallKind::Devrt;
+    else if (c == "__cuda_syscall_cnpv2GetDevice" || c == "cnpGetDevice") k = CallKind::GetDevice;
+    else if (c == "__cuda_syscall_cnpv2GetDeviceCount" || c == "cnpGetDeviceCount") k = CallKind::GetDeviceCount;
+    else if (c == "__cuda_syscall_cnpv2GetLastError") k = CallKind::GetLastError;
+    else if (c == "__cuda_syscall_cnpv2SetLastError") k = CallKind::SetLastError;
+    else if (c == "cudaGraphSetConditional") k = CallKind::GraphSetConditional;
+    else if (c == "cudaGraphLaunch") k = CallKind::GraphLaunch;
+    else if (c == "__cuda_syscall_cnpv2StreamCreate" || c == "__cuda_syscall_cnpv2EventCreate")
+      k = CallKind::HandleCreate;
+    else if (c == "__cuda_syscall_cnpv2StreamDestroy" || c == "__cuda_syscall_cnpv2EventDestroy" ||
+             c == "__cuda_syscall_cnpv2EventRecord" || c == "__cuda_syscall_cnpv2StreamWaitEvent")
+      k = CallKind::Succeeds;
+    return static_cast<uint8_t>(k);
+  }
+
+  // st.param / ld.param of a call slot, over the lanes of `m`, for the sizes a scalar has: one move per lane with the
+  // width a constant (Slot::write and read switch on it for every lane). False -- nothing done -- when the slot is
+  // not laid out for it (the general loops then run, and drop what falls outside the slot as they always did).
+  bool slot_lanes_fit(const Warp::Slot& slot, uint32_t at, uint32_t nbytes) const {
+    return (nbytes == 1 || nbytes == 2 || nbytes == 4 || nbytes == 8) && uint64_t{at} + nbytes <= slot.size &&
+           slot.bytes.size() >= static_cast<size_t>(slot.size) * W_;
+  }
+  template <typename T>
+  static void store_slot_as(Warp::Slot& slot, uint32_t at, const Lanes& v, Mask m, uint32_t width) {
+    uint8_t* base = slot.bytes.data() + at;
+    const size_t stride = slot.size;
+    for_active(m, width, [&](uint32_t l) {
+      const T x = static_cast<T>(v[l]);
+      std::memcpy(base + l * stride, &x, sizeof(T));
+    });
+  }
+  template <typename T>
+  static void load_slot_as(const Warp::Slot& slot, uint32_t at, Lanes& r, Mask m, uint32_t width) {
+    const uint8_t* base = slot.bytes.data() + at;
+    const size_t stride = slot.size;
+    for_active(m, width, [&](uint32_t l) {
+      T x;
+      std::memcpy(&x, base + l * stride, sizeof(T));
+      r[l] = x;
+    });
+  }
+  bool store_slot_lanes(Warp::Slot& slot, uint32_t at, uint32_t nbytes, uint32_t bits, const Lanes& v, Mask m) {
+    if (!fast_enabled_ || bits != nbytes * 8 || !slot_lanes_fit(slot, at, nbytes)) return false;
+    switch (nbytes) {
+      case 1: store_slot_as<uint8_t>(slot, at, v, m, W_); break;
+      case 2: store_slot_as<uint16_t>(slot, at, v, m, W_); break;
+      case 4: store_slot_as<uint32_t>(slot, at, v, m, W_); break;
+      default: store_slot_as<uint64_t>(slot, at, v, m, W_); break;
+    }
+    return true;
+  }
+  bool load_slot_lanes(const Warp::Slot& slot, uint32_t at, uint32_t nbytes, Lanes& r, Mask m) {
+    if (!fast_enabled_ || !slot_lanes_fit(slot, at, nbytes)) return false;
+    switch (nbytes) {
+      case 1: load_slot_as<uint8_t>(slot, at, r, m, W_); break;
+      case 2: load_slot_as<uint16_t>(slot, at, r, m, W_); break;
+      case 4: load_slot_as<uint32_t>(slot, at, r, m, W_); break;
+      default: load_slot_as<uint64_t>(slot, at, r, m, W_); break;
+    }
     return true;
   }
 
@@ -4393,7 +7371,7 @@ class Interpreter {
       return;
     }
     if (const auto* op = std::get_if<OpActiveMask>(&ins.op)) {
-      require_warp32(ins, "activemask");
+      require_warp_le32(ins, "activemask");
       Lanes r;  // every active lane sees the same membership
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane)) r[lane] = m;
@@ -4472,6 +7450,37 @@ class Interpreter {
       }
       return;
     }
+    if (const auto* op = std::get_if<OpFloatMinMax3>(&ins.op)) {
+      // min/max of three f32 (sm_100): what the card's FMNMX3 does with the inputs in turn. A NaN input loses to a number (all three NaN: the
+      // last one's bits), of two zeros the min takes the negative one and the max the positive one; .NaN makes any NaN input the
+      // canonical NaN (so do three NaNs, as for FMNMX's two); .abs takes each input's magnitude first and .ftz flushes subnormal inputs.
+      Lanes _s_a, _s_b, _s_c;
+      const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
+      const Lanes& b = read_operand(w, ctx, ins, op->b, _s_b);
+      const Lanes& c = read_operand(w, ctx, ins, op->c, _s_c);
+      Lanes r;  // written for every active lane below
+      const auto load = [&](uint64_t bits) {
+        float f = std::bit_cast<float>(static_cast<uint32_t>(bits));
+        if (op->ftz && (std::bit_cast<uint32_t>(f) & 0x7F800000u) == 0) f = std::bit_cast<float>(std::bit_cast<uint32_t>(f) & 0x80000000u);
+        if (op->abs) f = std::fabs(f);
+        return f;
+      };
+      for (uint32_t lane = 0; lane < W_; ++lane)
+        if (m & (Mask{1} << lane)) {
+          float v = load(a[lane]);
+          bool nan = v != v;
+          for (const float x : {load(b[lane]), load(c[lane])}) {
+            nan = nan || x != x;
+            if (v != v) v = x;
+            else if (x != x) continue;
+            else if (v == 0 && x == 0) v = op->is_min ? (std::signbit(v) ? v : x) : (std::signbit(v) ? x : v);
+            else v = op->is_min ? std::min(v, x) : std::max(v, x);
+          }
+          r[lane] = (op->nan_propagate && nan) || v != v ? uint64_t{0x7FFFFFFFu} : uint64_t{std::bit_cast<uint32_t>(v)};
+        }
+      write_reg(w, op->dst, m, r, 32);
+      return;
+    }
     if (const auto* op = std::get_if<OpFloatBin>(&ins.op)) {
       Lanes _s_a;
       const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
@@ -4504,13 +7513,15 @@ class Interpreter {
           if (op->xorsign_abs) {
             // The smaller/larger magnitude, signed sign(a) ^ sign(b); a NaN
             // operand is ignored as in plain min/max (unless .NaN).
-            uint64_t v = float_bin(op->op, op->ty, av & ~sign, bvv & ~sign, op->nan_propagate);
+            uint64_t v = float_bin(op->op, op->ty, av & ~sign, bvv & ~sign, op->nan_propagate, op->nan_a_first);
             if (!float_is_nan(op->ty, v)) v = (v & ~sign) | ((av ^ bvv) & sign);
             r[lane] = v;
+          } else if ((op->approx || op->full) && vgpu::mufu::enabled()) {
+            r[lane] = div_unit32(static_cast<uint32_t>(av), static_cast<uint32_t>(bvv), op->full, op->ftz);
           } else if (op->approx) {
             r[lane] = div_approx32(static_cast<uint32_t>(av), static_cast<uint32_t>(bvv));
           } else {
-            r[lane] = float_bin(op->op, op->ty, av, bvv, op->nan_propagate);
+            r[lane] = float_bin(op->op, op->ty, av, bvv, op->nan_propagate, op->nan_a_first);
           }
           r[lane] = flush(r[lane]);
           if (op->sat) r[lane] = float_sat(op->ty, r[lane]);
@@ -4571,7 +7582,16 @@ class Interpreter {
           r[l] = canon32(ftz(std::fma(ftz(av), ftz(f32(b[l])), ftz(cv))));
         });
       else
-        for_active(m, W_, [&](uint32_t l) { r[l] = f64bits(std::fma(sa * f64(a[l]), f64(b[l]), sc * f64(c[l]))); });
+        for_active(m, W_, [&](uint32_t l) {
+          // The multiplicands in the order ptxas gives them (OpFma::nan_swap_ab): b's NaN, else c's, else a's, quieted (an RTX 3060).
+          const uint64_t am = op->nan_swap_ab ? b[l] : a[l], bm = op->nan_swap_ab ? a[l] : b[l];
+          const double av = f64(am), bv = f64(bm), cv = f64(c[l]);
+          if (std::isnan(av) || std::isnan(bv) || std::isnan(cv)) {
+            r[l] = (std::isnan(bv) ? bm : std::isnan(cv) ? c[l] : am) | 0x0008000000000000ull;
+            return;
+          }
+          r[l] = simd::f64_result(std::fma(sa * av, bv, sc * cv), av, bv, cv);
+        });
       if (op->round != FRound::Nearest) {
         std::fesetround(prev_round);
         g_directed_rounding.fetch_sub(1, std::memory_order_relaxed);
@@ -4679,6 +7699,7 @@ class Interpreter {
     }
     if (const auto* op = std::get_if<OpSelp>(&ins.op)) {
       Mask p = read_pred(w, ins, op->pred);
+      if (op->pred_negated) p = ~p;
       Lanes _s_a;
       const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
       Lanes _s_b;
@@ -4714,14 +7735,20 @@ class Interpreter {
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane)) {
           uint64_t prod;
-          if (op->is_signed)
-            prod = static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[lane])} *
-                                         int64_t{static_cast<int32_t>(b[lane])});
-          else
+          if (op->src_bits == 16) {
+            if (op->is_signed)
+              prod = static_cast<uint64_t>(int32_t{static_cast<int16_t>(a[lane])} * int32_t{static_cast<int16_t>(b[lane])});
+            else
+              prod = uint32_t{static_cast<uint16_t>(a[lane])} * uint32_t{static_cast<uint16_t>(b[lane])};
+          } else if (op->is_signed) {
+            prod = static_cast<uint64_t>(int64_t{static_cast<int32_t>(a[lane])} * int64_t{static_cast<int32_t>(b[lane])});
+          } else {
             prod = uint64_t{static_cast<uint32_t>(a[lane])} * uint64_t{static_cast<uint32_t>(b[lane])};
+          }
+          // Add in unsigned arithmetic, then truncate to the doubled source width for either signedness.
           r[lane] = prod + c[lane];
         }
-      write_reg(w, op->dst, m, r, 64);
+      write_reg(w, op->dst, m, r, op->src_bits * 2);
       return;
     }
     if (const auto* op = std::get_if<OpCvt>(&ins.op)) {
@@ -4881,6 +7908,67 @@ class Interpreter {
       exec_movmatrix(w, ctx, ins, *op, m);
       return;
     }
+    if (const auto* op = std::get_if<OpPackedInt>(&ins.op)) {
+      Lanes _s_a, _s_b;
+      const Lanes a = read_operand(w, ctx, ins, op->a, _s_a);
+      const Lanes b = op->kind == PackedIntOp::Neg ? Lanes{} : Lanes(read_operand(w, ctx, ins, op->b, _s_b));
+      Lanes r;
+      const uint32_t bits = op->lane_bits, n = 32 / bits;
+      const uint32_t mask = bits >= 32 ? ~0u : (1u << bits) - 1;   // one 32-bit lane for min/max.relu.s32
+      const int64_t lo = op->is_signed ? -(int64_t{1} << (bits - 1)) : 0,
+                    hi = op->is_signed ? (int64_t{1} << (bits - 1)) - 1 : (int64_t{1} << bits) - 1;
+      for (uint32_t lane = 0; lane < W_; ++lane) {
+        if (!(m & (Mask{1} << lane))) continue;
+        uint32_t out = 0;
+        for (uint32_t k = 0; k < n; ++k) {
+          const auto part = [&](uint64_t v) -> int64_t {
+            const uint32_t u = static_cast<uint32_t>(v >> (bits * k)) & mask;
+            return op->is_signed ? static_cast<int64_t>(static_cast<int32_t>(u << (32 - bits)) >> (32 - bits)) : u;
+          };
+          const int64_t x = part(a[lane]), y = op->kind == PackedIntOp::Neg ? 0 : part(b[lane]);
+          int64_t v = 0;
+          switch (op->kind) {
+            case PackedIntOp::Add: v = x + y; break;
+            case PackedIntOp::Sub: v = x - y; break;
+            case PackedIntOp::Neg: v = -x; break;
+            case PackedIntOp::Min: v = std::min(x, y); break;
+            case PackedIntOp::Max: v = std::max(x, y); break;
+            case PackedIntOp::Set: {
+              bool c = false;
+              switch (op->cmp) {
+                case CmpOp::Eq: c = x == y; break;
+                case CmpOp::Ne: c = x != y; break;
+                case CmpOp::Lt: c = x < y; break;
+                case CmpOp::Le: c = x <= y; break;
+                case CmpOp::Gt: c = x > y; break;
+                case CmpOp::Ge: c = x >= y; break;
+                default: break;
+              }
+              v = c ? mask : 0;
+              break;
+            }
+          }
+          if (op->sat) v = std::clamp(v, lo, hi);
+          if (op->relu && v < 0) v = 0;
+          out |= (static_cast<uint32_t>(v) & mask) << (bits * k);
+        }
+        r[lane] = out;
+      }
+      write_reg(w, op->dst, m, r, 32);
+      return;
+    }
+    if (const auto* op = std::get_if<OpF8x4Arith>(&ins.op)) {
+      exec_f8x4_arith(w, ctx, ins, *op, m);
+      return;
+    }
+    if (const auto* op = std::get_if<OpSpCompress>(&ins.op)) {
+      exec_spcompress(w, ctx, ins, *op, m);
+      return;
+    }
+    if (const auto* op = std::get_if<OpSpDecompress>(&ins.op)) {
+      exec_spdecompress(w, ctx, ins, *op, m);
+      return;
+    }
     if (const auto* op = std::get_if<OpWgmma>(&ins.op)) {
       require_warp32(ins, "wgmma");
       exec_wgmma(w, ctx, ins, *op, m);
@@ -4900,42 +7988,49 @@ class Interpreter {
       exec_mma(w, ctx, ins, *op, m);
       return;
     }
+    if (const auto* op = std::get_if<OpCoopMma>(&ins.op)) {
+      exec_coop_mma(w, ctx, ins, *op, m);
+      return;
+    }
     if (const auto* op = std::get_if<OpRedux>(&ins.op)) {
-      require_warp32(ins, "redux.sync");
+      require_warp_le32(ins, "redux.sync");
+      redux_check(ins, op->op, op->ty, "redux");
       Lanes _s_a;
       const Lanes& a = read_operand(w, ctx, ins, op->src, _s_a);
-      // Every participating lane contributes and every one receives the result.
-      // The active mask is the membership: a lane not executing this
-      // instruction is not in the warp's reduction.
-      bool first = true;
-      uint64_t acc = 0;
-      for (uint32_t lane = 0; lane < W_; ++lane) {
-        if (!(m & (Mask{1} << lane))) continue;
-        const uint64_t v = a[lane];
-        if (first) { acc = v; first = false; continue; }
-        switch (op->op) {
-          case ReduxOp::Add: acc = acc + v; break;
-          case ReduxOp::And: acc = acc & v; break;
-          case ReduxOp::Or: acc = acc | v; break;
-          case ReduxOp::Xor: acc = acc ^ v; break;
-          case ReduxOp::Min:
-            acc = op->ty.is_signed()
-                      ? static_cast<uint64_t>(std::min(narrow_s(acc, op->ty.bits),
-                                                       narrow_s(v, op->ty.bits)))
-                      : std::min(narrow_u(acc, op->ty.bits), narrow_u(v, op->ty.bits));
-            break;
-          case ReduxOp::Max:
-            acc = op->ty.is_signed()
-                      ? static_cast<uint64_t>(std::max(narrow_s(acc, op->ty.bits),
-                                                       narrow_s(v, op->ty.bits)))
-                      : std::max(narrow_u(acc, op->ty.bits), narrow_u(v, op->ty.bits));
-            break;
-        }
-      }
+      // Every participating lane contributes. The active mask is the membership: a lane not executing this
+      // instruction is not in the warp's reduction. The lanes are combined in increasing lane order (the form with a
+      // float type, a scan or a cluster is a frontend's, not PTX's; the order is what makes a float result the same
+      // on every run).
+      uint32_t cs = op->cluster ? op->cluster : W_;
+      if (cs > W_) cs = W_;
+      if (cs & (cs - 1))
+        ctx_fail(ins, -1, Err::InvalidValue, "a clustered reduction's cluster size must be a power of two; got " + std::to_string(cs));
+      const bool fl = op->ty.is_float();
       Lanes r;
-      for (uint32_t lane = 0; lane < W_; ++lane)
-        if (m & (Mask{1} << lane)) r[lane] = acc;
-      write_reg(w, op->dst, m, r, op->ty.bits);
+      for (uint32_t base = 0; base < W_; base += cs) {
+        bool first = true;
+        uint64_t acc = 0;
+        for (uint32_t lane = base; lane < base + cs && lane < W_; ++lane) {
+          if (!(m & (Mask{1} << lane))) continue;
+          const uint64_t v = fl ? mask_to_bits(a[lane], op->ty.bits) : a[lane];
+          switch (op->mode) {
+            case ReduxMode::Reduce: acc = first ? v : redux_combine(op->op, op->ty, acc, v); break;
+            case ReduxMode::Inclusive:
+              acc = first ? v : redux_combine(op->op, op->ty, acc, v);
+              r[lane] = acc;
+              break;
+            case ReduxMode::Exclusive:
+              r[lane] = first ? redux_identity(op->op, op->ty) : acc;
+              acc = first ? v : redux_combine(op->op, op->ty, acc, v);
+              break;
+          }
+          first = false;
+        }
+        if (op->mode == ReduxMode::Reduce)
+          for (uint32_t lane = base; lane < base + cs && lane < W_; ++lane)
+            if (m & (Mask{1} << lane)) r[lane] = acc;
+      }
+      write_reg(w, op->dst, m, r, fl && op->ty.bits == 16 ? 32u : op->ty.bits);
       return;
     }
     if (const auto* op = std::get_if<OpCvtPack>(&ins.op)) {
@@ -4977,6 +8072,7 @@ class Interpreter {
         // .satfinite: an overflow stops at the largest finite value.
         if (op->satfinite && !std::isnan(x) && (op->bf16 ? (h & 0x7FFF) == 0x7F80 : (h & 0x7FFF) == 0x7C00))
           h = (h & 0x8000) | (op->bf16 ? 0x7F7F : 0x7BFF);
+        if (op->pzo && (h & 0xFFFF) == 0x8000) h = 0;   // .pzo: a -0.0 result is +0.0
         return h & 0xFFFF;
       };
       for (uint32_t lane = 0; lane < W_; ++lane)
@@ -5008,6 +8104,7 @@ class Interpreter {
           else t = (x + 0x0FFFu + ((x >> 13) & 1u)) & ~0x1FFFu;          // ties to even
           // Rounding up can carry into the exponent and out to infinity.
           if (op->satfinite && (t & 0x7FFFFFFFu) >= 0x7F800000u) t = (t & 0x80000000u) | 0x7F7FE000u;
+          if (op->pzo && t == 0x80000000u) t = 0;   // .pzo: a -0.0 result is +0.0
           r[lane] = t;
         }
       write_reg(w, op->dst, m, r, 32);
@@ -5116,38 +8213,37 @@ class Interpreter {
       // The scale factor of value h (1 = the upper one): a ue8m0 byte.
       auto scale = [&](uint32_t lane, int h) {
         if (!sfl) return 1.0;
-        const uint32_t byte = ((*sfl)[lane] >> (8 * h)) & 0xFF;
+        const uint32_t byte = ((*sfl)[lane] >> (op->scaled_n1 ? 0 : 8 * h)) & 0xFF;
         return byte == 0xFF ? std::numeric_limits<double>::quiet_NaN() : std::ldexp(1.0, int(byte) - 127);
       };
       // One value to the narrow type (9.7.10.24's .relu and .satfinite).
       auto encode = [&](double v, uint32_t lane) -> uint32_t {
-        if (op->relu && v < 0) v = 0.0;
+        // Measured on an L4 (sm_89): .relu sends -0 and every negative to +0.
+        if (op->relu && !std::isnan(v) && std::signbit(v)) v = 0.0;
+        uint32_t code;
         switch (fmt) {
           case NarrowFmt::E4M3:
-          case NarrowFmt::E5M2: return double_to_fp8(v, f, op->satfinite);
+          case NarrowFmt::E5M2:
+            // .rz (PTX ISA 9.4): truncate onto the grid first; what is past the largest
+            // finite value is then the encoder's, as for .rn.
+            if (op->rz) v = trunc_to_grid(v, op->e5m2 ? 2 : 3, op->e5m2 ? 15 : 7);
+            code = double_to_fp8(v, f, op->satfinite);
+            return op->pzo && code == 0x80 ? 0u : code;
           case NarrowFmt::E2M3:
           case NarrowFmt::E3M2:
           case NarrowFmt::E2M1: {
-            // NaN goes to the positive largest normal (.satfinite).
             const int eb = fmt == NarrowFmt::E3M2 ? 3 : 2, mb = fmt == NarrowFmt::E2M3 ? 3 : fmt == NarrowFmt::E3M2 ? 2 : 1;
             const int bias = fmt == NarrowFmt::E3M2 ? 3 : 1;
-            if (std::isnan(v)) return (((1u << eb) - 1) << mb) | ((1u << mb) - 1);
-            return double_to_small_float(v, eb, mb, bias);
+            if (op->rz) v = trunc_to_grid(v, mb, bias);
+            code = exec::small_float_bits(v, eb, mb, bias);
+            return op->pzo && code == (1u << (eb + mb)) ? 0u : code;
           }
           case NarrowFmt::UE8M0: {
-            // 2^(code - 127), 0xFF NaN; .rz takes the power of two at or
-            // below, .rp the one at or above.
-            if (std::isnan(v)) return 0xFF;
-            if (v < 0)
+            const uint32_t code = exec::ue8m0_bits(v, op->rp, op->satfinite);
+            if (code == ~0u)
               ctx_fail(ins, static_cast<int>(lane), Err::UnsupportedPtx,
                        "cvt to ue8m0x2 of a negative value, which the ISA does not define");
-            if (v == 0) return 0;
-            if (std::isinf(v)) return op->satfinite ? 0xFE : 0xFF;
-            int e = std::ilogb(v);
-            if (op->rp && std::ldexp(1.0, e) != v) ++e;
-            if (e + 127 < 0) return 0;
-            if (e + 127 > 254) return op->satfinite ? 0xFE : 0xFF;
-            return static_cast<uint32_t>(e + 127);
+            return code;
           }
           case NarrowFmt::S2F6: {
             // An s8 in units of 2^-6; NaN to the positive largest.
@@ -5183,7 +8279,7 @@ class Interpreter {
               const uint64_t bits = (a[lane] >> (16 * h)) & 0xFFFF;
               v = op->bf16 ? bf16_to_double(bits) : f16_to_double(bits);
             }
-            if (fmt == NarrowFmt::S2F6) v /= scale(lane, h);
+            if (fmt == NarrowFmt::S2F6 || op->scaled_n1) v /= scale(lane, h);
             out |= uint64_t{encode(v, lane)} << (width * h);
           } else {
             double v = decode((a[lane] >> (width * h)) & ((1u << width) - 1)) * scale(lane, h);
@@ -5239,7 +8335,7 @@ class Interpreter {
       return;
     }
     if (const auto* op = std::get_if<OpElect>(&ins.op)) {
-      require_warp32(ins, "elect.sync");
+      require_warp_le32(ins, "elect.sync");
       Lanes _s_mm;
       const Lanes& mm = read_operand(w, ctx, ins, op->membermask, _s_mm);
       // One leader for the whole warp, not one per lane: every participating
@@ -5348,6 +8444,29 @@ class Interpreter {
       exec_tensormap_replace(w, ctx, ins, *op, m);
       return;
     }
+    if (const auto* op = std::get_if<OpTensormapQuery>(&ins.op)) {
+      // tensormap.query.alloc_class_large: "set to True only if the tensor-map object's allocation class has been set to
+      // large" -- the class bit tensormap.replace and the encoder keep (vgpu/exec/tensormap.hpp).
+      Lanes _s_a;
+      const Lanes& base = addr_base(w, ctx, ins, op->addr, _s_a);
+      // A parameter's or constant's address is already its generic one (see OpCvta).
+      const uint64_t sbase = op->space == Space::Param ? 0 : space_base(op->space);
+      Mask& p = pred_slot(w, op->dst);
+      for (uint32_t lane = 0; lane < W_; ++lane) {
+        if (!(m & (Mask{1} << lane))) continue;
+        const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op->addr.offset);
+        if (addr % 64) ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess, "a tensor map must be 64-byte aligned");
+        uint64_t q[16];
+        for (int i = 0; i < 16; ++i) q[i] = load_routed(w, ctx, ins, lane, addr + 8 * i, 8);
+        exec::TensorMap t;
+        if (!t.decode(q))
+          ctx_fail(ins, static_cast<int>(lane), Err::InvalidValue,
+                   "tensormap.query on 128 bytes that are not a tensor map made by cuTensorMapEncodeTiled (or a copy of one)");
+        if (t.alloc_large) p |= Mask{1} << lane;
+        else p &= ~(Mask{1} << lane);
+      }
+      return;
+    }
     if (const auto* op = std::get_if<OpTensormapCopy>(&ins.op)) {
       // A plain 128-byte copy; the proxy fence it carries orders it before
       // the tensor-map reads that follow, which here are ordinary loads.
@@ -5377,11 +8496,9 @@ class Interpreter {
       return;
     }
     if (const auto* op = std::get_if<OpMatch>(&ins.op)) {
-      require_warp32(ins, "match.sync");
+      require_warp_le32(ins, "match.sync");
       Lanes _s_a;
       const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
-      Lanes _s_mm;
-      const Lanes& mm = read_operand(w, ctx, ins, op->membermask, _s_mm);
       Lanes r;
       Mask all_agreed = 0;
       for (uint32_t lane = 0; lane < W_; ++lane) {
@@ -5389,7 +8506,8 @@ class Interpreter {
         // Participants are the lanes named by the member mask that are also
         // actually active. A lane listed in the mask but not executing cannot
         // contribute a value, and reading its stale register would invent one.
-        const Mask members = static_cast<Mask>(mm[lane]) & m;
+        // (The mask is not consulted: see sync_mask_groups.)
+        const Mask members = m;
         Mask same = 0;
         for (uint32_t o = 0; o < W_; ++o)
           if ((members & (Mask{1} << o)) && a[o] == a[lane]) same |= (Mask{1} << o);
@@ -5669,12 +8787,29 @@ class Interpreter {
           if (op->ty.is_float())
             r[lane] = float_sign_op(op->ty.bits, v[lane], op->ftz, /*negate=*/false);
           else {
-            int64_t x = op->ty.bits == 64 ? static_cast<int64_t>(v[lane])
-                                          : int64_t{static_cast<int32_t>(v[lane])};
+            // A 16-bit register may hold zeros above bit 15 (mov.b16, cvt.u16.u32), so the value is
+            // the low `bits` bits sign-extended, not the 32-bit register read as s32.
+            const uint32_t bits = op->ty.bits;
+            int64_t x = bits >= 64 ? static_cast<int64_t>(v[lane])
+                                   : static_cast<int64_t>(v[lane] << (64 - bits)) >> (64 - bits);
             r[lane] = static_cast<uint64_t>(x < 0 ? -x : x);
           }
         }
       write_reg(w, op->dst, m, r, op->ty.bits);
+      return;
+    }
+    if (const auto* op = std::get_if<OpLibm>(&ins.op)) {
+      if (!op->ty.is_float() || op->ty.is_bfloat() || (op->ty.bits != 16 && op->ty.bits != 32 && op->ty.bits != 64))
+        ctx_fail(ins, -1, Err::UnsupportedPtx, std::string("OpLibm ") + libm_name(op->fn) + " on a type that is not f16, f32 or f64");
+      Lanes _s_a, _s_b;
+      const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
+      const Lanes* b = libm_binary(op->fn) ? &read_operand(w, ctx, ins, op->b, _s_b) : nullptr;
+      Lanes r;  // written for every active lane below
+      for (uint32_t lane = 0; lane < W_; ++lane)
+        if (m & (Mask{1} << lane))
+          r[lane] = libm_eval(op->fn, op->ty.bits, a[lane], b ? (*b)[lane] : 0, op->ftz);
+      const uint32_t wbits = libm_int_result(op->fn) || op->ty.bits == 16 ? 32u : op->ty.bits;
+      write_reg(w, op->dst, m, r, wbits);
       return;
     }
     if (const auto* op = std::get_if<OpMath>(&ins.op)) {
@@ -5707,6 +8842,17 @@ class Interpreter {
             const int halves = op->packed ? 2 : 1;
             for (int h = 0; h < halves; ++h) {
               const uint64_t bits = (v[lane] >> (16 * h)) & 0xFFFF;
+              if (!op->exact && vgpu::mufu::enabled()) {
+                // The card's half-precision unit (MUFU.<op>.F16, vgpu/exec/mufu_model.hpp eval_f16: the single-precision unit on the
+                // exact float, cut toward zero to a half) and, for the bf16 forms (sm_90 and later), MUFU.<op>.BF16 (eval_bf16: the
+                // unit on the bfloat16 widened by a shift, the upper 16 bits of its result; measured on an H100).
+                static constexpr unsigned kFn[] = {vgpu::mufu::OpEx2, vgpu::mufu::OpLg2, vgpu::mufu::OpSin, vgpu::mufu::OpCos,
+                                                   vgpu::mufu::OpSqrt, vgpu::mufu::OpRsq, vgpu::mufu::OpRcp, vgpu::mufu::OpTanh};
+                const unsigned fn = kFn[static_cast<unsigned>(op->op)];
+                out |= static_cast<uint64_t>(is_bf ? vgpu::mufu::eval_bf16(fn, static_cast<uint32_t>(bits))
+                                                   : vgpu::mufu::eval_f16(fn, static_cast<uint32_t>(bits))) << (16 * h);
+                continue;
+              }
               const double y = apply(is_bf ? bf16_to_double(bits) : f16_to_double(bits));
               out |= (is_bf ? double_to_bf16(y) : double_to_f16(y)) << (16 * h);
             }
@@ -5734,7 +8880,7 @@ class Interpreter {
             } else {
               const double x = f64(v[lane]);
               volatile double one = 1.0;
-              r[lane] = f64bits(op->op == MathOp::Sqrt ? std::sqrt(x) : one / x);
+              r[lane] = simd::f64_result(op->op == MathOp::Sqrt ? std::sqrt(x) : one / x, x);
             }
             if (directed) {
               std::fesetround(prev);
@@ -5747,14 +8893,56 @@ class Interpreter {
             // rounded forms above -- so sqrt.approx.ftz of a negative
             // subnormal is -0, rsqrt's and lg2's are infinite, and a
             // reciprocal or ex2 too small to be normal is 0 (an RTX 3060's).
+            if (vgpu::mufu::enabled()) {
+              // The card's approximation, formed as ptxas forms it around the one instruction (approx32 below).
+              r[lane] = approx32(op->op, op->ftz, static_cast<uint32_t>(v[lane]), op->two_pi);
+              continue;
+            }
             float x = f32(v[lane]);
             if (op->ftz && std::fpclassify(x) == FP_SUBNORMAL) x = std::copysign(0.0f, x);
-            float y = static_cast<float>(apply(static_cast<double>(x)));
+            float y;
+            if (op->two_pi) {
+              // sin.approx.2pi.ftz and cos.approx.2pi.ftz: the angle is already in turns, the unit's own operand (MUFU flushes
+              // a subnormal one, and .ftz is required with .2pi).
+              const double angle = static_cast<double>(x) * 6.28318530717958647692;
+              y = static_cast<float>(op->op == MathOp::Sin ? std::sin(angle) : std::cos(angle));
+            } else if (op->op == MathOp::Sin || op->op == MathOp::Cos) {
+              // sin.approx and cos.approx take radians; the instruction ptxas makes of them (MUFU.SIN, MUFU.COS) takes turns, and
+              // ptxas puts `FMUL.RZ x, 0.15915494` (1 / 2pi as a float, rounded toward zero) in front of it. That product is what
+              // the SASS executor's MUFU sees, so it is formed here too: for an argument of many turns the rounding of the
+              // product decides the answer, and computing sin(x) itself gave another one than the same kernel's SASS.
+              float turns = mul_rz32(x, 0x1.45f306p-3f);
+              if (std::fpclassify(turns) == FP_SUBNORMAL) turns = std::copysign(0.0f, turns);   // (MUFU flushes its input)
+              const double angle = static_cast<double>(turns) * 6.28318530717958647692;
+              y = static_cast<float>(op->op == MathOp::Sin ? std::sin(angle) : std::cos(angle));
+            } else if (op->op == MathOp::Ex2 && !op->ftz && x < -126.0f) {
+              // ex2.approx.f32 without .ftz may give a subnormal, which MUFU.EX2 cannot (it flushes): ptxas makes it
+              // `MUFU.EX2(x * 0.5)` squared for x below -126, so the subnormal is the rounding of a product of two rounded
+              // halves and not the rounding of 2^x.
+              float half = static_cast<float>(std::exp2(static_cast<double>(x * 0.5f)));
+              if (std::fpclassify(half) == FP_SUBNORMAL) half = 0.0f;
+              y = half * half;
+            } else if (op->op == MathOp::Lg2 && !op->ftz && !(x >= std::numeric_limits<float>::min())) {
+              // lg2.approx.f32 without .ftz takes a subnormal, which MUFU.LG2 flushes to zero: ptxas makes it
+              // `MUFU.LG2(x * 2^24) + -24` for an x that is not at least the smallest normal number (a zero and a negative
+              // number go the same way and come out as they would have).
+              float scaled = x * 16777216.0f;
+              if (std::fpclassify(scaled) == FP_SUBNORMAL) scaled = std::copysign(0.0f, scaled);
+              y = static_cast<float>(std::log2(static_cast<double>(scaled))) + -24.0f;
+            } else {
+              y = static_cast<float>(apply(static_cast<double>(x)));
+            }
             if (op->ftz && std::fpclassify(y) == FP_SUBNORMAL) y = std::copysign(0.0f, y);
             r[lane] = canon32(y);
             continue;
           }
-          r[lane] = f64bits(apply(f64(v[lane])));
+          // The double-precision approximations are not the function at double precision. rcp.approx.ftz.f64 and
+          // rsqrt.approx.ftz.f64 are, as the PTX ISA documents them, a function of the upper 32 bits of the operand that leaves
+          // the lower 32 bits of the result zero (SASS: MUFU.RCP64H, MUFU.RSQ64H); the CUDA math library divides and takes roots
+          // by refining that value, and its last bits depend on it. rsqrt.approx.f64 is what ptxas expands it to.
+          if ((op->op == MathOp::Rcp || op->op == MathOp::Rsqrt) && op->ftz) r[lane] = approx64h(op->op == MathOp::Rsqrt, v[lane]);
+          else if (op->op == MathOp::Rsqrt) r[lane] = rsqrt_approx64(v[lane]);
+          else r[lane] = simd::f64_result(apply(f64(v[lane])), f64(v[lane]));
         }
       // A half result still occupies a 32-bit register, packed or not.
       alu_fault(r, m, op->ty.bits == 16 ? 16u : op->ty.bits);
@@ -5807,27 +8995,37 @@ class Interpreter {
       Lanes _s_v;
       const Lanes& v = read_operand(w, ctx, ins, op->src, _s_v);
       Lanes r;  // written for every active lane below
-      for (uint32_t lane = 0; lane < W_; ++lane)
-        if (m & (Mask{1} << lane)) {
-          uint64_t x = mask_to_bits(v[lane], op->ty.bits);
-          if (op->popc) {
-            r[lane] = static_cast<uint64_t>(__builtin_popcountll(x));
-          } else {
+      const uint32_t tb = op->ty.bits;
+      if (op->popc) {
+        const uint64_t keep = tb >= 64 ? ~uint64_t{0} : (uint64_t{1} << tb) - 1;
+        if (g_hw_popcnt) popc_lanes_hw(r.data(), v.data(), m, W_, keep);
+        else for_active(m, W_, [&](uint32_t l) { r[l] = popcount64_soft(v[l] & keep); });
+      } else if (tb >= 1 && tb <= 64) {
+        // The leading zeros of the value cut to the type's width: all of it, if it is zero.
+        const uint64_t keep = tb >= 64 ? ~uint64_t{0} : (uint64_t{1} << tb) - 1;
+        for_active(m, W_, [&](uint32_t l) {
+          const uint64_t x = v[l] & keep;
+          r[l] = x ? static_cast<uint32_t>(__builtin_clzll(x)) - (64u - tb) : tb;
+        });
+      } else {
+        for (uint32_t lane = 0; lane < W_; ++lane)
+          if (m & (Mask{1} << lane)) {
+            uint64_t x = mask_to_bits(v[lane], tb);
             uint32_t n = 0;
-            for (int i = static_cast<int>(op->ty.bits) - 1; i >= 0 && !(x & (1ull << i)); --i) ++n;
+            for (int i = static_cast<int>(tb) - 1; i >= 0 && !(x & (1ull << i)); --i) ++n;
             r[lane] = n;
           }
-        }
+      }
       write_reg(w, op->dst, m, r, 32);  // popc/clz always produce a .u32
       return;
     }
     if (const auto* op = std::get_if<OpShfl>(&ins.op)) {
-      require_warp32(ins, "shfl.sync");
+      require_warp_le32(ins, "shfl.sync");
       exec_shfl(w, ctx, ins, *op, m);
       return;
     }
     if (const auto* op = std::get_if<OpVote>(&ins.op)) {
-      require_warp32(ins, "vote/ballot");
+      require_warp_le32(ins, "vote/ballot");
       Mask p = read_pred(w, ins, op->src);
       if (op->negate_src) p = ~p;
       Mask voters = p & m;
@@ -5958,23 +9156,9 @@ class Interpreter {
         case FRound::PlusInf: std::fesetround(FE_UPWARD); break;
         case FRound::Nearest: break;
       }
-      auto flush = [&](float v) { return op->ftz && std::fpclassify(v) == FP_SUBNORMAL ? std::copysign(0.0f, v) : v; };
-      auto half = [](uint64_t v, int h) { return f32(static_cast<uint32_t>(v >> (32 * h))); };
+      const F32x2Op kind = op->fma ? F32x2Op::Fma : op->op == FloatBinOp::Add ? F32x2Op::Add : op->op == FloatBinOp::Sub ? F32x2Op::Sub : F32x2Op::Mul;
       for (uint32_t lane = 0; lane < W_; ++lane)
-        if (m & (Mask{1} << lane)) {
-          uint64_t out = 0;
-          for (int h = 0; h < 2; ++h) {
-            const float x = flush(half(a[lane], h)), y = flush(half(b[lane], h));
-            float v;
-            if (op->fma) v = std::fmaf(x, y, flush(half(c[lane], h)));
-            else if (op->op == FloatBinOp::Add) v = x + y;
-            else if (op->op == FloatBinOp::Sub) v = x - y;
-            else v = x * y;
-            v = flush(v);
-            out |= (f32bits(v) & 0xFFFFFFFFull) << (32 * h);
-          }
-          r[lane] = out;
-        }
+        if (m & (Mask{1} << lane)) r[lane] = f32x2_pair(kind, op->ftz, a[lane], b[lane], c[lane]);   // vgpu/exec/f32x2.hpp
       if (op->round != FRound::Nearest) {
         std::fesetround(prev_round);
         g_directed_rounding.fetch_sub(1, std::memory_order_relaxed);
@@ -6037,7 +9221,6 @@ class Interpreter {
     }
     if (const auto* op = std::get_if<OpWmmaMma>(&ins.op)) {
       require_warp32(ins, "wmma.mma");
-      if (g_fast_path.load(std::memory_order_relaxed) && fast_wmma_mma(w, *op, m)) return;
       exec_wmma_mma(w, ctx, ins, *op, m);
       return;
     }
@@ -6051,8 +9234,10 @@ class Interpreter {
       return;
     }
     if (const auto* op = std::get_if<OpPredBin>(&ins.op)) {
-      const Mask a = op->a_imm >= 0 ? (op->a_imm ? ~Mask{0} : 0) : read_pred(w, ins, op->a);
-      const Mask b = op->b_imm >= 0 ? (op->b_imm ? ~Mask{0} : 0) : read_pred(w, ins, op->b);
+      Mask a = op->a_imm >= 0 ? (op->a_imm ? ~Mask{0} : 0) : read_pred(w, ins, op->a);
+      Mask b = op->b_imm >= 0 ? (op->b_imm ? ~Mask{0} : 0) : read_pred(w, ins, op->b);
+      if (op->a_neg) a = ~a;
+      if (op->b_neg) b = ~b;
       Mask r = op->op == PredBinOp::And ? (a & b) : op->op == PredBinOp::Or ? (a | b) : (a ^ b);
       Mask& p = pred_slot(w, op->dst);
       p = (p & ~m) | (r & m);
@@ -6060,6 +9245,7 @@ class Interpreter {
     }
     if (const auto* op = std::get_if<OpNotPred>(&ins.op)) {
       Mask s = read_pred(w, ins, op->src);
+      if (op->src_neg) s = ~s;
       Mask& p = pred_slot(w, op->dst);
       p = (p & ~m) | (~s & m);
       return;
@@ -6071,15 +9257,19 @@ class Interpreter {
     // warp there wiped the waiting lanes' arguments (Boost.Math's ibetac, with
     // lanes of one warp in different series).
     if (const auto* op = std::get_if<OpDeclSlot>(&ins.op)) {
-      Warp::Slot& slot = w.slots[op->name];
+      Warp::Slot& slot = w.slots[op->id];
       slot.fit(op->size ? op->size : 8u, W_);
+      if (m == all_ && slot.bytes.size() == static_cast<size_t>(slot.size) * W_) {
+        std::memset(slot.bytes.data(), 0, slot.bytes.size());   // every lane's bytes: one run
+        return;
+      }
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane))
           std::memset(slot.bytes.data() + static_cast<size_t>(lane) * slot.size, 0, slot.size);
       return;
     }
     if (const auto* op = std::get_if<OpStSlot>(&ins.op)) {
-      Warp::Slot& slot = w.slots[op->slot];
+      Warp::Slot& slot = w.slots[op->id];
       const uint32_t nbytes = op->ty.bytes() ? op->ty.bytes() : 4u;
       // A slot written before it was declared (or wider than declared) grows
       // to fit rather than dropping the write silently.
@@ -6088,91 +9278,90 @@ class Interpreter {
         Lanes _s_v;
         const Lanes& v = read_operand(w, ctx, ins, op->srcs[e], _s_v);
         const uint32_t at = static_cast<uint32_t>(op->offset) + nbytes * static_cast<uint32_t>(e);
-        for (uint32_t lane = 0; lane < W_; ++lane)
-          if (m & (Mask{1} << lane)) slot.write(lane, at, nbytes, mask_to_bits(v[lane], op->ty.bits));
+        if (!store_slot_lanes(slot, at, nbytes, op->ty.bits, v, m))
+          for (uint32_t lane = 0; lane < W_; ++lane)
+            if (m & (Mask{1} << lane)) slot.write(lane, at, nbytes, mask_to_bits(v[lane], op->ty.bits));
       }
       return;
     }
     if (const auto* op = std::get_if<OpLdSlot>(&ins.op)) {
-      auto it = w.slots.find(op->slot);
+      auto it = w.slots.find(op->id);
       if (it == w.slots.end())
         ctx_fail(ins, -1, Err::UninitializedRegister, "call slot '" + op->slot + "' read before write");
       const uint32_t nbytes = op->ty.bytes() ? op->ty.bytes() : 4u;
       for (size_t e = 0; e < op->dsts.size(); ++e) {
         const uint32_t at = static_cast<uint32_t>(op->offset) + nbytes * static_cast<uint32_t>(e);
         Lanes r{};
-        for (uint32_t lane = 0; lane < W_; ++lane)
-          if (m & (Mask{1} << lane)) r[lane] = it->second.read(lane, at, nbytes);
+        if (!load_slot_lanes(it->second, at, nbytes, r, m))
+          for (uint32_t lane = 0; lane < W_; ++lane)
+            if (m & (Mask{1} << lane)) r[lane] = it->second.read(lane, at, nbytes);
         write_loaded(w, op->dsts[e], m, r, op->ty);
       }
       return;
     }
     if (const auto* op = std::get_if<OpCall>(&ins.op)) {
-      if (op->callee == "__assertfail") {
-        exec_assertfail(w, ctx, ins, *op, m);
-        return;
+      // The callee's name settles which builtin this is, and so it is read once: the first execution of a call
+      // classifies it (call_kind), and the rest go straight to the right case.
+      uint8_t kind = op->klass.get();
+      if (kind == 0) {
+        kind = call_kind(*op);
+        op->klass.set(kind);
       }
-      if (op->callee == "malloc" || op->callee == "free") {
-        exec_device_heap(w, ctx, ins, *op, m);
-        return;
-      }
-      // The device runtime's launch entry points, as the CUDA programming
-      // guide documents them for code generators ("Device-side Launch from
-      // PTX"); CUDA 12's CDP2 compiles to the __cudaCDP2 names.
-      if (op->callee == "__cudaCDP2GetParameterBufferV2" || op->callee == "cudaGetParameterBufferV2") {
-        exec_get_parameter_buffer(w, ctx, ins, *op, m);
-        return;
-      }
-      if (op->callee == "__cudaCDP2LaunchDeviceV2" || op->callee == "cudaLaunchDeviceV2") {
-        exec_launch_device(w, ctx, ins, *op, m);
-        return;
-      }
-      // Device-side cudaGetDevice and cudaGetDeviceCount: the device runtime
-      // library's wrappers call these driver entry points (CUDA 12's CDP2
-      // names, and CDP1's cnp ones), which write one int and return an error
-      // code. NanoVDB calls cudaGetDevice from a kernel.
-      if (op->callee == "__cuda_syscall_cnpv2GetDevice" || op->callee == "cnpGetDevice") {
-        exec_device_int_query(w, ctx, ins, *op, m, cfg_.device_ordinal);
-        return;
-      }
-      if (op->callee == "__cuda_syscall_cnpv2GetDeviceCount" || op->callee == "cnpGetDeviceCount") {
-        exec_device_int_query(w, ctx, ins, *op, m, cfg_.device_count);
-        return;
-      }
-      // Device-side streams and events (CUDA Samples' cdpSimpleQuicksort
-      // launches each child into a stream of its own). Child grids run here
-      // one after another in launch order, which every ordering these can
-      // ask for already satisfies: creation hands back a distinct handle,
-      // and destroying, recording and waiting have nothing left to do.
-      if (op->callee == "__cuda_syscall_cnpv2GetLastError") {
-        exec_device_get_last_error(w, *op, m);
-        return;
-      }
-      if (op->callee == "__cuda_syscall_cnpv2SetLastError") {
-        exec_device_set_last_error(w, ctx, ins, *op, m);
-        return;
-      }
-      // cudaGraphSetConditional(handle, value): nvcc leaves it a call to an
-      // external function of that name, which the driver supplies.
-      if (op->callee == "cudaGraphSetConditional") {
-        exec_graph_set_conditional(w, ins, *op, m);
-        return;
-      }
-      // Device-side cudaGraphLaunch(graphExec, stream): also a driver-supplied
-      // external, which the device runtime's header declares and no library
-      // defines.
-      if (op->callee == "cudaGraphLaunch") {
-        exec_device_graph_launch(w, ins, *op, m);
-        return;
-      }
-      if (op->callee == "__cuda_syscall_cnpv2StreamCreate" || op->callee == "__cuda_syscall_cnpv2EventCreate") {
-        exec_device_handle(w, ctx, ins, *op, m);
-        return;
-      }
-      if (op->callee == "__cuda_syscall_cnpv2StreamDestroy" || op->callee == "__cuda_syscall_cnpv2EventDestroy" ||
-          op->callee == "__cuda_syscall_cnpv2EventRecord" || op->callee == "__cuda_syscall_cnpv2StreamWaitEvent") {
-        write_call_result(w, *op, m, Lanes{}, 4);   // cudaSuccess
-        return;
+      switch (static_cast<CallKind>(kind)) {
+        case CallKind::AssertFail:
+          exec_assertfail(w, ctx, ins, *op, m);
+          return;
+        case CallKind::Heap:
+          exec_device_heap(w, ctx, ins, *op, m);
+          return;
+        // The device runtime's entry points -- the launch pair as the CUDA
+        // programming guide documents them for code generators ("Device-side
+        // Launch from PTX"), and the rest of cuda_device_runtime_api.h. CUDA 12's
+        // CDP2 compiles to the __cudaCDP2 names, CDP1 to the cuda ones.
+        case CallKind::Devrt:
+          exec_devrt(devrt::lookup(op->callee), w, ctx, ins, *op, m);
+          return;
+        // Device-side cudaGetDevice and cudaGetDeviceCount: the device runtime
+        // library's wrappers call these driver entry points (CUDA 12's CDP2
+        // names, and CDP1's cnp ones), which write one int and return an error
+        // code. NanoVDB calls cudaGetDevice from a kernel.
+        case CallKind::GetDevice:
+          exec_device_int_query(w, ctx, ins, *op, m, cfg_.device_ordinal);
+          return;
+        case CallKind::GetDeviceCount:
+          exec_device_int_query(w, ctx, ins, *op, m, cfg_.device_count);
+          return;
+        // Device-side streams and events (CUDA Samples' cdpSimpleQuicksort
+        // launches each child into a stream of its own). Child grids run here
+        // one after another in launch order, which every ordering these can
+        // ask for already satisfies: creation hands back a distinct handle,
+        // and destroying, recording and waiting have nothing left to do.
+        case CallKind::GetLastError:
+          exec_device_get_last_error(w, *op, m);
+          return;
+        case CallKind::SetLastError:
+          exec_device_set_last_error(w, ctx, ins, *op, m);
+          return;
+        // cudaGraphSetConditional(handle, value): nvcc leaves it a call to an
+        // external function of that name, which the driver supplies.
+        case CallKind::GraphSetConditional:
+          exec_graph_set_conditional(w, ins, *op, m);
+          return;
+        // Device-side cudaGraphLaunch(graphExec, stream): also a driver-supplied
+        // external, which the device runtime's header declares and no library
+        // defines.
+        case CallKind::GraphLaunch:
+          exec_device_graph_launch(w, ins, *op, m);
+          return;
+        case CallKind::HandleCreate:
+          exec_device_handle(w, ctx, ins, *op, m);
+          return;
+        case CallKind::Succeeds:
+          write_call_result(w, *op, m, Lanes{}, 4);   // cudaSuccess
+          return;
+        case CallKind::Plain:
+        case CallKind::Unclassified:
+          break;
       }
       if (op->indirect) {
         exec_indirect_call(w, ctx, ins, *op, m);
@@ -6196,6 +9385,10 @@ class Interpreter {
     }
     if (const auto* op = std::get_if<OpTex>(&ins.op)) {
       exec_tex(w, ctx, ins, *op, m);
+      return;
+    }
+    if (const auto* op = std::get_if<OpTxq>(&ins.op)) {
+      exec_txq(w, ctx, ins, *op, m);
       return;
     }
     if (const auto* op = std::get_if<OpSuld>(&ins.op)) {
@@ -6317,7 +9510,7 @@ class Interpreter {
       uint32_t min_lane = lane & segmask;
       uint32_t max_lane = (lane & segmask) | (cval & ~segmask);
       uint32_t j = lane;
-      bool pred;
+      bool pred = false;
       switch (op.mode) {
         case ShflMode::Up:
           // The ISA's pval = (j >= maxLane): for .up, c's clamp field is the
@@ -6339,8 +9532,12 @@ class Interpreter {
           pred = j <= max_lane;
           break;
       }
+      if (j >= W_) pred = false;   // a source past this warp's width (warps narrower than 32): out of range too
       if (!pred) j = lane;  // out-of-range source: the lane reads its own value
-      r[lane] = a[j & 0x1F];
+      // A source lane that is not running this shuffle gives 0, not what its
+      // register holds (an RTX 3060: lanes 0-15 of a diverged warp shuffling
+      // from lane 17 read 0).
+      r[lane] = (m >> (j & 0x1F)) & 1 ? a[j & 0x1F] : 0;
       if (pred) pred_out |= (Mask{1} << lane);
     }
     write_reg(w, op.dst, m, r, 32);
@@ -6387,37 +9584,24 @@ class Interpreter {
       // value in the low bits of its byte -- CUTLASS shifts e2m1 up by 2
       // itself before an mma -- or from 8 bytes of .s4, sign-extended.
       const uint32_t R = op.shape == LdmShape::M16N16 ? 16 : 8;
-      const uint32_t bits = op.fmt == LdmSrc::B6P32 ? 6 : op.fmt == LdmSrc::B8 ? 8 : 4;
+      exec::LdmRow fmt;
+      fmt.bits = op.fmt == LdmSrc::B6P32 ? 6 : op.fmt == LdmSrc::B8 ? 8 : 4;
+      fmt.sign4 = op.fmt == LdmSrc::S4;
       for (uint32_t mat = 0; mat < op.count; ++mat) {
         uint8_t tile[16][16] = {};
         for (uint32_t r = 0; r < R; ++r) {
           const uint32_t src_lane = mat * R + r;
           const uint64_t addr = row_addr(src_lane);
           uint8_t raw[16];
-          for (uint32_t b = 0; b < 16 * bits / 8; ++b)
+          for (uint32_t b = 0; b < fmt.bytes(); ++b)
             raw[b] = static_cast<uint8_t>(load_routed(w, ctx, ins, src_lane, addr + b, 1));
-          for (uint32_t c = 0; c < 16; ++c) {
-            uint32_t v = 0;
-            for (uint32_t k = 0; k < bits; ++k)
-              v |= ((raw[(c * bits + k) / 8] >> ((c * bits + k) % 8)) & 1u) << k;
-            if (op.fmt == LdmSrc::S4 && (v & 8)) v |= 0xF0;
-            tile[r][c] = static_cast<uint8_t>(v);
-          }
+          exec::ldm_unpack_row(raw, fmt, tile[r]);
         }
-        // Figures 108-109: lane t holds four consecutive columns of row t / 4
-        // (and of row t / 4 + 8 in its second register for 16x16), which for
-        // the transposed 16x16 are four stored rows at element t / 4.
         const uint32_t regs = R / 8;
         for (uint32_t rr = 0; rr < regs; ++rr) {
           Lanes out;
           for (uint32_t lane = 0; lane < W_; ++lane)
-            if (m & (Mask{1} << lane)) {
-              const uint32_t row = lane / 4 + 8 * rr, col0 = 4 * (lane % 4);
-              uint32_t word = 0;
-              for (uint32_t j = 0; j < 4; ++j)
-                word |= uint32_t{op.trans ? tile[col0 + j][row] : tile[row][col0 + j]} << (8 * j);
-              out[lane] = word;
-            }
+            if (m & (Mask{1} << lane)) out[lane] = exec::ldm_word(tile, lane, rr, op.trans);
           write_reg(w, op.dsts[mat * regs + rr], m, out, 32);
         }
       }
@@ -6449,6 +9633,165 @@ class Interpreter {
         }
       write_reg(w, op.dsts[mat], m, r, 32);
     }
+  }
+
+  // add, sub, mul and fma on four packed narrow floats (PTX ISA 9.7.6): each lane's operands decoded,
+  // combined exactly, and rounded to nearest-even into e5m2 or e4m3 (.satfinite clamps; without it an e4m3
+  // result past its largest finite value is NaN, an e5m2 one infinity). A sum of two values whose
+  // exponents are too far apart for a double breaks a rounding tie by the sign of what the double lost.
+  void exec_f8x4_arith(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpF8x4Arith& op, Mask m) {
+    Lanes sa, sb, sc;
+    const Lanes a = read_operand(w, ctx, ins, op.a, sa);
+    const Lanes b = read_operand(w, ctx, ins, op.b, sb);
+    const bool fma = op.kind == F8x4Op::Fma;
+    const Lanes c = fma ? Lanes(read_operand(w, ctx, ins, op.c, sc)) : Lanes{};
+    const Fp8Format& df = op.dfmt == NarrowFmt::E5M2 ? kE5M2 : kE4M3;
+    const auto element = [&](const F8x4Src& s, uint64_t reg, uint32_t i) -> double {
+      uint32_t code;
+      if (s.nibbles) code = static_cast<uint32_t>(reg >> (4 * i)) & 0xF;
+      else {
+        code = static_cast<uint32_t>(reg >> (8 * i)) & 0xFF;
+        if (s.padded_nibble) code &= 0xF;
+      }
+      switch (s.fmt) {
+        case NarrowFmt::E4M3: return fp8_to_double(code, kE4M3);
+        case NarrowFmt::E5M2: return fp8_to_double(code, kE5M2);
+        case NarrowFmt::E2M3: return small_float_value(code & 0x3F, 2, 3, 1);
+        case NarrowFmt::E3M2: return small_float_value(code & 0x3F, 3, 2, 3);
+        case NarrowFmt::E2M1: return small_float_value(code & 0xF, 2, 1, 1);
+        case NarrowFmt::UE8M0: return code == 0xFF ? std::numeric_limits<double>::quiet_NaN() : std::ldexp(1.0, int(code) - 127);
+        default: return 0.0;
+      }
+    };
+    Lanes r;
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      uint32_t out = 0;
+      for (uint32_t i = 0; i < 4; ++i) {
+        const double x = element(op.asrc, a[lane], i), y = element(op.bsrc, b[lane], i);
+        double v;
+        switch (op.kind) {
+          case F8x4Op::Add: v = x + y; break;
+          case F8x4Op::Sub: v = x - y; break;
+          case F8x4Op::Mul: v = x * y; break;
+          default: {
+            const double z = fp8_to_double((static_cast<uint32_t>(c[lane]) >> (8 * i)) & 0xFF, df);
+            const double p = x * y;   // exact: at most 8 bits by 8
+            v = p + z;
+            if (std::isfinite(p) && std::isfinite(z) && std::isfinite(v)) {   // the sum's rounding error, as a nudge
+              const double bb = v - p, err = (p - (v - bb)) + (z - bb);
+              if (err != 0) v = std::nextafter(v, err > 0 ? INFINITY : -INFINITY);
+            }
+          }
+        }
+        if (op.kind == F8x4Op::Add || op.kind == F8x4Op::Sub) {
+          if (std::isfinite(x) && std::isfinite(y) && std::isfinite(v)) {
+            const double yy = op.kind == F8x4Op::Sub ? -y : y;
+            const double bb = v - x, err = (x - (v - bb)) + (yy - bb);
+            if (err != 0) v = std::nextafter(v, err > 0 ? INFINITY : -INFINITY);
+          }
+        }
+        out |= double_to_fp8(v, df, op.satfinite) << (8 * i);
+      }
+      r[lane] = out;
+    }
+    write_reg(w, op.dst, m, r, 32);
+  }
+
+  // spcompress (PTX ISA 9.4, 9.7.10.30; figure 43): per thread, every group of four
+  // elements of `data` gives its two selected ones, in index order, to `cdata`
+  // and their indices to `mdata` (low bits first, group after group). The
+  // descriptor picks the selection (MAX, MAXABS, MIN, MINABS) and the element
+  // type. Where the ISA leaves a tie to the implementation, the lower index
+  // goes first; a NaN is always selected, and -0.0 is below +0.0.
+  void exec_spcompress(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpSpCompress& op, Mask m) {
+    std::vector<Lanes> data(op.data.size());
+    for (size_t i = 0; i < op.data.size(); ++i) {
+      Lanes scratch;
+      data[i] = read_operand(w, ctx, ins, op.data[i], scratch);
+    }
+    Lanes _s_desc;
+    const Lanes desc = read_operand(w, ctx, ins, op.spdesc, _s_desc);
+    std::vector<Lanes> cdata(op.cdata.size()), mdata(op.mdata.size());
+    const uint32_t per_reg = 32 / op.elem_bits, groups_per_unit = 8 / (op.elem_bits / 8) / 4;   // 2 for b8, 1 for b16
+    (void)per_reg;
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      const uint32_t d = static_cast<uint32_t>(desc[lane]);
+      const uint32_t sel = d & 3, type = (d >> 2) & 7;
+      TcType tt = TcType::U8;
+      if (op.elem_bits == 8) {
+        switch (type) {
+          case 0: tt = TcType::U8; break;
+          case 1: tt = TcType::S8; break;
+          case 2: tt = TcType::E5M2; break;
+          case 3: tt = TcType::E4M3; break;
+          case 4: tt = TcType::E3M2; break;
+          case 5: tt = TcType::E2M3; break;
+          default: ctx_fail(ins, static_cast<int>(lane), Err::InvalidValue, "spcompress: the descriptor's element type " + std::to_string(type) + " does not exist");
+        }
+      } else {
+        if (type > 1) ctx_fail(ins, static_cast<int>(lane), Err::InvalidValue, "spcompress.b16: the descriptor's element type must be 0 (.f16) or 1 (.bf16), not " + std::to_string(type));
+        tt = type == 0 ? TcType::F16 : TcType::BF16;
+      }
+      const uint32_t emask = op.elem_bits == 8 ? 0xFFu : 0xFFFFu;
+      uint64_t cbits[64] = {}, mbits[64] = {};   // the output streams, 32-bit words packed into 64
+      uint32_t cpos = 0, mpos = 0;
+      const uint32_t ngroups = op.num * groups_per_unit * 1;
+      for (uint32_t g = 0; g < ngroups; ++g) {
+        uint32_t code[4];
+        double val[4];
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t elem = g * 4 + j, bit = elem * op.elem_bits;
+          code[j] = static_cast<uint32_t>(data[bit / 32][lane] >> (bit % 32)) & emask;
+          val[j] = tc_decode(tt, code[j]);
+        }
+        uint32_t pick[2];
+        sp24_pick(val, sel, pick);
+        for (uint32_t k = 0; k < 2; ++k) {
+          const uint64_t cbit = uint64_t{cpos} * op.elem_bits, mbit = uint64_t{mpos} * op.idx_bits;
+          cbits[cbit / 32] |= uint64_t{code[pick[k]]} << (cbit % 32);
+          mbits[mbit / 32] |= uint64_t{pick[k]} << (mbit % 32);
+          ++cpos;
+          ++mpos;
+        }
+      }
+      for (size_t i = 0; i < op.cdata.size(); ++i) cdata[i][lane] = static_cast<uint32_t>(cbits[i]);
+      for (size_t i = 0; i < op.mdata.size(); ++i) mdata[i][lane] = static_cast<uint32_t>(mbits[i]);
+    }
+    for (size_t i = 0; i < op.cdata.size(); ++i) write_reg(w, op.cdata[i], m, cdata[i], 32);
+    for (size_t i = 0; i < op.mdata.size(); ++i) write_reg(w, op.mdata[i], m, mdata[i], 32);
+  }
+
+  // spdecompress (9.7.10.31; figure 44): iteration N of .num puts each of its n_src
+  // elements of `cdata` at the position `mdata` gives among n_target, the rest
+  // zero. All three operands are bit streams across their 32-bit registers,
+  // low bits first. An index past n_target is the ISA's implementation-specific
+  // case: here the element is dropped.
+  void exec_spdecompress(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpSpDecompress& op, Mask m) {
+    std::vector<Lanes> mdata(op.mdata.size()), cdata(op.cdata.size()), data(op.data.size());
+    for (size_t i = 0; i < op.mdata.size(); ++i) { Lanes s; mdata[i] = read_operand(w, ctx, ins, op.mdata[i], s); }
+    for (size_t i = 0; i < op.cdata.size(); ++i) { Lanes s; cdata[i] = read_operand(w, ctx, ins, op.cdata[i], s); }
+    const uint64_t emask = (uint64_t{1} << op.elem_bits) - 1, imask = (uint64_t{1} << op.idx_bits) - 1;
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      const auto bits_at = [&](const std::vector<Lanes>& v, uint64_t bit, uint32_t n) {
+        uint64_t x = 0;
+        for (uint32_t k = 0; k < n; ++k) x |= ((v[(bit + k) / 32][lane] >> ((bit + k) % 32)) & 1) << k;
+        return x;
+      };
+      std::vector<uint32_t> out(op.data.size(), 0);
+      for (uint32_t n = 0; n < op.num; ++n)
+        for (uint32_t s = 0; s < op.n_src; ++s) {
+          const uint64_t c = bits_at(cdata, (uint64_t{n} * op.n_src + s) * op.elem_bits, op.elem_bits) & emask;
+          const uint64_t idx = bits_at(mdata, (uint64_t{n} * op.n_src + s) * op.idx_bits, op.idx_bits) & imask;
+          if (idx >= op.n_target) continue;
+          const uint64_t at = (uint64_t{n} * op.n_target + idx) * op.elem_bits;
+          out[at / 32] |= static_cast<uint32_t>(c << (at % 32));
+        }
+      for (size_t i = 0; i < out.size(); ++i) data[i][lane] = out[i];
+    }
+    for (size_t i = 0; i < op.data.size(); ++i) write_reg(w, op.data[i], m, data[i], 32);
   }
 
   // stmatrix: the inverse. Every lane hands over two consecutive 16-bit elements
@@ -6571,35 +9914,145 @@ class Interpreter {
       coord[i] = read_operand(w, ctx, ins, op.coords[i], coord_scratch[i]);
     Lanes _s_lod;
     const Lanes* lod = op.level ? &read_operand(w, ctx, ins, op.lod, _s_lod) : nullptr;
+    // .grad: dPdx and dPdy, one operand per spatial coordinate (a 3D or cube texture's vectors carry a fourth,
+    // unused one).
+    std::array<Lanes, 3> ddx, ddy, ddx_scratch, ddy_scratch;
+    if (op.grad)
+      for (uint32_t i = 0; i < op.dims; ++i) {
+        ddx[i] = read_operand(w, ctx, ins, op.ddx[i], ddx_scratch[i]);
+        ddy[i] = read_operand(w, ctx, ins, op.ddy[i], ddy_scratch[i]);
+      }
+    std::array<Lanes, 3> offs;
+    std::array<Lanes, 3> offs_scratch;
+    const uint32_t noff = std::min<uint32_t>(3, static_cast<uint32_t>(op.offset.size()));
+    for (uint32_t i = 0; i < noff; ++i) offs[i] = read_operand(w, ctx, ins, op.offset[i], offs_scratch[i]);
+    // The depth-compare reference is read, so a bad register still faults, and
+    // otherwise has no effect: CUDA gives a texture no depth-compare state, and
+    // an RTX 3060 returns the plain fetch for tex and tld4 with a reference
+    // (measured, point and linear).
+    Lanes _s_dref;
+    if (op.has_dref) (void)read_operand(w, ctx, ins, op.dref, _s_dref);
 
     std::array<Lanes, 4> out;
+    // The lanes of a warp nearly always fetch from one texture: the table is searched for the first lane's handle
+    // and the descriptor kept for the lanes that follow with the same one.
+    uint64_t last_handle = 0;
+    const TextureDesc* last_desc = nullptr;
+    // The fetch of every lane: what does not change from lane to lane is set once, and what does is set by each lane
+    // (a fresh TexFetch per lane was an 80-byte `rep stos`, with its start-up cost, in front of every fetch).
+    TexFetch f;
+    f.dims = op.dims;
+    f.layered = indexed;
+    f.cube = cube;
+    f.float_coords = op.ctype.is_float();
+    // A half-precision result is the f32 one narrowed.
+    f.float_result = op.dtype.is_float();
+    f.explicit_lod = lod != nullptr;
+    f.gather = op.gather;
+    f.grad = op.grad;
     for (uint32_t lane = 0; lane < W_; ++lane) {
       if (!(m & (Mask{1} << lane))) continue;
-      const TextureDesc& d = texture_for(ins, static_cast<int>(lane), obj[lane], TexKind::Texture);
-      TexFetch f;
-      f.dims = op.dims;
-      f.layered = indexed;
-      f.cube = cube;
+      if (!last_desc || obj[lane] != last_handle) {
+        last_desc = &texture_for(ins, static_cast<int>(lane), obj[lane], TexKind::Texture);
+        last_handle = obj[lane];
+      }
+      const TextureDesc& d = *last_desc;
       f.layer = indexed ? static_cast<uint32_t>(coord[0][lane]) : 0;
       for (uint32_t i = 0; i < op.dims; ++i) f.coord[i] = static_cast<uint32_t>(coord[first + i][lane]);
-      f.float_coords = op.ctype.is_float();
-      f.float_result = op.dtype.is_float();
-      f.explicit_lod = lod != nullptr;
       if (lod)
         f.lod = op.ctype.is_float() ? static_cast<double>(f32((*lod)[lane]))
                                     : static_cast<double>(static_cast<int32_t>((*lod)[lane]));
-      f.gather = op.gather;
+      if (op.grad) {
+        for (uint32_t i = 0; i < op.dims; ++i) {
+          f.ddx[i] = static_cast<uint32_t>(ddx[i][lane]);
+          f.ddy[i] = static_cast<uint32_t>(ddy[i][lane]);
+        }
+      }
+      // Offsets are two's complement fields, as ptxas packs them into a
+      // register for the instruction: four bits for tex (-8..7, a register
+      // holding more wraps: measured), six for tld4 (to be measured).
+      for (uint32_t i = 0; i < noff; ++i) {
+        const uint32_t v = static_cast<uint32_t>(offs[i][lane]);
+        f.offset[i] = op.gather >= 0 ? static_cast<int32_t>((v & 63u) ^ 32u) - 32   // tld4: six bits
+                                     : static_cast<int32_t>((v & 15u) ^ 8u) - 8;
+      }
+      // A 1D texture's offset is one value, which ptxas hands the hardware as it is (an immediate
+      // sign-extended, a register whole) and which reads as three nibbles: the second is the row of
+      // the 2D texture a 1D one is, so a negative x offset (or one past 15) puts the fetch outside
+      // it (measured with immediates and registers on an RTX 3060).
+      if (op.geom == TexGeom::D1 && noff >= 1)
+        f.offset[1] = static_cast<int32_t>((static_cast<uint32_t>(offs[0][lane]) >> 4 & 15u) ^ 8u) - 8;
       uint32_t r[4];
       try {
-        fetch_texel(mem_, d, f, r);
+        texture_fetch(mem_, d, f, r);   // the shared entry: it resets the block cache and resolves .grad
       } catch (const Error& e) {
         rethrow_with_context(e, ins, static_cast<int>(lane));
       }
       for (uint32_t ch = 0; ch < 4; ++ch) out[ch][lane] = r[ch];
     }
     count_memory(Space::Global, 4 * 4, popcount_mask(m), /*is_store=*/false);
+    if (op.pred_dst.id != kNoReg) {   // resident: every texel is
+      Mask& p = pred_slot(w, op.pred_dst);
+      p |= m;
+    }
+    if (op.dtype.is_float() && op.dtype.bits == 16) {
+      // .f16: four halves, one per register; .f16x2: two registers of two.
+      for (uint32_t lane = 0; lane < W_; ++lane) {
+        if (!(m & (Mask{1} << lane))) continue;
+        uint64_t h[4];
+        for (uint32_t ch = 0; ch < 4; ++ch) h[ch] = double_to_f16(static_cast<double>(f32(static_cast<uint32_t>(out[ch][lane])))) & 0xFFFF;
+        if (op.f16x2) {
+          out[0][lane] = h[0] | (h[1] << 16);
+          out[1][lane] = h[2] | (h[3] << 16);
+        } else {
+          for (uint32_t ch = 0; ch < 4; ++ch) out[ch][lane] = h[ch];
+        }
+      }
+      for (uint32_t ch = 0; ch < op.dsts.size(); ++ch)
+        write_reg(w, op.dsts[ch], m, out[ch], op.f16x2 ? 32 : 16);
+      return;
+    }
     for (uint32_t ch = 0; ch < 4 && ch < op.dsts.size(); ++ch)
       write_reg(w, op.dsts[ch], m, out[ch], 32);
+  }
+
+  // txq: the size of a texture object, or of its mipmap level `lod`, as an RTX 3060 answers (measured, every
+  // array and resource kind, levels 0 to 5, 255 and 2^32-1):
+  //   - a level at or past the texture's count, or any level above 0 of one that has no mipmaps, is 0 0 0;
+  //   - width and height halve per level, down to 1; a 3D texture's depth halves too;
+  //   - a 1D texture is (width, 0, 0) from linear memory and (width, 1, 0) from a CUDA array;
+  //   - a layered 1D texture puts its layers in the height: (width, layers, 0); a layered 2D texture and a layered
+  //     cubemap have the layer count (cubemaps, not faces) as depth, and every level has all the layers;
+  //   - a plain 2D texture or a cubemap has depth 0.
+  static uint32_t txq_size(const TextureDesc& d, TxqQuery q, uint32_t level) {
+    const uint32_t levels = d.mip_levels ? d.mip_levels : 1u;
+    if (level >= levels) return 0;
+    auto halve = [&](uint32_t v) { return std::max<uint32_t>(1u, v >> std::min<uint32_t>(level, 31u)); };
+    switch (q) {
+      case TxqQuery::Width: return halve(d.width);
+      case TxqQuery::Height:
+        if (d.height) return halve(d.height);
+        if (d.layers) return d.layers;
+        return d.from_array ? 1u : 0u;
+      case TxqQuery::Depth:
+        if (d.layers && d.height) return d.layers;
+        if (d.layers || d.cubemap) return 0;
+        return d.depth ? halve(d.depth) : 0u;
+    }
+    return 0;
+  }
+
+  void exec_txq(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpTxq& op, Mask m) {
+    Lanes _s_obj, _s_lod;
+    const Lanes& obj = read_operand(w, ctx, ins, op.obj, _s_obj);
+    const Lanes* lod = op.level ? &read_operand(w, ctx, ins, op.lod, _s_lod) : nullptr;
+    Lanes out{};
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      const TextureDesc& d = texture_for(ins, static_cast<int>(lane), obj[lane], TexKind::Texture);
+      out[lane] = txq_size(d, op.query, lod ? static_cast<uint32_t>((*lod)[lane]) : 0u);
+    }
+    write_reg(w, op.dst, m, out, 32);
   }
 
   std::optional<uint64_t> surface_address(const Instr& ins, uint32_t lane, const TextureDesc& d,
@@ -6667,6 +10120,27 @@ class Interpreter {
     for (uint32_t lane = 0; lane < W_; ++lane) {
       if (!(m & (Mask{1} << lane))) continue;
       const TextureDesc& d = texture_for(ins, static_cast<int>(lane), obj[lane], TexKind::Surface);
+      if (op.formatted) {
+        // sust.p: x counts texels, not bytes, and the values become the surface's format.
+        uint32_t vals[4] = {0, 0, 0, 0};
+        for (size_t c = 0; c < op.srcs.size() && c < 4; ++c) vals[c] = static_cast<uint32_t>(src[c][lane]);
+        uint8_t texel[16];
+        const uint32_t nb = surface_pack_texel(d, vals, static_cast<uint32_t>(std::min<size_t>(op.srcs.size(), 4)), texel);
+        SurfaceAccess a;
+        a.dims = op.dims;
+        a.x = int64_t{static_cast<int32_t>(coord[0][lane])} * nb;
+        a.y = op.dims > 1 ? static_cast<int32_t>(coord[1][lane]) : 0;
+        a.z = op.dims > 2 ? static_cast<int32_t>(coord[2][lane]) : 0;
+        a.bytes = nb;
+        a.oob = op.oob;
+        try {
+          const std::optional<uint64_t> at = surface_at(d, a);
+          if (at) mem_.write(*at, texel, nb);
+        } catch (const Error& e) {
+          rethrow_with_context(e, ins, static_cast<int>(lane));
+        }
+        continue;
+      }
       const std::optional<uint64_t> base = surface_address(
           ins, lane, d, coord, op.dims, op.bytes * static_cast<uint32_t>(op.srcs.size()), op.layered, op.oob);
       if (!base) continue;   // .zero, out of range: the store is dropped
@@ -6781,7 +10255,10 @@ class Interpreter {
       // kinds.
       case MmaElem::E3M2: return small_float_value(static_cast<uint32_t>(reg >> (8 * slot)) & 0x3F, 3, 2, 3);
       case MmaElem::E2M3: return small_float_value(static_cast<uint32_t>(reg >> (8 * slot)) & 0x3F, 2, 3, 1);
-      case MmaElem::E2M1: return small_float_value(static_cast<uint32_t>(reg >> (8 * slot + 2)) & 0xF, 2, 1, 1);
+      // (An RTX PRO 6000 reads the byte's low six bits as an E2M3 for an E2M1 operand too -- the hash of a form
+      // with random bytes in the containers says so -- which is the same number when bits 0-1 and 6-7 are zero,
+      // as CUTLASS's and the ISA's layout leaves them.)
+      case MmaElem::E2M1: return small_float_value(static_cast<uint32_t>(reg >> (8 * slot)) & 0x3F, 2, 3, 1);
       case MmaElem::E2M1P: return small_float_value(static_cast<uint32_t>(reg >> (4 * slot)) & 0xF, 2, 1, 1);
       case MmaElem::S8:
       case MmaElem::U8: {
@@ -6800,8 +10277,271 @@ class Interpreter {
   // column 2t + i % 2. The m8n8kK shapes are the same with one register of
   // A and B and two elements of C. m8n8k4 f16 (Volta's) is four products at
   // once and has its own layouts.
+  // The dense f16, bf16 and tf32 forms of m16n8k8 / m16n8k16 / m16n8k4 (f32 or f16 accumulator, C and D alike) through the SIMD kernel the SASS
+  // engine's HMMA uses (vgpu/simd/simd.hpp: hmma): the fragments are read register by register exactly as the general form below reads them,
+  // gathered into the kernel's contiguous layout, and D is written the same way (alu_fault, write_reg). The kernel gives the general form's
+  // bits (tests/unit/test_simd.cpp, and test_mma_fast.cpp for this path against VGPU_FASTPATH=0). Returns false for any other form.
+  bool exec_mma_simd(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpMma& op, Mask m) {
+    if (!fast_enabled_ || W_ != 32 || !simd::enabled() || op.sparse || op.block_scale || op.m != 16 || op.acc_int || op.acc_f64 ||
+        op.b_type != op.ab_type || op.c_f16 != op.acc_f16)
+      return false;
+    const uint32_t kind = op.ab_type == MmaElem::F16 ? 0u : op.ab_type == MmaElem::BF16 ? 1u : op.ab_type == MmaElem::TF32 ? 2u : 3u;
+    if (kind == 3u) return false;
+    const uint32_t K = op.k, per_reg = kind == 2u ? 1u : 2u;
+    if (K == 0 || K > 16 || K % (4 * per_reg) != 0) return false;
+    const uint32_t a_regs = 16 * K / (32 * per_reg), b_regs = K * 8 / (32 * per_reg), c_regs = op.acc_f16 ? 2u : 4u;
+    if (op.a.size() != a_regs || op.b.size() != b_regs || op.c.size() != c_regs || op.d.size() != c_regs) return false;
+    alignas(32) uint32_t fa[4 * 32], fb[2 * 32], fc[4 * 32], out[4 * 32];
+    const auto gather = [&](const Reg& r, uint32_t* dst) { gather_words(w, ctx, ins, r, dst); };
+    for (uint32_t r = 0; r < a_regs; ++r) gather(op.a[r], fa + r * 32);
+    for (uint32_t r = 0; r < b_regs; ++r) gather(op.b[r], fb + r * 32);
+    for (uint32_t r = 0; r < c_regs; ++r) gather(op.c[r], fc + r * 32);
+    // (A Turing, Ampere or Ada device sums as an RTX 3060's tensor core does: chunked and truncated, see vgpu/exec/tc_ampere.hpp.)
+    simd::kernels().hmma(kind | vgpu::exec::tc86::kernel_kind_bits(profile_), K, op.acc_f16, fa, fb, fc, out);
+    for (uint32_t reg = 0; reg < c_regs; ++reg) scatter_words(w, op.d[reg], m, out + reg * 32, true);
+    return true;
+  }
+
+  // The rest of the dense and sparse mma.sync forms -- the f32 and f16 sums of f16, bf16, tf32, e4m3 and e5m2 operands that exec_mma_simd and the
+  // sm_86 sum do not take, the s8, u8, s4 and u4 products (also .sp), f64 and .b1 -- through the tile kernels and fragment code of
+  // vgpu/exec/tile_mma.hpp, which give the general form's bits (tests/unit/test_mma_tiles.cpp). Returns false, having changed nothing, for what
+  // it does not take: block scaling, sm_120's narrow-float tensor core, the sm_86 chunked sum, the other element types, a NaN in an f64 form.
+  __attribute__((noinline, section(".text.unlikely"))) bool exec_mma_tiles(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpMma& op, Mask m) {
+    if (!fast_enabled_ || W_ != 32 || !simd::enabled() || op.block_scale) return false;
+    const uint32_t M = op.m, K = op.k;
+    constexpr uint32_t kN = 8;
+    const auto frag_of = [](MmaElem t, bool is_signed, FragType* out) {
+      switch (t) {
+        case MmaElem::F16: *out = FragType::F16; return true;
+        case MmaElem::BF16: *out = FragType::BF16; return true;
+        case MmaElem::TF32: *out = FragType::TF32; return true;
+        case MmaElem::E4M3: *out = FragType::E4M3; return true;
+        case MmaElem::E5M2: *out = FragType::E5M2; return true;
+        case MmaElem::S8:
+        case MmaElem::U8: *out = is_signed ? FragType::S8 : FragType::U8; return true;
+        case MmaElem::S4:
+        case MmaElem::U4: *out = is_signed ? FragType::S4 : FragType::U4; return true;
+        default: return false;
+      }
+    };
+    const bool f64 = op.acc_f64, b1 = op.ab_type == MmaElem::B1;
+    FragType ta{}, tb{};
+    if (!f64 && !b1 && (!frag_of(op.ab_type, op.ab_signed, &ta) || !frag_of(op.b_type, op.b_signed, &tb))) return false;
+    if (f64 ? op.ab_type != MmaElem::F64 || op.b_type != MmaElem::F64 || !((M == 8 && K == 4) || (M == 16 && (K == 4 || K == 8 || K == 16)))
+        : b1 ? !op.acc_int || op.b_type != MmaElem::B1
+             : op.acc_int ? !frag_is_int(ta) || !frag_is_int(tb) || (M != 16 && M != 8) : frag_is_int(ta) || frag_is_int(tb) || M != 16)
+      return false;
+    if (op.acc_f16 && (op.acc_int || f64)) return false;
+    if (!f64 && !b1 && !op.acc_int) {
+      const auto sum86 = [](MmaElem t) { return t == MmaElem::F16 || t == MmaElem::BF16 || t == MmaElem::TF32; };
+      const auto narrow = [](MmaElem t) { return t == MmaElem::E4M3 || t == MmaElem::E5M2; };
+      if (vgpu::exec::tc86::applies(profile_) && !op.sparse && sum86(op.ab_type) && op.b_type == op.ab_type &&
+          K % (op.ab_type == MmaElem::TF32 ? 4 : 8) == 0)
+        return false;   // the chunked sum of an RTX 3060
+      if (op.sparse && sum86(op.ab_type) && op.b_type == op.ab_type && vgpu::exec::tc86::sparse_rule(profile_)) return false;   // the sparse forms' own sum (tc_forms.hpp)
+      if (profile_.cc_major == 12 && narrow(op.ab_type) && narrow(op.b_type) && !op.acc_f16) return false;   // sm_120's narrow-float sum
+      if (narrow(op.ab_type) && narrow(op.b_type) && !op.sparse &&
+          (vgpu::exec::tc86::fp8_rule(profile_) || vgpu::exec::tc86::fp8_via_f16(profile_)))
+        return false;   // the device's own FP8 sum (tc_fp8.hpp)
+    }
+    const uint32_t bits = b1 ? 1 : f64 ? 64 : frag_bits(ta), per_reg = f64 ? 1 : 32 / bits;
+    const uint32_t a_regs = (M * K / (op.sparse ? 2 : 1)) / (W_ * per_reg), b_regs = (K * kN) / (W_ * per_reg);
+    const uint32_t c_elems = M * kN / W_;
+    if (a_regs > 8 || b_regs > 8 || (f64 && (c_elems > 4 || a_regs > 8)) || op.a.size() != a_regs || op.b.size() != b_regs || op.c.size() != (op.c_f16 ? c_elems / 2 : c_elems) ||
+        op.d.size() != (op.acc_f16 ? c_elems / 2 : c_elems) || (op.sparse && (f64 || b1)))
+      return false;
+    alignas(32) uint32_t ra[8 * 32], rb[8 * 32], rc[4 * 32], rd[4 * 32], meta[32] = {};
+    uint32_t sel = 0;
+    const auto gather = [&](const Reg& r, uint32_t* dst) { gather_words(w, ctx, ins, r, dst); };
+    const auto gather64 = [&](const Reg& r, uint64_t* dst) {
+      Lanes _s;
+      const Lanes& v = read_operand(w, ctx, ins, Operand{RegOperand{r}}, _s);
+      for (uint32_t lane = 0; lane < 32; ++lane) dst[lane] = v[lane];
+    };
+    const auto scatter = [&](const uint32_t* src, uint32_t n, uint32_t bitsz, const uint64_t* wide) {
+      for (uint32_t reg = 0; reg < n; ++reg) {
+        if (bitsz == 32) {
+          scatter_words(w, op.d[reg], m, src + reg * 32, !op.acc_int);
+          continue;
+        }
+        Lanes r;
+        for (uint32_t lane = 0; lane < 32; ++lane)
+          if (m & (Mask{1} << lane)) r[lane] = wide[reg * 32 + lane];
+        if (!op.acc_int) alu_fault(r, m, bitsz);
+        write_reg(w, op.d[reg], m, r, bitsz);
+      }
+    };
+    if (f64) {
+      alignas(32) uint64_t a64[8 * 32], b64[4 * 32], c64[4 * 32], d64[4 * 32];
+      for (uint32_t r = 0; r < a_regs; ++r) gather64(op.a[r], a64 + 32 * r);
+      for (uint32_t r = 0; r < b_regs; ++r) gather64(op.b[r], b64 + 32 * r);
+      for (uint32_t r = 0; r < c_elems; ++r) gather64(op.c[r], c64 + 32 * r);
+      alignas(32) double A[16 * 16], B[16 * 8], C[16 * 8], D[16 * 8];
+      mma_f64_a_tile(M, K, a64, A);
+      mma_f64_b_tile(K, b64, B);
+      mma_f64_acc_to_tile(M, c64, C);
+      // (no host NaN: which payload a fused multiply-add keeps depends on its operand order)
+      for (uint32_t i = 0; i < M * K; ++i) if (A[i] != A[i]) return false;
+      for (uint32_t i = 0; i < K * kN; ++i) if (B[i] != B[i]) return false;
+      for (uint32_t i = 0; i < M * kN; ++i) if (C[i] != C[i]) return false;
+      const int prev_round = std::fegetround();
+      switch (op.rnd) {
+        case FRound::Nearest: std::fesetround(FE_TONEAREST); break;
+        case FRound::Zero: std::fesetround(FE_TOWARDZERO); break;
+        case FRound::MinusInf: std::fesetround(FE_DOWNWARD); break;
+        case FRound::PlusInf: std::fesetround(FE_UPWARD); break;
+      }
+      simd::kernels().tile_f64(M, kN, K, A, B, C, D);
+      std::fesetround(prev_round);
+      mma_f64_tile_to_acc(M, D, d64);
+      scatter(nullptr, c_elems, 64, d64);
+      return true;
+    }
+    for (uint32_t r = 0; r < a_regs; ++r) gather(op.a[r], ra + 32 * r);
+    for (uint32_t r = 0; r < b_regs; ++r) gather(op.b[r], rb + 32 * r);
+    for (uint32_t r = 0; r < op.c.size(); ++r) gather(op.c[r], rc + 32 * r);
+    if (op.sparse) {
+      Lanes _s;
+      const Lanes& mv = read_operand(w, ctx, ins, op.meta, _s);
+      for (uint32_t lane = 0; lane < 32; ++lane) meta[lane] = static_cast<uint32_t>(mv[lane]);
+      sel = static_cast<uint32_t>(std::get<ImmInt>(op.selector).value);
+    }
+    if (b1) {
+      mma_b1(M, K, op.b1_and, ra, rb, rc, rd);
+      scatter(rd, op.d.size(), 32, nullptr);
+      return true;
+    }
+    if (op.acc_int) {
+      alignas(32) int32_t Ai[16 * 128], Bi[128 * 8], Ci[16 * 8], Di[16 * 8];
+      mma_frag_a(ta, M, K, op.sparse, ra, meta, sel, nullptr, Ai);
+      mma_frag_b(tb, K, rb, nullptr, Bi);
+      if (M == 16) wgmma_acc_to_tile_i32(rc, kN, Ci);
+      else mma_acc8_to_tile_i32(rc, Ci);
+      // (.satfinite clamps after every 128 bits of K, not once at the end.)
+      simd::kernels().tile_i32(M, kN, K, Ai, Bi, Ci, kN, op.satfinite && !(profile_.numerics.tensor_int_sat_once && !op.sparse) ? 128 / bits : K, op.satfinite, Di, kN);
+      if (M == 16) wgmma_tile_to_acc_i32(Di, kN, rd);
+      else mma_tile_to_acc8_i32(Di, rd);
+      scatter(rd, op.d.size(), 32, nullptr);
+      return true;
+    }
+    alignas(32) float Af[16 * 64], Bf[64 * 8], Cf[16 * 8], Df[16 * 8];
+    mma_frag_a(ta, M, K, op.sparse, ra, meta, sel, Af, nullptr);
+    mma_frag_b(tb, K, rb, Bf, nullptr);
+    wgmma_acc_to_tile(rc, kN, op.c_f16, Cf);
+    simd::kernels().tile_f32c(M, kN, K, Af, Bf, Cf, kN, Df, kN);
+    wgmma_tile_to_acc(Df, kN, op.acc_f16, rd, true);
+    scatter(rd, op.d.size(), 32, nullptr);
+    return true;
+  }
+
+
+  // OpCoopMma: a cooperative-matrix multiply-add over the warp (include/vgpu/ptx/ast.hpp). Gather A, B and C out of the lanes' registers by
+  // the layout rules, fold the products in increasing k, scatter D.
+  static bool coop_is_float(CoopElem t) { return t == CoopElem::F16 || t == CoopElem::BF16 || t == CoopElem::F32; }
+  static uint32_t coop_bits(CoopElem t) {
+    switch (t) {
+      case CoopElem::S8: case CoopElem::U8: return 8;
+      case CoopElem::F16: case CoopElem::BF16: case CoopElem::S16: case CoopElem::U16: return 16;
+      default: return 32;
+    }
+  }
+  static float coop_to_float(CoopElem t, uint64_t v) {
+    switch (t) {
+      case CoopElem::F16: return simd::f16_to_f32(static_cast<uint16_t>(v));
+      case CoopElem::BF16: return simd::bf16_to_f32(static_cast<uint16_t>(v));
+      default: return std::bit_cast<float>(static_cast<uint32_t>(v));
+    }
+  }
+  static int32_t coop_to_int(CoopElem t, uint64_t v) {
+    switch (t) {
+      case CoopElem::S8: return static_cast<int8_t>(v);
+      case CoopElem::U8: return static_cast<uint8_t>(v);
+      case CoopElem::S16: return static_cast<int16_t>(v);
+      case CoopElem::U16: return static_cast<uint16_t>(v);
+      default: return static_cast<int32_t>(static_cast<uint32_t>(v));
+    }
+  }
+
+  void exec_coop_mma(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpCoopMma& op, Mask m) {
+    const uint32_t Wd = W_, M = op.m, N = op.n, K = op.k;
+    if (m != all_lanes(Wd))
+      ctx_fail(ins, -1, Err::UnsupportedPtx, "a cooperative-matrix multiply-add with only some lanes of the warp active (it is convergent)");
+    const bool fl = coop_is_float(op.a_type);
+    const bool c_ok = fl ? (op.c_type == CoopElem::F16 || op.c_type == CoopElem::F32) : (op.c_type == CoopElem::S32 || op.c_type == CoopElem::U32);
+    if (!M || !N || !K || N % Wd || (M * K) % Wd || coop_is_float(op.b_type) != fl || !c_ok)
+      ctx_fail(ins, -1, Err::UnsupportedPtx, "a cooperative-matrix multiply-add with a shape or element types the layout rules do not take");
+    const bool a_col = K % Wd == 0;
+    const uint32_t a_regs = M * K / Wd, b_regs = K * N / Wd, c_regs = M * N / Wd;
+    if (op.a.size() != a_regs || op.b.size() != b_regs || op.c.size() != c_regs || op.d.size() != c_regs)
+      ctx_fail(ins, -1, Err::UnsupportedPtx, "cooperative-matrix multiply-add register counts do not match the shape (a " + std::to_string(a_regs) + ", b " +
+                                                 std::to_string(b_regs) + ", c and d " + std::to_string(c_regs) + ")");
+    // element (r, c) of register slot s on lane l
+    auto a_pos = [&](uint32_t s, uint32_t l, uint32_t* r, uint32_t* c) {
+      if (a_col) { const uint32_t per = K / Wd; *r = s / per; *c = l + (s % per) * Wd; }
+      else { const uint32_t e = s * Wd + l; *r = e / K; *c = e % K; }
+    };
+    auto col_pos = [&](uint32_t cols, uint32_t s, uint32_t l, uint32_t* r, uint32_t* c) {
+      const uint32_t per = cols / Wd;
+      *r = s / per;
+      *c = l + (s % per) * Wd;
+    };
+    std::vector<float> Af, Bf, Cf;
+    std::vector<int32_t> Ai, Bi, Ci;
+    if (fl) { Af.resize(size_t{M} * K); Bf.resize(size_t{K} * N); Cf.resize(size_t{M} * N); }
+    else { Ai.resize(size_t{M} * K); Bi.resize(size_t{K} * N); Ci.resize(size_t{M} * N); }
+    auto gather = [&](const std::vector<Reg>& regs, uint32_t cols, bool colrule, CoopElem t, auto&& put) {
+      for (uint32_t s = 0; s < regs.size(); ++s) {
+        Lanes sc;
+        const Lanes& v = read_operand(w, ctx, ins, Operand{RegOperand{regs[s]}}, sc);
+        for (uint32_t l = 0; l < Wd; ++l) {
+          uint32_t r, c;
+          if (colrule) col_pos(cols, s, l, &r, &c);
+          else a_pos(s, l, &r, &c);
+          put(r, c, t, v[l]);
+        }
+      }
+    };
+    if (fl) {
+      gather(op.a, K, a_col, op.a_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Af[size_t{r} * K + c] = coop_to_float(t, v); });
+      gather(op.b, N, true, op.b_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Bf[size_t{r} * N + c] = coop_to_float(t, v); });
+      gather(op.c, N, true, op.c_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Cf[size_t{r} * N + c] = coop_to_float(t, v); });
+    } else {
+      gather(op.a, K, a_col, op.a_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Ai[size_t{r} * K + c] = coop_to_int(t, v); });
+      gather(op.b, N, true, op.b_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Bi[size_t{r} * N + c] = coop_to_int(t, v); });
+      gather(op.c, N, true, op.c_type, [&](uint32_t r, uint32_t c, CoopElem t, uint64_t v) { Ci[size_t{r} * N + c] = coop_to_int(t, v); });
+    }
+    // D = C + A * B, products folded in increasing k
+    if (fl) {
+      for (uint32_t r = 0; r < M; ++r)
+        for (uint32_t c = 0; c < N; ++c) {
+          float acc = Cf[size_t{r} * N + c];
+          for (uint32_t k = 0; k < K; ++k) acc = __builtin_fmaf(Af[size_t{r} * K + k], Bf[size_t{k} * N + c], acc);
+          Cf[size_t{r} * N + c] = acc;
+        }
+    } else {
+      for (uint32_t r = 0; r < M; ++r)
+        for (uint32_t c = 0; c < N; ++c) {
+          uint32_t acc = static_cast<uint32_t>(Ci[size_t{r} * N + c]);
+          for (uint32_t k = 0; k < K; ++k) acc += static_cast<uint32_t>(Ai[size_t{r} * K + k]) * static_cast<uint32_t>(Bi[size_t{k} * N + c]);
+          Ci[size_t{r} * N + c] = static_cast<int32_t>(acc);
+        }
+    }
+    for (uint32_t s = 0; s < op.d.size(); ++s) {
+      Lanes out;
+      for (uint32_t l = 0; l < Wd; ++l) {
+        uint32_t r, c;
+        col_pos(N, s, l, &r, &c);
+        if (fl) out[l] = op.c_type == CoopElem::F16 ? uint64_t{simd::f32_to_f16_bits(Cf[size_t{r} * N + c])} : uint64_t{std::bit_cast<uint32_t>(Cf[size_t{r} * N + c])};
+        else out[l] = static_cast<uint32_t>(Ci[size_t{r} * N + c]);
+      }
+      write_reg(w, op.d[s], m, out, coop_bits(op.c_type));
+    }
+  }
+
   void exec_mma(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpMma& op, Mask m) {
     if (op.m == 8 && op.ab_type == MmaElem::F16) return exec_mma_m8n8k4(w, ctx, ins, op, m);
+    if (exec_mma_simd(w, ctx, ins, op, m)) return;
+    if (exec_mma_tiles(w, ctx, ins, op, m)) return;
     constexpr uint32_t kN = 8;
     const uint32_t M = op.m, K = op.k;
     const uint32_t bits = mma_bits(op.ab_type);
@@ -6815,6 +10555,7 @@ class Interpreter {
       ctx_fail(ins, -1, Err::UnsupportedPtx, "mma fragment arity does not match the shape");
     // The largest shape is m16n8k256 (.b1): A 16 x 256, B 256 x 8.
     std::vector<double> A(size_t{M} * K, 0.0), B(size_t{K} * kN, 0.0);
+    std::vector<uint8_t> stored_at(op.sparse ? size_t{M} * K : 0, 0);   // the places a sparse A stores a value
     std::array<double, 16 * kN> C{};
     if (op.sparse) {
       // Sparse A (PTX ISA 9.7.16.6). Each K-wide row is cut into chunks --
@@ -6848,6 +10589,7 @@ class Interpreter {
             const uint32_t chunk = tid * cpr + (reg / 2) * 4 * cpr + e / stored;
             const uint32_t col = sparse_column(mma_bits(op.ab_type), K, sel, meta, row, chunk, e % stored);
             A[row * K + col] = mma_elem(op.ab_type, op.ab_signed, v[lane], e);
+            stored_at[row * K + col] = 1;
           }
         }
       }
@@ -6946,6 +10688,63 @@ class Interpreter {
     // integers accumulate exactly and then wrap or saturate; .b1 counts the
     // bits of A's row and B's column that .and/.xor leave set.
     std::array<double, 16 * kN> D{};
+    // The narrow-float tensor core of sm_120 (E4M3, E5M2, E3M2, E2M3, E2M1 and packed E2M1 operands, float accumulate).
+    const auto narrow_elem = [](MmaElem t) {
+      return t == MmaElem::E4M3 || t == MmaElem::E5M2 || t == MmaElem::E3M2 || t == MmaElem::E2M3 ||
+             t == MmaElem::E2M1 || t == MmaElem::E2M1P;
+    };
+    const bool narrow_tensor_core = profile_.cc_major == 12 && narrow_elem(op.ab_type) && narrow_elem(op.b_type) &&
+                                    !op.acc_int && !op.acc_f64 && !op.acc_f16;
+    // An RTX 3060's tensor core (sm_86) sums f16, bf16 and tf32 products in chunks (include/vgpu/exec/tc_ampere.hpp), not one at a time
+    // in f32: D for the whole tile first, then taken instead of the sequential sum below. Not the sparse, block-scaled or narrow forms.
+    const vgpu::exec::tc86::SumRule* const tc_rule = vgpu::exec::tc86::sum_rule(profile_);
+    // The e4m3 and e5m2 forms (vgpu/exec/tc_fp8.hpp): an Ada core's own sum, or, where ptxas lowers them to f16 and HMMA (Hopper, datacenter
+    // Blackwell), the f16 sum of the device; sm_120's plain FP8 sum (Fp8Sum::Sm120) is the same fp8_dot with its own numbers. A sm_120 profile
+    // that does not name one keeps the narrow-float core's branch below.
+    const auto fp8_elem = [](MmaElem t) { return t == MmaElem::E4M3 || t == MmaElem::E5M2; };
+    const bool fp8_forms = fp8_elem(op.ab_type) && fp8_elem(op.b_type) && !op.sparse && !op.block_scale && !op.acc_int && !op.acc_f64;
+    const vgpu::Fp8SumRule* const fp8_rule = fp8_forms ? vgpu::exec::tc86::fp8_rule(profile_) : nullptr;
+    const bool fp8_f16 = fp8_forms && tc_rule && K % 8 == 0 && vgpu::exec::tc86::fp8_via_f16(profile_);
+    const bool tc86_sum = (tc_rule && !op.sparse && !op.block_scale &&
+                           (op.ab_type == MmaElem::F16 || op.ab_type == MmaElem::BF16 || op.ab_type == MmaElem::TF32) &&
+                           op.b_type == op.ab_type && !op.acc_int && !op.acc_f64 && K % (op.ab_type == MmaElem::TF32 ? 4 : 8) == 0) ||
+                          fp8_f16;
+    std::array<float, 16 * kN> Dtc{};
+    // The sparse forms (f16, bf16, tf32) on a device with its own sum for them: the rule over the stored products (tc_forms.hpp).
+    const vgpu::exec::tc86::SumRule* const sp_rule =
+        op.sparse && !op.block_scale && (op.ab_type == MmaElem::F16 || op.ab_type == MmaElem::BF16 || op.ab_type == MmaElem::TF32) && op.b_type == op.ab_type &&
+                !op.acc_int && !op.acc_f64 && K <= 32
+            ? vgpu::exec::tc86::sparse_rule(profile_)
+            : nullptr;
+    std::array<double, 16 * kN> Dsp{};
+    if (sp_rule)
+      vgpu::exec::tc86::sparse_tile(*sp_rule, op.ab_type == MmaElem::TF32, op.ab_type == MmaElem::F16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide,
+                                    op.acc_f16, M, kN, K, A.data(), stored_at.data(), B.data(), C.data(), Dsp.data());
+    if (tc86_sum) {
+      std::array<float, 16 * 32> Af{};
+      std::array<float, 32 * kN> Bf{};
+      std::array<float, 16 * kN> Cf{};
+      // An FP8 form is, on these devices, two HMMA.16816 on f16 operands for K = 32 (the second starting from the first's result) that
+      // start from zero, and then the accumulator added on its own by an FADD (HADD2 for an f16 accumulator): not inside the sum. And ptxas
+      // splits K by bit 1 of the index, not in halves: the first takes k = 0 1 4 5 8 9 ..., the second k = 2 3 6 7 10 11 ... (the SASS of
+      // sm_90 and sm_100 says so, and the SASS engine runs it; the recorded B200 and H100 vectors agree).
+      uint32_t kmap[32];
+      for (uint32_t n = 0; n < K; ++n) kmap[n] = fp8_f16 && K == 32 ? (n < 16 ? (n / 2) * 4 + n % 2 : ((n - 16) / 2) * 4 + 2 + n % 2) : n;
+      for (uint32_t i = 0; i < M; ++i)
+        for (uint32_t n = 0; n < K; ++n) Af[i * K + n] = static_cast<float>(A[i * K + kmap[n]]);
+      for (uint32_t n = 0; n < K; ++n)
+        for (uint32_t j = 0; j < kN; ++j) Bf[n * kN + j] = static_cast<float>(B[kmap[n] * kN + j]);
+      for (uint32_t x = 0; x < M * kN; ++x) Cf[x] = static_cast<float>(C[x]);
+      const int emin = op.ab_type == MmaElem::F16 || fp8_f16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide;
+      const uint32_t step = fp8_f16 ? 16 : K;
+      const std::array<float, 16 * kN> zero{};
+      for (uint32_t k0 = 0; k0 < K; k0 += step)
+        vgpu::exec::tc86::mma(*tc_rule, op.ab_type == MmaElem::TF32, M, kN, step, emin, op.acc_f16, Af.data() + k0, K, Bf.data() + k0 * kN, kN,
+                              k0 ? Dtc.data() : fp8_f16 ? zero.data() : Cf.data(), kN, Dtc.data(), kN);
+      if (fp8_f16)
+        for (uint32_t x = 0; x < M * kN; ++x)
+          Dtc[x] = op.acc_f16 ? static_cast<float>(f16_to_double(double_to_f16(static_cast<double>(Cf[x]) + static_cast<double>(Dtc[x])))) : Cf[x] + Dtc[x];
+    }
     const int prev_round = std::fegetround();
     if (op.acc_f64) {
       switch (op.rnd) {
@@ -6969,7 +10768,7 @@ class Interpreter {
           // int4 elements -- not once at the end: an RTX 3060 (sm_86) gives
           // sat(sat(C + first half) + second half) for m16n8k32 int8 and
           // m16n8k64 int4, and one clamp for the 128-bit shapes.
-          const uint32_t block = op.satfinite ? 128 / bits : K;
+          const uint32_t block = op.satfinite && !(profile_.numerics.tensor_int_sat_once && !op.sparse) ? 128 / bits : K;
           int64_t acc = static_cast<int64_t>(C[i * kN + j]);
           for (uint32_t k0 = 0; k0 < K; k0 += block) {
             for (uint32_t k = k0; k < k0 + block && k < K; ++k)
@@ -6983,6 +10782,21 @@ class Interpreter {
           double acc = C[i * kN + j];
           for (uint32_t k = 0; k < K; ++k) acc = std::fma(A[i * K + k], B[k * kN + j], acc);
           D[i * kN + j] = acc;
+        } else if (fp8_rule) {
+          D[i * kN + j] = vgpu::exec::tc86::fp8_dot(*fp8_rule, op.acc_f16, op.ab_type == MmaElem::E5M2 ? vgpu::exec::tc86::kEminE5M2 : vgpu::exec::tc86::kEminE4M3,
+                                                    op.b_type == MmaElem::E5M2 ? vgpu::exec::tc86::kEminE5M2 : vgpu::exec::tc86::kEminE4M3,
+                                                    &A[i * K], 1, &B[j], kN, K, C[i * kN + j]);
+        } else if (narrow_tensor_core) {
+          // sm_120's narrow-float tensor core: the exact sum, rounded once toward zero (mma_narrow_sum).
+          double terms[256];
+          for (uint32_t k = 0; k < K; ++k)
+            terms[k] = op.block_scale ? (A[i * K + k] * SA[i][k / sblock]) * (B[k * kN + j] * SB[j][k / sblock])
+                                      : A[i * K + k] * B[k * kN + j];
+          D[i * kN + j] = static_cast<double>(vgpu::exec::mma_narrow_sum(terms, K, static_cast<float>(C[i * kN + j])));
+        } else if (tc86_sum) {
+          D[i * kN + j] = static_cast<double>(Dtc[i * kN + j]);
+        } else if (sp_rule) {
+          D[i * kN + j] = Dsp[i * kN + j];
         } else {
           float acc = static_cast<float>(C[i * kN + j]);
           if (op.block_scale)
@@ -7053,37 +10867,59 @@ class Interpreter {
       }
     };
     std::vector<Lanes> out(op.d.size(), Lanes{});
+    const bool tile = fast_enabled_ && simd::enabled();
     for (uint32_t q = 0; q < 4; ++q) {
-      double A[8][4] = {}, B[4][8] = {}, C[8][8] = {};
+      // (every element is a half or a float, so the products and sums are in f32 whichever way they are formed)
+      alignas(32) float A[8][4], B[4][8], C[8][8], D[8][8];
       for (uint32_t half = 0; half < 2; ++half)
         for (uint32_t t = 0; t < 4; ++t) {
           const uint32_t lane = half * 16 + q * 4 + t;
           const uint32_t hi = half * 4;
           for (uint32_t i = 0; i < 4; ++i) {
-            const double a = f16_to_double((av[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF);
-            const double b = f16_to_double((bv[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF);
+            const float a = static_cast<float>(f16_to_double((av[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF));
+            const float b = static_cast<float>(f16_to_double((bv[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF));
             if (op.a_row) A[t + hi][i] = a; else A[i + hi][t] = a;
             if (op.b_col) B[i][t + hi] = b; else B[t][i + hi] = b;
           }
           for (uint32_t i = 0; i < 8; ++i) {
             uint32_t r, c;
             cd_pos(lane, i, op.c_f16, &r, &c);
-            C[r][c] = op.c_f16 ? f16_to_double((cv[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF)
-                               : static_cast<double>(f32(cv[i][lane]));
+            C[r][c] = op.c_f16 ? static_cast<float>(f16_to_double((cv[i / 2][lane] >> (16 * (i % 2))) & 0xFFFF)) : f32(cv[i][lane]);
           }
         }
+      // D = C + A x B: each element its four products added in k order, each rounded to f32 first; or, on a device that has the Volta sum for
+      // this form, the four products and C in one step (vgpu/exec/tc_forms.hpp).
+      if (const vgpu::exec::tc86::SumRule* const vr = vgpu::exec::tc86::m8n8k4_rule(profile_)) {
+        vgpu::exec::tc86::form_tile(*vr, false, vgpu::exec::tc86::kEminF16, op.acc_f16, 8, 8, 4, &A[0][0], &B[0][0], &C[0][0], &D[0][0]);
+      } else if (!op.acc_f16 && vgpu::exec::tc86::m8n8k4_chain_c_last(profile_)) {
+        // ptxas's emulation on sm_80 and later: the four products first, in order, and C last, each add rounded to f32.
+        for (uint32_t r = 0; r < 8; ++r)
+          for (uint32_t c = 0; c < 8; ++c) {
+            float acc = A[r][0] * B[0][c];
+            for (uint32_t k = 1; k < 4; ++k) acc += A[r][k] * B[k][c];
+            D[r][c] = acc + C[r][c];
+          }
+      } else if (tile) {
+        simd::kernels().tile_f32(8, 8, 4, &A[0][0], &B[0][0], &C[0][0], 8, &D[0][0], 8);
+      } else {
+        for (uint32_t r = 0; r < 8; ++r)
+          for (uint32_t c = 0; c < 8; ++c) {
+            float acc = C[r][c];
+            for (uint32_t k = 0; k < 4; ++k) acc += A[r][k] * B[k][c];
+            D[r][c] = acc;
+          }
+      }
       for (uint32_t half = 0; half < 2; ++half)
         for (uint32_t t = 0; t < 4; ++t) {
           const uint32_t lane = half * 16 + q * 4 + t;
           for (uint32_t i = 0; i < 8; ++i) {
             uint32_t r, c;
             cd_pos(lane, i, op.acc_f16, &r, &c);
-            float acc = static_cast<float>(C[r][c]);
-            for (uint32_t k = 0; k < 4; ++k) acc += static_cast<float>(A[r][k]) * static_cast<float>(B[k][c]);
+            const float acc = D[r][c];
             if (op.acc_f16)
               out[i / 2][lane] |= (double_to_f16(acc) & 0xFFFF) << (16 * (i % 2));
             else
-              out[i][lane] = f32bits(acc);
+              out[i][lane] = canon32(acc);   // (a NaN is the canonical one, as in exec_mma)
           }
         }
     }
@@ -7092,6 +10928,22 @@ class Interpreter {
       write_reg(w, op.d[r], m, out[r], 32);
     }
   }
+
+  // The e4m3 / e5m2 sum of the device's wgmma (vgpu/exec/tc_fp8.hpp): null for every other form, a sparse one, and a device without one.
+  const vgpu::Fp8SumRule* wgmma_fp8_rule_of(const OpWgmma& op) const {
+    const auto fp8 = [](WgmmaElem t) { return t == WgmmaElem::E4M3 || t == WgmmaElem::E5M2; };
+    if (op.sparse || op.d_type == WgmmaAcc::S32 || !fp8(op.a_type) || !fp8(op.b_type)) return nullptr;
+    return vgpu::exec::tc86::wgmma_fp8_rule(profile_);
+  }
+  // The sum of the device's wgmma for f16, bf16 and tf32 operands (vgpu/exec/tc_forms.hpp): null for every other form, a sparse one, and a device
+  // without one.
+  const vgpu::exec::tc86::SumRule* wgmma_form_rule_of(const OpWgmma& op) const {
+    const bool wide = op.a_type == op.b_type && (op.a_type == WgmmaElem::F16 || op.a_type == WgmmaElem::BF16 || op.a_type == WgmmaElem::TF32);
+    if (op.sparse || op.d_type == WgmmaAcc::S32 || !wide || op.k > vgpu::exec::tc86::kFormMaxK) return nullptr;
+    return vgpu::exec::tc86::wgmma_rule(profile_);
+  }
+  static int wgmma_form_emin(WgmmaElem t) { return t == WgmmaElem::F16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide; }
+  static int wgmma_fp8_emin(WgmmaElem t) { return t == WgmmaElem::E5M2 ? vgpu::exec::tc86::kEminE5M2 : vgpu::exec::tc86::kEminE4M3; }
 
   // ---- Hopper warpgroup MMA (wgmma, sm_90a) ----
   //
@@ -7141,6 +10993,164 @@ class Interpreter {
     return 0.0;
   }
 
+  static bool wgmma_tile_elem(WgmmaElem t, TileElem* out) {
+    switch (t) {
+      case WgmmaElem::F16: *out = TileElem::F16; return true;
+      case WgmmaElem::BF16: *out = TileElem::BF16; return true;
+      case WgmmaElem::TF32: *out = TileElem::TF32; return true;
+      case WgmmaElem::E4M3: *out = TileElem::E4M3; return true;
+      case WgmmaElem::E5M2: *out = TileElem::E5M2; return true;
+      case WgmmaElem::S8: *out = TileElem::S8; return true;
+      case WgmmaElem::U8: *out = TileElem::U8; return true;
+      default: return false;
+    }
+  }
+
+  // exec_wgmma through the SIMD tile kernels (vgpu/simd/simd.hpp: tile_f32, tile_i32): the operands are decoded once into float (or
+  // int32) tiles -- the shared-memory ones by the first warp of the group, into the snapshot, as the general form reads them -- and each
+  // warp's 16 rows are one kernel call. The kernels sum in k order with every product rounded and then added, as the general form's
+  // loop does, so the bits are the same (tests/unit/test_tile_mma.cpp). Returns false, having changed nothing, for what it does not take
+  // (.b1, a scale other than +-1, shared memory it cannot read directly -- another CTA's, out of range, watched by the race detector or
+  // by an armed fault); exec_wgmma then runs the general form, which also raises that form's errors.
+  __attribute__((noinline, section(".text.unlikely"))) bool exec_wgmma_fast(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWgmma& op, Mask m, uint32_t warp_index) {
+    const uint32_t N = op.n, K = op.k;
+    if (W_ != 32 || (op.scale_a != 1 && op.scale_a != -1) || (op.scale_b != 1 && op.scale_b != -1) || N == 0 || N % 8 || N > 256 || K == 0 ||
+        K > 64)
+      return false;
+    TileElem ta, tb;
+    const bool int_form = op.d_type == WgmmaAcc::S32, f16_acc = op.d_type == WgmmaAcc::F16;
+    if (!wgmma_tile_elem(op.a_type, &ta) || !wgmma_tile_elem(op.b_type, &tb) || tile_elem_is_int(ta) != int_form ||
+        tile_elem_is_int(tb) != int_form)
+      return false;
+    const uint32_t nregs = f16_acc ? N / 4 : N / 2;   // accumulator registers
+    if (op.d.size() != nregs) return false;
+    const bool neg_a = op.scale_a < 0, neg_b = op.scale_b < 0;
+    const uint32_t group = warp_index / 4, row0 = (warp_index % 4) * 16;
+    const uint32_t Kp = op.sparse ? K / 2 : K;
+    const uint32_t abits = 8 * tile_elem_bytes(ta);
+    const std::pair<uint32_t, uint64_t> key{group, w.wgmma_issued};
+    auto it = ctx.wgmma->pending.find(key);
+    if (it == ctx.wgmma->pending.end()) {
+      // The first warp of the group reads the shared-memory operands, for all four.
+      if (ctx.shadow || !ctx.shared || mem_.shared_fault_armed()) return false;
+      WgmmaSnapshot snap;
+      snap.fast = true;
+      const uint8_t* const smem = ctx.shared->data();
+      const size_t size = ctx.shared->size();
+      if (!op.a_regs) {
+        Lanes _s;
+        const Lanes& dv = read_operand(w, ctx, ins, op.a_desc, _s);
+        const WgmmaDesc d = decode_wgmma_desc(ins, dv[0]);
+        if (int_form) {
+          snap.Ai.resize(size_t{64} * Kp);
+          if (!wgmma_read_i32(smem, size, d, op.trans_a == 0, ta, 64, Kp, neg_a, false, ~uint64_t{0}, snap.Ai.data())) return false;
+        } else {
+          snap.Af.resize(size_t{64} * Kp);
+          if (!wgmma_read_f32(smem, size, d, op.trans_a == 0, ta, 64, Kp, neg_a, false, ~uint64_t{0}, snap.Af.data())) return false;
+        }
+      }
+      Lanes _s;
+      const Lanes& dv = read_operand(w, ctx, ins, op.b_desc, _s);
+      const WgmmaDesc d = decode_wgmma_desc(ins, dv[0]);
+      if (int_form) {
+        snap.Bi.resize(size_t{K} * N);
+        if (!wgmma_read_i32(smem, size, d, op.trans_b == 0, tb, N, K, neg_b, true, ~uint64_t{0}, snap.Bi.data())) return false;
+      } else {
+        snap.Bf.resize(size_t{K} * N);
+        if (!wgmma_read_f32(smem, size, d, op.trans_b == 0, tb, N, K, neg_b, true, ~uint64_t{0}, snap.Bf.data())) return false;
+      }
+      it = ctx.wgmma->pending.emplace(key, std::move(snap)).first;
+    } else if (!it->second.fast) {
+      return false;
+    }
+    ++w.wgmma_issued;
+    WgmmaSnapshot& snap = it->second;
+
+    // Sparse A: half of each row stored, placed by this warp's metadata (as mma.sp does for an m16n8kK).
+    uint32_t sp_meta[32] = {};
+    uint32_t sp_sel = 0;
+    if (op.sparse) {
+      Operand mo = op.sp_meta;
+      if (const auto* r = std::get_if<RegOperand>(&mo)) gather_words(w, ctx, ins, r->reg, sp_meta);
+      else {
+        Lanes _s;
+        const Lanes& mv = read_operand(w, ctx, ins, mo, _s);
+        for (uint32_t lane = 0; lane < 32; ++lane) sp_meta[lane] = static_cast<uint32_t>(mv[lane]);
+      }
+      sp_sel = static_cast<uint32_t>(std::get<ImmInt>(op.sp_sel).value);
+    }
+    thread_local std::vector<float> Af;
+    thread_local std::vector<int32_t> Ai;
+    // A, this warp's 16 x K slice.
+    if (int_form) Ai.resize(size_t{16} * K);
+    else Af.resize(size_t{16} * K);
+    if (op.a_regs) {
+      // mma.m16n8kK's A fragment (mma.sp's, sparse), in the four registers.
+      alignas(32) uint32_t ra[4 * 32];
+      for (uint32_t reg = 0; reg < 4; ++reg) gather_words(w, ctx, ins, op.a[reg], ra + reg * 32);
+      mma_frag_a(frag_type_of(ta), 16, K, op.sparse, ra, sp_meta, sp_sel, int_form ? nullptr : Af.data(), int_form ? Ai.data() : nullptr, neg_a);
+    } else {
+      if (int_form ? snap.Ai.empty() : snap.Af.empty())
+        ctx_fail(ins, -1, Err::UnsupportedPtx,
+                 "the warps of a warpgroup disagree on whether this wgmma's A is in registers or "
+                 "shared memory");
+      if (op.sparse) {
+        // (the stored elements are 32-bit values either way: a float's bits or an int32)
+        if (int_form) wgmma_sparse_expand(abits, K, sp_sel, sp_meta, reinterpret_cast<const uint32_t*>(&snap.Ai[size_t{row0} * Kp]), reinterpret_cast<uint32_t*>(Ai.data()));
+        else wgmma_sparse_expand(abits, K, sp_sel, sp_meta, reinterpret_cast<const uint32_t*>(&snap.Af[size_t{row0} * Kp]), reinterpret_cast<uint32_t*>(Af.data()));
+      } else if (int_form) {
+        std::memcpy(Ai.data(), &snap.Ai[size_t{row0} * K], size_t{16} * K * sizeof(int32_t));
+      } else {
+        std::memcpy(Af.data(), &snap.Af[size_t{row0} * K], size_t{16} * K * sizeof(float));
+      }
+    }
+    Mask keep_d = all_;
+    if (const auto* imm = std::get_if<ImmInt>(&op.scale_d)) {
+      keep_d = imm->value ? all_ : 0;
+    } else if (const auto* r = std::get_if<RegOperand>(&op.scale_d)) {
+      keep_d = read_pred(w, ins, r->reg);
+    } else {
+      ctx_fail(ins, -1, Err::UnsupportedPtx, "wgmma scale-d must be a predicate or 0/1");
+    }
+    // The accumulator registers as 32-bit words (a lane that does not accumulate starts from zero), their 16 x N tile (vgpu/exec/tile_mma.hpp),
+    // the kernel, and back.
+    thread_local std::vector<uint32_t> cw, dw;
+    cw.resize(size_t{nregs} * 32);
+    dw.resize(size_t{nregs} * 32);
+    for (uint32_t reg = 0; reg < nregs; ++reg) {
+      uint32_t* const c = &cw[size_t{reg} * 32];
+      gather_words(w, ctx, ins, op.d[reg], c);
+      if (keep_d != all_)
+        for (uint32_t lane = 0; lane < 32; ++lane)
+          if (!(keep_d >> lane & 1)) c[lane] = 0u;
+    }
+    if (int_form) {
+      thread_local std::vector<int32_t> Ci, Di;
+      Ci.resize(size_t{16} * N);
+      Di.resize(size_t{16} * N);
+      wgmma_acc_to_tile_i32(cw.data(), N, Ci.data());
+      // (.satfinite clamps once, after the whole K.)
+      simd::kernels().tile_i32(16, N, K, Ai.data(), snap.Bi.data(), Ci.data(), N, K, op.satfinite, Di.data(), N);
+      wgmma_tile_to_acc_i32(Di.data(), N, dw.data());
+    } else {
+      thread_local std::vector<float> Cf, Df;
+      Cf.resize(size_t{16} * N);
+      Df.resize(size_t{16} * N);
+      wgmma_acc_to_tile(cw.data(), N, f16_acc, Cf.data());
+      if (const vgpu::Fp8SumRule* wr = wgmma_fp8_rule_of(op))
+        vgpu::exec::tc86::fp8_tile(*wr, f16_acc, wgmma_fp8_emin(op.a_type), wgmma_fp8_emin(op.b_type), 16, N, K, Af.data(), snap.Bf.data(), Cf.data(), Df.data());
+      else if (const vgpu::exec::tc86::SumRule* fr = wgmma_form_rule_of(op))
+        vgpu::exec::tc86::form_tile(*fr, op.a_type == WgmmaElem::TF32, wgmma_form_emin(op.a_type), f16_acc, 16, N, K, Af.data(), snap.Bf.data(), Cf.data(), Df.data());
+      else
+        simd::kernels().tile_f32c(16, N, K, Af.data(), snap.Bf.data(), Cf.data(), N, Df.data(), N);
+      wgmma_tile_to_acc(Df.data(), N, f16_acc, dw.data(), true);
+    }
+    for (uint32_t reg = 0; reg < nregs; ++reg) scatter_words(w, op.d[reg], m, &dw[size_t{reg} * 32], !int_form);
+    snap.taken |= static_cast<uint8_t>(1u << (warp_index % 4));
+    if (snap.taken == 0xF) ctx.wgmma->pending.erase(it);
+    return true;
+  }
+
   void exec_wgmma(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWgmma& op, Mask m) {
     // Every form is .sync.aligned: the whole warp, and the whole warpgroup,
     // executes it together.
@@ -7159,6 +11169,7 @@ class Interpreter {
                "warp reached it with some lanes inactive or predicated off");
     if (op.kind == WgmmaKind::Commit) w.wgmma_commits.push_back(w.wgmma_issued);
     if (op.kind != WgmmaKind::Mma) return;
+    if (fast_enabled_ && simd::enabled() && exec_wgmma_fast(w, ctx, ins, op, m, warp_index)) return;
 
     const uint32_t N = op.n, K = op.k;
     const uint32_t row0 = (warp_index % 4) * 16;   // this warp's rows of A and D
@@ -7277,6 +11288,8 @@ class Interpreter {
       *col = 8 * j + 2 * t + (s % 2);
     };
     const bool f16_acc = op.d_type == WgmmaAcc::F16;
+    const vgpu::Fp8SumRule* const fp8_rule = wgmma_fp8_rule_of(op);
+    const vgpu::exec::tc86::SumRule* const form_rule = wgmma_form_rule_of(op);
     const uint32_t elems = N / 2;   // accumulator elements per lane
     std::vector<Lanes> out(op.d.size());
     for (uint32_t reg = 0; reg < op.d.size(); ++reg) {
@@ -7307,14 +11320,24 @@ class Interpreter {
                         : f32(slot);
         // Products of every input type here are exact in f32, and the sum is
         // kept in f32 -- "at least single precision" for an f32 accumulator,
-        // and more than the half precision an f16 one promises.
-        for (uint32_t k = 0; k < K; ++k)
-          acc += static_cast<float>(A[row * K + k]) * static_cast<float>(B[size_t{k} * N + col]);
+        // and more than the half precision an f16 one promises. The e4m3 and
+        // e5m2 forms of a device that has its own sum use that.
+        if (fp8_rule)
+          acc = static_cast<float>(vgpu::exec::tc86::fp8_dot(*fp8_rule, f16_acc, wgmma_fp8_emin(op.a_type), wgmma_fp8_emin(op.b_type), &A[row * K], 1,
+                                                             &B[col], N, K, acc));
+        else if (form_rule)
+          acc = vgpu::exec::tc86::form_dot(*form_rule, op.a_type == WgmmaElem::TF32, wgmma_form_emin(op.a_type), f16_acc, &A[row * K], 1, &B[col], N, K, acc);
+        else
+          for (uint32_t k = 0; k < K; ++k)
+            acc += static_cast<float>(A[row * K + k]) * static_cast<float>(B[size_t{k} * N + col]);
         if (f16_acc) {
           const uint64_t h = double_to_f16(acc) & 0xFFFF;
           slot = (slot & ~(uint64_t{0xFFFF} << shift) & 0xFFFFFFFFu) | (h << shift);
         } else {
-          slot = f32bits(acc);
+          // A NaN is the canonical 0x7fffffff, not the one the host's add kept when two met (the first source operand's, which
+          // the compiler's operand order picks: a -O2 and a ThreadSanitizer -O1 build differed). Derived from the HMMA/mma
+          // rule (an RTX 3060) and the PTX documentation -- no card has wgmma. An f16 accumulator's NaN is double_to_f16's.
+          slot = canon32(acc);
         }
       }
     }
@@ -7437,10 +11460,7 @@ class Interpreter {
 
   void exec_tcgen05(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpTcgen05& op, Mask m) {
     if (!ctx.tmem) ctx_fail(ins, -1, Err::UnsupportedPtx, "tcgen05 outside a block context");
-    const bool collective = op.kind != Tcgen05Kind::Mma && op.kind != Tcgen05Kind::Cp &&
-                            op.kind != Tcgen05Kind::Shift && op.kind != Tcgen05Kind::Commit &&
-                            op.kind != Tcgen05Kind::FenceBefore && op.kind != Tcgen05Kind::FenceAfter;
-    if (collective && m != all_)
+    if (tcgen05_collective(op.kind) && m != all_)
       ctx_fail(ins, -1, Err::UnsupportedPtx,
                "this tcgen05 instruction is .sync.aligned: every thread of the warp must execute it, "
                "and this warp reached it with some lanes inactive or predicated off");
@@ -7604,13 +11624,14 @@ class Interpreter {
     const char* name = ld ? "tcgen05.ld" : "tcgen05.st";
     const uint32_t lane0 = taddr >> 16, col0 = taddr & 0xFFFF;
     const uint32_t width = op.pack16 ? 2 : 1;   // columns per register
-    std::vector<Lanes> vals(op.regs.size());
+    // With .spcompress the load is num columns and the registers are half as many.
+    std::vector<Lanes> vals(op.spcompress ? op.num : op.regs.size());
     if (!ld)
       for (size_t j = 0; j < op.regs.size(); ++j) {
         Lanes _s;
         vals[j] = read_operand(w, ctx, ins, Operand{RegOperand{op.regs[j]}}, _s);
       }
-    for (uint32_t j = 0; j < op.regs.size(); ++j)
+    for (uint32_t j = 0; j < vals.size(); ++j)
       for (uint32_t th = 0; th < W_; ++th) {
         uint32_t dl, dc;
         tmem_fragment(op.shape, th, j, &dl, &dc);
@@ -7638,8 +11659,31 @@ class Interpreter {
           t.at(lane, col) = static_cast<uint32_t>(vals[j][th]);
         }
       }
-    if (ld)
+    if (ld && !op.spcompress)
       for (size_t j = 0; j < op.regs.size(); ++j) write_reg(w, op.regs[j], m, vals[j], 32);
+    if (op.spcompress) {
+      // Two of each four loaded columns, by the rowop (.max keeps the greatest, .min the smallest,
+      // .abs by magnitude), into the cdata registers in column order, with their indices, two bits
+      // each, in the mdata registers. A NaN is always kept; the reduction below is of the whole
+      // load, as without .spcompress.
+      const uint32_t sel = (op.red_max ? 0u : 2u) + (op.red_abs ? 1u : 0u);
+      std::vector<Lanes> cd(op.regs.size()), md(op.sp_mdata.size());
+      for (auto& l : md) l.fill(0);
+      for (uint32_t th = 0; th < W_; ++th)
+        for (uint32_t g = 0; g < op.num / 4; ++g) {
+          double v[4];
+          for (uint32_t j = 0; j < 4; ++j) v[j] = static_cast<double>(f32(static_cast<uint32_t>(vals[4 * g + j][th])));
+          uint32_t pick[2];
+          sp24_pick(v, sel, pick);
+          for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t e = 2 * g + k;
+            cd[e][th] = vals[4 * g + pick[k]][th];
+            md[e * 2 / 32][th] |= uint64_t{pick[k]} << (e * 2 % 32);
+          }
+        }
+      for (size_t j = 0; j < op.regs.size(); ++j) write_reg(w, op.regs[j], m, cd[j], 32);
+      for (size_t j = 0; j < op.sp_mdata.size(); ++j) write_reg(w, op.sp_mdata[j], m, md[j], 32);
+    }
     if (op.red) {
       // .red (9.7.18.8.3): each thread's loaded columns, reduced. f32 as min
       // and max define it: -0.0 below +0.0, a NaN input ignored unless .NaN
@@ -7742,6 +11786,7 @@ class Interpreter {
       return in_.load_routed(w_, ctx_, ins_, lane_,
                              kSharedVaBase + in_.cluster_address(ctx_, cluster_rank_of(*cs_[c]), off), bytes);
     }
+    const std::vector<uint8_t>* smem_direct(uint32_t c) override { return direct_ ? cs_[c]->shared : nullptr; }
     [[noreturn]] void fail(Err code, const std::string& why) override {
       in_.ctx_fail(ins_, static_cast<int>(lane_), code, why);
     }
@@ -7814,126 +11859,39 @@ class Interpreter {
     m.scale_d = op.scale_d;
     m.collector = op.collector;
     m.collector_buf = op.collector_buf;
+    m.sum = vgpu::exec::tc86::tcgen05_rule(profile_);
     PtxTcHost h(*this, w, ctx, ins, lane, op.cta_group);
     exec::tcgen05_mma(m, h);
   }
 
-  // The same fragments as exec_wmma_mma below, read from and written to the
-  // 32-bit register file in place, with the halves decoded from the table.
-  bool fast_wmma_mma(Warp& w, const OpWmmaMma& op, Mask m) {
-    if (op.generic || op.elem == WmmaElem::TF32 || op.any_wide || mem_.alu_fault_armed() || W_ != 32)
-      return false;
-    const bool bf = op.elem == WmmaElem::BF16;
-    const int ab_regs = bf ? 4 : 8;
-    if (op.a.size() != size_t(ab_regs) || op.b.size() != size_t(ab_regs) || op.c.size() != 8 ||
-        op.d.size() != 8)
-      return false;
-#if defined(__x86_64__) && defined(__GNUC__)
-    const bool avx2 = g_avx2;
-#else
-    constexpr bool avx2 = false;
-#endif
-    // Every element of A, B and C is written below, so none is initialized.
-    // The tiles are indexed flat, row * 16 + column.
-    alignas(32) float A[kMmaDim][kMmaDim], B[kMmaDim][kMmaDim], C[kMmaDim][kMmaDim];
-    float* const af = &A[0][0];
-    float* const bff = &B[0][0];
-    float* const cf = &C[0][0];
-    // A register nothing has written reads as zero, as read_operand has it.
-    static const Lanes32 kZero{};
-    auto regs = [&](const Reg& r) -> const Lanes32& {
-      return r.id < w.regs32.size() && w.written32[r.id] ? w.regs32[r.id] : kZero;
-    };
-    // Element (lane, register, half) of an A or B fragment is matrix element
-    // `linear` in row-major order, and the fragment's layout says whether that
-    // is (row, column) or (column, row) of the tile: f16 puts lane l's sixteen
-    // halves in row l, bf16 packs eight per lane.
-    auto unpack = [&](const std::vector<Reg>& frag, MatLayout layout, float* t) {
-      const bool row = layout == MatLayout::Row;
-      if (!bf) {
-        // f16: lane l's eight registers are row l of the fragment.
-        const uint32_t* v[8];
-        for (int reg = 0; reg < 8; ++reg) v[reg] = regs(frag[reg]).data();
-        alignas(32) uint32_t w8[kMmaDim][8];
-        if (avx2) {
-          gather8x8(v, 0, w8[0]);
-          gather8x8(v, 8, w8[8]);
-        } else {
-          for (uint32_t lane = 0; lane < kMmaDim; ++lane)
-            for (int reg = 0; reg < 8; ++reg) w8[lane][reg] = v[reg][lane];
-        }
-        if (row) {
-          for (uint32_t lane = 0; lane < kMmaDim; ++lane) f16x16_to_float(w8[lane], t + lane * kMmaDim);
-          return;
-        }
-        alignas(32) float r[kMmaDim][kMmaDim];
-        for (uint32_t lane = 0; lane < kMmaDim; ++lane) f16x16_to_float(w8[lane], r[lane]);
-        for (uint32_t i = 0; i < kMmaDim; ++i)
-          for (uint32_t c = 0; c < kMmaDim; ++c) t[c * kMmaDim + i] = r[i][c];
-        return;
-      }
-      for (int reg = 0; reg < ab_regs; ++reg) {
-        const uint32_t* v = regs(frag[reg]).data();
-        const uint32_t lanes = bf ? W_ : kMmaDim;
-        for (uint32_t lane = 0; lane < lanes; ++lane) {
-          const uint32_t word = v[lane];
-          const uint32_t base = bf ? lane * 8 + static_cast<uint32_t>(reg * 2)
-                                   : lane * kMmaDim + static_cast<uint32_t>(reg * 2);
-          for (uint32_t h = 0; h < 2; ++h) {
-            const uint32_t bits = (word >> (16 * h)) & 0xFFFF;
-            const float x = bf ? static_cast<float>(bf16_to_double(bits)) : kF16ToFloat[bits];
-            const uint32_t linear = base + h;
-            t[row ? linear : (linear % kMmaDim) * kMmaDim + linear / kMmaDim] = x;
-          }
-        }
-      }
-    };
-    unpack(op.a, op.alayout, af);
-    unpack(op.b, op.blayout, bff);
-    // C and D: register r of lane l is element l * 8 + r -- an 8 x 32
-    // transpose each way.
-    if (avx2) {
-      const uint32_t* cr[8];
-      for (int reg = 0; reg < 8; ++reg) cr[reg] = regs(op.c[reg]).data();
-      for (uint32_t lane = 0; lane < W_; lane += 8) gather8x8(cr, lane, cf + lane * 8);
-    } else {
-      for (int reg = 0; reg < 8; ++reg) {
-        const uint32_t* v = regs(op.c[reg]).data();
-        for (uint32_t lane = 0; lane < W_; ++lane) cf[lane * 8 + static_cast<uint32_t>(reg)] = f32(v[lane]);
-      }
-    }
-    alignas(32) float D[kMmaDim][kMmaDim];
-    wmma_tile(D, A, B, C, kMmaDim);
-    const float* const df = &D[0][0];
-    // Every register of D, written after all of A, B and C have been read:
-    // D may name the same registers as C.
-    if (avx2 && m == all_lanes(W_)) {
-      uint32_t* dr[8];
-      for (int reg = 0; reg < 8; ++reg) dr[reg] = dst32(w, op.d[reg].id, m);
-      for (uint32_t lane = 0; lane < W_; lane += 8) scatter8x8(df + lane * 8, dr, lane);
-      return true;
-    }
-    for (int reg = 0; reg < 8; ++reg) {
-      uint32_t* d = dst32(w, op.d[reg].id, m);
-      for_active(m, W_, [&](uint32_t lane) {
-        d[lane] = static_cast<uint32_t>(f32bits(df[lane * 8 + static_cast<uint32_t>(reg)]));
-      });
-    }
-    return true;
-  }
-
-  // ---- WMMA for every shape and type the ISA has (the `generic` ones) ----
+  // ---- WMMA, every shape and type the ISA has ----
   //
-  // A generic fragment holds the logical matrix: slot (lane, register,
-  // element) is matrix element (lane * per_lane + register * per_reg +
-  // element) mod the matrix's size, row by row. The ISA leaves the
-  // distribution unspecified, so any consistent one is correct; this one
-  // holds whole copies when the register count has room for more than one.
-  static std::pair<uint32_t, uint32_t> wmma_slot(const WmmaGeom& g, uint32_t lane, uint32_t reg, uint32_t e) {
-    const uint32_t per_reg = g.reg_bits / g.bits;
-    const uint64_t linear = uint64_t{lane} * g.regs * per_reg + uint64_t{reg} * per_reg + e;
-    const uint64_t idx = linear % (uint64_t{g.rows} * g.cols);
-    return {static_cast<uint32_t>(idx / g.cols), static_cast<uint32_t>(idx % g.cols)};
+  // A fragment holds the logical matrix in the hardware's distribution over lanes, registers and the elements of a register
+  // (ptx::wmma_hw_slot, which says what the distribution is and why it is not our own invention: kernels read fragment elements
+  // one by one and rely on it).
+  //
+  // The slot map as a table, per fragment kind, shape and type: element j of lane l is matrix element idx[l][j] (row * columns +
+  // column). Built on first use by each thread, a handful of entries, searched linearly.
+  struct WmmaIdx {
+    uint64_t key = ~uint64_t{0};
+    uint16_t idx[32][32];
+  };
+  static const WmmaIdx& wmma_idx(const WmmaGeom& g) {
+    thread_local std::vector<std::unique_ptr<WmmaIdx>> cache;
+    const uint64_t key = (uint64_t{static_cast<uint8_t>(g.frag)} << 56) | (uint64_t{g.shape.m} << 40) | (uint64_t{g.shape.n} << 24) |
+                         (uint64_t{g.shape.k} << 8) | static_cast<uint64_t>(g.type);
+    for (const auto& e : cache)
+      if (e->key == key) return *e;
+    auto e = std::make_unique<WmmaIdx>();
+    e->key = key;
+    const uint32_t per_lane = g.regs * (g.reg_bits / g.bits);
+    for (uint32_t lane = 0; lane < 32; ++lane)
+      for (uint32_t j = 0; j < per_lane && j < 32; ++j) {
+        const WmmaSlot sl = wmma_hw_slot(g.frag, g.shape, g.type, lane, j);
+        e->idx[lane][j] = static_cast<uint16_t>(sl.row * g.cols + sl.col);
+      }
+    cache.push_back(std::move(e));
+    return *cache.back();
   }
   static char wmma_frag(OpWmmaLoad::Which w) {
     return w == OpWmmaLoad::Which::A ? 'a' : w == OpWmmaLoad::Which::B ? 'b' : 'c';
@@ -7952,7 +11910,9 @@ class Interpreter {
     switch (t) {
       case WmmaType::F16: return f16_to_double(bits & 0xFFFF);
       case WmmaType::BF16: return bf16_to_double(bits & 0xFFFF);
-      case WmmaType::TF32: case WmmaType::F32: return std::bit_cast<float>(static_cast<uint32_t>(bits));
+      // (A tf32 operand is read through its top 19 bits only; the accumulator's f32 is whole.)
+      case WmmaType::TF32: return std::bit_cast<float>(static_cast<uint32_t>(bits) & 0xFFFFE000u);
+      case WmmaType::F32: return std::bit_cast<float>(static_cast<uint32_t>(bits));
       case WmmaType::F64: return std::bit_cast<double>(bits);
       case WmmaType::S8: return static_cast<int8_t>(bits);
       case WmmaType::U8: return static_cast<uint8_t>(bits);
@@ -7974,6 +11934,10 @@ class Interpreter {
     const WmmaGeom g = wmma_geom(wmma_frag(op.which), op.shape, op.type);
     const uint32_t per_reg = g.reg_bits / g.bits;
     const uint64_t mask = g.bits == 64 ? ~0ull : (1ull << g.bits) - 1;
+    // The traffic is the elements the lanes read, one request for each element of a register (the sub-byte types a byte each, as wmma_read reads
+    // them): the bytes, the per-lane operations and the sectors of those addresses, as the loads the SASS engine runs for the same wmma.load count.
+    const uint32_t ebytes = g.bits >= 8 ? g.bits / 8 : 1;
+    Lanes ats[32];
     for (uint32_t reg = 0; reg < g.regs; ++reg) {
       Lanes r{};
       for (uint32_t lane = 0; lane < W_; ++lane) {
@@ -7982,11 +11946,15 @@ class Interpreter {
         for (uint32_t e = 0; e < per_reg; ++e) {
           const auto [row, col] = wmma_slot(g, lane, reg, e);
           const uint64_t elem = op.layout == MatLayout::Row ? uint64_t{row} * ld + col : uint64_t{col} * ld + row;
+          ats[e][lane] = g.bits >= 8 ? addr0 + elem * ebytes : addr0 + elem * g.bits / 8;
           uint64_t v = wmma_read(w, ctx, ins, lane, addr0, elem, g.bits) & mask;
-          if (op.type == WmmaType::TF32) v = f32bits(f32_to_tf32(f32(v)));
           packed |= v << (e * g.bits);
         }
         r[lane] = packed;
+      }
+      for (uint32_t e = 0; e < per_reg; ++e) {
+        count_memory(op.space, ebytes, popcount_mask(m), /*is_store=*/false);
+        count_addresses(op.space, ats[e], m, ebytes, 1, /*is_store=*/false);
       }
       write_reg(w, op.dsts[reg], m, r, g.reg_bits);
     }
@@ -8002,6 +11970,8 @@ class Interpreter {
     const WmmaGeom g = wmma_geom('d', op.shape, op.type);
     const uint32_t per_reg = g.reg_bits / g.bits;
     const uint64_t mask = g.bits == 64 ? ~0ull : (1ull << g.bits) - 1;
+    // Counted as wmma.load is (exec_wmma_load_generic): a request for each element of a register.
+    Lanes ats[32];
     for (uint32_t reg = 0; reg < g.regs; ++reg) {
       Lanes _s_v;
       const Lanes v = read_operand(w, ctx, ins, op.src[reg], _s_v);
@@ -8010,8 +11980,13 @@ class Interpreter {
         for (uint32_t e = 0; e < per_reg; ++e) {
           const auto [row, col] = wmma_slot(g, lane, reg, e);
           const uint64_t elem = op.layout == MatLayout::Row ? uint64_t{row} * ld + col : uint64_t{col} * ld + row;
+          ats[e][lane] = addr0 + elem * (g.bits / 8);
           store_routed(w, ctx, ins, lane, addr0 + elem * (g.bits / 8), g.bits / 8, (v[lane] >> (e * g.bits)) & mask);
         }
+      }
+      for (uint32_t e = 0; e < per_reg; ++e) {
+        count_memory(op.space, g.bits / 8, popcount_mask(m), /*is_store=*/true);
+        count_addresses(op.space, ats[e], m, g.bits / 8, 1, /*is_store=*/true);
       }
     }
   }
@@ -8033,61 +12008,195 @@ class Interpreter {
         }
     }
   }
-  // The f16/bf16 A and B fragments at m16n16k16 keep the layout exec_wmma_mma
-  // reads (memory order, the mma transposing a column-major one), since a load
-  // does not know which accumulator type the mma will use.
-  void wmma_gather_legacy(Warp& w, const BlockCtx& ctx, const Instr& ins, const std::vector<Reg>& regs,
-                          bool bf, MatLayout layout, std::vector<double>& out) {
-    out.assign(size_t{kMmaDim} * kMmaDim, 0.0);
-    for (size_t reg = 0; reg < regs.size(); ++reg) {
-      Lanes _s;
-      const Lanes& v = read_operand(w, ctx, ins, Operand{RegOperand{regs[reg]}}, _s);
-      const uint32_t lanes_used = bf ? W_ : kMmaDim;
-      for (uint32_t lane = 0; lane < lanes_used; ++lane)
-        for (int h = 0; h < 2; ++h) {
-          uint32_t row, col;
-          if (bf) {
-            const uint32_t linear = lane * 8 + static_cast<uint32_t>(reg * 2 + h);
-            row = linear / kMmaDim;
-            col = linear % kMmaDim;
-          } else {
-            row = lane;
-            col = static_cast<uint32_t>(reg * 2 + h);
-          }
-          const uint64_t bits = (v[lane] >> (16 * h)) & 0xFFFF;
-          const double x = bf ? bf16_to_double(bits) : f16_to_double(bits);
-          if (layout == MatLayout::Row) out[size_t{row} * kMmaDim + col] = x;
-          else out[size_t{col} * kMmaDim + row] = x;
-        }
+  // A fragment's logical matrix as raw element bits (wmma_gather's loops without the decode): the slots in (reg, lane, e) order, the last
+  // to name an element winning (the duplicated halves of an f16 A or B fragment agree unless the program wrote them apart), the elements no
+  // slot names 0.
+  void wmma_gather_raw(Warp& w, const BlockCtx& ctx, const Instr& ins, const std::vector<Reg>& regs, const WmmaGeom& g, uint64_t* raw) {
+    const uint32_t per_reg = g.reg_bits / g.bits, size = g.rows * g.cols;
+    const uint64_t mask = g.bits == 64 ? ~0ull : (1ull << g.bits) - 1;
+    const WmmaIdx& ix = wmma_idx(g);
+    std::fill(raw, raw + size, uint64_t{0});
+    for (uint32_t reg = 0; reg < g.regs; ++reg) {
+      uint64_t v[32];
+      if (g.reg_bits == 32) {
+        uint32_t words[32];
+        gather_words(w, ctx, ins, regs[reg], words);
+        for (uint32_t lane = 0; lane < 32; ++lane) v[lane] = words[lane];
+      } else {
+        Lanes _s;
+        const Lanes& wide = read_operand(w, ctx, ins, Operand{RegOperand{regs[reg]}}, _s);
+        for (uint32_t lane = 0; lane < 32; ++lane) v[lane] = wide[lane];
+      }
+      for (uint32_t lane = 0; lane < 32; ++lane)
+        for (uint32_t e = 0; e < per_reg; ++e) raw[ix.idx[lane][reg * per_reg + e]] = (v[lane] >> (e * g.bits)) & mask;
     }
   }
 
+  // The generic wmma.mma forms with f16, bf16 or tf32 operands (f16 or f32 C and D), 8- and 4-bit integers (s32) and f64, through the tile kernels:
+  // the fragments gathered as raw bits (wmma_gather_raw), decoded, summed k in order with every product rounded and then added, and D scattered
+  // by the same slot map -- the arithmetic and the bits of exec_wmma_mma_generic below (tests/unit/test_wmma_generic_fast.cpp). Returns false,
+  // having changed nothing, for what it does not take: .b1, a NaN in an f64 form, a fault injector armed.
+  __attribute__((noinline, section(".text.unlikely"))) bool wmma_generic_fast(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaMma& op, Mask m) {
+    if (W_ != 32 || alu_armed()) return false;
+    const uint32_t M = op.shape.m, N = op.shape.n, K = op.shape.k;
+    const WmmaType at = op.atype, bt = op.btype;
+    if (N == 0 || N % 8 || M == 0 || K == 0 || M * K > 1024 || K * N > 1024 || M * N > 1024) return false;
+    const bool is_float = at == WmmaType::F16 || at == WmmaType::BF16 || at == WmmaType::TF32;
+    const bool is_int = at == WmmaType::S8 || at == WmmaType::U8 || at == WmmaType::S4 || at == WmmaType::U4;
+    const bool is_f64 = at == WmmaType::F64;
+    if (!is_float && !is_int && !is_f64) return false;
+    if (is_float && (bt != at || (op.ctype != WmmaType::F16 && op.ctype != WmmaType::F32) || (op.dtype != WmmaType::F16 && op.dtype != WmmaType::F32))) return false;
+    if (is_int && ((bt != WmmaType::S8 && bt != WmmaType::U8 && bt != WmmaType::S4 && bt != WmmaType::U4) || op.ctype != WmmaType::S32 || op.dtype != WmmaType::S32 ||
+                   (bt == WmmaType::S4 || bt == WmmaType::U4) != (at == WmmaType::S4 || at == WmmaType::U4)))
+      return false;
+    if (is_f64 && (bt != WmmaType::F64 || op.ctype != WmmaType::F64 || op.dtype != WmmaType::F64)) return false;
+    const WmmaGeom ga = wmma_geom('a', op.shape, at), gb = wmma_geom('b', op.shape, bt), gc = wmma_geom('c', op.shape, op.ctype), gd = wmma_geom('d', op.shape, op.dtype);
+    if (op.a.size() != ga.regs || op.b.size() != gb.regs || op.c.size() != gc.regs || op.d.size() != gd.regs) return false;
+    alignas(32) uint64_t rawA[1024], rawB[1024], rawC[1024];
+    wmma_gather_raw(w, ctx, ins, op.a, ga, rawA);
+    wmma_gather_raw(w, ctx, ins, op.b, gb, rawB);
+    wmma_gather_raw(w, ctx, ins, op.c, gc, rawC);
+    alignas(32) uint64_t dbits[1024];   // D as the bits of its elements (before the fragment's mask)
+    if (is_f64) {
+      alignas(32) double A[1024], B[1024], C[1024], D[1024];
+      for (uint32_t i = 0; i < M * K; ++i) A[i] = std::bit_cast<double>(rawA[i]);
+      for (uint32_t i = 0; i < K * N; ++i) B[i] = std::bit_cast<double>(rawB[i]);
+      for (uint32_t i = 0; i < M * N; ++i) C[i] = std::bit_cast<double>(rawC[i]);
+      // (no host NaN: which payload a fused multiply-add keeps depends on its operand order)
+      for (uint32_t i = 0; i < M * K; ++i) if (A[i] != A[i]) return false;
+      for (uint32_t i = 0; i < K * N; ++i) if (B[i] != B[i]) return false;
+      for (uint32_t i = 0; i < M * N; ++i) if (C[i] != C[i]) return false;
+      const int prev = op.rnd == FRound::Nearest ? 0 : std::fegetround();
+      if (op.rnd != FRound::Nearest) g_directed_rounding.fetch_add(1, std::memory_order_relaxed);
+      switch (op.rnd) {
+        case FRound::Zero: std::fesetround(FE_TOWARDZERO); break;
+        case FRound::MinusInf: std::fesetround(FE_DOWNWARD); break;
+        case FRound::PlusInf: std::fesetround(FE_UPWARD); break;
+        case FRound::Nearest: break;
+      }
+      simd::kernels().tile_f64(M, N, K, A, B, C, D);
+      if (op.rnd != FRound::Nearest) {
+        std::fesetround(prev);
+        g_directed_rounding.fetch_sub(1, std::memory_order_relaxed);
+      }
+      for (uint32_t i = 0; i < M * N; ++i) dbits[i] = std::bit_cast<uint64_t>(D[i]);
+    } else if (is_int) {
+      alignas(32) int32_t A[1024], B[1024], C[1024], D[1024];
+      const auto val = [](WmmaType t, uint64_t bits) -> int32_t {
+        switch (t) {
+          case WmmaType::S8: return static_cast<int8_t>(bits);
+          case WmmaType::U8: return static_cast<uint8_t>(bits);
+          case WmmaType::S4: return static_cast<int32_t>((bits & 0xF) << 28) >> 28;
+          default: return static_cast<int32_t>(bits & 0xF);
+        }
+      };
+      for (uint32_t i = 0; i < M * K; ++i) A[i] = val(at, rawA[i]);
+      for (uint32_t i = 0; i < K * N; ++i) B[i] = val(bt, rawB[i]);
+      for (uint32_t i = 0; i < M * N; ++i) C[i] = static_cast<int32_t>(rawC[i]);
+      // (a satfinite clamp once, after the whole K)
+      simd::kernels().tile_i32(M, N, K, A, B, C, N, K, op.satfinite, D, N);
+      for (uint32_t i = 0; i < M * N; ++i) dbits[i] = static_cast<uint32_t>(D[i]);
+    } else {
+      alignas(32) float A[1024], B[1024], C[1024], D[1024];
+      const auto decode_n = [&](WmmaType t, const uint64_t* raw, float* out, uint32_t n) {
+        alignas(32) uint16_t halves[1024];
+        switch (t) {
+          case WmmaType::F16:
+            for (uint32_t i = 0; i < n; ++i) halves[i] = static_cast<uint16_t>(raw[i]);
+            simd::kernels().f16_to_f32(halves, out, n);
+            break;
+          case WmmaType::BF16:
+            for (uint32_t i = 0; i < n; ++i) out[i] = std::bit_cast<float>(static_cast<uint32_t>(raw[i] & 0xFFFF) << 16);
+            break;
+          case WmmaType::TF32:   // (the tensor core reads a tf32 operand's top 19 bits only)
+            for (uint32_t i = 0; i < n; ++i) out[i] = std::bit_cast<float>(static_cast<uint32_t>(raw[i]) & 0xFFFFE000u);
+            break;
+          default:
+            for (uint32_t i = 0; i < n; ++i) out[i] = std::bit_cast<float>(static_cast<uint32_t>(raw[i]));
+        }
+      };
+      decode_n(at, rawA, A, M * K);
+      decode_n(bt, rawB, B, K * N);
+      decode_n(op.ctype, rawC, C, M * N);
+      // On an RTX 3060 (sm_86) the tensor core's chunked truncating sum (include/vgpu/exec/tc_ampere.hpp); elsewhere products and sums in f32, k in
+      // order. An f16 result is that rounded once.
+      const vgpu::exec::tc86::SumRule* const tc_rule = vgpu::exec::tc86::sum_rule(profile_);
+      const bool tc = tc_rule && M <= 32 && N <= 32 && K <= 16 && K % (at == WmmaType::TF32 ? 4 : 8) == 0;
+      if (tc) {
+        const bool acc16 = op.ctype == WmmaType::F16 && op.dtype == WmmaType::F16;
+        vgpu::exec::tc86::mma(*tc_rule, at == WmmaType::TF32, M, N, K, at == WmmaType::F16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide, acc16, A, K, B, N, C, N, D, N,
+                              at == WmmaType::TF32 ? 4u : 16u);   // (a tf32 wmma fragment is two m16n8k4 on a card)
+      } else {
+        simd::kernels().tile_f32(M, N, K, A, B, C, N, D, N);
+      }
+      if (op.dtype == WmmaType::F16) {
+        alignas(32) uint16_t halves[1024];
+        simd::kernels().f32_to_f16(D, halves, M * N);
+        for (uint32_t i = 0; i < M * N; ++i) dbits[i] = D[i] != D[i] ? kCanonicalNaN16 : halves[i];   // (a NaN is the canonical 0x7fff)
+      } else {
+        for (uint32_t i = 0; i < M * N; ++i) dbits[i] = D[i] != D[i] ? 0x7fffffffu : std::bit_cast<uint32_t>(D[i]);
+      }
+    }
+    // D into its fragment, by the slot map.
+    const uint32_t per_reg = gd.reg_bits / gd.bits;
+    const uint64_t mask = gd.bits == 64 ? ~0ull : (1ull << gd.bits) - 1;
+    const WmmaIdx& dix = wmma_idx(gd);
+    for (uint32_t reg = 0; reg < gd.regs; ++reg) {
+      uint64_t packed[32];
+      for (uint32_t lane = 0; lane < 32; ++lane) {
+        uint64_t p = 0;
+        for (uint32_t e = 0; e < per_reg; ++e) p |= (dbits[dix.idx[lane][reg * per_reg + e]] & mask) << (e * gd.bits);
+        packed[lane] = p;
+      }
+      if (gd.reg_bits == 32) {
+        uint32_t words[32];
+        for (uint32_t lane = 0; lane < 32; ++lane) words[lane] = static_cast<uint32_t>(packed[lane]);
+        scatter_words(w, op.d[reg], m, words, false);
+      } else {
+        Lanes r{};
+        for (uint32_t lane = 0; lane < 32; ++lane) r[lane] = packed[lane];
+        write_reg(w, op.d[reg], m, r, gd.reg_bits);
+      }
+    }
+    return true;
+  }
+
   void exec_wmma_mma_generic(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaMma& op, Mask m) {
+    if (fast_enabled_ && simd::enabled() && wmma_generic_fast(w, ctx, ins, op, m)) return;
     const uint32_t M = op.shape.m, N = op.shape.n, K = op.shape.k;
     std::vector<double> A, B, C;
-    const bool legacy_ab = op.shape == WmmaShape{16, 16, 16} &&
-                           (op.atype == WmmaType::F16 || op.atype == WmmaType::BF16);
-    if (legacy_ab) {
-      wmma_gather_legacy(w, ctx, ins, op.a, op.atype == WmmaType::BF16, op.alayout, A);
-      wmma_gather_legacy(w, ctx, ins, op.b, op.btype == WmmaType::BF16, op.blayout, B);
-    } else {
-      wmma_gather(w, ctx, ins, op.a, 'a', op.shape, op.atype, A);
-      wmma_gather(w, ctx, ins, op.b, 'b', op.shape, op.btype, B);
-    }
+    wmma_gather(w, ctx, ins, op.a, 'a', op.shape, op.atype, A);
+    wmma_gather(w, ctx, ins, op.b, 'b', op.shape, op.btype, B);
     wmma_gather(w, ctx, ins, op.c, 'c', op.shape, op.ctype, C);
     std::vector<uint64_t> D(size_t{M} * N);
     const WmmaType at = op.atype;
     if (at == WmmaType::F16 || at == WmmaType::BF16 || at == WmmaType::TF32) {
-      // Products and sums in f32, k in order, as the f32-accumulator path does;
-      // an f16 result is that rounded once.
+      // On an RTX 3060 (sm_86) the tensor core's chunked truncating sum (include/vgpu/exec/tc_ampere.hpp); elsewhere products and sums in
+      // f32, k in order, as the f32-accumulator path does. An f16 result is that rounded once.
+      const vgpu::exec::tc86::SumRule* const tc_rule = vgpu::exec::tc86::sum_rule(profile_);
+      const bool tc = tc_rule && M <= 32 && N <= 32 && K <= 16 && K % (at == WmmaType::TF32 ? 4 : 8) == 0;
+      std::vector<float> Dtc;
+      if (tc) {
+        std::vector<float> Af(A.begin(), A.end()), Bf(B.begin(), B.end()), Cf(C.begin(), C.end());
+        Dtc.resize(size_t{M} * N);
+        // A tensor core with an f16 accumulator when both the accumulator and the result are f16; otherwise the f32 sum, then converted.
+        const bool acc16 = op.ctype == WmmaType::F16 && op.dtype == WmmaType::F16;
+        vgpu::exec::tc86::mma(*tc_rule, at == WmmaType::TF32, M, N, K, at == WmmaType::F16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide,
+                              acc16, Af.data(), K, Bf.data(), N, Cf.data(), N, Dtc.data(), N, at == WmmaType::TF32 ? 4u : 16u);
+      }
       for (uint32_t i = 0; i < M; ++i)
         for (uint32_t j = 0; j < N; ++j) {
           float acc = static_cast<float>(C[size_t{i} * N + j]);
-          for (uint32_t k = 0; k < K; ++k) {
-            const float prod = static_cast<float>(A[size_t{i} * K + k]) * static_cast<float>(B[size_t{k} * N + j]);
-            acc = acc + prod;
+          if (tc) {
+            acc = Dtc[size_t{i} * N + j];
+          } else {
+            for (uint32_t k = 0; k < K; ++k) {
+              const float prod = static_cast<float>(A[size_t{i} * K + k]) * static_cast<float>(B[size_t{k} * N + j]);
+              acc = acc + prod;
+            }
           }
-          D[size_t{i} * N + j] = op.dtype == WmmaType::F16 ? double_to_f16(acc) : f32bits(acc);
+          // (f16: double_to_f16 answers a NaN with the canonical 0x7fff; f32: the canonical 0x7fffffff, as the tile does.)
+          D[size_t{i} * N + j] = op.dtype == WmmaType::F16 ? double_to_f16(acc) : canon32(acc);
         }
     } else if (at == WmmaType::F64) {
       const int prev = op.rnd == FRound::Nearest ? 0 : std::fegetround();
@@ -8142,208 +12251,16 @@ class Interpreter {
     }
   }
 
+  // wmma.mma, wmma.load and wmma.store: one route for every shape and type, the fragments in the hardware's layout (wmma_slot) with
+  // the memory layout applied by the load and the store.
   void exec_wmma_mma(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaMma& op, Mask m) {
-    if (op.generic) {
-      exec_wmma_mma_generic(w, ctx, ins, op, m);
-      return;
-    }
-    // Gather A and B (16x16 f16 each) and C (16x16 f32) from the warp.
-    // Held as f32, which every element type here fits exactly (f16 and bf16 are
-    // both exact in a float), since the product is accumulated in f32 anyway.
-    float A[kMmaDim][kMmaDim] = {}, B[kMmaDim][kMmaDim] = {}, C[kMmaDim][kMmaDim] = {};
-    const bool bf = op.elem == WmmaElem::BF16;
-    const bool tf = op.elem == WmmaElem::TF32;
-    const int ab_regs = op.elem == WmmaElem::F16 ? 8 : 4;
-    // k is 8 for tf32's m16n16k8 and 16 otherwise.
-    const uint32_t K = tf ? 8u : kMmaDim;
-    if (tf) {
-      for (int reg = 0; reg < ab_regs; ++reg) {
-        Lanes _s_av;
-        const Lanes& av = read_operand(w, ctx, ins, Operand{RegOperand{op.a[reg]}}, _s_av);
-        Lanes _s_bv;
-        const Lanes& bv = read_operand(w, ctx, ins, Operand{RegOperand{op.b[reg]}}, _s_bv);
-        for (uint32_t lane = 0; lane < W_; ++lane) {
-          const uint32_t linear = lane * 4 + static_cast<uint32_t>(reg);
-          // A is 16x8, B is 8x16: different inner extents, so different maps.
-          const uint32_t ar = linear / 8u, ac = linear % 8u;
-          const uint32_t br = linear / kMmaDim, bc = linear % kMmaDim;
-          A[ar][ac] = f32(av[lane]);
-          B[br][bc] = f32(bv[lane]);
-        }
-      }
-    } else
-    for (int reg = 0; reg < ab_regs; ++reg) {
-      Lanes _s_av;
-      const Lanes& av = read_operand(w, ctx, ins, Operand{RegOperand{op.a[reg]}}, _s_av);
-      Lanes _s_bv;
-      const Lanes& bv = read_operand(w, ctx, ins, Operand{RegOperand{op.b[reg]}}, _s_bv);
-      // A bf16 fragment covers the matrix exactly once across all 32 lanes; an
-      // f16 fragment covers it twice, so only the first 16 lanes are read.
-      const uint32_t lanes_used = bf ? W_ : kMmaDim;
-      for (uint32_t lane = 0; lane < lanes_used; ++lane) {
-        for (int h = 0; h < 2; ++h) {
-          uint32_t row, col;
-          if (bf) {
-            const uint32_t linear = lane * 8 + static_cast<uint32_t>(reg * 2 + h);
-            row = linear / kMmaDim;
-            col = linear % kMmaDim;
-          } else {
-            row = lane;
-            col = static_cast<uint32_t>(reg * 2 + h);
-          }
-          const uint64_t abits = (av[lane] >> (16 * h)) & 0xFFFF;
-          const uint64_t bbits = (bv[lane] >> (16 * h)) & 0xFFFF;
-          const double a = bf ? bf16_to_double(abits) : f16_to_double(abits);
-          const double b = bf ? bf16_to_double(bbits) : f16_to_double(bbits);
-          // .row: element (row, col); .col: transposed.
-          if (op.alayout == MatLayout::Row) A[row][col] = a; else A[col][row] = a;
-          if (op.blayout == MatLayout::Row) B[row][col] = b; else B[col][row] = b;
-        }
-      }
-    }
-    for (int reg = 0; reg < 8; ++reg) {
-      Lanes _s_cv;
-      const Lanes& cv = read_operand(w, ctx, ins, Operand{RegOperand{op.c[reg]}}, _s_cv);
-      for (uint32_t lane = 0; lane < W_; ++lane) {
-        uint32_t linear = lane * 8 + static_cast<uint32_t>(reg);
-        C[linear / kMmaDim][linear % kMmaDim] = f32(cv[lane]);
-      }
-    }
-    // D = A x B + C, accumulated in f32 (matching the .f32 accumulate type).
-    // Each element still accumulates its products in k order, exactly as the
-    // element-by-element form did; running j innermost lets it vectorize.
-    float D[kMmaDim][kMmaDim];
-    wmma_tile(D, A, B, C, K);
-    // Scatter D back into the destination fragment.
-    for (int reg = 0; reg < 8; ++reg) {
-      Lanes r;  // written for every active lane below
-      for (uint32_t lane = 0; lane < W_; ++lane) {
-        uint32_t linear = lane * 8 + static_cast<uint32_t>(reg);
-        r[lane] = f32bits(D[linear / kMmaDim][linear % kMmaDim]);
-      }
-      alu_fault(r, m, 32);
-      write_reg(w, op.d[reg], m, r, 32);
-    }
+    exec_wmma_mma_generic(w, ctx, ins, op, m);
   }
-
-  // wmma.load.{a,b,c}. The addressing mirrors exactly what exec_wmma_mma reads
-  // back out, because a WMMA fragment is opaque: CUDA specifies no register
-  // assignment, and the only thing that has to hold is that load, mma and
-  // store agree.
-  //
-  // For A and B the layout flag cancels out. mma interprets a .col fragment as
-  // transposed, and .col memory is itself transposed, so both paths land on
-  // the same element -- which is the point: a column-major A read with .col is
-  // the same logical matrix as a row-major A read with .row.
-  //
-  // Only 16 of the 32 lanes carry distinct A/B data (16x16 halves over 32
-  // lanes is exactly a factor of two of duplication, which is what the
-  // hardware fragment does too), so lanes 16-31 duplicate lanes 0-15 rather
-  // than reading rows 16-31 of a 16-row matrix, which would be out of bounds.
-  void exec_wmma_load(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaLoad& op,
-                      Mask m) {
-    if (op.generic) {
-      exec_wmma_load_generic(w, ctx, ins, op, m);
-      return;
-    }
-    Lanes _s_base;
-    const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
-    Lanes _s_stride;
-    const Lanes& stride = read_operand(w, ctx, ins, op.stride, _s_stride);
-    const uint64_t sbase = space_base(op.space);
-    uint32_t lead = 0;
-    while (lead < W_ && !(m & (Mask{1} << lead))) ++lead;
-    if (lead == W_) return;
-    const uint64_t addr0 = sbase + base[lead] + static_cast<uint64_t>(op.addr.offset);
-    const uint64_t ld = stride[lead];
-
-    const bool bf = op.elem == WmmaElem::BF16;
-    const bool tf = op.elem == WmmaElem::TF32;
-    const int nregs =
-        (op.which == OpWmmaLoad::Which::C || op.elem == WmmaElem::F16) ? 8 : 4;
-    for (int reg = 0; reg < nregs; ++reg) {
-      Lanes r;
-      for (uint32_t lane = 0; lane < W_; ++lane) {
-        if (!(m & (Mask{1} << lane))) continue;
-        if (op.which == OpWmmaLoad::Which::C) {
-          const uint32_t linear = lane * 8 + static_cast<uint32_t>(reg);
-          const uint32_t i = linear / kMmaDim, j = linear % kMmaDim;
-          const uint64_t elem = op.layout == MatLayout::Row ? (uint64_t{i} * ld + j)
-                                                            : (uint64_t{j} * ld + i);
-          r[lane] = load_routed(w, ctx, ins, lane, addr0 + elem * 4, 4);
-        } else if (tf) {
-          // m16n16k8: A is 16x8 and B is 8x16, so the two fragments do not
-          // share an index map and the square shapes' layout cancellation
-          // does not apply. The address is computed from the layout directly
-          // instead: row-major puts (r,c) at r*ld+c, column-major at c*ld+r.
-          const uint32_t linear = lane * 4 + static_cast<uint32_t>(reg);
-          const uint32_t inner = op.which == OpWmmaLoad::Which::A ? 8u : kMmaDim;
-          const uint32_t rr = linear / inner, cc = linear % inner;
-          const uint64_t elem = op.layout == MatLayout::Row ? (uint64_t{rr} * ld + cc)
-                                                            : (uint64_t{cc} * ld + rr);
-          const uint64_t bits = load_routed(w, ctx, ins, lane, addr0 + elem * 4, 4);
-          // tf32 keeps f32's exponent and 10 mantissa bits. Rounding to that
-          // here is what the hardware fragment holds; keeping all 23 would
-          // make the simulator more accurate than the part it stands in for.
-          r[lane] = f32bits(f32_to_tf32(f32(bits)));
-        } else {
-          uint64_t packed = 0;
-          for (int h = 0; h < 2; ++h) {
-            uint32_t row, col;
-            if (bf) {
-              // 4 registers x 2 halves x 32 lanes is exactly 16x16, so a bf16
-              // fragment covers the matrix once with no duplication and every
-              // lane carries distinct data.
-              const uint32_t linear = lane * 8 + static_cast<uint32_t>(reg * 2 + h);
-              row = linear / kMmaDim;
-              col = linear % kMmaDim;
-            } else {
-              // f16 takes 8 registers, which is twice the matrix, so lanes
-              // 16-31 duplicate lanes 0-15 rather than reading rows that do
-              // not exist.
-              row = lane % kMmaDim;
-              col = static_cast<uint32_t>(reg * 2 + h);
-            }
-            const uint64_t elem = uint64_t{row} * ld + col;
-            const uint64_t v = load_routed(w, ctx, ins, lane, addr0 + elem * 2, 2);
-            packed |= (v & 0xFFFF) << (16 * h);
-          }
-          r[lane] = packed;
-        }
-      }
-      write_reg(w, op.dsts[reg], m, r, 32);
-    }
+  void exec_wmma_load(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaLoad& op, Mask m) {
+    exec_wmma_load_generic(w, ctx, ins, op, m);
   }
-
-  void exec_wmma_store(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaStore& op,
-                       Mask m) {
-    if (op.generic) {
-      exec_wmma_store_generic(w, ctx, ins, op, m);
-      return;
-    }
-    Lanes _s_base;
-    const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
-    Lanes _s_stride;
-      const Lanes& stride = read_operand(w, ctx, ins, op.stride, _s_stride);
-    uint64_t sbase = space_base(op.space);
-    // The whole warp cooperates; lane 0's address and stride describe the tile.
-    uint32_t lead = 0;
-    while (lead < W_ && !(m & (Mask{1} << lead))) ++lead;
-    if (lead == W_) return;
-    uint64_t addr0 = sbase + base[lead] + static_cast<uint64_t>(op.addr.offset);
-    uint64_t ld = stride[lead];
-    for (int reg = 0; reg < 8; ++reg) {
-      Lanes _s_v;
-      const Lanes& v = read_operand(w, ctx, ins, op.src[reg], _s_v);
-      for (uint32_t lane = 0; lane < W_; ++lane) {
-        if (!(m & (Mask{1} << lane))) continue;
-        uint32_t linear = lane * 8 + static_cast<uint32_t>(reg);
-        uint32_t i = linear / kMmaDim, j = linear % kMmaDim;
-        uint64_t elem = op.layout == MatLayout::Row ? (uint64_t{i} * ld + j)
-                                                    : (uint64_t{j} * ld + i);
-        store_routed(w, ctx, ins, lane, addr0 + elem * 4, 4, v[lane] & 0xFFFFFFFFull);
-      }
-    }
+  void exec_wmma_store(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpWmmaStore& op, Mask m) {
+    exec_wmma_store_generic(w, ctx, ins, op, m);
   }
 
   // Applies an integer rounding mode to a real value.
@@ -8426,6 +12343,32 @@ class Interpreter {
     return (err > 0) == (nv > hv) ? n : h;
   }
 
+  // The end of a float-to-integer conversion, for the already rounded value: the destination's range, and what a NaN
+  // gives. The pre-decoded conversion calls it too.
+  // Saturate against the powers of two themselves, which a double holds
+  // exactly. Clamping to INT64_MAX as a double rounded it up to 2^63, and
+  // converting 2^63 back was undefined: +inf and 2^63 came out as INT64_MIN
+  // for s64, and as 0 for u64. The 32-bit limits are exact doubles, which is
+  // why only the 64-bit conversions were wrong.
+  // NaN: 0 from an f32 or f16 into 32 bits or fewer; the destination's
+  // sign bit alone from an f64 into any width, or from an f32 into 64
+  // (an RTX 3060: cvt.rzi.s16.f64 of NaN is 0x8000, .s32.f64 and .u32.f64
+  // 0x80000000, cvt.rzi.s64.f32 and .u64.f32 0x8000000000000000).
+  static uint64_t float_to_int_bits(double rounded, uint32_t src_bits, bool dst_signed, uint32_t dst_bits) {
+    if (std::isnan(rounded))
+      return (src_bits == 64 || dst_bits == 64) ? uint64_t{1} << (dst_bits - 1) : 0;
+    if (dst_signed) {
+      const double limit = std::ldexp(1.0, static_cast<int>(dst_bits) - 1);
+      const uint64_t max = (uint64_t{1} << (dst_bits - 1)) - 1;
+      if (rounded >= limit) return mask_to_bits(max, dst_bits);
+      if (rounded < -limit) return mask_to_bits(~max, dst_bits);
+      return mask_to_bits(static_cast<uint64_t>(static_cast<int64_t>(rounded)), dst_bits);
+    }
+    if (rounded < 0) return 0;
+    if (rounded >= std::ldexp(1.0, static_cast<int>(dst_bits))) return mask_to_bits(~uint64_t{0}, dst_bits);
+    return mask_to_bits(static_cast<uint64_t>(rounded), dst_bits);
+  }
+
   uint64_t convert(const OpCvt* op, uint64_t in) {
     const Type& s = op->src_ty;
     const Type& d = op->dst_ty;
@@ -8442,6 +12385,9 @@ class Interpreter {
                  : s.bits == 32 ? static_cast<double>(f32(in))
                                 : f64(in);
       if (d.is_real()) {
+        // .ftz flushes an f32 source's subnormal first (an RTX 3060: cvt.rmi.ftz.f32.f32 of -2^-149 is -0, not -1).
+        if (op->ftz && s.bits == 32 && !s.is_bfloat() && x != 0 && std::fabs(x) < static_cast<double>(std::numeric_limits<float>::min()))
+          x = std::copysign(0.0, x);
         // An "i" rounding mode rounds to an integral value and keeps the float
         // type: cvt.rpi.f32.f32 is ceilf. Skipping it here made ceilf, floorf
         // and truncf return their argument, and roundf return x + 0.5.
@@ -8465,7 +12411,10 @@ class Interpreter {
           if (std::isnan(x)) return kCanonicalNaN16;
           if (x < 0 || std::signbit(x)) x = 0.0;
         }
-        if (d.is_bfloat()) return double_to_bf16(x);
+        if (d.is_bfloat()) {
+          const uint64_t h = double_to_bf16(x);
+          return op->pzo && h == 0x8000 ? 0u : h;   // .pzo: a -0.0 result is +0.0
+        }
         // A NaN from f64 keeps its sign and the top of its payload in f16 on a
         // real GPU, made quiet, where one from f32 comes out 0x7FFF whatever
         // it was.
@@ -8473,7 +12422,10 @@ class Interpreter {
           const uint64_t b = std::bit_cast<uint64_t>(x);
           return ((b >> 48) & 0x8000u) | 0x7E00u | ((b >> 42) & 0x3FFu);
         }
-        if (d.bits == 16) return double_to_f16(x);
+        if (d.bits == 16) {
+          const uint64_t h = double_to_f16(x);
+          return op->pzo && h == 0x8000 ? 0u : h;   // .pzo: a -0.0 result is +0.0
+        }
         // With .ftz, an f32 NaN goes through f32 arithmetic first and comes
         // out as the canonical NaN widened (measured); without, its payload
         // is kept.
@@ -8483,7 +12435,8 @@ class Interpreter {
         // 0x7ffd540000000000, 0xffff 0xfffffc0000000000).
         if (d.bits == 64 && s.bits == 16 && !s.is_bfloat() && std::isnan(x))
           return (uint64_t{(in >> 15) & 1} << 63) | 0x7FF8'0000'0000'0000ull | (uint64_t{in & 0x3FFu} << 42);
-        if (d.bits == 64) return f64bits(x);
+        // (A NaN that goes through an f64 rounding cvt, cvt.rmi.f64.f64 and the like, is quieted: an RTX 3060.)
+        if (d.bits == 64) return f64bits(x) | (x != x ? uint64_t{1} << 51 : 0);
         const float f = static_cast<float>(x);
         if (op->ftz && subnormal32(f)) return f32bits(std::copysign(0.0f, f));
         // f32 to f32 goes through the float pipeline, which writes the
@@ -8491,29 +12444,11 @@ class Interpreter {
         if (std::isnan(f) && (s.bits == 32 || s.bits == 16)) return 0x7FFF'FFFFu;
         return f32bits(f);
       }
-      // float -> int: round then clamp to the destination range.
-      double rounded = round_int(x, op->round == Round::None ? Round::Rzi : op->round);
-      // Saturate against the powers of two themselves, which a double holds
-      // exactly. Clamping to INT64_MAX as a double rounded it up to 2^63, and
-      // converting 2^63 back was undefined: +inf and 2^63 came out as INT64_MIN
-      // for s64, and as 0 for u64. The 32-bit limits are exact doubles, which is
-      // why only the 64-bit conversions were wrong.
-      // NaN: 0 from an f32 or f16 into 32 bits or fewer; the destination's
-      // sign bit alone from an f64 into any width, or from an f32 into 64
-      // (an RTX 3060: cvt.rzi.s16.f64 of NaN is 0x8000, .s32.f64 and .u32.f64
-      // 0x80000000, cvt.rzi.s64.f32 and .u64.f32 0x8000000000000000).
-      if (std::isnan(rounded))
-        return (s.bits == 64 || d.bits == 64) ? uint64_t{1} << (d.bits - 1) : 0;
-      if (d.is_signed()) {
-        const double limit = std::ldexp(1.0, static_cast<int>(d.bits) - 1);
-        const uint64_t max = (uint64_t{1} << (d.bits - 1)) - 1;
-        if (rounded >= limit) return mask_to_bits(max, d.bits);
-        if (rounded < -limit) return mask_to_bits(~max, d.bits);
-        return mask_to_bits(static_cast<uint64_t>(static_cast<int64_t>(rounded)), d.bits);
-      }
-      if (rounded < 0) return 0;
-      if (rounded >= std::ldexp(1.0, static_cast<int>(d.bits))) return mask_to_bits(~uint64_t{0}, d.bits);
-      return mask_to_bits(static_cast<uint64_t>(rounded), d.bits);
+      // float -> int: round then clamp to the destination range. With .ftz an f32 subnormal is the zero of its sign first
+      // (an RTX 3060: cvt.rmi.ftz.s32.f32 of -2^-149 is 0, where the floor of the subnormal itself is -1).
+      if (op->ftz && s.bits == 32 && !s.is_bfloat() && x != 0 && std::fabs(x) < static_cast<double>(std::numeric_limits<float>::min()))
+        x = std::copysign(0.0, x);
+      return float_to_int_bits(round_int(x, op->round == Round::None ? Round::Rzi : op->round), s.bits, d.is_signed(), d.bits);
     }
     // Integer source: sign/zero-extend to 64 bits first.
     uint64_t sv = mask_to_bits(in, s.bits);
@@ -8526,7 +12461,9 @@ class Interpreter {
                                : static_cast<double>(sv);
       if (d.is_bfloat()) return double_to_bf16(x);
       if (d.bits == 16) return double_to_f16(x);
-      return d.bits == 32 ? f32bits(static_cast<float>(x)) : f64bits(x);
+      // (A 64-bit integer to f32 is one rounding, from the integer: through a double first it rounded twice, and an RTX 3060 does not.)
+      if (d.bits == 32) return f32bits(s.is_signed() ? static_cast<float>(static_cast<int64_t>(sv)) : static_cast<float>(sv));
+      return f64bits(x);
     }
     if (op->sat && d.bits < 64) {
       // Clamp to the destination's range, reading the source with its own
@@ -8572,6 +12509,115 @@ class Interpreter {
   // and CUB emit every day, so neither can be on by default -- and both are
   // worth having when you are looking for a bug rather than running a workload.
   static bool strict() { return g_strict.load(std::memory_order_relaxed); }
+
+  // ---- reductions shared by OpRedux (over a warp's lanes) and OpWgCollective (over a block's threads) ----
+  //
+  // One step of a reduction, `acc` then `v`, in that order: integers wrap at the type's width (the caller cuts the
+  // result), floats use the engine's own float add, mul, min and max (a NaN loses to a number in min and max, any
+  // other NaN result is the canonical one).
+  uint64_t redux_combine(ReduxOp op, Type ty, uint64_t acc, uint64_t v) {
+    if (ty.is_float()) {
+      switch (op) {
+        case ReduxOp::Add: return float_bin(FloatBinOp::Add, ty, acc, v);
+        case ReduxOp::Mul: return float_bin(FloatBinOp::Mul, ty, acc, v);
+        case ReduxOp::Min: return float_bin(FloatBinOp::Min, ty, acc, v);
+        case ReduxOp::Max: return float_bin(FloatBinOp::Max, ty, acc, v);
+        default: return acc;
+      }
+    }
+    switch (op) {
+      case ReduxOp::Add: return acc + v;
+      case ReduxOp::Mul: return acc * v;
+      case ReduxOp::And: return acc & v;
+      case ReduxOp::Or: return acc | v;
+      case ReduxOp::Xor: return acc ^ v;
+      case ReduxOp::Min:
+        return ty.is_signed() ? static_cast<uint64_t>(std::min(narrow_s(acc, ty.bits), narrow_s(v, ty.bits)))
+                              : std::min(narrow_u(acc, ty.bits), narrow_u(v, ty.bits));
+      case ReduxOp::Max:
+        return ty.is_signed() ? static_cast<uint64_t>(std::max(narrow_s(acc, ty.bits), narrow_s(v, ty.bits)))
+                              : std::max(narrow_u(acc, ty.bits), narrow_u(v, ty.bits));
+    }
+    return acc;
+  }
+  // The value that leaves the other operand alone: what the first participant of an exclusive scan gets.
+  static uint64_t redux_identity(ReduxOp op, Type ty) {
+    const uint32_t bits = ty.bits;
+    const uint64_t ones = bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1;
+    if (ty.is_float()) {
+      const uint64_t one = bits == 16 ? 0x3C00u : bits == 32 ? 0x3F800000u : 0x3FF0000000000000ull;
+      const uint64_t inf = bits == 16 ? 0x7C00u : bits == 32 ? 0x7F800000u : 0x7FF0000000000000ull;
+      const uint64_t sign = uint64_t{1} << (bits - 1);
+      switch (op) {
+        case ReduxOp::Mul: return one;
+        case ReduxOp::Min: return inf;
+        case ReduxOp::Max: return inf | sign;
+        default: return 0;
+      }
+    }
+    switch (op) {
+      case ReduxOp::Mul: return 1;
+      case ReduxOp::And: return ones;
+      case ReduxOp::Min: return ty.is_signed() ? ones >> 1 : ones;
+      case ReduxOp::Max: return ty.is_signed() ? (ones >> 1) + 1 : 0;
+      default: return 0;
+    }
+  }
+  // Which (operation, type) pairs a reduction takes; anything else is refused by name.
+  void redux_check(const Instr& ins, ReduxOp op, Type ty, const char* what) {
+    if (ty.is_bfloat())
+      ctx_fail(ins, -1, Err::UnsupportedPtx, std::string(what) + ": no reduction on bf16");
+    if (ty.is_float()) {
+      if ((ty.bits != 16 && ty.bits != 32 && ty.bits != 64) ||
+          op == ReduxOp::And || op == ReduxOp::Or || op == ReduxOp::Xor)
+        ctx_fail(ins, -1, Err::UnsupportedPtx,
+                 std::string(what) + ": a float reduction takes add, mul, min and max on f16, f32 or f64");
+    } else if (ty.bits != 8 && ty.bits != 16 && ty.bits != 32 && ty.bits != 64) {
+      ctx_fail(ins, -1, Err::UnsupportedPtx, std::string(what) + ": an integer reduction on " + std::to_string(ty.bits) + " bits");
+    }
+  }
+
+  // Evaluates the work-group collective round that has just gathered every warp (see WgCollect) and sets the
+  // per-thread answers aside.
+  void release_wg_collective(BlockState& b) {
+    WgCollect& g = b.wg;
+    const size_t n = g.in.size();
+    g.out.assign(n, 0);
+    bool first = true;
+    uint64_t acc = 0;
+    uint64_t bcast = 0;
+    if (g.kind == WgKind::Broadcast) {
+      for (size_t i = 0; i < n; ++i)
+        if (g.have[i]) {
+          const uint64_t src = g.sel[i];
+          bcast = src < n && g.have[src] ? g.in[src] : 0;
+          break;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (!g.have[i]) continue;
+      const uint64_t v = g.in[i];
+      switch (g.kind) {
+        case WgKind::Broadcast: g.out[i] = bcast; break;
+        case WgKind::Reduce: acc = first ? v : redux_combine(g.op, g.ty, acc, v); break;
+        case WgKind::InclusiveScan:
+          acc = first ? v : redux_combine(g.op, g.ty, acc, v);
+          g.out[i] = acc;
+          break;
+        case WgKind::ExclusiveScan:
+          g.out[i] = first ? redux_identity(g.op, g.ty) : acc;
+          acc = first ? v : redux_combine(g.op, g.ty, acc, v);
+          break;
+      }
+      first = false;
+    }
+    if (g.kind == WgKind::Reduce)
+      for (size_t i = 0; i < n; ++i)
+        if (g.have[i]) g.out[i] = acc;
+    std::fill(g.have.begin(), g.have.end(), uint8_t{0});
+    g.arrived = 0;
+    ++g.round;
+  }
 
   uint64_t int_bin(IntBinOp op, Type ty, uint64_t a, uint64_t b, const Instr& ins) {
     bool sig = ty.is_signed();
@@ -8712,11 +12758,104 @@ class Interpreter {
     if (!(ay >= 0x1p-126f) || std::isinf(y)) return canon32(x / y);
     return canon32(x * rcp_approx32(y));
   }
+  // The single-precision .approx forms as ptxas (CUDA 13.0, sm_75 to sm_90) expands them around one MUFU instruction, which is
+  // the card's unit (vgpu/exec/mufu_model.hpp). Read off the SASS of each form:
+  //   rcp.approx.ftz, rsqrt.approx.ftz, sqrt.approx.ftz, ex2.approx.ftz, lg2.approx.ftz, tanh.approx    the instruction alone
+  //   sin.approx, cos.approx (with or without .ftz)    FMUL.RZ x, 0.15915494 (1 / 2pi cut toward zero), then MUFU.SIN / COS (turns)
+  //   sin.approx.2pi.ftz, cos.approx.2pi.ftz (PTX ISA 9.5)    MUFU.SIN / COS alone (ptxas 13.5, sm_75 to sm_90): the operand
+  //                    is in turns already. An L4 running the PTX gives the bare unit's results on all 2^32 operands
+  //                    (tools/numerics/mufu/l4.2pi-ptx.hashes.txt equals rtx3060.hashes.txt's SIN and COS lines).
+  //   rcp.approx       s = 2^24 for |x| below the smallest normal number, 0.25 for |x| above 2^126, else 1:  s * MUFU.RCP(x * s)
+  //   rsqrt.approx     |x| below the smallest normal number: MUFU.RSQ(x * 2^24) * 4096
+  //   sqrt.approx      the same range: MUFU.SQRT(x * 2^24) * 2^-12
+  //   ex2.approx       x below -126: MUFU.EX2(x * 0.5) squared
+  //   lg2.approx       |x| below the smallest normal number: MUFU.LG2(x * 2^24) + -24
+  // The multiplies and the add outside the instruction are IEEE ones (to nearest, subnormals kept); a NaN is the canonical one.
+  static uint64_t approx32(MathOp op, bool ftz, uint32_t bits, bool two_pi = false) {
+    namespace mu = vgpu::mufu;
+    const auto fb = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    const auto bf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    const auto unit = [&](unsigned fn, float x) { return bf(mu::eval(fn, fb(x))); };
+    const float x = bf(bits), ax = std::fabs(x);
+    const bool small = ax < std::numeric_limits<float>::min();   // (false for a NaN, as the SASS's unordered compare leaves it unscaled)
+    float y;
+    switch (op) {
+      case MathOp::Sin: y = unit(mu::OpSin, two_pi ? x : mul_rz32(x, 0x1.45f306p-3f)); break;
+      case MathOp::Cos: y = unit(mu::OpCos, two_pi ? x : mul_rz32(x, 0x1.45f306p-3f)); break;
+      case MathOp::Rcp:
+        if (ftz) y = unit(mu::OpRcp, x);
+        else {
+          const float s = ax > 0x1p126f ? 0.25f : small ? 0x1p24f : 1.0f;
+          y = s * unit(mu::OpRcp, x * s);
+        }
+        break;
+      case MathOp::Rsqrt: y = !ftz && small ? unit(mu::OpRsq, x * 0x1p24f) * 4096.0f : unit(mu::OpRsq, x); break;
+      case MathOp::Sqrt: y = !ftz && small ? unit(mu::OpSqrt, x * 0x1p24f) * 0x1p-12f : unit(mu::OpSqrt, x); break;
+      case MathOp::Ex2:
+        if (!ftz && x < -126.0f) { const float h = unit(mu::OpEx2, x * 0.5f); y = h * h; }
+        else y = unit(mu::OpEx2, x);
+        break;
+      case MathOp::Lg2: y = !ftz && small ? unit(mu::OpLg2, x * 0x1p24f) + -24.0f : unit(mu::OpLg2, x); break;
+      case MathOp::Tanh: return mu::eval(mu::OpTanh, bits);   // (keeps a subnormal, and a NaN is the unit's)
+      default: return 0;
+    }
+    return canon32(y);
+  }
+  // div.approx.f32 and div.full.f32 as ptxas expands them: a * MUFU.RCP(b), after scaling both operands by 2^24 where |b| is
+  // below the smallest normal number (the forms without .ftz) and by 0.25 where |b| is above 2^126 (div.full). The multiplies
+  // are .ftz ones in the .ftz forms: the caller flushes the operands and the result, and the scaled dividend here.
+  static uint64_t div_unit32(uint32_t a, uint32_t b, bool full, bool ftz) {
+    const auto fb = [](float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; };
+    const auto bf = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    const auto flush = [&](float f) { return ftz && std::fpclassify(f) == FP_SUBNORMAL ? std::copysign(0.0f, f) : f; };
+    float x = bf(a), y = bf(b);
+    const float ay = std::fabs(y);
+    if (full && ay > 0x1p126f) { y = flush(y * 0.25f); x = flush(x * 0.25f); }
+    else if (!ftz && ay < std::numeric_limits<float>::min()) { y *= 0x1p24f; x *= 0x1p24f; }
+    return canon32(bf(vgpu::mufu::eval(vgpu::mufu::OpRcp, fb(y))) * x);
+  }
   // rcp.approx.f32 at host precision: the correctly rounded reciprocal.
   static float rcp_approx32(float x) { return static_cast<float>(1.0 / static_cast<double>(x)); }
+  // a * b rounded toward zero (FMUL.RZ): the product of two floats is exact in a double.
+  static float mul_rz32(float a, float b) {
+    const double p = static_cast<double>(a) * static_cast<double>(b);
+    float f = static_cast<float>(p);
+    if (std::isinf(f) && std::isfinite(p)) return std::copysign(std::numeric_limits<float>::max(), f);
+    if (std::isfinite(f) && std::fabs(static_cast<double>(f)) > std::fabs(p)) f = std::nextafterf(f, 0.0f);
+    return f;
+  }
+  // rcp.approx.ftz.f64 and rsqrt.approx.ftz.f64 (MUFU.RCP64H, MUFU.RSQ64H): the upper word of the reciprocal (root) of the
+  // double whose upper word is the operand's and whose lower word is zero; the result's lower word is zero. Computed as the
+  // SASS executor computes it (exec_ops.inc, Op::MUFU, forms 6 and 7), so a kernel's two forms agree to the bit.
+  static uint64_t approx64h(bool rsqrt, uint64_t bits) {
+    if (vgpu::mufu::enabled())   // the card's unit: the upper word in, the upper word out
+      return static_cast<uint64_t>(vgpu::mufu::eval(rsqrt ? vgpu::mufu::OpRsq64h : vgpu::mufu::OpRcp64h, static_cast<uint32_t>(bits >> 32))) << 32;
+    const double d = f64(bits & 0xFFFFFFFF00000000ull);
+    return simd::f64_result(rsqrt ? 1.0 / std::sqrt(d) : 1.0 / d, d) & 0xFFFFFFFF00000000ull;
+  }
+  // rsqrt.approx.f64, as ptxas (CUDA 13.0, sm_75 to sm_120) expands it: MUFU.RSQ64H and one correction step,
+  //   y0 = rsqrt64h(x);  e = fma(x, -(y0 * y0), 1);  y = fma(fma(e, 0.375, 0.5), y0 * e, y0)
+  // for a positive normal x; a subnormal is scaled by 2^54 first and the result by 2^27; a zero gives the infinity of its
+  // sign, a NaN x + x, a negative number the NaN 0xFFF8000000000000 and +infinity 0. The result is within an ulp of the
+  // root's reciprocal and not always the nearest double (which is what this used to return): it is what the SASS executor
+  // gives for the same instruction, MUFU.RSQ64H being computed as above in both. No card was asked.
+  static uint64_t rsqrt_approx64(uint64_t bits) {
+    const auto refine = [](double x) {
+      const double y0 = f64(approx64h(true, f64bits(x)));
+      const double e = std::fma(x, -(y0 * y0), 1.0);
+      return std::fma(std::fma(e, 0.375, 0.5), y0 * e, y0);
+    };
+    const double x = f64(bits);
+    if (static_cast<uint32_t>(bits >> 32) - 0x100000u < 0x7FE00000u) return f64bits(refine(x));
+    if (x == 0.0) return (bits & 0x8000000000000000ull) | 0x7FF0000000000000ull;
+    if (std::isnan(x)) return f64bits(x + x);
+    if (bits >> 63) return 0xFFF8000000000000ull;
+    if (std::isinf(x)) return 0;
+    return f64bits(refine(x * 0x1p54) * 0x1p27);
+  }
 
   uint64_t float_bin(FloatBinOp op, Type ty, uint64_t a, uint64_t b,
-                     bool nan_propagate = false) {
+                     bool nan_propagate = false, bool a_first = false) {
     if (nan_propagate && (op == FloatBinOp::Min || op == FloatBinOp::Max)) {
       const double x = ty.bits == 64 ? f64(a) : static_cast<double>(f32(a));
       const double y = ty.bits == 64 ? f64(b) : static_cast<double>(f32(b));
@@ -8728,10 +12867,11 @@ class Interpreter {
         return kCanonicalNaN16;
       }
     }
-    return float_bin_impl(op, ty, a, b);
+    return float_bin_impl(op, ty, a, b, a_first);
   }
 
-  uint64_t float_bin_impl(FloatBinOp op, Type ty, uint64_t a, uint64_t b) {
+  // `a_first` (f64): with a NaN in both operands the card returns a's, not b's (OpFloatBin::nan_a_first: ptxas puts the later-defined operand first).
+  uint64_t float_bin_impl(FloatBinOp op, Type ty, uint64_t a, uint64_t b, bool a_first = false) {
     if (ty.bits == 16) {
       double x = f16_to_double(a), y = f16_to_double(b), r = 0;
       switch (op) {
@@ -8757,15 +12897,24 @@ class Interpreter {
       return canon32(r);
     }
     double x = f64(a), y = f64(b), r = 0;
+    // A NaN operand: the NaN of b if b is one, else a's, quieted, with its own sign and payload (an RTX 3060, probed with a
+    // distinct payload in each position: the sum, product and difference, and the larger or smaller of two NaNs; the host gives the
+    // first operand's, which the compiler's operand order picks). A single NaN in min and max loses to the other operand.
+    // Division is a software sequence on the card and keeps the host's.
+    if ((op == FloatBinOp::Min || op == FloatBinOp::Max) && (std::isnan(x) != std::isnan(y)))
+      return std::isnan(x) ? b : a;   // (not the host's fmin, which turns a signalling NaN into a NaN result)
+    if ((std::isnan(x) || std::isnan(y)) && op != FloatBinOp::Div)
+      return ((std::isnan(x) && (!std::isnan(y) || a_first)) ? a : b) | 0x0008000000000000ull;
     switch (op) {
       case FloatBinOp::Add: r = x + y; break;
       case FloatBinOp::Sub: r = x - y; break;
       case FloatBinOp::Mul: r = x * y; break;
-      case FloatBinOp::Div: r = x / y; break;
-      case FloatBinOp::Min: r = std::fmin(x, y); break;
-      case FloatBinOp::Max: r = std::fmax(x, y); break;
+      case FloatBinOp::Div: return simd::f64_div(x, y);
+      // -0 orders below +0 (an RTX 3060: min(-0, +0) is -0 in either order, max(-0, +0) is +0), as for f32.
+      case FloatBinOp::Min: r = x == 0 && y == 0 ? (std::signbit(x) || std::signbit(y) ? -0.0 : 0.0) : std::fmin(x, y); break;
+      case FloatBinOp::Max: r = x == 0 && y == 0 ? (std::signbit(x) && std::signbit(y) ? -0.0 : 0.0) : std::fmax(x, y); break;
     }
-    return f64bits(r);
+    return simd::f64_result(r, x, y);
   }
 
   // Float comparison including the NaN-aware forms: the ordered ops are false
@@ -8803,6 +12952,10 @@ class Interpreter {
         default: return false;  // unordered forms are float-only; handled above
       }
     };
+    // .bf16 is its own type kind (is_float() is false for it): without this it
+    // fell through to the integer path and compared raw bits (sign ignored,
+    // NaN never detected).
+    if (ty.is_bfloat()) return compare_float(cmp, bf16_to_double(a & 0xFFFF), bf16_to_double(b & 0xFFFF));
     if (ty.is_float()) {
       if (ty.bits == 16) return compare_float(cmp, f16_to_double(a), f16_to_double(b));
       return ty.bits == 32 ? compare_float(cmp, f32(a), f32(b)) : compare_float(cmp, f64(a), f64(b));
@@ -8821,7 +12974,25 @@ class Interpreter {
   const Lanes& addr_base(Warp& w, const BlockCtx& ctx, const Instr& ins, const Addr& a,
                          Lanes& scratch) {
     if (a.base_kind == Addr::Base::Symbol) {
-      scratch.fill(resolve_symbol(ctx, ins, a.base));
+      const uint64_t sym = resolve_symbol(ctx, ins, a.base);
+      if (a.index_id == kNoReg) {
+        scratch.fill(sym);
+        return scratch;
+      }
+      // `var[%reg]`: the variable's address plus the element index times the element size, per lane.
+      const uint64_t scale = a.index_scale;
+      if (a.index_wide) {
+        if (a.index_id >= w.regs64.size() || !w.written64[a.index_id])
+          ctx_fail(ins, -1, Err::UninitializedRegister, "array index register " + a.index + " read before any write");
+        const auto& r = w.regs64[a.index_id];
+        for (uint32_t lane = 0; lane < W_; ++lane) scratch[lane] = sym + r[lane] * scale;
+      } else {
+        if (a.index_id >= w.regs32.size() || !w.written32[a.index_id])
+          ctx_fail(ins, -1, Err::UninitializedRegister, "array index register " + a.index + " read before any write");
+        const auto& r = w.regs32[a.index_id];
+        for (uint32_t lane = 0; lane < W_; ++lane)
+          scratch[lane] = sym + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(r[lane])) * static_cast<int64_t>(scale));
+      }
       return scratch;
     }
     // Address registers are .b64 in 64-bit PTX, but shared/local addressing
@@ -8994,6 +13165,178 @@ class Interpreter {
     }
   }
 
+  // Whether every lane of `m` makes an aligned access of `total` bytes at base + offset that lies inside this block's own
+  // shared memory (the test load_routed and store_routed make for their direct case), and if so where in it, by lane.
+  bool shared_lanes_inside(const BlockCtx& ctx, const Lanes& base, int64_t offset, Mask m, uint32_t va, bool va_pow2,
+                           uint64_t total, uint64_t* offs) {
+    const uint64_t rank = cluster_rank_of(ctx), size = ctx.shared->size();
+    bool ok = true;
+    for_active(m, W_, [&](uint32_t lane) {
+      const uint64_t addr = kSharedVaBase + base[lane] + static_cast<uint64_t>(offset);
+      const uint64_t rel = addr - kSharedVaBase, off = rel & kClusterOffsetMask;
+      const bool aligned = va_pow2 ? (addr & (va - 1)) == 0 : addr % va == 0;
+      ok &= aligned && is_shared(addr) && (rel >> kClusterRankShift) == rank && off + total <= size;
+      offs[lane] = off;
+    });
+    return ok;
+  }
+
+  // shared_lanes_inside for a run of consecutive accesses of `va` bytes (a power of two) at at[lo .. lo + cnt) (addresses_run):
+  // every access aligned and inside this block's own shared memory, and where the first is. The window, the rank and the
+  // offset only grow along a run, so its two ends say it for every lane in between.
+  bool shared_run_inside(const BlockCtx& ctx, const Lanes& at, uint32_t lo, uint32_t cnt, uint64_t va, uint64_t* off0) {
+    const uint64_t first = at[lo], last = at[lo + cnt - 1];
+    if ((first & (va - 1)) != 0 || !is_shared(first) || !is_shared(last)) return false;
+    const uint64_t r0 = first - kSharedVaBase, r1 = last - kSharedVaBase, rank = cluster_rank_of(ctx);
+    if ((r0 >> kClusterRankShift) != rank || (r1 >> kClusterRankShift) != rank) return false;
+    if ((r1 & kClusterOffsetMask) + va > ctx.shared->size()) return false;
+    *off0 = r0 & kClusterOffsetMask;
+    return true;
+  }
+
+  // The same for a .local access: every lane of `m` aligned and inside the current function's frame (and below the alloca
+  // stack), as check_local and load_routed's local case want, and the offset in the lane's frame, by lane.
+  bool local_lanes_inside(const Lanes& base, int64_t offset, Mask m, uint32_t va, bool va_pow2, uint64_t total,
+                          uint64_t* offs) {
+    const uint64_t top = local_top();
+    bool ok = true;
+    for_active(m, W_, [&](uint32_t lane) {
+      const uint64_t addr = kLocalVaBase + base[lane] + static_cast<uint64_t>(offset);
+      const uint64_t off = addr - kLocalVaBase;
+      const bool aligned = va_pow2 ? (addr & (va - 1)) == 0 : addr % va == 0;
+      ok &= aligned && is_local(addr) && off < kStackOffset && off + total <= top && off + total <= kStackOffset;
+      offs[lane] = off;
+    });
+    return ok;
+  }
+
+  // The active lanes `m` as consecutive lanes: the lowest and how many. False for a mask with a gap, and for none.
+  static bool lane_run(Mask m, uint32_t& lo, uint32_t& cnt) {
+    if (m == 0) return false;
+    lo = static_cast<uint32_t>(__builtin_ctzll(m));
+    const Mask run = m >> lo;
+    if (run & (run + 1)) return false;
+    cnt = 64u - static_cast<uint32_t>(__builtin_clzll(run));
+    return true;
+  }
+
+  // at[lane] = base[lane] + add for the lanes of `m` (`consecutive`: lane_run found them, in lo and cnt): a counted loop
+  // for the usual case of a full warp or a run of lanes.
+  static void lane_addresses(const Lanes& base, uint64_t add, Mask m, bool consecutive, uint32_t lo, uint32_t cnt,
+                             Lanes& at) {
+    if (consecutive) {
+      for (uint32_t i = 0; i < cnt; ++i) at[lo + i] = base[lo + i] + add;
+    } else {
+      for (Mask r = m; r; r &= r - 1) {
+        const uint32_t l = static_cast<uint32_t>(__builtin_ctzll(r));
+        at[l] = base[l] + add;
+      }
+    }
+  }
+
+  // Whether the lanes lo .. lo + cnt - 1 address consecutive elements of `va` bytes, each of the first lane's address plus
+  // its place in the run times va (the accesses of a warp's coalesced load or store), and the run does not reach the top
+  // of the address space.
+  static bool addresses_run(const Lanes& at, uint32_t lo, uint32_t cnt, uint64_t va) {
+    const uint64_t a0 = at[lo];
+    if (a0 >= (uint64_t{1} << 62)) return false;
+    uint64_t differ = 0;   // (no early exit: the lanes' addresses against the run, ORed)
+    for (uint32_t i = 0; i < cnt; ++i) differ |= at[lo + i] ^ (a0 + i * va);
+    return differ == 0;
+  }
+
+  // The counters of a coalesced run (addresses_run) of cnt accesses of `span` bytes from `a0`: its sectors are the span of
+  // sectors it covers, which distinct_sectors finds by its closed form for lanes on a stride. False (the caller counts the
+  // addresses) when memcount is not using its closed forms.
+  bool count_run(Space space, uint64_t a0, uint32_t cnt, uint64_t span, Mask m, bool is_store) {
+    uint64_t sectors;
+    if (!memcount::run_sectors(a0, span * cnt, sectors)) return false;
+    count_sectors(space, static_cast<uint32_t>(std::min<uint64_t>(sectors, kMaxWarpSize * 8)), span, m, is_store);
+    return true;
+  }
+
+  // Element e of the access made by lane i of a run, in the bytes a load_run delivered (a run of vectors of n elements of
+  // `size` bytes), as the value a load leaves in a lane.
+  template <uint32_t Size>
+  static void unpack_run(const uint8_t* buf, uint32_t lo, uint32_t cnt, size_t n, size_t e, Lanes& out) {
+    for (uint32_t i = 0; i < cnt; ++i) {
+      uint64_t v = 0;
+      std::memcpy(&v, buf + (i * n + e) * Size, Size);
+      out[lo + i] = v;
+    }
+  }
+  template <uint32_t Size>
+  [[gnu::noinline]] static void pack_run(uint8_t* buf, uint32_t lo, uint32_t cnt, size_t n, size_t e, const Lanes& vals, uint32_t bits) {
+    for (uint32_t i = 0; i < cnt; ++i) {
+      const uint64_t v = mask_to_bits(vals[lo + i], bits);
+      // (__builtin_memcpy: exec_st's run buffer is a local array, and with glibc's fortification a std::memcpy to a computed address in
+      // one is a call to __memcpy_chk even at a fixed size. Out of line: inlined into exec_st the loops cost PTX shared / warp 2-3%)
+      __builtin_memcpy(buf + (i * n + e) * Size, &v, Size);
+    }
+  }
+
+  // The lane loops of the shared and local fast paths, with the element size a constant (load_bytes, store_bytes and
+  // local_load switch on it for every lane otherwise): lane l's element e is at offs[l] + e * Size.
+  template <uint32_t Size>
+  static void gather_shared(const uint8_t* sh, const uint64_t* offs, Mask m, uint32_t width, size_t n, LaneSet& got) {
+    for_active(m, width, [&](uint32_t lane) {
+      for (size_t e = 0; e < n; ++e) {
+        uint64_t v = 0;
+        std::memcpy(&v, sh + offs[lane] + e * Size, Size);
+        got[e][lane] = v;
+      }
+    });
+  }
+  template <uint32_t Size>
+  static void scatter_shared(uint8_t* sh, const uint64_t* offs, Mask m, uint32_t width, size_t n, LaneSet& vals,
+                             uint32_t bits) {
+    for_active(m, width, [&](uint32_t lane) {
+      for (size_t e = 0; e < n; ++e) {
+        const uint64_t v = mask_to_bits(vals[e][lane], bits);
+        std::memcpy(sh + offs[lane] + e * Size, &v, Size);
+      }
+    });
+  }
+  template <uint32_t Size>
+  static void gather_local(const uint8_t* buf, const uint64_t* offs, Mask m, uint32_t width, size_t n, LaneSet& got) {
+    for_active(m, width, [&](uint32_t lane) {
+      for (size_t e = 0; e < n; ++e) got[e][lane] = exec::local_load(buf, width, lane, offs[lane] + e * Size, Size);
+    });
+  }
+  template <uint32_t Size>
+  static void scatter_local(uint8_t* buf, const uint64_t* offs, Mask m, uint32_t width, size_t n, LaneSet& vals,
+                            uint32_t bits) {
+    for_active(m, width, [&](uint32_t lane) {
+      for (size_t e = 0; e < n; ++e)
+        exec::local_store(buf, width, lane, offs[lane] + e * Size, Size, mask_to_bits(vals[e][lane], bits));
+    });
+  }
+
+  // A full warp's 4-byte .local accesses, from the lanes' addresses `at`: whether every lane is aligned and inside the current function's
+  // frame (and below the alloca stack), the conditions local_lanes_inside makes for a 4-byte element, as two reductions over the
+  // lanes instead of a lane loop that also builds the offsets. An address below the window wraps to an offset past any frame.
+  bool local_words_inside(const Lanes& at) {
+    const uint64_t lim = std::min<uint64_t>(local_top(), kStackOffset);
+    if (lim < 4) return false;
+    const uint64_t last = lim - 4;
+    uint64_t bad = 0;
+    for (uint32_t l = 0; l < W_; ++l) bad |= (at[l] & 3) | (at[l] - kLocalVaBase > last ? 1u : 0u);
+    return bad == 0;
+  }
+  // The words of those accesses (the interleaved layout: word k of lane l is at (k * W_ + l) * 4 of the warp's array).
+  void local_gather_words(const uint8_t* buf, const Lanes& at, uint32_t* d) const {
+    for (uint32_t l = 0; l < W_; ++l) {
+      const uint64_t k = (at[l] - kLocalVaBase) >> 2;
+      std::memcpy(&d[l], buf + (k * W_ + l) * 4, 4);
+    }
+  }
+  void local_scatter_words(uint8_t* buf, const Lanes& at, const uint32_t* v) const {
+    for (uint32_t l = 0; l < W_; ++l) {
+      const uint64_t k = (at[l] - kLocalVaBase) >> 2;
+      std::memcpy(buf + (k * W_ + l) * 4, &v[l], 4);
+    }
+  }
+
   void exec_ld(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpLd& op, Mask m) {
     uint32_t size = op.ty.bytes();
     size_t n = op.dsts.size();
@@ -9020,10 +13363,18 @@ class Interpreter {
       return;
     }
     if (op.space == Space::Param) {
-      auto it = params_.layout.find(op.addr.base);
-      if (it == params_.layout.end())
-        ctx_fail(ins, -1, Err::PtxParse, "ld.param from non-parameter '" + op.addr.base + "'");
-      auto [off, psize] = it->second;
+      // By position when the parser recorded one and this is the kernel's own
+      // body (a device function's parameters are call slots, not these), else
+      // by name; both name the same slot.
+      std::pair<uint32_t, uint32_t> slot;
+      if (fast_enabled_ && cur_ == &fn_ && op.addr.param_index < params_.by_index.size()) {
+        slot = params_.by_index[op.addr.param_index];
+      } else {
+        const auto* found = params_.find(op.addr.base);
+        if (!found) ctx_fail(ins, -1, Err::PtxParse, "ld.param from non-parameter '" + op.addr.base + "'");
+        slot = *found;
+      }
+      auto [off, psize] = slot;
       for (size_t e = 0; e < n; ++e) {
         int64_t at = int64_t{off} + op.addr.offset + static_cast<int64_t>(e * size);
         if (at < 0 || static_cast<uint64_t>(at) + size > uint64_t{off} + psize)
@@ -9041,19 +13392,170 @@ class Interpreter {
     const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
     uint64_t sbase = space_base(op.space);
     uint32_t va = size * static_cast<uint32_t>(n);  // vector accesses need vector alignment
+    const bool va_pow2 = va != 0 && (va & (va - 1)) == 0;   // a mask, not a division, then
+    Lanes at;   // read only at the active lanes, which are all written below
+    uint32_t run_lo = 0, run_cnt = 0;
+    // Lanes on consecutive elements of ordinary device memory, with nothing that makes the lane loop do more (see below).
+    bool coalesced = false, consecutive = false;
     {
       // Sectors and bank conflicts need the addresses, which only exist here.
-      Lanes at{};
-      for (uint32_t lane = 0; lane < W_; ++lane)
-        if (m & (Mask{1} << lane))
-          at[lane] = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
-      count_addresses(op.space, at, m, size, n, /*is_store=*/false);
+      consecutive = lane_run(m, run_lo, run_cnt);
+      lane_addresses(base, sbase + static_cast<uint64_t>(op.addr.offset), m, consecutive, run_lo, run_cnt, at);
+      coalesced = consecutive && va_pow2 && size <= 8 && va <= 32 && fast_enabled_ &&
+                  (op.space == Space::Global || op.space == Space::Generic) && !(op.ordered && n > 1) &&
+                  addresses_run(at, run_lo, run_cnt, va);
+      if (!(coalesced && count_run(op.space, at[run_lo], run_cnt, va, m, /*is_store=*/false)))
+        count_addresses(op.space, at, m, size, n, /*is_store=*/false);
+    }
+    // The whole run at once, straight from memory (MemoryManager::load_run): exactly the loads the batch below makes, in
+    // the case that needs no per-lane work. A run that is misaligned, or that memory declines for any reason, has written
+    // nothing and takes the paths below, which meet the error where it belongs.
+    if (coalesced && (at[run_lo] & (va - 1)) == 0) {
+      alignas(16) uint8_t buf[kMaxWarpSize * 32];
+      if (mem_.load_run(at[run_lo], buf, uint64_t{run_cnt} * va, size)) {
+        if (n == 1 && size == 4 && op.ty.bits == 32 && !op.dsts[0].wide) {
+          std::memcpy(dst32(w, op.dsts[0].id, m) + run_lo, buf, size_t{run_cnt} * 4);
+          return;
+        }
+        if (n == 1 && size == 8 && op.ty.bits == 64 && op.dsts[0].wide) {
+          std::memcpy(dst64(w, op.dsts[0].id, m) + run_lo, buf, size_t{run_cnt} * 8);
+          return;
+        }
+        LaneSet got(n);
+        for (size_t e = 0; e < n; ++e) {
+          switch (size) {
+            case 1: unpack_run<1>(buf, run_lo, run_cnt, n, e, got[e]); break;
+            case 2: unpack_run<2>(buf, run_lo, run_cnt, n, e, got[e]); break;
+            case 4: unpack_run<4>(buf, run_lo, run_cnt, n, e, got[e]); break;
+            default: unpack_run<8>(buf, run_lo, run_cnt, n, e, got[e]); break;
+          }
+        }
+        for (size_t e = 0; e < n; ++e) write_loaded(w, op.dsts[e], m, got[e], op.ty);
+        return;
+      }
+    }
+    // The block's own shared memory, every active lane's access aligned and inside it, nothing recording accesses
+    // (no race detector) and no shared-memory fault armed: the loads are plain reads, done here in one pass instead of
+    // a load_routed call per element. Anything else takes the lane loop, which meets an error at its lane.
+    if (op.space == Space::Shared && fast_enabled_ && ctx.shared && !ctx.shadow && !(op.ordered && n > 1) &&
+        !mem_.shared_fault_armed()) {
+      // Lanes on consecutive elements of this block's shared memory: moved between it and the registers as a run.
+      uint64_t off0;
+      if (consecutive && va_pow2 && size <= 8 && va <= 32 &&
+          addresses_run(at, run_lo, run_cnt, va) && shared_run_inside(ctx, at, run_lo, run_cnt, va, &off0)) {
+        const uint8_t* sh = ctx.shared->data() + off0;
+        if (n == 1 && size == 4 && op.ty.bits == 32 && !op.dsts[0].wide) {
+          std::memcpy(dst32(w, op.dsts[0].id, m) + run_lo, sh, size_t{run_cnt} * 4);
+          return;
+        }
+        if (n == 1 && size == 8 && op.ty.bits == 64 && op.dsts[0].wide) {
+          std::memcpy(dst64(w, op.dsts[0].id, m) + run_lo, sh, size_t{run_cnt} * 8);
+          return;
+        }
+        LaneSet got(n);
+        for (size_t e = 0; e < n; ++e) {
+          switch (size) {
+            case 1: unpack_run<1>(sh, run_lo, run_cnt, n, e, got[e]); break;
+            case 2: unpack_run<2>(sh, run_lo, run_cnt, n, e, got[e]); break;
+            case 4: unpack_run<4>(sh, run_lo, run_cnt, n, e, got[e]); break;
+            default: unpack_run<8>(sh, run_lo, run_cnt, n, e, got[e]); break;
+          }
+        }
+        for (size_t e = 0; e < n; ++e) write_loaded(w, op.dsts[e], m, got[e], op.ty);
+        return;
+      }
+      uint64_t offs[kMaxWarpSize];
+      if (shared_lanes_inside(ctx, base, op.addr.offset, m, va, va_pow2, size * static_cast<uint32_t>(n), offs)) {
+        const uint8_t* sh = ctx.shared->data();
+        LaneSet got(n);
+        switch (size) {
+          case 1: gather_shared<1>(sh, offs, m, W_, n, got); break;
+          case 2: gather_shared<2>(sh, offs, m, W_, n, got); break;
+          case 4: gather_shared<4>(sh, offs, m, W_, n, got); break;
+          case 8: gather_shared<8>(sh, offs, m, W_, n, got); break;
+          default:
+            for_active(m, W_, [&](uint32_t lane) {
+              for (size_t e = 0; e < n; ++e) got[e][lane] = load_bytes(sh + offs[lane] + e * size, size);
+            });
+        }
+        for (size_t e = 0; e < n; ++e) write_loaded(w, op.dsts[e], m, got[e], op.ty);
+        return;
+      }
+    }
+    // A .local access inside the frame is a read of the lane's own buffer.
+    if (op.space == Space::Local && fast_enabled_ && n == 1 && size == 4 && op.ty.bits == 32 && !op.dsts[0].wide &&
+        m == all_lanes(W_) && local_words_inside(at)) {
+      // A whole warp of words into a 32-bit register: from the array straight into its row.
+      const uint8_t* buf = local_array(w);
+      local_gather_words(buf, at, dst32(w, op.dsts[0].id, m));
+      return;
+    }
+    if (op.space == Space::Local && fast_enabled_ && !(op.ordered && n > 1)) {
+      uint64_t offs[kMaxWarpSize];
+      if (local_lanes_inside(base, op.addr.offset, m, va, va_pow2, size * static_cast<uint32_t>(n), offs)) {
+        LaneSet got(n);
+        const uint8_t* buf = local_array(w);
+        switch (size) {
+          case 1: gather_local<1>(buf, offs, m, W_, n, got); break;
+          case 2: gather_local<2>(buf, offs, m, W_, n, got); break;
+          case 4: gather_local<4>(buf, offs, m, W_, n, got); break;
+          case 8: gather_local<8>(buf, offs, m, W_, n, got); break;
+          default:
+            for_active(m, W_, [&](uint32_t lane) {
+              for (size_t e = 0; e < n; ++e)
+                got[e][lane] = exec::local_load(buf, W_, lane, offs[lane] + e * size, size);
+            });
+        }
+        for (size_t e = 0; e < n; ++e) write_loaded(w, op.dsts[e], m, got[e], op.ty);
+        return;
+      }
+    }
+    // The whole warp's loads in one call when that is exactly what lane-by-lane
+    // would do: ordinary device memory, every access aligned, no fault armed
+    // (MemoryManager::load_batch). Otherwise the lane loop below, which meets
+    // any error at the lane it belongs to.
+    if ((op.space == Space::Global || op.space == Space::Generic) && n <= 4 && !(op.ordered && n > 1)) {
+      // A whole warp of one value each: `at` already holds the addresses, in lane order, that the loop below would build, so
+      // they go to memory as they are and the values come back into the register's row without a copy (a warp whose lanes
+      // all name one address, the broadcast of a loop-invariant element, is one load: MemoryManager::load_broadcast).
+      if (n == 1 && W_ == 32 && m == all_lanes(W_) && va_pow2 && fast_enabled_) {
+        uint64_t any = 0, diff = 0;
+        for (uint32_t l = 0; l < W_; ++l) {
+          any |= at[l];
+          diff |= at[l] ^ at[0];
+        }
+        if ((any & (va - 1)) == 0) {
+          Lanes got;
+          if ((diff == 0 && mem_.load_broadcast(at[0], W_, size, got.data())) || mem_.load_batch(at.data(), W_, size, got.data())) {
+            write_loaded(w, op.dsts[0], m, got, op.ty);
+            return;
+          }
+        }
+      }
+      uint64_t fa[kMaxWarpSize * 4], fv[kMaxWarpSize * 4];
+      size_t cnt = 0;
+      bool ok = true;
+      for (uint32_t lane = 0; lane < W_ && ok; ++lane)
+        if (m & (Mask{1} << lane)) {
+          const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
+          if (va_pow2 ? (addr & (va - 1)) != 0 : addr % va != 0) ok = false;   // (a mask: % by a variable is a divide)
+          for (size_t e = 0; e < n; ++e) fa[cnt++] = addr + e * size;
+        }
+      if (ok && mem_.load_batch(fa, cnt, size, fv)) {
+        LaneSet batched(n);
+        size_t k = 0;
+        for (uint32_t lane = 0; lane < W_; ++lane)
+          if (m & (Mask{1} << lane))
+            for (size_t e = 0; e < n; ++e) batched[e][lane] = fv[k++];
+        for (size_t e = 0; e < n; ++e) write_loaded(w, op.dsts[e], m, batched[e], op.ty);
+        return;
+      }
     }
     LaneSet results(n);
     for (uint32_t lane = 0; lane < W_; ++lane)
       if (m & (Mask{1} << lane)) {
         uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
-        if (addr % va != 0)
+        if (va_pow2 ? (addr & (va - 1)) != 0 : addr % va != 0)
           ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess,
                    "vector load requires " + std::to_string(va) + "-byte alignment");
         std::unique_lock<std::mutex> whole;
@@ -9093,6 +13595,10 @@ class Interpreter {
     uint32_t size = op.ty.bytes();
     size_t n = op.srcs.size();
     LaneSet vals(n);
+    // One register's value is read after the address (a register read cannot fail, and with one value the address's
+    // widened copy is not overwritten by it); anything else is read first, as the failures of the reads go before the
+    // address's.
+    bool pending = n == 1 && std::holds_alternative<RegOperand>(op.srcs[0]);
     size_t vi = 0;
     for (const auto& src : op.srcs) {
       // A value nothing has written, on its way to memory, looks like a bug --
@@ -9106,24 +13612,185 @@ class Interpreter {
           ctx_fail(ins, -1, Err::UninitializedRegister,
                    "store writes register " + r->reg.name + ", which nothing has written");
       }
+      if (pending) break;
       Lanes tmp;
       vals[vi++] = read_operand(w, ctx, ins, src, tmp);
     }
+    const auto read_values = [&] {
+      if (!pending) return;
+      pending = false;
+      Lanes tmp;
+      vals[0] = read_operand(w, ctx, ins, op.srcs[0], tmp);
+    };
     Lanes _s_base;
     const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
     uint64_t sbase = space_base(op.space);
     uint32_t va = size * static_cast<uint32_t>(n);
+    const bool va_pow2 = va != 0 && (va & (va - 1)) == 0;
+    Lanes at;   // read only at the active lanes, which are all written below
+    uint32_t run_lo = 0, run_cnt = 0;
+    bool coalesced = false, consecutive = false;   // as in exec_ld
     {
-      Lanes at{};
-      for (uint32_t lane = 0; lane < W_; ++lane)
-        if (m & (Mask{1} << lane))
-          at[lane] = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
-      count_addresses(op.space, at, m, size, n, /*is_store=*/true);
+      consecutive = lane_run(m, run_lo, run_cnt);
+      lane_addresses(base, sbase + static_cast<uint64_t>(op.addr.offset), m, consecutive, run_lo, run_cnt, at);
+      coalesced = consecutive && va_pow2 && size <= 8 && va <= 32 && fast_enabled_ &&
+                  (op.space == Space::Global || op.space == Space::Generic) && !(op.ordered && n > 1) &&
+                  addresses_run(at, run_lo, run_cnt, va);
+      if (!(coalesced && count_run(op.space, at[run_lo], run_cnt, va, m, /*is_store=*/true)))
+        count_addresses(op.space, at, m, size, n, /*is_store=*/true);
+    }
+    // The whole run at once (MemoryManager::store_run), in the case exec_ld's load_run takes; a run that memory declines has
+    // stored nothing. A register's lanes in a run are consecutive words of its row: stored from there.
+    if (coalesced && (at[run_lo] & (va - 1)) == 0) {
+      try {
+        if (pending) {
+          const Reg& r = std::get<RegOperand>(op.srcs[0]).reg;
+          if (size == 4 && op.ty.bits == 32 && !r.wide && r.id < w.regs32.size() && w.written32[r.id]) {
+            if (mem_.store_run(at[run_lo], w.regs32[r.id].data() + run_lo, uint64_t{run_cnt} * 4, 4)) return;
+          } else if (size == 8 && op.ty.bits == 64 && r.wide && r.id < w.regs64.size() && w.written64[r.id]) {
+            if (mem_.store_run(at[run_lo], w.regs64[r.id].data() + run_lo, uint64_t{run_cnt} * 8, 8)) return;
+          }
+        }
+        read_values();
+        alignas(16) uint8_t buf[kMaxWarpSize * 32];
+        for (size_t e = 0; e < n; ++e) {
+          switch (size) {
+            case 1: pack_run<1>(buf, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            case 2: pack_run<2>(buf, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            case 4: pack_run<4>(buf, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            default: pack_run<8>(buf, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+          }
+        }
+        if (mem_.store_run(at[run_lo], buf, uint64_t{run_cnt} * va, size)) return;
+      } catch (const Error& e) {
+        rethrow_with_context(e, ins, static_cast<int>(run_lo));
+      }
+    }
+    // Shared memory, as in exec_ld: the stores done in one pass, in lane order and element order.
+    if (op.space == Space::Shared && fast_enabled_ && ctx.shared && !ctx.shadow && !(op.ordered && n > 1)) {
+      uint64_t off0;
+      if (consecutive && va_pow2 && size <= 8 && va <= 32 && addresses_run(at, run_lo, run_cnt, va) &&
+          shared_run_inside(ctx, at, run_lo, run_cnt, va, &off0)) {
+        uint8_t* sh = ctx.shared->data() + off0;
+        if (pending) {
+          const Reg& r = std::get<RegOperand>(op.srcs[0]).reg;
+          if (size == 4 && op.ty.bits == 32 && !r.wide && r.id < w.regs32.size() && w.written32[r.id]) {
+            std::memcpy(sh, w.regs32[r.id].data() + run_lo, size_t{run_cnt} * 4);
+            return;
+          }
+          if (size == 8 && op.ty.bits == 64 && r.wide && r.id < w.regs64.size() && w.written64[r.id]) {
+            std::memcpy(sh, w.regs64[r.id].data() + run_lo, size_t{run_cnt} * 8);
+            return;
+          }
+        }
+        read_values();
+        for (size_t e = 0; e < n; ++e) {
+          switch (size) {
+            case 1: pack_run<1>(sh, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            case 2: pack_run<2>(sh, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            case 4: pack_run<4>(sh, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+            default: pack_run<8>(sh, run_lo, run_cnt, n, e, vals[e], op.ty.bits); break;
+          }
+        }
+        return;
+      }
+      read_values();
+      uint64_t offs[kMaxWarpSize];
+      if (shared_lanes_inside(ctx, base, op.addr.offset, m, va, va_pow2, size * static_cast<uint32_t>(n), offs)) {
+        uint8_t* sh = ctx.shared->data();
+        switch (size) {
+          case 1: scatter_shared<1>(sh, offs, m, W_, n, vals, op.ty.bits); break;
+          case 2: scatter_shared<2>(sh, offs, m, W_, n, vals, op.ty.bits); break;
+          case 4: scatter_shared<4>(sh, offs, m, W_, n, vals, op.ty.bits); break;
+          case 8: scatter_shared<8>(sh, offs, m, W_, n, vals, op.ty.bits); break;
+          default:
+            for_active(m, W_, [&](uint32_t lane) {
+              for (size_t e = 0; e < n; ++e)
+                store_bytes(sh + offs[lane] + e * size, size, mask_to_bits(vals[e][lane], op.ty.bits));
+            });
+        }
+        return;
+      }
+    }
+    if (op.space == Space::Local && fast_enabled_ && pending && size == 4 && op.ty.bits == 32 && m == all_lanes(W_)) {
+      // A whole warp of words from a 32-bit register's row into the array, with no widened copy of the row in between.
+      const Reg& r = std::get<RegOperand>(op.srcs[0]).reg;
+      if (!r.wide && r.id < w.regs32.size() && w.written32[r.id] && local_words_inside(at)) {
+        local_scatter_words(local_array(w), at, w.regs32[r.id].data());
+        return;
+      }
+    }
+    read_values();
+    if (op.space == Space::Local && fast_enabled_ && !(op.ordered && n > 1)) {
+      uint64_t offs[kMaxWarpSize];
+      if (local_lanes_inside(base, op.addr.offset, m, va, va_pow2, size * static_cast<uint32_t>(n), offs)) {
+        uint8_t* buf = local_array(w);
+        switch (size) {
+          case 1: scatter_local<1>(buf, offs, m, W_, n, vals, op.ty.bits); break;
+          case 2: scatter_local<2>(buf, offs, m, W_, n, vals, op.ty.bits); break;
+          case 4: scatter_local<4>(buf, offs, m, W_, n, vals, op.ty.bits); break;
+          case 8: scatter_local<8>(buf, offs, m, W_, n, vals, op.ty.bits); break;
+          default:
+            for_active(m, W_, [&](uint32_t lane) {
+              for (size_t e = 0; e < n; ++e)
+                exec::local_store(buf, W_, lane, offs[lane] + e * size, size, mask_to_bits(vals[e][lane], op.ty.bits));
+            });
+        }
+        return;
+      }
+    }
+    // As in exec_ld: the warp's stores in one call (MemoryManager::store_batch),
+    // in lane order and element order, when they are all ordinary aligned device
+    // memory with no fault armed; the lane loop below otherwise.
+    if ((op.space == Space::Global || op.space == Space::Generic) && n <= 4 && !(op.ordered && n > 1)) {
+      // A whole warp of one value each, as in exec_ld: `at` goes to memory as it is, and a warp on a constant stride (a
+      // column of a row-major array) is stored a chunk at a time (MemoryManager::store_strided); a store that either
+      // declines has stored nothing.
+      if (n == 1 && W_ == 32 && m == all_lanes(W_) && va_pow2 && fast_enabled_) {
+        uint64_t any = 0, bad = 0;
+        const uint64_t step = at[1] - at[0];
+        for (uint32_t l = 0; l < W_; ++l) {
+          any |= at[l];
+          if (l) bad |= (at[l] - at[l - 1]) ^ step;
+        }
+        if ((any & (va - 1)) == 0) {
+          uint64_t sv[kMaxWarpSize];
+          for (uint32_t l = 0; l < W_; ++l) sv[l] = mask_to_bits(vals[0][l], op.ty.bits);
+          size_t failed_at = 0;
+          try {
+            if ((bad == 0 && mem_.store_strided(at[0], static_cast<int64_t>(step), W_, size, sv, &failed_at)) ||
+                mem_.store_batch(at.data(), W_, size, sv, &failed_at))
+              return;
+          } catch (const Error& e) {
+            rethrow_with_context(e, ins, static_cast<int>(failed_at));
+          }
+        }
+      }
+      uint64_t fa[kMaxWarpSize * 4], fv[kMaxWarpSize * 4];
+      uint8_t fl[kMaxWarpSize * 4];
+      size_t cnt = 0;
+      bool ok = true;
+      for (uint32_t lane = 0; lane < W_ && ok; ++lane)
+        if (m & (Mask{1} << lane)) {
+          const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
+          if (va_pow2 ? (addr & (va - 1)) != 0 : addr % va != 0) ok = false;
+          for (size_t e = 0; e < n; ++e) {
+            fa[cnt] = addr + e * size;
+            fv[cnt] = mask_to_bits(vals[e][lane], op.ty.bits);
+            fl[cnt++] = static_cast<uint8_t>(lane);
+          }
+        }
+      size_t failed_at = 0;
+      try {
+        if (ok && mem_.store_batch(fa, cnt, size, fv, &failed_at)) return;
+      } catch (const Error& e) {
+        rethrow_with_context(e, ins, fl[failed_at]);
+      }
     }
     for (uint32_t lane = 0; lane < W_; ++lane)
       if (m & (Mask{1} << lane)) {
         uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
-        if (addr % va != 0)
+        if (va_pow2 ? (addr & (va - 1)) != 0 : addr % va != 0)
           ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess,
                    "vector store requires " + std::to_string(va) + "-byte alignment");
         std::unique_lock<std::mutex> whole;
@@ -9192,7 +13859,7 @@ class Interpreter {
                               const OpTensormapReplace& op, Mask m) {
     Lanes _s_a, _s_v;
     const Lanes base = addr_base(w, ctx, ins, op.addr, _s_a);
-    const Lanes& val = read_operand(w, ctx, ins, op.value, _s_v);
+    const Lanes& val = read_operand(w, ctx, ins, op.value, _s_v);   // (0 for the field-less .alloc_class form)
     const uint64_t sbase = space_base(op.space);
     const bool wide = op.field == TmapField::GlobalAddress || op.field == TmapField::GlobalStride;
     for (uint32_t lane = 0; lane < W_; ++lane) {
@@ -9299,7 +13966,13 @@ class Interpreter {
           if (v > 1) bad("fill mode " + std::to_string(v) + " is not in the ISA's table");
           t.oob_nan = static_cast<uint8_t>(v);
           break;
+        case TmapField::AllocClass: break;   // the class alone, below
       }
+      // The allocation class (PTX ISA 9.5): .alloc_large / .alloc_small set it, .alloc_same leaves it, and a .global_address
+      // replace without one makes it small (the parser turns that into Small). It decides only how wide a window of
+      // out-of-bounds addresses the card's copy engine may generate, which no copy here depends on;
+      // tensormap.query.alloc_class_large reads it back.
+      if (op.alloc != TmapAlloc::Unchanged) t.alloc_large = op.alloc == TmapAlloc::Large;
       t.encode(q);
       for (int i = 0; i < 16; ++i) store_routed(w, ctx, ins, lane, addr + 8 * i, 8, q[i]);
     }
@@ -9382,6 +14055,17 @@ class Interpreter {
     for (uint64_t off = 0; off < bytes; off += es) {
       uint64_t b = 0;
       std::memcpy(&b, src + off, es);
+      // Where blocks run on several threads, plain device memory takes the CPU's compare-and-swap (MemoryManager::atomic_rmw), as the
+      // warp's atomics do; it declines wherever the locked form could differ, and that form goes on as before.
+      if (concurrent_ && lock_free_atomics_.load(std::memory_order_relaxed) && (es == 2 || es == 4 || es == 8)) {
+        uint64_t found = 0;
+        try {
+          const auto step = [&](uint64_t o) { return reduce_value(op, ty, o, b); };
+          if (es == 2 ? atomic_rmw16(mem_, addr + off, step, &found) : mem_.atomic_rmw(addr + off, es, step, &found, true)) continue;
+        } catch (const Error& e) {
+          rethrow_with_context(e, ins, lane);
+        }
+      }
       std::unique_lock<std::mutex> guard;
       if (concurrent_) guard = std::unique_lock<std::mutex>(atomic_lock_for(addr + off));
       try {
@@ -9436,7 +14120,6 @@ class Interpreter {
     for (uint32_t lane = 0; lane < W_; ++lane) {
       if (!(m & (Mask{1} << lane))) continue;
       const int li = static_cast<int>(lane);
-      if (!op.shared_to_shared) ++stats_.global_loads;
       // The shared side, which a load may put in another block of the
       // cluster: `smem` is the offset within whichever block that is.
       const SharedRef dst = shared_ref(ctx, ins, li, kSharedVaBase + smem_base[lane] +
@@ -9450,6 +14133,7 @@ class Interpreter {
         ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess,
                  "a bulk copy's shared-memory address must be 16-byte aligned");
       PendingBulk pb;
+      uint64_t wrote = 0;   // the bytes a store puts into global memory (a tensor store: the elements inside the tensor)
       auto add_run = [&](uint64_t off, uint32_t len) {
         if (off + len > shared_size)
           ctx_fail(ins, static_cast<int>(lane), Err::OutOfBounds,
@@ -9497,6 +14181,7 @@ class Interpreter {
           if (op.reduce) {
             reduce_global(ins, li, g, ctx.shared->data() + smem, n, op.red_ty, op.red_op);
           } else {
+            wrote = n;
             try {
               mem_.write(g, ctx.shared->data() + smem, n);
             } catch (const Error& e) {
@@ -9550,8 +14235,9 @@ class Interpreter {
               if (soff + es > shared_size) ok = false;
               else std::memcpy(row_buf.data() + (k - lo) * es, ctx.shared->data() + soff, es);
             }
-            return ok && mem_.store_run(row_addr + static_cast<uint64_t>(box.start[0] + lo) * es, row_buf.data(),
-                                        row_buf.size(), es);
+            if (!(ok && mem_.store_run(row_addr + static_cast<uint64_t>(box.start[0] + lo) * es, row_buf.data(), row_buf.size(), es))) return false;
+            if (!op.reduce) wrote += static_cast<uint64_t>(hi - lo) * es;
+            return true;
           }
           uint8_t* rowp = pb.data.data() + e * es;
           if ((map.oob_nan && !(lo == 0 && hi == n0)) ||
@@ -9565,6 +14251,7 @@ class Interpreter {
           return true;
         };
         exec::tma_walk(map, box, cs + 1, off, op.four_rows, [&](uint64_t e, uint64_t gaddr, bool inside) {
+          if (inside && !op.to_shared && !op.reduce) wrote += gs;
           // Shared position: the box packed densely, then swizzled by
           // address the same way wgmma reads it back.
           const uint64_t soff = exec::swizzle_address(smem + e * es, swz, exec::TensorMap::swizzle_atom(map.swizzle));
@@ -9635,6 +14322,13 @@ class Interpreter {
         // (a 128 x 128 .b6x16_p32 tile completes 12288, as CUTLASS's
         // block-scaled kernels expect).
         pb.tx = total * gs;
+      }
+      // The traffic with global memory, as the SASS engine counts a UBLKCP or UTMALDG / UTMASTG: one operation and the bytes of the box (a load's
+      // zero-filled ones too) or of what a store wrote. A reduction is counted by neither engine. A request is made by each lane here; ptxas's code
+      // for lanes that name the same operands runs the instruction once (a waterfall), so the two engines' counts agree only for one lane.
+      if (!op.shared_to_shared && !op.reduce) {
+        if (op.to_shared) { ++stats_.global_loads; stats_.global_bytes_read += pb.tx; }
+        else { ++stats_.global_stores; stats_.global_bytes_written += wrote; }
       }
       if (!op.to_shared) continue;
       // The barrier the load completes on, in the destination block.
@@ -9803,6 +14497,14 @@ class Interpreter {
         b = Mbarrier{};
         b.expected = want;
         b.valid = true;
+        // Before sm_90 ptxas writes the barrier with an STS.64 (the one lane's, as the SASS engine runs it), which a shared-memory store
+        // counter sees. From sm_90 it is a SYNCS.EXCH.64, whose count is not settled (no sm_90 card has been asked), and is not counted here.
+        if (profile_.cc_major < 9) {
+          Lanes at{};
+          at[lead] = addr;
+          count_memory(Space::Shared, 8, 1, /*is_store=*/true);
+          count_addresses(Space::Shared, at, Mask{1} << lead, 8, 1, /*is_store=*/true);
+        }
         return;
       }
       case MbarOp::Inval:
@@ -9936,6 +14638,8 @@ class Interpreter {
   // (exch), or by c if they equal b (cas), under the same striped lock the
   // other atomics take -- 16-byte atomicity is promised against other atomics.
   void exec_atom128(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpAtom& op, Mask m) {
+    AtomicScope atomic_scope(in_atomic_);
+    MemoryManager::PeerAtomicScope peer_scope(op.op == AtomOp::Cas, !op.discards_result);
     Lanes _s_base, s1, s2, s3, s4;
     const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
     const Lanes& blo = read_operand(w, ctx, ins, op.b, s1);
@@ -10160,11 +14864,91 @@ class Interpreter {
     write_reg(w, op.dst, m, r, 32);
   }
 
+  // atom/red .v2/.v4/.v8 (sm_90): the vector is a run of 32-bit words, aligned to
+  // its whole size, each updated by its own atomic read-modify-write (the ISA
+  // makes no promise about the vector as a whole). A .f32 element is a word, a
+  // packed .f16x2/.bf16x2 element is a word, and two .f16/.bf16 elements share
+  // one: register 2i is its low half and 2i+1 its high.
+  void exec_atom_vec(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpAtom& op, Mask m) {
+    AtomicScope atomic_scope(in_atomic_);
+    MemoryManager::PeerAtomicScope peer_scope(/*cas=*/false, !op.discards_result);
+    const bool wide = op.ty.bits == 32 || op.packed_half;   // one register per word
+    const uint32_t nwords = wide ? op.vec : op.vec / 2u;
+    const uint32_t bytes = nwords * 4u;
+    const int kind = op.ty.bits == 32 ? 0 : op.ty.is_bfloat() ? 2 : 1;
+    Lanes _s_base;
+    const Lanes& base = addr_base(w, ctx, ins, op.addr, _s_base);
+    std::vector<Lanes> bs(op.vec);
+    for (uint32_t i = 0; i < op.vec; ++i) {
+      Lanes tmp;
+      bs[i] = read_operand(w, ctx, ins, op.srcs[i], tmp);
+    }
+    std::vector<Lanes> rs(op.vec);
+    const uint64_t sbase = space_base(op.space);
+    const bool lock_needed = concurrent_ && op.space != Space::Shared && op.space != Space::Local;
+    for (uint32_t lane = 0; lane < W_; ++lane) {
+      if (!(m & (Mask{1} << lane))) continue;
+      const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
+      if (addr % bytes)
+        ctx_fail(ins, static_cast<int>(lane), Err::MisalignedAccess,
+                 "a vector atomic of " + std::to_string(bytes) + " bytes at an address not aligned to them");
+      for (uint32_t j = 0; j < nwords; ++j) {
+        const uint64_t wa = addr + 4ull * j;
+        const uint32_t bw = wide ? static_cast<uint32_t>(bs[j][lane])
+                                 : (static_cast<uint32_t>(bs[2 * j][lane]) & 0xffffu) |
+                                       (static_cast<uint32_t>(bs[2 * j + 1][lane]) << 16);
+        const auto compute = [&](const uint64_t old) -> uint64_t {
+          return exec::atom_word(op.op, kind, static_cast<uint32_t>(old), bw);
+        };
+        if (lock_needed && lock_free_atomics_.load(std::memory_order_relaxed)) {   // (plain device memory: the CPU's swap, no lock; it declines wherever the locked form could differ)
+          uint64_t found = 0;
+          if (mem_.atomic_rmw(wa, 4, compute, &found, true)) {
+            ++stats_.atomics;
+            stats_.atomic_bytes += 4;
+            if (wide) {
+              rs[j][lane] = found;
+            } else {
+              rs[2 * j][lane] = found & 0xffffu;
+              rs[2 * j + 1][lane] = (found >> 16) & 0xffffu;
+            }
+            continue;
+          }
+        }
+        std::unique_lock<std::mutex> guard;
+        if (lock_needed) guard = std::unique_lock<std::mutex>(atomic_lock_for(wa));
+        ++stats_.atomics;
+        stats_.atomic_bytes += 4;
+        uint64_t old;
+        uint8_t* host = !is_shared(wa) && !is_local(wa) ? mem_.host_address(wa, 4) : nullptr;
+        if (host && reinterpret_cast<uintptr_t>(host) % 4 == 0) {
+          old = vgpu::exec::host_atomic_rmw(host, 4, compute);
+        } else {
+          old = load_routed(w, ctx, ins, lane, wa, 4);
+          store_routed(w, ctx, ins, lane, wa, 4, compute(old));
+        }
+        if (wide) {
+          rs[j][lane] = old;
+        } else {
+          rs[2 * j][lane] = old & 0xffffu;
+          rs[2 * j + 1][lane] = (old >> 16) & 0xffffu;
+        }
+      }
+    }
+    if (!op.discards_result)
+      for (uint32_t i = 0; i < op.vec; ++i) write_reg(w, op.dsts[i], m, rs[i], wide ? 32u : 16u);
+  }
+
   void exec_atom(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpAtom& op, Mask m) {
+    AtomicScope atomic_scope(in_atomic_);
+    if (op.vec > 1) {
+      exec_atom_vec(w, ctx, ins, op, m);
+      return;
+    }
     if (op.b128) {
       exec_atom128(w, ctx, ins, op, m);
       return;
     }
+    MemoryManager::PeerAtomicScope peer_scope(op.op == AtomOp::Cas, !op.discards_result);
     // The access width is not the element width for the half forms: an
     // f16x2 atomic reads and writes a whole 32-bit word, and a scalar f16 one
     // touches 2 bytes. Taking the width from the element type alone is what
@@ -10189,21 +14973,12 @@ class Interpreter {
     // same global address at once and lose an update. The stripe lock closes
     // that, and is skipped entirely when the launch is single-threaded, where
     // the fixed order was already enough.
-    const bool lock_needed = concurrent_ && op.space != Space::Shared && op.space != Space::Local;
-    for (uint32_t lane = 0; lane < W_; ++lane)
-      if (m & (Mask{1} << lane)) {
-        uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
-        std::unique_lock<std::mutex> guard;
-        if (lock_needed)
-          guard = std::unique_lock<std::mutex>(atomic_lock_for(addr));
-        ++stats_.atomics;
-        stats_.atomic_bytes += size;
+    // The value the atomic of `lane` stores, given the one it finds.
+    const auto compute_lane = [&](const uint32_t lane, const uint64_t old) -> uint64_t {
         // Masked to the *access* width, not the element width: for an f16x2
         // atomic those differ, and masking to 16 bits threw away the high
         // half of every operand before it was ever added.
         const uint64_t b = mask_to_bits(bv[lane], size * 8u);
-        // The value the atomic stores, given the one it finds.
-        auto compute = [&](const uint64_t old) -> uint64_t {
         uint64_t nv = old;
         if (op.ty.is_real() && op.ty.bits == 16) {
           // f16/bf16 atomics. The packed forms update two independent halves
@@ -10235,9 +15010,12 @@ class Interpreter {
           if (size == 4) {
             float x = std::bit_cast<float>(static_cast<uint32_t>(old));
             float y = std::bit_cast<float>(static_cast<uint32_t>(b));
-            // atom/red.add.f32 flush subnormal inputs and results to signed
-            // zero (the ISA's .ftz, which the card applies).
-            auto ftz = [](float v) { return std::fpclassify(v) == FP_SUBNORMAL ? std::copysign(0.0f, v) : v; };
+            // atom/red.add.f32 in global memory flush subnormal inputs and results
+            // to signed zero (the ISA's .ftz, which the card applies). In shared
+            // memory ptxas makes a compare-and-swap loop around a plain FADD, which
+            // keeps them (an RTX 3060, with and without -ftz).
+            const bool flush = op.space != Space::Shared;
+            auto ftz = [flush](float v) { return flush && std::fpclassify(v) == FP_SUBNORMAL ? std::copysign(0.0f, v) : v; };
             float res = x;
             switch (op.op) {
               case AtomOp::Add: res = ftz(ftz(x) + ftz(y)); break;
@@ -10312,7 +15090,75 @@ class Interpreter {
           case AtomOp::Dec: nv = (old == 0ull || old > b) ? b : old - 1ull; break;
         }
         return mask_to_bits(nv, size * 8u);
-        };
+    };
+    const bool lock_needed = concurrent_ && op.space != Space::Shared && op.space != Space::Local;
+    // The warp's atomics on ordinary device memory in one call (MemoryManager::rmw_batch), in lane order, when nothing needs a
+    // lock: one lookup for the lot instead of one a lane. It declines, having done nothing, for whatever the lane loop below
+    // treats differently (an address that is shared, local or host memory, a misaligned one, a fault armed), and the loop runs.
+    // (Where blocks run on several threads the batch is the CPU's compare-and-swap on each word, for 4 and 8 bytes: no lock.)
+    const bool lock_free = lock_needed && (size == 4 || size == 8) && lock_free_atomics_.load(std::memory_order_relaxed);
+    // (A 2-byte atomic is a swap on its 32-bit word, so it excludes the 4-byte atomics on that word: exec::atomic_rmw16.)
+    const bool sub_free = lock_needed && size == 2 && lock_free_atomics_.load(std::memory_order_relaxed);
+    if (fast_enabled_ && (!lock_needed || lock_free) && (op.space == Space::Global || op.space == Space::Generic)) {
+      uint64_t addrs[kMaxWarpSize], olds[kMaxWarpSize];
+      uint32_t lane_of[kMaxWarpSize];
+      size_t cnt = 0;
+      bool ok = true;
+      for_active(m, W_, [&](uint32_t lane) {
+        const uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
+        ok &= (addr & (size - 1)) == 0;
+        addrs[cnt] = addr;
+        lane_of[cnt++] = lane;
+      });
+      size_t done = 0;
+      bool in_compute = false;
+      if (ok && cnt && exec::sassatom::batchable(mem_, addrs, static_cast<unsigned>(cnt))) {
+        try {
+          if (mem_.rmw_batch(addrs, cnt, size,
+                             [&](size_t i, uint64_t old) {
+                               in_compute = true;
+                               const uint64_t nv = compute_lane(lane_of[i], old);
+                               in_compute = false;
+                               return nv;
+                             },
+                             olds, &done, lock_free, /*always_store=*/true)) {
+            stats_.atomics += cnt;
+            stats_.atomic_bytes += uint64_t{size} * cnt;
+            for (size_t i = 0; i < cnt; ++i) r[lane_of[i]] = olds[i];
+            if (!op.discards_result) write_reg(w, op.dst, m, r, size * 8u);
+            return;
+          }
+        } catch (const Error& e) {
+          if (in_compute) throw;
+          rethrow_with_context(e, ins, static_cast<int>(lane_of[done < cnt ? done : cnt - 1]));
+        }
+      }
+    }
+    for (uint32_t lane = 0; lane < W_; ++lane)
+      if (m & (Mask{1} << lane)) {
+        uint64_t addr = sbase + base[lane] + static_cast<uint64_t>(op.addr.offset);
+        auto compute = [&](const uint64_t old) -> uint64_t { return compute_lane(lane, old); };
+        if (lock_free || sub_free) {   // (as the batch above: one word's swap, declining wherever the locked form could differ)
+          uint64_t found = 0;
+          bool in_compute = false;
+          const auto timed = [&](uint64_t old) { in_compute = true; const uint64_t nv = compute(old); in_compute = false; return nv; };
+          try {
+            if (sub_free ? exec::atomic_rmw16(mem_, addr, timed, &found) : mem_.atomic_rmw(addr, size, timed, &found, true)) {
+              ++stats_.atomics;
+              stats_.atomic_bytes += size;
+              r[lane] = found;
+              continue;
+            }
+          } catch (const Error& e) {
+            if (in_compute) throw;
+            rethrow_with_context(e, ins, static_cast<int>(lane));
+          }
+        }
+        std::unique_lock<std::mutex> guard;
+        if (lock_needed)
+          guard = std::unique_lock<std::mutex>(atomic_lock_for(addr));
+        ++stats_.atomics;
+        stats_.atomic_bytes += size;
         // Memory the host maps -- managed, pinned, or shared with another
         // process through CUDA IPC -- takes the CPU's own atomic, which host
         // code and other processes' kernels respect; the stripe lock is this
@@ -10324,8 +15170,11 @@ class Interpreter {
             continue;
           }
         }
-        const uint64_t old = load_routed(w, ctx, ins, lane, addr, size);
-        store_routed(w, ctx, ins, lane, addr, size, compute(old));
+        uint64_t old;
+        if (!rmw_global(ins, lane, addr, size, compute, &old)) {
+          old = load_routed(w, ctx, ins, lane, addr, size);
+          store_routed(w, ctx, ins, lane, addr, size, compute(old));
+        }
         r[lane] = old;
       }
     // `red` performed the read-modify-write and has nowhere to put the old
@@ -10364,7 +15213,7 @@ class Interpreter {
     while (lane < W_ && !(m & (Mask{1} << lane))) ++lane;
     if (lane >= W_) return;
     auto slot = [&](size_t i) -> uint64_t {
-      auto it = w.slots.find(op.param_slots[i]);
+      auto it = w.slots.find(op.param_ids[i]);
       if (it == w.slots.end())
         ctx_fail(ins, -1, Err::UninitializedRegister, "__assertfail argument slot read before write");
       return it->second.read(lane, 0, std::min<uint32_t>(it->second.size, 8));
@@ -10470,31 +15319,38 @@ class Interpreter {
 
     // Bind arguments before anything is swapped out: they live in the caller's
     // slot map and are read per lane.
-    std::unordered_map<std::string, Warp::Slot> args;
+    Warp::SlotMap& args = w.call_args;
+    args.clear();
     for (size_t i = 0; i < op.param_slots.size(); ++i) {
-      auto it = w.slots.find(op.param_slots[i]);
+      auto it = w.slots.find(op.param_ids[i]);
       if (it == w.slots.end())
         ctx_fail(ins, -1, Err::UninitializedRegister,
                  "argument slot '" + op.param_slots[i] + "' read before write");
       // Copied whole, bytes and all: a struct argument is as much a slot as a
       // scalar one, and only the name changes across the call boundary.
-      args[callee.param_slot_names[i]] = it->second;
+      args[callee.param_slot_ids[i]] = it->second;
     }
 
     // The caller resumes after the call, so its path is saved already past it.
     ++w.paths[step_idx_].pc;
     Warp::Frame f;
+    if (!w.spare_frames.empty()) {
+      f = std::move(w.spare_frames.back());
+      w.spare_frames.pop_back();
+    }
     f.fn = w.fn;
     f.local_base = w.local_base;
-    f.paths = std::move(w.paths);
-    f.regs32 = std::move(w.regs32);
-    f.regs64 = std::move(w.regs64);
-    f.preds = std::move(w.preds);
-    f.written32 = std::move(w.written32);
-    f.written64 = std::move(w.written64);
-    f.slots = std::move(w.slots);
-    f.retval_from = callee.retval_slot_name;
-    f.retval_to = op.retval_slot;
+    // The caller's state goes into the frame and the frame's spare vectors (empty, with their capacity) come out to
+    // the callee, which clears and sizes them below.
+    f.paths.swap(w.paths);
+    f.regs32.swap(w.regs32);
+    f.regs64.swap(w.regs64);
+    f.preds.swap(w.preds);
+    f.written32.swap(w.written32);
+    f.written64.swap(w.written64);
+    f.slots.swap(w.slots);
+    f.retval_from = callee.retval_slot_id;
+    f.retval_to = op.retval_id;
     f.lanes = m;
     f.sp = w.sp;
     f.sp_valid = w.sp_valid;
@@ -10517,18 +15373,17 @@ class Interpreter {
     w.preds.assign(callee.num_regs32 + callee.num_regs64, 0);
     w.written32.assign(callee.num_regs32, 0);
     w.written64.assign(callee.num_regs64, 0);
-    w.slots = std::move(args);
+    w.slots.swap(args);   // (what comes back into `args` is the frame's emptied map)
     w.entered_call = true;
   }
 
   // The callee's last path has returned: the caller's world comes back, with
   // the return value, if the callee set one, in the caller's slot.
   void return_to_caller(Warp& w) {
-    Warp::Frame f = std::move(w.frames.back());
-    w.frames.pop_back();
+    Warp::Frame& f = w.frames.back();
     Warp::Slot retval;
     bool have_ret = false;
-    if (!f.retval_from.empty()) {
+    if (f.retval_from != kNoSlot) {
       auto it = w.slots.find(f.retval_from);
       if (it != w.slots.end()) {
         retval = std::move(it->second);
@@ -10539,18 +15394,19 @@ class Interpreter {
     w.local_base = f.local_base;
     cur_ = w.fn ? w.fn : &fn_;
     local_base_ = w.local_base;
-    w.paths = std::move(f.paths);
-    w.regs32 = std::move(f.regs32);
-    w.regs64 = std::move(f.regs64);
-    w.preds = std::move(f.preds);
-    w.written32 = std::move(f.written32);
-    w.written64 = std::move(f.written64);
-    w.slots = std::move(f.slots);
+    // The caller's state comes back; the callee's (now in the frame) is emptied and the frame kept for the next call.
+    w.paths.swap(f.paths);
+    w.regs32.swap(f.regs32);
+    w.regs64.swap(f.regs64);
+    w.preds.swap(f.preds);
+    w.written32.swap(f.written32);
+    w.written64.swap(f.written64);
+    w.slots.swap(f.slots);
     w.sp = f.sp;
     w.sp_valid = f.sp_valid;
     // Only the calling lanes' return values: another path's lanes may have a
     // result in the same-named slot that they have not loaded yet.
-    if (have_ret && !f.retval_to.empty()) {
+    if (have_ret && f.retval_to != kNoSlot) {
       Warp::Slot& out = w.slots[f.retval_to];
       out.fit(retval.size, W_);
       for (uint32_t lane = 0; lane < W_; ++lane)
@@ -10558,6 +15414,10 @@ class Interpreter {
           std::memcpy(out.bytes.data() + static_cast<size_t>(lane) * out.size,
                       retval.bytes.data() + static_cast<size_t>(lane) * retval.size, retval.size);
     }
+    f.paths.clear();
+    f.slots.clear();
+    if (w.spare_frames.size() < 8) w.spare_frames.push_back(std::move(f));
+    w.frames.pop_back();
   }
 
   // Lanes of the warp that are live but outside the function it is running:
@@ -10608,14 +15468,14 @@ class Interpreter {
   // works on hardware works here, but one that copies a device-malloc'd
   // pointer to the host will pass here and fail there.
   const Warp::Slot& call_slot(const Warp& w, const Instr& ins, const OpCall& op, size_t i) {
-    auto it = w.slots.find(op.param_slots[i]);
+    auto it = w.slots.find(op.param_ids[i]);
     if (it == w.slots.end())
       ctx_fail(ins, -1, Err::UninitializedRegister, op.callee + " argument read before it was written");
     return it->second;
   }
   void write_call_result(Warp& w, const OpCall& op, Mask m, const Lanes& r, uint32_t bytes) {
-    if (op.retval_slot.empty()) return;
-    Warp::Slot& out = w.slots[op.retval_slot];
+    if (op.retval_id == kNoSlot) return;
+    Warp::Slot& out = w.slots[op.retval_id];
     if (out.bytes.empty()) out.reset(bytes, W_);
     for (uint32_t lane = 0; lane < W_; ++lane)
       if (m & (Mask{1} << lane)) out.write(lane, 0, bytes, r[lane]);
@@ -10750,85 +15610,566 @@ class Interpreter {
   static constexpr uint64_t kDeviceHandleBase = 0x5654'4750'0000'0000ull;   // "VTGP": never a device address
   static inline std::atomic<uint64_t> device_handles_{1};
 
-  // cudaGetParameterBufferV2(func, gridDim, blockDim, sharedMem): a buffer, in
-  // device memory, laid out as the kernel's parameters are, for the calling
-  // thread to fill. Null once too many launches are pending, as on hardware.
-  void exec_get_parameter_buffer(Warp& w, const BlockCtx&, const Instr& ins, const OpCall& op, Mask m) {
-    if (op.param_slots.size() != 4)
-      ctx_fail(ins, -1, Err::UnsupportedPtx, op.callee + " takes four arguments");
-    if (!cfg_.kernels || !dl_)
-      ctx_fail(ins, -1, Err::Unsupported,
-               "a device-side launch, with no kernel table to find the child in (the runtime "
-               "supplies one; a bare exec::launch does not)");
-    const Warp::Slot& func = call_slot(w, ins, op, 0);
-    const Warp::Slot& grid = call_slot(w, ins, op, 1);
-    const Warp::Slot& block = call_slot(w, ins, op, 2);
-    const Warp::Slot& shared = call_slot(w, ins, op, 3);
-    Lanes r{};
-    for (uint32_t lane = 0; lane < W_; ++lane) {
-      if (!(m & (Mask{1} << lane))) continue;
-      const uint64_t f = func.read(lane, 0, 8);
-      auto k = cfg_.kernels->find(f);
-      if (k == cfg_.kernels->end())
-        ctx_fail(ins, static_cast<int>(lane), Err::InvalidValue,
-                 "a device-side launch names 0x" + [&] {
-                   char b[24];
-                   std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(f));
-                   return std::string(b);
-                 }() + ", which is not the address of a kernel loaded on this device");
-      ChildLaunch c;
-      c.kernel = k->second;
-      for (int i = 0; i < 3; ++i) {
-        c.grid[i] = static_cast<uint32_t>(grid.read(lane, 4 * i, 4));
-        c.block[i] = static_cast<uint32_t>(block.read(lane, 4 * i, 4));
-      }
-      c.shared = static_cast<uint32_t>(shared.read(lane, 0, 4));
-      c.size = param_space_bytes(*c.kernel.fn);
-      std::lock_guard<std::mutex> guard(dl_->mu);
-      if (dl_->by_buffer.size() + dl_->queue.size() >= kMaxPendingLaunches) continue;   // null
-      c.buffer = mem_.alloc(std::max<uint64_t>(c.size, 16));
-      r[lane] = c.buffer;
-      dl_->by_buffer.emplace(c.buffer, c);
+  // ---- the device runtime (vgpu/exec/devrt.hpp) ----
+  //
+  // Every entry point of cuda_device_runtime_api.h a kernel can call, with the
+  // arguments in call slots (a pointer or size_t in eight bytes, a dim3 in
+  // twelve, a struct passed by value in its own size) and a result in the
+  // return slot. What each does, and what it returns for a bad argument, was
+  // measured on an RTX 3060 (CUDA 13.0 and 12.0): vgpu/exec/devrt.hpp and
+  // nvidia/docs/sass.md have the list. The SASS executor runs the same calls
+  // (Runner::device_runtime_call in src/sass/exec_ops.inc); the two must
+  // agree.
+
+  int64_t devrt_pending_limit() {
+    devrt::Tree& t = *dl_->tree;
+    if (t.limit < 0) {
+      uint64_t v = static_cast<uint64_t>(devrt::kDefaultPendingLaunches);
+      if (cfg_.devrt && cfg_.devrt->limit(cfg_.device_ordinal, devrt::kLimitDevRuntimePendingLaunchCount, &v) != 0)
+        v = static_cast<uint64_t>(devrt::kDefaultPendingLaunches);
+      t.limit = static_cast<int64_t>(std::min<uint64_t>(v, uint64_t{1} << 40));
     }
-    write_call_result(w, op, m, r, 8);
+    return t.limit;
   }
 
-  // cudaLaunchDeviceV2(parameterBuffer, stream): the child is queued to run
-  // after this grid. The stream is not needed to order it: every device-side
-  // stream's launches may run then, and children run in the order issued.
-  void exec_launch_device(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpCall& op, Mask m) {
-    if (op.param_slots.size() != 2)
-      ctx_fail(ins, -1, Err::UnsupportedPtx, op.callee + " takes two arguments");
-    if (!dl_)
-      ctx_fail(ins, -1, Err::Unsupported, "a device-side launch outside a launch that can run it");
-    const Warp::Slot& buf = call_slot(w, ins, op, 0);
-    constexpr uint64_t kSuccess = 0, kInvalidValue = 1, kInvalidConfiguration = 9;
+  // A parameter buffer `c` describes, handed out and remembered until it is
+  // launched.
+  uint64_t devrt_new_buffer(ChildLaunch c) {
+    c.buffer = mem_.alloc(std::max<uint64_t>(c.size, 16));
+    std::lock_guard<std::mutex> guard(dl_->mu);
+    dl_->mem = &mem_;
+    dl_->by_buffer.emplace(c.buffer, c);
+    return c.buffer;
+  }
+
+  // Takes a handed-out buffer back, as a launch consumes it: its description,
+  // and the parameter bytes in it now. False for an address that is none.
+  bool devrt_take_buffer(uint64_t buffer, ChildLaunch* out) {
+    {
+      std::lock_guard<std::mutex> guard(dl_->mu);
+      const auto it = dl_->by_buffer.find(buffer);
+      if (it == dl_->by_buffer.end()) return false;
+      *out = std::move(it->second);
+      dl_->by_buffer.erase(it);
+    }
+    if (out->size) {
+      out->params.resize(out->size);
+      mem_.read(out->buffer, out->params.data(), out->size);
+    }
+    mem_.free(out->buffer);
+    out->buffer = 0;
+    return true;
+  }
+
+  // Queues a launch or a copy of the block `ctx` is running; returns the
+  // cudaError_t the call gives.
+  int devrt_issue(ChildLaunch c, uint64_t stream, const BlockCtx& ctx, bool memory_op) {
+    const devrt::StreamKind kind = devrt::stream_kind(stream);
+    if (kind == devrt::StreamKind::Invalid) return memory_op ? devrt::kUnknown : devrt::kInvalidValue;
+    if (!memory_op) {
+      const EntryFn& fn = *c.kernel.fn;
+      const uint64_t bound = uint64_t{fn.max_ntid[0]} * std::max(1u, fn.max_ntid[1]) * std::max(1u, fn.max_ntid[2]);
+      if (!devrt::config_ok(c.grid, c.block, uint64_t{fn.static_shared_size} + c.shared, profile_,
+                            fn.max_ntid[0] ? bound : 0, fn.req_ntid))
+        return devrt::kInvalidConfiguration;
+    }
+    c.tail = kind == devrt::StreamKind::Tail;
     const uint64_t block_linear =
         (uint64_t{ctx.ctaid[2]} * ctx.nctaid[1] + ctx.ctaid[1]) * ctx.nctaid[0] + ctx.ctaid[0];
+    ChildRunner runner{cfg_, mem_, profile_, progress_, &dl_->extra};
+    int err = devrt::kSuccess;
+    devrt::enqueue(*dl_, mem_, runner, std::move(c), block_linear, devrt_pending_limit(), &err);
+    return err;
+  }
+
+  // cudaDeviceSynchronize (CDP1): the launches of this block, run to
+  // completion.
+  void devrt_sync(const BlockCtx& ctx) {
+    const uint64_t block_linear =
+        (uint64_t{ctx.ctaid[2]} * ctx.nctaid[1] + ctx.ctaid[1]) * ctx.nctaid[0] + ctx.ctaid[0];
+    ChildRunner runner{cfg_, mem_, profile_, progress_, &dl_->extra};
+    devrt::drain(*dl_, mem_, runner, block_linear);
+  }
+
+  void exec_devrt(devrt::Fn f, Warp& w, const BlockCtx& ctx, const Instr& ins, const OpCall& op, Mask m) {
+    using devrt::Fn;
+    const auto need = [&](size_t n) {
+      if (op.param_slots.size() != n)
+        ctx_fail(ins, -1, Err::UnsupportedPtx, op.callee + " takes " + std::to_string(n) + " arguments");
+    };
+    const bool launches = f == Fn::GetParameterBufferV2 || f == Fn::GetParameterBuffer || f == Fn::LaunchDeviceV2 ||
+                          f == Fn::LaunchDevice || f == Fn::MemcpyAsync || f == Fn::Memcpy2DAsync ||
+                          f == Fn::Memcpy3DAsync || f == Fn::MemsetAsync || f == Fn::Memset2DAsync ||
+                          f == Fn::Memset3DAsync || f == Fn::DeviceSynchronize;
+    if (launches && !dl_)
+      ctx_fail(ins, -1, Err::Unsupported, "a device-side launch outside a launch that can run it");
+    const auto slot = [&](size_t i) -> const Warp::Slot& { return call_slot(w, ins, op, i); };
+    const auto fail = [&](uint32_t lane, Err e, const std::string& why) {
+      ctx_fail(ins, static_cast<int>(lane), e, why);
+    };
+    const auto put = [&](uint32_t lane, uint64_t addr, uint32_t n, uint64_t v) {
+      store_routed(w, ctx, ins, lane, addr, n, v);
+    };
+    const auto get = [&](uint32_t lane, uint64_t addr, uint32_t n) { return load_routed(w, ctx, ins, lane, addr, n); };
+    const auto kernel_at = [&](uint32_t lane, uint64_t addr) -> const KernelRef& {
+      if (!cfg_.kernels)
+        fail(lane, Err::Unsupported,
+             "a device-side call naming a kernel, with no kernel table to find it in (the runtime supplies one; a "
+             "bare exec::launch does not)");
+      const auto k = cfg_.kernels->find(addr);
+      if (k == cfg_.kernels->end()) {
+        char b[24];
+        std::snprintf(b, sizeof b, "%llx", static_cast<unsigned long long>(addr));
+        fail(lane, Err::InvalidValue,
+             std::string("a device-side call names 0x") + b +
+                 ", which is not the address of a kernel loaded on this device");
+      }
+      return k->second;
+    };
+    // A device pointer for a copy or a fill: shared and local addresses are
+    // this thread's and this block's, not memory the device runtime moves.
+    const auto device_addr = [&](uint32_t lane, uint64_t addr) {
+      if (is_shared(addr) || is_local(addr))
+        fail(lane, Err::Unsupported,
+             "a device-side copy or fill of shared or local memory; the device runtime moves global memory");
+      return addr;
+    };
+    const auto copy_kind_ok = [](uint32_t kind) { return kind == 3 || kind == 4; };   // device to device, default
     Lanes r{};
+    uint32_t rbytes = 4;
+    bool is_error = true;   // the result is a cudaError_t, kept as the thread's last when it is one
     for (uint32_t lane = 0; lane < W_; ++lane) {
       if (!(m & (Mask{1} << lane))) continue;
-      const uint64_t b = buf.read(lane, 0, 8);
-      std::lock_guard<std::mutex> guard(dl_->mu);
-      auto it = dl_->by_buffer.find(b);
-      if (it == dl_->by_buffer.end()) {
-        r[lane] = kInvalidValue;   // not a buffer cudaGetParameterBuffer handed out
-        continue;
+      switch (f) {
+        case Fn::GetParameterBufferV2: {
+          need(4);
+          rbytes = 8;
+          is_error = false;
+          ChildLaunch c;
+          c.kernel = kernel_at(lane, slot(0).read(lane, 0, 8));
+          c.has_kernel = true;
+          for (int i = 0; i < 3; ++i) {
+            c.grid[i] = static_cast<uint32_t>(slot(1).read(lane, 4 * i, 4));
+            c.block[i] = static_cast<uint32_t>(slot(2).read(lane, 4 * i, 4));
+          }
+          c.shared = static_cast<uint32_t>(slot(3).read(lane, 0, 4));
+          c.size = param_space_bytes(*c.kernel.fn);
+          r[lane] = devrt_new_buffer(std::move(c));
+          break;
+        }
+        case Fn::GetParameterBuffer: {   // (alignment, size): any size, as the card hands out
+          need(2);
+          rbytes = 8;
+          is_error = false;
+          const uint64_t size = slot(1).read(lane, 0, 8);
+          if (size > (uint64_t{1} << 26)) break;   // null
+          ChildLaunch c;
+          c.size = static_cast<uint32_t>(size);
+          r[lane] = devrt_new_buffer(std::move(c));
+          break;
+        }
+        case Fn::LaunchDeviceV2: {   // (parameterBuffer, stream)
+          need(2);
+          ChildLaunch c;
+          if (!devrt_take_buffer(slot(0).read(lane, 0, 8), &c) || !c.has_kernel) {
+            r[lane] = devrt::kInvalidValue;   // not a buffer cudaGetParameterBufferV2 handed out
+            break;
+          }
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), slot(1).read(lane, 0, 8), ctx, false));
+          break;
+        }
+        case Fn::LaunchDevice: {   // (func, parameterBuffer, gridDim, blockDim, sharedMem, stream)
+          need(6);
+          ChildLaunch c;
+          c.kernel = kernel_at(lane, slot(0).read(lane, 0, 8));
+          c.has_kernel = true;
+          for (int i = 0; i < 3; ++i) {
+            c.grid[i] = static_cast<uint32_t>(slot(2).read(lane, 4 * i, 4));
+            c.block[i] = static_cast<uint32_t>(slot(3).read(lane, 4 * i, 4));
+          }
+          c.shared = static_cast<uint32_t>(slot(4).read(lane, 0, 4));
+          const uint32_t want = param_space_bytes(*c.kernel.fn);
+          if (const uint64_t b = slot(1).read(lane, 0, 8)) {   // a null buffer is allowed: no parameters
+            ChildLaunch held;
+            if (!devrt_take_buffer(b, &held)) {
+              r[lane] = devrt::kInvalidValue;
+              break;
+            }
+            c.params = std::move(held.params);
+          }
+          c.params.resize(want, 0);
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), slot(5).read(lane, 0, 8), ctx, false));
+          break;
+        }
+        case Fn::GetLastError:
+        case Fn::PeekAtLastError:
+          r[lane] = w.device_error[lane];
+          if (f == Fn::GetLastError) w.device_error[lane] = 0;
+          is_error = false;
+          break;
+        case Fn::GetDevice:
+        case Fn::GetDeviceCount: {   // (int*)
+          need(1);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          put(lane, p, 4, static_cast<uint32_t>(f == Fn::GetDevice ? cfg_.device_ordinal : cfg_.device_count));
+          break;
+        }
+        case Fn::RuntimeGetVersion: {   // (int*): the device runtime's own, 6000 whatever the toolkit
+          need(1);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          put(lane, p, 4, 6000);
+          break;
+        }
+        case Fn::StreamCreateWithFlags:
+        case Fn::EventCreateWithFlags: {   // (handle*, flags)
+          need(2);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          const uint32_t flags = static_cast<uint32_t>(slot(1).read(lane, 0, 4));
+          const bool stream = f == Fn::StreamCreateWithFlags;
+          if (!p || !(stream ? devrt::stream_flags_ok(flags) : devrt::event_flags_ok(flags))) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          put(lane, p, 8, stream ? devrt::new_stream() : devrt::new_event());
+          break;
+        }
+        case Fn::StreamDestroy:   // (stream): only a created stream, and again is no error
+          need(1);
+          if (devrt::stream_kind(slot(0).read(lane, 0, 8)) != devrt::StreamKind::Named) r[lane] = devrt::kInvalidValue;
+          break;
+        case Fn::EventDestroy:
+          need(1);
+          if (!devrt::valid_event(slot(0).read(lane, 0, 8))) r[lane] = devrt::kInvalidValue;
+          break;
+        case Fn::EventRecord:
+        case Fn::EventRecordWithFlags:   // (event, stream[, flags])
+          need(f == Fn::EventRecord ? 2 : 3);
+          if (!devrt::valid_event(slot(0).read(lane, 0, 8)) ||
+              devrt::stream_kind(slot(1).read(lane, 0, 8)) == devrt::StreamKind::Invalid)
+            r[lane] = devrt::kInvalidValue;
+          break;
+        case Fn::StreamWaitEvent:   // (stream, event, flags)
+          need(3);
+          if (devrt::stream_kind(slot(0).read(lane, 0, 8)) == devrt::StreamKind::Invalid ||
+              !devrt::valid_event(slot(1).read(lane, 0, 8)))
+            r[lane] = devrt::kInvalidValue;
+          break;
+        case Fn::Malloc: {   // (void** p, size): the device heap, as malloc; *p is left alone on failure
+          need(2);
+          const uint64_t p = slot(0).read(lane, 0, 8), size = slot(1).read(lane, 0, 8);
+          if (!p || !size) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          const uint64_t a = mem_.heap_alloc(size, cfg_.device_heap_bytes);
+          if (!a) {
+            r[lane] = devrt::kMemoryAllocation;
+            break;
+          }
+          put(lane, p, 8, a);
+          break;
+        }
+        case Fn::Free: {   // (ptr): a heap block goes back; any other address the card lets be (a
+                           // local, a global variable); an unmapped one faults
+          need(1);
+          const uint64_t a = slot(0).read(lane, 0, 8);
+          if (!a || is_local(a) || is_shared(a) || mem_.heap_free(a)) break;
+          uint64_t base = 0, size = 0;
+          if (!mem_.find_allocation(a, &base, &size))
+            fail(lane, Err::InvalidFree,
+                 "device cudaFree of a pointer that is neither live device memory nor a block of the device heap "
+                 "(freed twice, or never allocated)");
+          break;
+        }
+        case Fn::MemcpyAsync: {   // (dst, src, count, kind, stream): device to device only
+          need(5);
+          const uint64_t dst = slot(0).read(lane, 0, 8), src = slot(1).read(lane, 0, 8), n = slot(2).read(lane, 0, 8);
+          if (!copy_kind_ok(static_cast<uint32_t>(slot(3).read(lane, 0, 4)))) {
+            r[lane] = devrt::kInvalidMemcpyDirection;
+            break;
+          }
+          if (n && (!dst || !src)) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          ChildLaunch c;
+          auto op2 = std::make_shared<devrt::MemOp>();
+          if (n) {
+            op2->dst = device_addr(lane, dst);
+            op2->src = device_addr(lane, src);
+          }
+          op2->width = n;
+          c.op = std::move(op2);
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), slot(4).read(lane, 0, 8), ctx, true));
+          break;
+        }
+        case Fn::Memcpy2DAsync: {   // (dst, dpitch, src, spitch, width, height, kind, stream)
+          need(8);
+          const uint64_t dst = slot(0).read(lane, 0, 8), dp = slot(1).read(lane, 0, 8), src = slot(2).read(lane, 0, 8),
+                         sp = slot(3).read(lane, 0, 8), wd = slot(4).read(lane, 0, 8), ht = slot(5).read(lane, 0, 8);
+          if (!copy_kind_ok(static_cast<uint32_t>(slot(6).read(lane, 0, 4)))) {
+            r[lane] = devrt::kInvalidMemcpyDirection;
+            break;
+          }
+          if (wd > dp || wd > sp) {
+            r[lane] = devrt::kInvalidPitchValue;
+            break;
+          }
+          if (wd && ht && (!dst || !src)) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          ChildLaunch c;
+          auto op2 = std::make_shared<devrt::MemOp>();
+          if (wd && ht) {
+            op2->dst = device_addr(lane, dst);
+            op2->src = device_addr(lane, src);
+          }
+          op2->dpitch = dp;
+          op2->spitch = sp;
+          op2->width = wd;
+          op2->height = ht;
+          c.op = std::move(op2);
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), slot(7).read(lane, 0, 8), ctx, true));
+          break;
+        }
+        case Fn::Memcpy3DAsync: {   // (const cudaMemcpy3DParms*, stream)
+          need(2);
+          const uint64_t pa = slot(0).read(lane, 0, 8);
+          if (!pa) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          // cudaMemcpy3DParms: srcArray 0, srcPos 8, srcPtr 32 (ptr, pitch, xsize, ysize), dstArray 64, dstPos 72,
+          // dstPtr 96, extent 128, kind 152.
+          const auto q = [&](uint64_t off) { return get(lane, pa + off, 8); };
+          if (q(0) || q(64)) {   // arrays: not through the device runtime
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          if (!copy_kind_ok(static_cast<uint32_t>(get(lane, pa + 152, 4)))) {
+            r[lane] = devrt::kInvalidMemcpyDirection;
+            break;
+          }
+          const uint64_t sx = q(8), sy = q(16), sz = q(24), sptr = q(32), spitch = q(40), sys = q(56);
+          const uint64_t dx = q(72), dy = q(80), dz = q(88), dptr = q(96), dpitch = q(104), dys = q(120);
+          const uint64_t wd = q(128), ht = q(136), dep = q(144);
+          if (wd > spitch || wd > dpitch) {
+            r[lane] = devrt::kInvalidPitchValue;
+            break;
+          }
+          if (wd && ht && dep && (!sptr || !dptr)) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          ChildLaunch c;
+          auto op2 = std::make_shared<devrt::MemOp>();
+          if (wd && ht && dep) {
+            op2->src = device_addr(lane, sptr) + sx + sy * spitch + sz * spitch * sys;
+            op2->dst = device_addr(lane, dptr) + dx + dy * dpitch + dz * dpitch * dys;
+          }
+          op2->spitch = spitch;
+          op2->dpitch = dpitch;
+          op2->sslice = spitch * sys;
+          op2->dslice = dpitch * dys;
+          op2->width = wd;
+          op2->height = ht;
+          op2->depth = dep;
+          c.op = std::move(op2);
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), slot(1).read(lane, 0, 8), ctx, true));
+          break;
+        }
+        case Fn::MemsetAsync:
+        case Fn::Memset2DAsync:
+        case Fn::Memset3DAsync: {
+          // (ptr, value, count, stream) | (ptr, pitch, value, width, height, stream) |
+          // (cudaPitchedPtr, value, cudaExtent, stream). The card's own fill ignores the value and writes zeros
+          // (RTX 3060, driver 596.36: 0x5a, 0xff, 1 and -1 all gave 0); the documented fill is done here.
+          uint64_t ptr, pitch = 0, wd, ht = 1, dep = 1, ysize = 1, stream;
+          uint32_t value;
+          if (f == Fn::MemsetAsync) {
+            need(4);
+            ptr = slot(0).read(lane, 0, 8);
+            value = static_cast<uint32_t>(slot(1).read(lane, 0, 4));
+            wd = slot(2).read(lane, 0, 8);
+            pitch = wd;
+            stream = slot(3).read(lane, 0, 8);
+          } else if (f == Fn::Memset2DAsync) {
+            need(6);
+            ptr = slot(0).read(lane, 0, 8);
+            pitch = slot(1).read(lane, 0, 8);
+            value = static_cast<uint32_t>(slot(2).read(lane, 0, 4));
+            wd = slot(3).read(lane, 0, 8);
+            ht = slot(4).read(lane, 0, 8);
+            stream = slot(5).read(lane, 0, 8);
+          } else {
+            need(4);
+            ptr = slot(0).read(lane, 0, 8);
+            pitch = slot(0).read(lane, 8, 8);
+            ysize = slot(0).read(lane, 24, 8);
+            value = static_cast<uint32_t>(slot(1).read(lane, 0, 4));
+            wd = slot(2).read(lane, 0, 8);
+            ht = slot(2).read(lane, 8, 8);
+            dep = slot(2).read(lane, 16, 8);
+            stream = slot(3).read(lane, 0, 8);
+          }
+          if (f != Fn::MemsetAsync && wd > pitch) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          if (wd && ht && dep && !ptr) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          ChildLaunch c;
+          auto op2 = std::make_shared<devrt::MemOp>();
+          op2->kind = devrt::MemOp::Kind::Set;
+          if (wd && ht && dep) op2->dst = device_addr(lane, ptr);
+          op2->dpitch = pitch;
+          op2->dslice = pitch * ysize;
+          op2->width = wd;
+          op2->height = ht;
+          op2->depth = dep;
+          op2->value = static_cast<uint8_t>(value);
+          c.op = std::move(op2);
+          r[lane] = static_cast<uint64_t>(devrt_issue(std::move(c), stream, ctx, true));
+          break;
+        }
+        case Fn::FuncGetAttributes: {   // (cudaFuncAttributes*, func): the first seven fields
+          need(2);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          const KernelRef& k = kernel_at(lane, slot(1).read(lane, 0, 8));
+          uint8_t out[40];
+          devrt::put_func_attrs(devrt::func_attributes(*k.fn, profile_, k.arch, k.constant), out);
+          for (uint32_t off = 0; off < 40; off += 8) {
+            uint64_t v;
+            std::memcpy(&v, out + off, 8);
+            put(lane, p + off, 8, v);
+          }
+          break;
+        }
+        case Fn::DeviceGetAttribute: {   // (int* value, attr, device)
+          need(3);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          const int attr = static_cast<int>(slot(1).read(lane, 0, 4));
+          const int dev = static_cast<int>(slot(2).read(lane, 0, 4));
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          // The device runtime answers attributes 1 to 148 but 131 as the host does, 0 with 0, and nothing else.
+          if (attr == 0) {
+            put(lane, p, 4, 0);
+            break;
+          }
+          if (attr < 0 || attr == 131 || attr >= 149) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          int v = 0;
+          const int e = cfg_.devrt ? cfg_.devrt->attribute(dev, attr, &v) : devrt::kNotSupported;
+          if (e) {
+            r[lane] = static_cast<uint64_t>(e);
+            break;
+          }
+          put(lane, p, 4, static_cast<uint32_t>(v));
+          break;
+        }
+        case Fn::DeviceGetLimit: {   // (size_t*, limit)
+          need(2);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          uint64_t v = 0;
+          const int e = cfg_.devrt ? cfg_.devrt->limit(cfg_.device_ordinal, static_cast<int>(slot(1).read(lane, 0, 4)), &v)
+                                   : devrt::kNotSupported;
+          if (e) {
+            r[lane] = static_cast<uint64_t>(e);
+            break;
+          }
+          put(lane, p, 8, v);
+          break;
+        }
+        case Fn::DeviceGetCacheConfig:
+        case Fn::DeviceGetSharedMemConfig: {   // (enum*)
+          need(1);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          int v = 0;
+          int e = devrt::kNotSupported;
+          if (cfg_.devrt)
+            e = f == Fn::DeviceGetCacheConfig ? cfg_.devrt->cache_config(cfg_.device_ordinal, &v)
+                                              : cfg_.devrt->shared_mem_config(cfg_.device_ordinal, &v);
+          if (e) {
+            r[lane] = static_cast<uint64_t>(e);
+            break;
+          }
+          put(lane, p, 4, static_cast<uint32_t>(v));
+          break;
+        }
+        case Fn::OccupancyMaxActiveBlocks:
+        case Fn::OccupancyMaxActiveBlocksWithFlags: {   // (int* n, func, blockSize, dynamicSmem[, flags])
+          need(f == Fn::OccupancyMaxActiveBlocks ? 4 : 5);
+          const uint64_t p = slot(0).read(lane, 0, 8);
+          const int32_t bs = static_cast<int32_t>(slot(2).read(lane, 0, 4));
+          if (!p) {
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          if (bs <= 0) {   // the card writes 0 and refuses
+            put(lane, p, 4, 0);
+            r[lane] = devrt::kInvalidValue;
+            break;
+          }
+          const KernelRef& k = kernel_at(lane, slot(1).read(lane, 0, 8));
+          const auto res = kernel_resources(*k.fn, profile_, static_cast<uint32_t>(bs),
+                                            static_cast<uint32_t>(slot(3).read(lane, 0, 8)));
+          put(lane, p, 4, res.occupancy.blocks_per_sm);
+          break;
+        }
+        case Fn::GetErrorString:
+        case Fn::GetErrorName: {   // (cudaError_t): a string in device memory
+          need(1);
+          rbytes = 8;
+          is_error = false;
+          const int code = static_cast<int>(slot(0).read(lane, 0, 4));
+          const char* text = cfg_.devrt ? (f == Fn::GetErrorString ? cfg_.devrt->error_string(code)
+                                                                    : cfg_.devrt->error_name(code))
+                                        : "unrecognized error code";
+          r[lane] = mem_.intern_string(text);
+          break;
+        }
+        case Fn::DeviceSynchronize:   // CDP1's: wait for the block's launches. Gone from sm_90 on.
+          need(0);
+          if (profile_.cc_major >= 9)
+            fail(lane, Err::Unsupported,
+                 "cudaDeviceSynchronize from device code, which NVIDIA's driver refuses to load a module for on "
+                 "sm_90 and later (CUDA 12 removed it; build for CDP2 and use tail launches)");
+          devrt_sync(ctx);
+          break;
+        case Fn::None:
+          break;
       }
-      ChildLaunch c = it->second;
-      dl_->by_buffer.erase(it);
-      const uint64_t threads = uint64_t{c.block[0]} * c.block[1] * c.block[2];
-      if (!c.grid[0] || !c.grid[1] || !c.grid[2] || !threads || (profile_.limits.max_threads_per_block && threads > profile_.limits.max_threads_per_block)) {
-        mem_.free(c.buffer);
-        r[lane] = kInvalidConfiguration;
-        continue;
-      }
-      c.order = (block_linear << 24) | (dl_->per_block[block_linear]++ & 0xFFFFFF);
-      dl_->queue.push_back(c);
-      r[lane] = kSuccess;
     }
-    record_device_errors(w, m, r);
-    write_call_result(w, op, m, r, 4);
+    if (is_error) record_device_errors(w, m, r);
+    write_call_result(w, op, m, r, rbytes);
   }
 
   void exec_device_heap(Warp& w, [[maybe_unused]] const BlockCtx& ctx, const Instr& ins, const OpCall& op, Mask m) {
@@ -10836,7 +16177,7 @@ class Interpreter {
     if (op.param_slots.size() != 1)
       ctx_fail(ins, -1, Err::UnsupportedPtx,
                std::string(allocating ? "malloc" : "free") + " expects exactly one argument");
-    auto it = w.slots.find(op.param_slots[0]);
+    auto it = w.slots.find(op.param_ids[0]);
     if (it == w.slots.end())
       ctx_fail(ins, -1, Err::UninitializedRegister, "device heap argument slot read before write");
 
@@ -10854,8 +16195,8 @@ class Interpreter {
                  "device free() of a pointer the device heap did not allocate, or already freed");
       }
     }
-    if (allocating && !op.retval_slot.empty()) {
-      Warp::Slot& out = w.slots[op.retval_slot];
+    if (allocating && op.retval_id != kNoSlot) {
+      Warp::Slot& out = w.slots[op.retval_id];
       if (out.bytes.empty()) out.reset(8, W_);
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane)) out.write(lane, 0, 8, result[lane]);
@@ -10865,8 +16206,8 @@ class Interpreter {
   void exec_vprintf(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpCall& op, Mask m) {
     if (op.param_slots.size() != 2)
       ctx_fail(ins, -1, Err::UnsupportedPtx, "vprintf expects exactly 2 arguments (format, valist)");
-    auto fmt_it = w.slots.find(op.param_slots[0]);
-    auto va_it = w.slots.find(op.param_slots[1]);
+    auto fmt_it = w.slots.find(op.param_ids[0]);
+    auto va_it = w.slots.find(op.param_ids[1]);
     if (fmt_it == w.slots.end() || va_it == w.slots.end())
       ctx_fail(ins, -1, Err::UninitializedRegister, "vprintf argument slot read before write");
 
@@ -10893,8 +16234,8 @@ class Interpreter {
       vgpu::exec::emit_device_printf(out);
       counts[lane] = out.size();
     }
-    if (!op.retval_slot.empty()) {
-      Warp::Slot& slot = w.slots[op.retval_slot];
+    if (op.retval_id != kNoSlot) {
+      Warp::Slot& slot = w.slots[op.retval_id];
       if (slot.bytes.empty()) slot.reset(4, W_);
       for (uint32_t lane = 0; lane < W_; ++lane)
         if (m & (Mask{1} << lane)) slot.write(lane, 0, 4, counts[lane]);
@@ -10957,14 +16298,56 @@ class Interpreter {
   // One entry per instruction, filled on first use. Classifying costs a chain
   // of variant tests, and the instruction stream is the hottest path there is.
   mutable std::vector<uint8_t> class_by_pc_;
+  // The same for the device functions the kernel calls (see class_of_pc).
+  mutable std::map<const EntryFn*, std::vector<uint8_t>> func_classes_;
+  mutable const EntryFn* func_class_fn_ = nullptr;
+  mutable const uint8_t* func_class_ = nullptr;
   uint32_t cur_warp_ = 0;     // which warp of the block is running, for race reports
+  bool in_atomic_ = false;    // inside atom/red: its shared-memory accesses are atomic ones for the race detector
+  struct AtomicScope {
+    bool& flag;
+    const bool was;
+    explicit AtomicScope(bool& f) : flag(f), was(f) { flag = true; }
+    ~AtomicScope() { flag = was; }
+  };
   bool fast_enabled_ = true;   // VGPU_FASTPATH, sampled at launch
+  // The word that is non-zero while an arithmetic fault is armed (MemoryManager::alu_fault_armed's, taken once: the
+  // hook is set when the device is made). Read at every instruction that could be hit, so not through mem_ each time.
+  const uint64_t* alu_flag_ = nullptr;
+  [[gnu::always_inline]] bool alu_armed() const {
+    return alu_flag_ && __atomic_load_n(alu_flag_, __ATOMIC_RELAXED);
+  }
+  std::vector<size_t> runnable_;   // step_block's scratch: the warps ready to run
+  const BlockCtx* ctx_ = nullptr;          // the block of the warp being run (for the pre-decoded forms)
+  const EntryFn* micro_owner_ = nullptr;   // the function micro_ was taken from
+  const MicroOp* micro_ = nullptr;         // its pre-decoded instructions, or null
+  const uint64_t* micro_consts_ = nullptr;   // and the 64-bit constants they name (EntryFn::micro_consts)
+  // The scratch lanes below are not cleared (a launch would write 6 KB of zeros for them): each is written, for the lanes
+  // it is read at, before it is read -- the *_valid_ flags say which constants are spread, and the others are filled by the
+  // instruction that uses them. The zero rows stay zero.
+  std::array<Lanes, 3> immf_lanes_;      // the constants spread across the lanes, with their values
+  std::array<uint64_t, 3> immf_value_{};
+  std::array<bool, 3> immf_valid_{};
+  // Immediates spread across the lanes for micro_src, with the value each holds,
+  // and the zeros an unwritten register reads as.
+  std::array<Lanes32, 3> imm_lanes_;
+  std::array<uint32_t, 3> imm_value_{};
+  std::array<bool, 3> imm_valid_{};
+  Lanes32 zero_lanes_{};
+  Lanes32 ftz_a_, ftz_b_, ftz_c_;   // operands flushed (or negated) by a micro form that needs it
+  // The same for the 64-bit forms (micro_src64): immediates, a narrow register widened, and zeros.
+  std::array<Lanes, 3> imm64_lanes_;
+  std::array<uint32_t, 3> imm64_value_{};
+  std::array<bool, 3> imm64_valid_{};
+  std::array<Lanes, 3> wide_lanes_;
+  Lanes zero64_lanes_{};
   bool host_directed_ = false;   // this thread was not rounding to nearest at launch
   // %gridid: a serial number distinguishing this launch from every other one in
   // the process. Assigned once per launch rather than per interpreter, so the
   // workers of one launch agree.
   uint64_t grid_id_ = 0;
   bool concurrent_ = false;   // set when the grid is split across threads
+  static inline std::atomic<bool> lock_free_atomics_{false};
   unsigned worker_ = 0;       // this interpreter's host thread, 0..threads-1
   std::chrono::steady_clock::time_point last_progress_;
 };
@@ -10974,6 +16357,8 @@ ParamBuffer build_params(const EntryFn& fn, const std::vector<std::vector<uint8_
     throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "' expects ", fn.params.size(),
                       " parameters, launch supplied ", args.size());
   ParamBuffer pb;
+  pb.decls = &fn.params;
+  pb.by_index.reserve(args.size());
   for (size_t i = 0; i < args.size(); ++i) {
     uint32_t size = fn.params[i].size;
     if (args[i].size() != size)
@@ -10983,7 +16368,7 @@ ParamBuffer build_params(const EntryFn& fn, const std::vector<std::vector<uint8_
     uint32_t off = static_cast<uint32_t>((pb.bytes.size() + align - 1) / align * align);
     pb.bytes.resize(off + size);
     std::memcpy(pb.bytes.data() + off, args[i].data(), size);
-    pb.layout[fn.params[i].name] = {off, size};
+    pb.by_index.emplace_back(off, size);
   }
   return pb;
 }
@@ -11133,7 +16518,7 @@ void tcgen05_shift(uint32_t taddr, Tcgen05Host& h) {
 // One thread's tcgen05.mma (9.7.18.10.10.1): D = A*B (+ D), M x N x K, on
 // this CTA's Tensor Memory or the pair's; with .block_scale,
 // (A * scale_A) * (B * scale_B) + D (9.7.18.10.7).
-void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
+__attribute__((section(".text.unlikely"))) void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
   auto refuse = [&](const std::string& why) { h.fail(Err::UnsupportedPtx, "tcgen05.mma: " + why); };
   const uint32_t id = op.idesc;
   auto bad = [&]() {
@@ -11145,6 +16530,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
              }() + " has fields this .kind does not define (Tables 51-53)");
   };
   const bool mx = op.block_scale;
+  bool lane128 = false, k64 = false;
   const bool sm103a = op.target_sm == 103 && op.target_arch;
   const bool mxf4 = op.kind == Tcgen05MmaKind::MXF4 || op.kind == Tcgen05MmaKind::MXF4NVF4;
   // The instruction descriptor: Table 51, or 52/53 for the block-scaled kinds.
@@ -11167,8 +16553,21 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
     if ((!sp && (id & 3)) || (id & 0x40) || (!mxf4 && (id & 8)) || (mxf4 && (id >> 25 & 1)) ||
         (!mxf4 && (id >> 24 & 3)))
       h.fail(Err::InvalidValue, "tcgen05.mma instruction descriptor sets a reserved bit");
-    if (id >> 26 & 1) refuse("the 128-lane scale-factor A layout (bit 26) is sm_107f's");
-    if ((!mxf4 && (id >> 31)) || (mxf4 && (id >> 3 & 1))) refuse("the larger K of bits 3 and 31 is sm_107f's");
+    // Bit 26: scale factor A in the 128-lane layout (figures 238-242, 256), which only sm_107f has.
+    lane128 = id >> 26 & 1;
+    if (lane128 && op.target_sm != 107)
+      refuse("the 128-lane scale-factor A layout (instruction descriptor bit 26) is sm_107f's; this module targets sm_" +
+             std::to_string(op.target_sm));
+    // Bit 31 of .kind::mxf8f6f4: K = 64 (dense), sm_107f's. The mxf4 kinds' bit 3 (K = 128) is not implemented:
+    // its scale-factor layouts for B are drawn only in figures.
+    if (!mxf4 && (id >> 31)) {
+      if (op.target_sm != 107)
+        refuse("K = 64 (instruction descriptor bit 31) is sm_107f's; this module targets sm_" + std::to_string(op.target_sm));
+      k64 = true;
+    }
+    if (mxf4 && (id >> 3 & 1))
+      refuse(".kind::mxf4's K = 128 (instruction descriptor bit 3) is not implemented: the layout of its scale factors "
+             "for B is drawn in figures only");
     // .kind::mxf4/mxf4nvf4 with bit 31: K = 96, dense, sm_103a (9.7.18.2.1.1;
     // sm_107a's is not implemented). CuTe's descriptor calls the sparse
     // K = 192 invalid, and the ISA's target note names only K = 96.
@@ -11184,7 +16583,13 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
       h.fail(Err::InvalidValue, "tcgen05.mma instruction descriptor sets a reserved bit");
     if ((id >> 30) && !op.ws)
       refuse("the instruction descriptor's B-reuse shift (bits 30-31) is for .ws only");
-    if (id >> 29 & 1) refuse("K = 64 for 8-bit types (instruction descriptor bit 29) is sm_107f's");
+    if (id >> 29 & 1) {
+      // Bit 29: K = 64 for .kind::f8f6f4 (dense), sm_107f's; no other kind defines it.
+      if (op.kind != Tcgen05MmaKind::F8F6F4) bad();
+      if (op.target_sm != 107)
+        refuse("K = 64 (instruction descriptor bit 29) is sm_107f's; this module targets sm_" + std::to_string(op.target_sm));
+      k64 = true;
+    }
   }
   // Element types by kind, and K: 256 bits of an 8-bit-container row.
   auto f8f6f4_elem = [&](uint32_t t) {
@@ -11225,6 +16630,13 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
       eb2 = f8f6f4_elem(btype);
       d_f16 = dtype == 0;
       K = 32;
+      if (k64) {
+        // K = 64 takes e4m3 and e5m2 only (Table 48), dense -- the sparse K = 128's metadata is not drawn --
+        // at M = 128 (a CTA) or 256 (a pair).
+        if (atype > 1 || btype > 1) bad();
+        if (sp) refuse("sparse A with K = 64 (a K of 128): the metadata for it is not drawn in the ISA's figures");
+        K = 64;
+      }
       break;
     case Tcgen05MmaKind::I8:
       if (atype > 1 || btype > 1 || dtype != 2) bad();
@@ -11233,6 +16645,14 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
       d_int = true;
       K = 32;
       if (neg_a || neg_b) bad();
+      break;
+    case Tcgen05MmaKind::TI16:
+      // sm_107's: s1z4m11 elements into s32, K = 16 (32 sparse), with negate and
+      // transpose but no saturation (Tables 48, 51 and 62); from the ISA alone.
+      if (atype != 3 || btype != 3 || dtype != 2 || sat) bad();
+      ea = eb2 = TcElem{TcType::TI16, 16, 8, 16};
+      d_int = true;
+      K = 16;
       break;
     case Tcgen05MmaKind::MXF4:
     case Tcgen05MmaKind::MXF4NVF4:
@@ -11247,7 +16667,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
   // field: 2:4 for most kinds, 1:2 for tf32 and 4:8 in pairs for mxf4*.
   // The 8-bit kinds keep a row's metadata in one lane and take no
   // selector; f16 and tf32 pick the column with it (figures 287-292).
-  const bool meta_rows = op.kind != Tcgen05MmaKind::F16 && op.kind != Tcgen05MmaKind::TF32;
+  const bool meta_rows = op.kind != Tcgen05MmaKind::F16 && op.kind != Tcgen05MmaKind::TF32 && op.kind != Tcgen05MmaKind::TI16;
   uint32_t sp_w = 0;
   if (sp) {
     K *= 2;
@@ -11286,7 +16706,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
         if (st == 2) refuse("UE5M3 scale factors are sm_107f's");
         if (st > 1) bad();
         ue4m3 = st == 0;
-        if (ue4m3 && sv == 2) refuse("UE4M3 scale factors with .block32 are sm_107f's");
+        if (ue4m3 && sv == 2 && op.target_sm != 107) refuse("UE4M3 scale factors with .block32 are sm_107f's");
         break;
       }
     }
@@ -11324,6 +16744,11 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
     h.fail(Err::InvalidValue,
              "tcgen05.mma.cta_group::" + std::to_string(G) + " of shape M=" + std::to_string(M) +
                  " N=" + std::to_string(N) + ", which Table 48 does not define");
+  if (lane128 && (op.ws || (G == 2 && M == 128)))
+    refuse("the 128-lane scale-factor A layout with a CTA pair at M = 128: each CTA's rows then sit in D lanes the "
+           "figures do not tie to a scale lane");
+  if ((k64 && !((G == 1 && M == 128) || (G == 2 && M == 256))) || (k64 && op.ws))
+    h.fail(Err::InvalidValue, "tcgen05.mma with K = 64 is 128xNxK1 on one CTA or 256xNxK1 on a pair (Table 48), and not .ws");
   if (op.a_tmem && trans_a) bad();
   // Below M = 128 the ISA draws only D's .ws layouts (E and G), not where A
   // or the sparsity metadata sit in Tensor Memory.
@@ -11476,11 +16901,46 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
         break;
     }
   }
+  // An operand of 8-, 16- or 32-bit elements read whole from the CTA's shared memory (vgpu/exec/tile_mma.hpp), when the host lets it: rows x
+  // cols doubles, element (mn, k) at out[mn * cols + k], or at out[k * rows + mn] when `transpose`. False: read it element by element.
+  const auto read_whole = [&](uint32_t rank, const WgmmaDesc& d, bool k_major, const TcElem& e, uint32_t rows, uint32_t cols, bool negate,
+                              bool transpose, std::vector<double>& out) -> bool {
+    TileElem t;
+    switch (e.t) {
+      case TcType::F16: t = TileElem::F16; break;
+      case TcType::BF16: t = TileElem::BF16; break;
+      case TcType::TF32: t = TileElem::TF32; break;
+      case TcType::E4M3: t = TileElem::E4M3; break;
+      case TcType::E5M2: t = TileElem::E5M2; break;
+      case TcType::S8: t = TileElem::S8; break;
+      case TcType::U8: t = TileElem::U8; break;
+      default: return false;
+    }
+    const std::vector<uint8_t>* sm = h.smem_direct(rank);
+    if (!sm) return false;
+    out.resize(size_t{rows} * cols);
+    if (tile_elem_is_int(t)) {
+      std::vector<int32_t> tile(out.size());
+      if (!wgmma_read_i32(sm->data(), sm->size(), d, k_major, t, rows, cols, negate, transpose, ~uint64_t{0}, tile.data())) return false;
+      for (size_t i = 0; i < tile.size(); ++i) out[i] = tile[i];
+    } else {
+      std::vector<float> tile(out.size());
+      if (!wgmma_read_f32(sm->data(), sm->size(), d, k_major, t, rows, cols, negate, transpose, ~uint64_t{0}, tile.data())) return false;
+      for (size_t i = 0; i < tile.size(); ++i) out[i] = tile[i];
+    }
+    return true;
+  };
   std::vector<double> B(size_t{K} * N);
   {
     const WgmmaDesc d = tcgen05_desc(b_desc_bits, h, sm103a);
+    std::vector<double> whole;
     for (uint32_t v = 0; v < G; ++v) {
       const uint32_t rank = v;
+      if (!op.has_zero_mask && read_whole(rank, d, !trans_b, eb2, Nloc, K, neg_b, true, whole)) {
+        for (uint32_t k = 0; k < K; ++k)
+          for (uint32_t n = 0; n < Nloc; ++n) B[size_t{k} * N + v * Nloc + n] = whole[size_t{k} * Nloc + n];
+        continue;
+      }
       for (uint32_t n = 0; n < Nloc; ++n)
         for (uint32_t k = 0; k < K; ++k)
           B[size_t{k} * N + v * Nloc + n] =
@@ -11530,18 +16990,29 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
   // every other size's layout.
   const uint32_t sfb_stride = N > 128 ? 8 : 4;
   auto scale_of = [&](TensorMemory& t, uint32_t addr, uint32_t idx, uint32_t part, uint32_t sfid,
-                      uint32_t j, uint32_t stride = 4) -> double {
+                      uint32_t j, uint32_t stride = 4, bool lanes128 = false) -> double {
     const uint32_t b = sfid + j;
-    const uint32_t l = (addr >> 16) + idx % 32 + 32 * part;
-    const uint32_t col = (addr & 0xFFFF) + idx / 32 + stride * (b / 4);
+    // The 128-lane layout (sm_107f's, A only): row idx's factors in lane idx, a byte stream from
+    // SFA_ID one column on every four bytes, with none of the 32-lane layout's column per 32 rows.
+    const uint32_t l = lanes128 ? (addr >> 16) + idx : (addr >> 16) + idx % 32 + 32 * part;
+    const uint32_t col = lanes128 ? (addr & 0xFFFF) + b / 4 : (addr & 0xFFFF) + idx / 32 + stride * (b / 4);
     if (l >= TensorMemory::kLanes || col >= TensorMemory::kCols || !t.allocated(col))
       h.fail(Err::OutOfBounds,
                "tcgen05.mma reads a scale factor from Tensor Memory lane " + std::to_string(l) +
                    ", column " + std::to_string(col) + ", which no tcgen05.alloc has allocated");
     const uint32_t byte = (t.at(l, col) >> (8 * (b % 4))) & 0xFF;
-    if (ue4m3) return fp8_to_double(byte & 0x7F, kE4M3);
-    if (byte == 0xFF) return std::numeric_limits<double>::quiet_NaN();
-    return std::ldexp(1.0, int(byte) - 127);   // UE8M0
+    // UE4M3 (the byte's low seven bits as an e4m3) or UE8M0 (2^(byte - 127), 0xFF the NaN), from tables built with those expressions.
+    static const std::array<double, 256> ue4m3_tab = [] {
+      std::array<double, 256> a{};
+      for (uint32_t i = 0; i < 256; ++i) a[i] = fp8_to_double(i & 0x7F, kE4M3);
+      return a;
+    }();
+    static const std::array<double, 256> ue8m0_tab = [] {
+      std::array<double, 256> a{};
+      for (uint32_t i = 0; i < 256; ++i) a[i] = i == 0xFF ? std::numeric_limits<double>::quiet_NaN() : std::ldexp(1.0, int(i) - 127);
+      return a;
+    }();
+    return (ue4m3 ? ue4m3_tab : ue8m0_tab)[byte];
   };
 
   // The metadata of the row D lane dl holds: its partition's, at the row
@@ -11579,6 +17050,11 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
   // arithmetic's own type.
   std::vector<float> Bf, Af, accf;
   std::vector<int64_t> Bi, Ai, acci;
+  // A dense .kind::f16 or .kind::tf32 on a device that has its own sum for it: all of K and C in the chunks of that rule (tc_forms.hpp).
+  const vgpu::TensorSumRule* const form_sum =
+      op.sum && !sp && !mx && !d_int && (op.kind == Tcgen05MmaKind::F16 || op.kind == Tcgen05MmaKind::TF32) && K <= vgpu::exec::tc86::kFormMaxK ? op.sum : nullptr;
+  const int form_emin = ea.t == TcType::F16 ? vgpu::exec::tc86::kEminF16 : vgpu::exec::tc86::kEminWide;
+  const bool form_tf32 = ea.t == TcType::TF32;
   if (!mx) {
     if (d_int) {
       Bi.resize(B.size());
@@ -11597,7 +17073,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
     const uint32_t rank = v;
     // A's rows of this CTA from shared memory, read once.
     std::vector<double> As;
-    if (!op.a_tmem) {
+    if (!op.a_tmem && !read_whole(rank, a_desc, !trans_a, ea, Mloc, Ka, neg_a, false, As)) {
       As.resize(size_t{Mloc} * Ka);
       for (uint32_t m = 0; m < Mloc; ++m)
         for (uint32_t k = 0; k < Ka; ++k)
@@ -11643,6 +17119,172 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
         }
       }
     };
+    // The plain case -- dense, A from shared memory, f32 or s32 D, no input scale, no lane disabled, each row of D in its own lane from
+    // lane 0 (layouts D and A) -- is one tile product for the CTA's rows (vgpu/simd/simd.hpp), summing in k order as the rows below do.
+    if (!mx && !sp && !op.a_tmem && n_parts == 1 && !layout_f && !d_f16 && d_scale == 1.0 && !form_sum && simd::enabled() && h.smem_direct(v) &&
+        std::all_of(off_mask.begin(), off_mask.end(), [](uint32_t x) { return x == 0; })) {
+      uint32_t* const base = &t.at(0, d_col0);
+      constexpr size_t kLd = TensorMemory::kCols;
+      if (d_int) {
+        std::vector<int32_t> Ai32(size_t{Mloc} * K), Bi32(Bi.size());
+        for (size_t i = 0; i < Ai32.size(); ++i) Ai32[i] = static_cast<int32_t>(As[i]);
+        for (size_t i = 0; i < Bi32.size(); ++i) Bi32[i] = static_cast<int32_t>(Bi[i]);
+        int32_t* const cells = reinterpret_cast<int32_t*>(base);
+        // (.sat clamps once, after the whole K.)
+        simd::kernels().tile_i32(Mloc, N, K, Ai32.data(), Bi32.data(), accumulate ? cells : nullptr, kLd, K, sat, cells, kLd);
+      } else {
+        std::vector<float> Af_all(size_t{Mloc} * K);
+        for (size_t i = 0; i < Af_all.size(); ++i) Af_all[i] = static_cast<float>(As[i]);
+        float* const cells = reinterpret_cast<float*>(base);
+        // (A NaN in an f32 D is the canonical 0x7fffffff, as in the rows below: the kernel writes it so.)
+        simd::kernels().tile_f32c(Mloc, N, K, Af_all.data(), Bf.data(), accumulate ? cells : nullptr, kLd, cells, kLd);
+      }
+      continue;
+    }
+    // The other forms through the same tile kernels: f16 D, the layouts that spread a row of D over several lanes (F, B, E, G), A from Tensor Memory,
+    // sparse A, and block scaling. The rows of A as D lane dl sees them (load_a: decoded, expanded by the lane's metadata, scaled), the cells of D
+    // gathered as they are, one kernel call for the rows a lane partition's scale factors serve, and the cells written back -- each element still the
+    // sum of its products in k order, each product rounded to f32 and then added, as the row loops below sum it.
+    if (simd::enabled() && h.smem_direct(v) && std::all_of(off_mask.begin(), off_mask.end(), [](uint32_t x) { return x == 0; })) {
+      const uint32_t wp = N / n_parts;   // the columns of one part of a row
+      thread_local std::vector<float> Af_t, Cf_t, Df_t, Bp_t;
+      thread_local std::vector<int32_t> Ai_t, Ci_t, Di_t, Bpi_t;
+      thread_local std::vector<uint16_t> half_t;
+      for (uint32_t p = 0; p < n_parts; ++p) {
+        // Which cells hold row m's columns of this part.
+        const auto cells_of = [&](uint32_t m) {
+          uint32_t dl, dc0;
+          d_pos(m, p * wp, d_lane0, &dl, &dc0);
+          return std::pair<uint32_t, uint32_t>(dl, dc0);
+        };
+        // A: row m of the CTA, by the lane its part of D is in.
+        if (d_int) Ai_t.resize(size_t{Mloc} * K);
+        else Af_t.resize(size_t{Mloc} * K);
+        // Block scaling: the scale factors of A's row m and the rows' partition (a block of 32 D lanes), kept to scale B's columns by.
+        std::vector<uint32_t> part_of_row(Mloc);
+        for (uint32_t m = 0; m < Mloc; ++m) {
+          const uint32_t dl = cells_of(m).first;
+          part_of_row[m] = dl / 32;
+          load_a(m, dl);
+          if (d_int) {
+            for (uint32_t k = 0; k < K; ++k) Ai_t[size_t{m} * K + k] = static_cast<int32_t>(A[k]);
+          } else if (!mx) {
+            for (uint32_t k = 0; k < K; ++k) Af_t[size_t{m} * K + k] = static_cast<float>(A[k]);
+          } else {
+            for (uint32_t j = 0; j < sv; ++j) SA[j] = scale_of(t, sfa_addr, m, dl / 32, sfa_id, j, 4, lane128);
+            for (uint32_t k = 0; k < K; ++k) Af_t[size_t{m} * K + k] = static_cast<float>(A[k] * SA[k / blk]);
+          }
+        }
+        // B of this part: K x wp, contiguous. Scaled per column and partition for a block-scaled MMA.
+        const auto part_cols = [&](const float* src, float* dst) {
+          for (uint32_t k = 0; k < K; ++k) std::memcpy(dst + size_t{k} * wp, src + size_t{k} * N + p * wp, wp * sizeof(float));
+        };
+        if (d_int) {
+          Bpi_t.resize(size_t{K} * wp);
+          for (uint32_t k = 0; k < K; ++k)
+            for (uint32_t i = 0; i < wp; ++i) Bpi_t[size_t{k} * wp + i] = static_cast<int32_t>(Bi[size_t{k} * N + p * wp + i]);
+        } else if (!mx) {
+          if (n_parts == 1) {
+            Bp_t.assign(Bf.begin(), Bf.end());
+          } else {
+            Bp_t.resize(size_t{K} * wp);
+            part_cols(Bf.data(), Bp_t.data());
+          }
+        }
+        // C: the cells' current values (zeros when D is not accumulated), as f32 (an f16 cell: its low half) or s32.
+        Cf_t.resize(size_t{Mloc} * wp);
+        Ci_t.resize(size_t{Mloc} * wp);
+        Df_t.resize(size_t{Mloc} * wp);
+        Di_t.resize(size_t{Mloc} * wp);
+        if (accumulate) {
+          for (uint32_t m = 0; m < Mloc; ++m) {
+            const auto [dl, dc0] = cells_of(m);
+            const uint32_t* cells = &t.at(dl, d_col0 + dc0);
+            if (d_int) {
+              std::memcpy(&Ci_t[size_t{m} * wp], cells, wp * sizeof(uint32_t));
+            } else if (d_f16) {
+              half_t.resize(wp);
+              for (uint32_t i = 0; i < wp; ++i) half_t[i] = static_cast<uint16_t>(cells[i] & 0xFFFF);
+              simd::kernels().f16_to_f32(half_t.data(), &Cf_t[size_t{m} * wp], wp);
+              if (d_scale != 1.0)
+                for (uint32_t i = 0; i < wp; ++i) Cf_t[size_t{m} * wp + i] = static_cast<float>(static_cast<double>(Cf_t[size_t{m} * wp + i]) * d_scale);
+            } else if (d_scale == 1.0) {
+              std::memcpy(&Cf_t[size_t{m} * wp], cells, wp * sizeof(uint32_t));
+            } else {
+              for (uint32_t i = 0; i < wp; ++i) Cf_t[size_t{m} * wp + i] = static_cast<float>(static_cast<double>(f32(cells[i])) * d_scale);
+            }
+          }
+        }
+        // (a C of zeros, for a D that is not accumulated, where the sum of a form takes one)
+        const auto zero_c = [&](size_t n) {
+          thread_local std::vector<float> z;
+          z.assign(n, 0.0f);
+          return z.data();
+        };
+        // The product, a range of rows at a time (all of them, but for block scaling: the rows of one partition share their scaled B).
+        const auto product = [&](uint32_t m0, uint32_t m1, const float* Bm, const int32_t* Bmi) {
+          const uint32_t rows = m1 - m0;
+          if (d_int)
+            simd::kernels().tile_i32(rows, wp, K, &Ai_t[size_t{m0} * K], Bmi, accumulate ? &Ci_t[size_t{m0} * wp] : nullptr, wp, K, sat,
+                                     &Di_t[size_t{m0} * wp], wp);
+          else if (form_sum)
+            vgpu::exec::tc86::form_tile(*form_sum, form_tf32, form_emin, d_f16, rows, wp, K, &Af_t[size_t{m0} * K], Bm, wp,
+                                        accumulate ? &Cf_t[size_t{m0} * wp] : zero_c(rows * size_t{wp}), wp, &Df_t[size_t{m0} * wp], wp);
+          else
+            simd::kernels().tile_f32c(rows, wp, K, &Af_t[size_t{m0} * K], Bm, accumulate ? &Cf_t[size_t{m0} * wp] : nullptr, wp, &Df_t[size_t{m0} * wp], wp);
+        };
+        if (d_int) {
+          product(0, Mloc, nullptr, Bpi_t.data());
+        } else if (!mx) {
+          product(0, Mloc, Bp_t.data(), nullptr);
+        } else {
+          // B's columns scaled by the factors of the partition the rows are in; partitions whose factors are the same share one scaled B.
+          std::vector<float> Bq;
+          std::vector<double> SBq(size_t{N} * sv), SBfirst;
+          std::vector<float> Bfirst;
+          bool have_first = false;
+          for (uint32_t m0 = 0; m0 < Mloc;) {
+            uint32_t m1 = m0 + 1;
+            while (m1 < Mloc && part_of_row[m1] == part_of_row[m0]) ++m1;
+            const uint32_t q = part_of_row[m0];
+            for (uint32_t n = 0; n < wp; ++n)
+              for (uint32_t j = 0; j < sv; ++j) SBq[size_t{n} * sv + j] = scale_of(t, sfb_addr, p * wp + n, q, sfb_id, j, sfb_stride);
+            if (have_first && SBq.size() == SBfirst.size() && std::memcmp(SBq.data(), SBfirst.data(), SBq.size() * sizeof(double)) == 0) {
+              product(m0, m1, Bfirst.data(), nullptr);
+            } else {
+              Bq.resize(size_t{K} * wp);
+              for (uint32_t k = 0; k < K; ++k)
+                for (uint32_t n = 0; n < wp; ++n) Bq[size_t{k} * wp + n] = static_cast<float>(B[size_t{k} * N + p * wp + n] * SBq[size_t{n} * sv + k / blk]);
+              product(m0, m1, Bq.data(), nullptr);
+              if (!have_first) {
+                have_first = true;
+                SBfirst = SBq;
+                Bfirst = Bq;
+              }
+            }
+            m0 = m1;
+          }
+        }
+        // D back into the cells: an f32 NaN is the canonical 0x7fffffff (whichever NaN the host's add kept), an f16 one 0x7fff.
+        for (uint32_t m = 0; m < Mloc; ++m) {
+          const auto [dl, dc0] = cells_of(m);
+          uint32_t* cells = &t.at(dl, d_col0 + dc0);
+          if (d_int) {
+            std::memcpy(cells, &Di_t[size_t{m} * wp], wp * sizeof(uint32_t));
+            continue;
+          }
+          const float* row = &Df_t[size_t{m} * wp];
+          if (d_f16) {
+            half_t.resize(wp);
+            simd::kernels().f32_to_f16(row, half_t.data(), wp);
+            for (uint32_t i = 0; i < wp; ++i) cells[i] = row[i] != row[i] ? static_cast<uint32_t>(kCanonicalNaN16) : half_t[i];
+          } else {
+            std::memcpy(cells, row, wp * sizeof(uint32_t));   // (a NaN is already the canonical one: tile_f32c)
+          }
+        }
+      }
+      continue;
+    }
     for (uint32_t m = 0; m < Mloc; ++m) {
       if (!mx) {
         // A D row's columns sit in one lane for each of the layout's
@@ -11679,9 +17321,14 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
             }
             accf[i] = acc;
           }
-          tc_rows_f32(accf.data(), Af.data(), Bf.data() + p * w, K, w, N);
+          if (form_sum) vgpu::exec::tc86::form_tile(*form_sum, form_tf32, form_emin, d_f16, 1, w, K, Af.data(), Bf.data() + p * w, N, accf.data(), w, accf.data(), w);
+          else tc_rows_f32(accf.data(), Af.data(), Bf.data() + p * w, K, w, N);
+          // (A NaN in an f32 D is the canonical 0x7fffffff, whichever NaN the host's vector add kept when two met -- the compiler's
+          // operand order picks it, and a -O2 and a ThreadSanitizer -O1 build differed. Derived from the HMMA/mma rule of an RTX 3060
+          // and the PTX documentation: no card has tcgen05.)
           for (uint32_t i = 0; i < w; ++i)
-            cells[i] = d_f16 ? static_cast<uint32_t>(double_to_f16(accf[i]) & 0xFFFF) : f32bits(accf[i]);
+            cells[i] = d_f16 ? static_cast<uint32_t>(double_to_f16(accf[i]) & 0xFFFF)
+                             : (accf[i] != accf[i] ? 0x7FFFFFFFu : f32bits(accf[i]));
         }
         continue;
       }
@@ -11698,7 +17345,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
           a_lane = dl;
         }
         for (uint32_t j = 0; j < sv; ++j) {
-          SA[j] = scale_of(t, sfa_addr, m, dl / 32, sfa_id, j);
+          SA[j] = scale_of(t, sfa_addr, m, dl / 32, sfa_id, j, 4, lane128);
           SB[j] = scale_of(t, sfb_addr, n, dl / 32, sfb_id, j, sfb_stride);
         }
         uint32_t& cell = t.at(dl, d_col0 + dc);
@@ -11712,7 +17359,7 @@ void tcgen05_mma(const Tcgen05Mma& op, Tcgen05Host& h) {
           const double b = B[size_t{k} * N + n] * SB[k / blk];
           acc += static_cast<float>(a) * static_cast<float>(b);
         }
-        cell = d_f16 ? static_cast<uint32_t>(double_to_f16(acc) & 0xFFFF) : f32bits(acc);
+        cell = d_f16 ? static_cast<uint32_t>(double_to_f16(acc) & 0xFFFF) : (acc != acc ? 0x7FFFFFFFu : f32bits(acc));
       }
     }
   }
@@ -11763,6 +17410,17 @@ uint64_t reduce_value(AtomOp op, const Type& ty, uint64_t old, uint64_t b) {
     default: return b;
   }
 }
+uint32_t atom_word(AtomOp op, int kind, uint32_t old, uint32_t b) {
+  if (kind == 0) {
+    const auto ftz = [](float v) { return std::fpclassify(v) == FP_SUBNORMAL ? std::copysign(0.0f, v) : v; };
+    const float r = ftz(ftz(std::bit_cast<float>(old)) + ftz(std::bit_cast<float>(b)));
+    return std::isnan(r) ? 0x7fffffffu : std::bit_cast<uint32_t>(r);
+  }
+  const Type ht{kind == 2 ? Type::Kind::BF : Type::Kind::F, 16};
+  const uint32_t lo = static_cast<uint32_t>(reduce_value(op, ht, old & 0xffff, b & 0xffff));
+  const uint32_t hi = static_cast<uint32_t>(reduce_value(op, ht, old >> 16, b >> 16));
+  return (lo & 0xffff) | (hi << 16);
+}
 std::optional<Type> tensor_reduce_type(exec::TmapType t, AtomOp op) {
   using K = Type::Kind;
   using exec::TmapType;
@@ -11790,8 +17448,11 @@ std::optional<Type> tensor_reduce_type(exec::TmapType t, AtomOp op) {
   return ty;
 }
 
+// How far over a block's register file a PTX-only estimate may be and still launch (see kernel_resources).
+constexpr uint64_t kPtxEstimateSlack = 2;
+
 KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile,
-                                 uint32_t block_threads, uint32_t dynamic_shared) {
+                                 uint32_t block_threads, uint32_t dynamic_shared, bool for_launch) {
   // The register analysis depends only on the kernel, so memoize it on the
   // kernel itself. Occupancy also depends on the launch shape and is cheap.
   ptx::RegisterUsage usage;
@@ -11826,6 +17487,10 @@ KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile
   // allocation unit of 8. CUTLASS's Hopper kernels declare .maxntid 384 and
   // need more than 170 by this measure; hardware launches them, spilling.
   uint32_t arch_max = profile.limits.max_registers_per_thread;
+  // An Xe hardware thread holds one sub-group out of its GRFs, so a lane has the thread's GRF words shared over
+  // the sub-group's width: the figure follows the width the launch runs at, not the profile's default one.
+  if (profile.vendor == "intel" && profile.xe.known() && profile.warp_size)
+    arch_max = profile.xe.grf_per_thread * profile.xe.grf_bytes / 4 / profile.warp_size;
   if (fn.max_nreg && (!arch_max || fn.max_nreg < arch_max)) arch_max = fn.max_nreg;
   const uint64_t bound_threads = uint64_t{fn.max_ntid[0]} * std::max(1u, fn.max_ntid[1]) *
                                  std::max(1u, fn.max_ntid[2]);
@@ -11843,6 +17508,22 @@ KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile
     usage.regs_per_thread = arch_max;
     usage.local_bytes += spilled * 4u;  // a spilled 32-bit register
   }
+  // A figure estimated from PTX is not ptxas's. The estimate counts the peak of live virtual registers in the order
+  // the PTX writes them; ptxas schedules the loads and arithmetic closer to their uses and so needs fewer. ggml's
+  // rms_norm_f32<1024> measures 88 here and launches on hardware with 1024 threads, which allows 64. Refusing a
+  // launch on an overshoot of that size turns a program that runs on the card into a failure, and it is the only way
+  // to reach this path: a fatbin with a cubin for the device carries ptxas's own count (the branch above is skipped
+  // for it), so what is left is a device the fatbin has no machine code for, an sm_120 part under a build that stops
+  // at sm_100 say. Within the slack, the excess is charged as spill, as for a kernel past the ISA's registers.
+  // Past it the refusal stands: a launch several times over the file is not an estimate's error.
+  if (for_launch && profile.vendor == "nvidia" && !fn.sass && block_threads && profile.limits.registers_per_block) {
+    const uint64_t cap = uint64_t{profile.limits.registers_per_block} / block_threads / 8 * 8;
+    if (cap && usage.regs_per_thread > cap && usage.regs_per_thread <= cap * kPtxEstimateSlack) {
+      usage.spilled_regs += usage.regs_per_thread - static_cast<uint32_t>(cap);
+      usage.local_bytes += (usage.regs_per_thread - static_cast<uint32_t>(cap)) * 4u;
+      usage.regs_per_thread = static_cast<uint32_t>(cap);
+    }
+  }
   KernelResources r;
   r.usage = usage;
   // NVIDIA's allocation rules, as cuda_occupancy.h gives them and an RTX
@@ -11859,9 +17540,13 @@ KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile
     rules.smem_alloc_unit = profile.cc_major >= 8 ? 128 : 256;
     rules.reserved_smem = profile.reserved_smem_per_block();
   }
+  // Likewise the thread ceiling: an Xe core runs one sub-group per hardware thread, whatever the width.
+  const uint32_t max_threads_per_sm = profile.vendor == "intel" && profile.xe.known()
+                                          ? profile.xe.threads_per_xe_core() * profile.warp_size
+                                          : profile.limits.max_threads_per_sm;
   r.occupancy = ptx::compute_occupancy(
       usage.regs_per_thread, block_threads, fn.static_shared_size, dynamic_shared,
-      profile.limits.registers_per_sm, profile.limits.max_threads_per_sm,
+      profile.limits.registers_per_sm, max_threads_per_sm,
       profile.limits.max_blocks_per_sm, profile.limits.shared_mem_per_sm, profile.warp_size, rules);
   return r;
 }
@@ -11869,12 +17554,28 @@ KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile
 namespace {
 
 void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p) {
-  // 32 for an NVIDIA warp, 64 for a CDNA wavefront. Anything else is not a
-  // width this engine has storage for, and rounding it would silently execute
-  // a different machine than the profile describes.
-  if (p.warp_size != 32u && p.warp_size != kMaxWarpSize)
+  // 32 for an NVIDIA warp, 64 for a CDNA wavefront, 8 or 16 for an Intel Xe
+  // sub-group. Anything else is not a width this engine has storage for, and
+  // rounding it would silently execute a different machine than the profile
+  // describes. launch() hands this the profile with the launch's width already
+  // in it (LaunchConfig::warp_size), so the two agree there; the SASS path,
+  // which runs at the profile's width only, comes through validate_launch.
+  const uint32_t warp = cfg.warp_size ? cfg.warp_size : p.warp_size;
+  if (!supported_warp_size(warp)) {
+    if (cfg.warp_size)
+      throw Error::make(Err::Unsupported, "kernel '", fn.name, "': the launch asks for warp size ", warp,
+                        "; only 8, 16, 32 and 64 are implemented");
     throw Error::make(Err::Unsupported, "profile ", p.id, " has warp size ", p.warp_size,
-                      "; only 32 and 64 are implemented");
+                      "; only 8, 16, 32 and 64 are implemented");
+  }
+  // An Intel part compiles a kernel for a few sub-group widths only; a launch at another is a kernel the part
+  // could not have been given. The profile lists them (DeviceProfile::xe).
+  if (p.vendor == "intel" && !p.xe.has_sub_group_size(warp)) {
+    std::string have;
+    for (uint32_t w : p.xe.sub_group_sizes) have += (have.empty() ? "" : ", ") + std::to_string(w);
+    throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "': sub-group size ", warp, " is not one of the sizes ",
+                      p.id, " runs (", have, ")");
+  }
   // ---- thread-block clusters ----
   const bool wants_cluster =
       cfg.cluster[0] > 1 || cfg.cluster[1] > 1 || cfg.cluster[2] > 1;
@@ -11882,8 +17583,10 @@ void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p
     // Clusters arrived with Hopper. Running one on an older profile would
     // report a scheduling level that part does not have, which is the kind of
     // wrong answer this whole engine exists to avoid.
+    // (An RTX 3060, sm_86, refuses every cluster launch -- 2 over 4 blocks, 3 over 4, a cluster of 0, 9 and 16 -- with
+    // cudaErrorInvalidClusterSize / CUDA_ERROR_INVALID_CLUSTER_SIZE (912), in the runtime and the driver alike.)
     if (p.cc_major < 9)
-      throw Error::make(Err::LaunchConfig, "kernel '", fn.name,
+      throw Error::make(Err::LaunchCluster, "kernel '", fn.name,
                         "': thread-block clusters require compute capability 9.0 or later; ",
                         p.id, " is ", p.cc_major, ".", p.cc_minor);
     // A launch that contradicts the kernel's own __cluster_dims__ fails on
@@ -11900,7 +17603,7 @@ void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p
       // them has blocks belonging to no cluster. Hardware rejects this; so
       // does this, rather than inventing a partial cluster.
       if (cfg.grid[i] % c != 0)
-        throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "': grid dimension ", i,
+        throw Error::make(Err::LaunchCluster, "kernel '", fn.name, "': grid dimension ", i,
                           " is ", cfg.grid[i], ", which is not a multiple of the cluster "
                           "dimension ", c);
       ctas *= c;
@@ -11910,7 +17613,7 @@ void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p
     // Hopper and Blackwell, the most those parts schedule.
     const uint64_t nonportable_max = p.cc_major >= 9 ? 16 : 8;
     if (ctas > 8 && !(cfg.nonportable_cluster && ctas <= nonportable_max))
-      throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "': cluster of ", ctas,
+      throw Error::make(Err::LaunchCluster, "kernel '", fn.name, "': cluster of ", ctas,
                         " blocks exceeds ",
                         cfg.nonportable_cluster
                             ? "the " + std::to_string(nonportable_max) + " this part can schedule"
@@ -11941,6 +17644,16 @@ void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p
     throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "': ", threads,
                       " threads per block exceeds profile limit ", p.limits.max_threads_per_block, " (",
                       p.id, ")");
+  // The per-warp bit sets (WarpSet) hold kMaxWarpsPerBlock warps; 1024 threads of the narrowest warp is that many.
+  if ((threads + warp - 1) / warp > kMaxWarpsPerBlock)
+    throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "': ", threads, " threads per block make ",
+                      (threads + warp - 1) / warp, " warps of ", warp, " lanes; at most ", kMaxWarpsPerBlock,
+                      " are implemented");
+  // SPIR-V's SubgroupsPerWorkgroup: the block must be exactly this many warps.
+  if (fn.req_subgroups && (threads + warp - 1) / warp != fn.req_subgroups)
+    throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "' requires ", fn.req_subgroups,
+                      " sub-groups per work-group, and ", threads, " threads at warp size ", warp, " make ",
+                      (threads + warp - 1) / warp);
   // Launch bounds declared by the kernel (__launch_bounds__). Hardware
   // refuses a block larger than the kernel was compiled for.
   for (int i = 0; i < 3; ++i) {
@@ -11966,16 +17679,16 @@ void validate(const EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& p
   // than the device provides cannot be launched -- the same
   // "too many resources requested for launch" a real driver reports.
   KernelResources res = kernel_resources(fn, p, static_cast<uint32_t>(threads),
-                                         cfg.shared_bytes);
+                                         cfg.shared_bytes, true);
   uint64_t block_regs = uint64_t{res.usage.regs_per_thread} * threads;
   if (block_regs > p.limits.registers_per_block)
-    throw Error::make(Err::LaunchConfig, "too many resources requested for launch: kernel '",
+    throw Error::make(Err::LaunchResources, "too many resources requested for launch: kernel '",
                       fn.name, "' uses ", res.usage.regs_per_thread, " registers per thread and ",
                       threads, " threads per block (", block_regs,
                       " registers), but profile ", p.id, " allows ", p.limits.registers_per_block,
                       " per block. Use a smaller block or fewer registers.");
   if (res.occupancy.blocks_per_sm == 0)
-    throw Error::make(Err::LaunchConfig, "kernel '", fn.name,
+    throw Error::make(Err::LaunchResources, "kernel '", fn.name,
                       "' cannot place a single block on a multiprocessor of ", p.id,
                       " (limited by ", res.occupancy.limited_by, ")");
 
@@ -12003,8 +17716,7 @@ bool allocates_while_running(const ptx::EntryFn& fn, std::set<const ptx::EntryFn
   for (const ptx::Instr& ins : fn.body) {
     const auto* op = std::get_if<ptx::OpCall>(&ins.op);
     if (!op) continue;
-    if (op->indirect || op->callee == "malloc" || op->callee == "free" ||
-        op->callee == "__cudaCDP2GetParameterBufferV2" || op->callee == "cudaGetParameterBufferV2")
+    if (op->indirect || op->callee == "malloc" || op->callee == "free" || devrt::lookup(op->callee) != devrt::Fn::None)
       return true;
     if (op->target && allocates_while_running(*op->target, seen)) return true;
   }
@@ -12015,9 +17727,9 @@ bool allocates_while_running(const ptx::EntryFn& fn, std::set<const ptx::EntryFn
 // strictly serial block order exactly, which is what a kernel with a data race
 // needs to stay reproducible; more threads is faster and is what CUDA's own
 // model already allows, since blocks may run in any order and concurrently.
-unsigned worker_count(uint64_t blocks) {
+unsigned worker_count(uint64_t blocks, const char* threads) {
   unsigned want = 0;
-  if (const char* t = std::getenv("VGPU_THREADS")) {
+  if (const char* t = threads) {
     const int v = std::atoi(t);
     want = v > 0 ? static_cast<unsigned>(v) : 1;
   } else {
@@ -12033,8 +17745,7 @@ unsigned worker_count(uint64_t blocks) {
 // hardware -- trips it too, and the interpreter is slow enough that this is not
 // rare. VGPU_MAX_STEPS raises it without a rebuild; 0 turns the guard off, for
 // when you know the kernel terminates and only need it to finish.
-uint64_t effective_max_steps(uint64_t configured) {
-  const char* e = std::getenv("VGPU_MAX_STEPS");
+uint64_t effective_max_steps(uint64_t configured, const char* e) {
   if (!e || !*e) return configured;
   // strtoull accepts a leading sign and wraps a negative around, so "-5" would
   // parse as an enormous budget and quietly remove the very guard this is
@@ -12052,6 +17763,78 @@ uint64_t effective_max_steps(uint64_t configured) {
 }
 
 }  // namespace
+
+namespace {
+
+// ---- VGPU_PTX_EXACT: the blocks of a launch on several host threads, with the bits of running them in order ----
+//
+// CUDA leaves the order of a grid's blocks open, and a program whose blocks race through device memory -- a block that loads what
+// another stores, or two that store to one byte -- gets an answer that depends on it. One host thread runs the blocks in order and
+// so gives one answer every time; several used to give whichever their timing gave, a different one from run to run and from the
+// one-thread run (docs/exact-threads.md, "The PTX engine": llama.cpp's fused top-k kernel, launched with its output inside its
+// input). Now a launch of a kernel with no atomics runs on the host threads on trial, under the shadow of device memory that
+// VGPU_EXACT_THREADS uses for the SASS engine (MemoryManager::spec_*): a trial in which no block touched what another wrote is the
+// run in order (the argument is in that page), and any other is undone and the launch runs in order on one thread. Either way the
+// result is the one-thread result, at any VGPU_THREADS.
+//
+// Not tried, and run as before: kernels with atomics (blocks that meet on an atomic would stop every trial; their answer may depend
+// on the order of blocks, as on a card), calls the interpreter makes itself (printf, malloc, assert, the device runtime),
+// textures, surfaces, bulk and tensor copies, clusterlaunchcontrol; clusters, cooperative launches, lockstep launches, a
+// non-default scheduler; the race detector and traces; memory the shadow cannot see (VGPU_EXACT_THREADS's list, less
+// virtual-memory mappings, which are noted like allocations while each handle is mapped once). VGPU_PTX_EXACT=0 turns it off.
+bool plain_for_trial(const ptx::EntryFn& fn, std::set<const ptx::EntryFn*>& seen) {
+  if (!seen.insert(&fn).second) return true;
+  for (const ptx::Instr& ins : fn.body) {
+    const ptx::Op& op = ins.op;
+    if (std::holds_alternative<ptx::OpAtom>(op) || std::holds_alternative<ptx::OpTex>(op) || std::holds_alternative<ptx::OpTxq>(op) ||
+        std::holds_alternative<ptx::OpSuld>(op) || std::holds_alternative<ptx::OpSust>(op) || std::holds_alternative<ptx::OpClc>(op) ||
+        std::holds_alternative<ptx::OpBulkCopy>(op) || std::holds_alternative<ptx::OpStAsync>(op) ||
+        std::holds_alternative<ptx::OpTensormapReplace>(op) || std::holds_alternative<ptx::OpTensormapCopy>(op) ||
+        std::holds_alternative<ptx::OpTensormapQuery>(op) ||
+        std::holds_alternative<ptx::OpTcgen05>(op) || std::holds_alternative<ptx::OpWgmma>(op) || std::holds_alternative<ptx::OpCoopMma>(op))
+      return false;
+    if (const auto* c = std::get_if<ptx::OpCall>(&op)) {
+      if (c->indirect) return false;
+      if (c->target) {
+        if (!plain_for_trial(*c->target, seen)) return false;
+      } else if (c->callee.rfind("__nv_", 0) != 0) {
+        return false;   // a builtin of the interpreter's own (printf, malloc, assert, the device runtime, ...)
+      }
+    }
+  }
+  return true;
+}
+
+// By kernel name, as the SASS engine's (a module loaded again keeps what was learned; what it holds changes time only).
+struct PtxExactState {
+  std::mutex mu;
+  // A kernel whose trial was stopped runs in order for its next `first` launches; `second` is the next wait (doubling to 4096).
+  std::unordered_map<std::string, std::pair<uint32_t, uint32_t>> hold;
+  std::unordered_map<std::string, MemoryManager::SpecPlan> plan;   // allocations learned to need the note by word
+};
+PtxExactState& ptx_exact_state() {
+  static PtxExactState* s = new PtxExactState;   // (never destroyed: launches may run while the process exits)
+  return *s;
+}
+std::atomic<uint64_t> g_ptx_exact_trials{0}, g_ptx_exact_committed{0}, g_ptx_exact_stopped{0}, g_ptx_exact_again{0}, g_ptx_exact_in_order{0};
+
+void ptx_exact_log(const char* path, const ptx::EntryFn& fn, uint64_t blocks, unsigned threads, const char* what, const char* why,
+                   uint64_t kept, uint64_t pages) {
+  static std::mutex mu;
+  std::lock_guard<std::mutex> g(mu);
+  if (FILE* f = std::fopen(path, "a")) {
+    std::fprintf(f, "ptx %s blocks=%llu threads=%u %s%s%s kept=%llu pages=%llu\n", fn.name.c_str(), static_cast<unsigned long long>(blocks),
+                 threads, what, *why ? ": " : "", why, static_cast<unsigned long long>(kept), static_cast<unsigned long long>(pages));
+    std::fclose(f);
+  }
+}
+
+}  // namespace
+
+PtxExactCounts ptx_exact_counts() {
+  return {g_ptx_exact_trials.load(), g_ptx_exact_committed.load(), g_ptx_exact_stopped.load(), g_ptx_exact_again.load(),
+          g_ptx_exact_in_order.load()};
+}
 
 namespace {
 
@@ -12076,7 +17859,9 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   static std::atomic<uint64_t> g_next_grid_id{1};
   const uint64_t grid_id = g_next_grid_id.fetch_add(1, std::memory_order_relaxed);
   LaunchConfig eff = cfg_ref;
-  eff.max_steps = effective_max_steps(cfg_ref.max_steps);
+  LaunchEnv own_env;
+  const LaunchEnv& env = launch_env_of(cfg.env, own_env);   // (the runtime's one pass over the environment, or one made here)
+  eff.max_steps = effective_max_steps(cfg_ref.max_steps, env.max_steps);
   // VGPU_SCHEDULER overrides whatever the caller asked for, so a racy program
   // can be re-run under a different order without touching its source. A
   // caller that set the mode explicitly still loses to the environment, which
@@ -12084,7 +17869,7 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   {
     SchedulerKind k = eff.scheduler;
     uint64_t seed = eff.scheduler_seed;
-    if (scheduler_from_env(&k, &seed)) {
+    if (scheduler_from_env(&k, &seed, env.scheduler, env.scheduler_seed)) {
       eff.scheduler = k;
       eff.scheduler_seed = seed;
     }
@@ -12117,6 +17902,7 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   // A cooperative launch runs on one worker whatever VGPU_THREADS says. Its
   // blocks wait on each other, so they cannot be split into independent ranges
   // -- that is precisely the promise a cooperative launch does not make.
+  Interpreter::set_lock_free_atomics(worker_count(~uint64_t{0}, env.threads) >= kLockFreeAtomicsFromThreads);
   const unsigned nthreads = [&] {
     if (eff.cooperative || ordered || blocks <= 1) return 1u;
     std::set<const ptx::EntryFn*> seen;
@@ -12127,8 +17913,53 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
     for (int i = 0; i < 3; ++i) csize *= eff.cluster[i] ? eff.cluster[i] : 1;
     const uint64_t sms = profile.limits.multiprocessors;
     const unsigned cap = sms ? static_cast<unsigned>(std::max<uint64_t>(1, sms / csize)) : 1u;
-    return std::min(worker_count(blocks), cap);
+    return std::min(worker_count(blocks, env.threads), cap);
   }();
+
+  // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls global
+  // memory runs the blocks the device holds at once together, taking turns. Not under a non-default
+  // scheduler (it is the order the person asked to explore), with clusters (their blocks already take
+  // turns), nor in a cooperative launch (which does).
+  const bool no_clusters = eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1;
+  if (!eff.cooperative && !ordered && no_clusters) {
+    const LockstepMode mode = lockstep_mode(env.lockstep);
+    std::set<const ptx::EntryFn*> seen;
+    const unsigned kinds = mode == LockstepMode::Auto && eff.resident_blocks ? ptx_kernel_poll_kinds(fn) : 0;
+    if (mode == LockstepMode::All || kinds != 0) {
+      // A kernel that can allocate while it runs keeps to one host thread (see below).
+      const unsigned threads = allocates_while_running(fn, seen) ? 1u : worker_count(blocks, env.threads);
+      // (waits on loads only give the same answer whichever thread runs a block, so a small grid may use the host threads too; a kernel
+      // that takes locks keeps it on one thread, in a fixed order: exec/lockstep.hpp)
+      const LockstepShape shape = lockstep_shape(blocks, eff.resident_blocks ? eff.resident_blocks : blocks, threads, /*ranges=*/false,
+                                                 /*small_grid_spreads=*/lockstep_loads_only(mode, kinds));
+      lockstep_note(fn.name.c_str(), blocks, shape);
+      std::vector<LaunchStats> per_thread(shape.workers);
+      std::atomic<uint64_t> ticket{0}, beat{0};
+      std::atomic<bool> failed{false};
+      std::mutex err_mu;
+      std::exception_ptr first_error;
+      const auto resident = [&](unsigned t) {
+        try {
+          Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t], t == 0 ? progress : ProgressFn{});
+          interp.set_concurrent(shape.workers > 1);
+          interp.set_worker(t);
+          interp.set_grid_id(grid_id);
+          interp.set_device_launches(dl);
+          interp.run_lockstep(ticket, beat, blocks, shape.window, shape.initial, shape.chunk, t, &failed);
+        } catch (...) {
+          failed.store(true, std::memory_order_relaxed);
+          std::lock_guard<std::mutex> lock(err_mu);
+          if (!first_error) first_error = std::current_exception();
+        }
+      };
+      if (shape.workers <= 1) resident(0);   // on the calling thread, as the one-thread path runs
+      else run_parallel(shape.workers, resident);
+      if (first_error) std::rethrow_exception(first_error);
+      LaunchStats total;
+      for (const auto& s : per_thread) total.add(s);
+      return total;
+    }
+  }
 
   if (nthreads <= 1) {
     LaunchStats stats;
@@ -12138,16 +17969,125 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
     interp.run_grid();
     return stats;
   }
+  // A small grid keeps to few threads (vgpu/exec/worker_pool.hpp, LaunchWidth); blocks run the same on any.
+  unsigned width_threads = nthreads;
+  LaunchWidth width(&fn, blocks, width_threads);
+  if (width_threads <= 1) {
+    LaunchStats stats;
+    Interpreter interp(fn, eff, pb, mem, profile, symbols, stats, progress);
+    interp.set_grid_id(grid_id);
+    interp.set_device_launches(dl);
+    interp.run_grid();
+    return stats;
+  }
+
+  // VGPU_PTX_EXACT (above): the blocks on the host threads on trial, or in order on this one; the one-thread bits either way.
+  if (!(env.ptx_exact && env.ptx_exact[0] == '0' && !env.ptx_exact[1]) && no_clusters) {
+    const auto set = [](const char* v) { return v && *v && !(v[0] == '0' && !v[1]); };
+    PtxExactState& xs = ptx_exact_state();
+    if (fn.exact_trial.get() == 0) {
+      std::set<const ptx::EntryFn*> seen;
+      fn.exact_trial.set(plain_for_trial(fn, seen) ? 1 : 2);
+    }
+    const bool plain = fn.exact_trial.get() == 1;
+    if (plain && !set(env.race) && !set(env.trace) && blocks < 0x7FFFFFF0ull && mem.spec_possible()) {
+      const char* log = env.exact_log && *env.exact_log ? env.exact_log : nullptr;
+      const auto in_order = [&](const char* why) {
+        g_ptx_exact_in_order.fetch_add(1, std::memory_order_relaxed);
+        if (log) ptx_exact_log(log, fn, blocks, width_threads, "in order", why, 0, 0);
+        LaunchStats stats;
+        Interpreter interp(fn, eff, pb, mem, profile, symbols, stats, progress);
+        interp.set_grid_id(grid_id);
+        interp.set_device_launches(dl);
+        interp.run_grid();
+        return stats;
+      };
+      {
+        std::lock_guard<std::mutex> g(xs.mu);
+        auto& hold = xs.hold[fn.name];
+        if (hold.second == 0) hold.second = 1;
+        if (hold.first > 0) {
+          hold.first -= 1;
+          return in_order("an earlier trial of this kernel was stopped");
+        }
+      }
+      MemoryManager::SpecOutcome out;
+      std::vector<LaunchStats> sums;
+      const bool pages_off = env.exact_pages && env.exact_pages[0] == '0' && !env.exact_pages[1];
+      for (unsigned attempt = 0;; ++attempt) {
+        MemoryManager::SpecPlan plan;
+        {
+          std::lock_guard<std::mutex> g(xs.mu);
+          plan = xs.plan[fn.name];
+        }
+        if (pages_off || blocks < 8) plan.pages = false;   // (a few blocks: a coarse stop would throw most of the launch away)
+        sums.assign(width_threads, LaunchStats{});
+        std::atomic<uint64_t> next{0};
+        const uint64_t chunk = std::max<uint64_t>(1, blocks / (uint64_t{width_threads} * 8));
+        mem.spec_begin(width_threads, &plan);
+        run_parallel(width_threads, [&](unsigned t) {
+          mem.spec_enter(t);
+          try {
+            Interpreter interp(fn, eff, pb, mem, profile, symbols, sums[t], t == 0 ? progress : ProgressFn{});
+            interp.set_concurrent(true);
+            interp.set_worker(t);
+            interp.set_grid_id(grid_id);
+            interp.set_device_launches(dl);
+            interp.set_spec_trial(true);
+            for (;;) {
+              const uint64_t begin = next.fetch_add(chunk, std::memory_order_relaxed);
+              if (begin >= blocks || mem.spec_stopped()) break;
+              interp.run_units(begin, std::min(blocks, begin + chunk));
+            }
+          } catch (...) {
+            // A stop, or a fault, limit or trap of the kernel's: the run in order meets it again if it is real.
+            mem.spec_stop("a block failed or was stopped");
+          }
+          mem.spec_leave();
+        });
+        out = mem.spec_end();
+        if (out.committed || !out.coarse || !plan.pages) break;
+        {
+          std::lock_guard<std::mutex> g(xs.mu);
+          MemoryManager::SpecPlan& kept = xs.plan[fn.name];
+          size_t added = 0;
+          for (const auto& range : out.by_word)
+            if (std::find(kept.by_word.begin(), kept.by_word.end(), range) == kept.by_word.end()) {
+              kept.by_word.push_back(range);
+              ++added;
+            }
+          if (added == 0 || attempt >= 2 || kept.by_word.size() > 32) kept.pages = false;
+        }
+        g_ptx_exact_again.fetch_add(1, std::memory_order_relaxed);
+        if (log) ptx_exact_log(log, fn, blocks, width_threads, "again", out.why, out.kept_bytes, out.shadow_pages);
+      }
+      g_ptx_exact_trials.fetch_add(1, std::memory_order_relaxed);
+      (out.committed ? g_ptx_exact_committed : g_ptx_exact_stopped).fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> g(xs.mu);
+        auto& hold = xs.hold[fn.name];
+        if (out.committed) {
+          hold = {0, 1};
+        } else {
+          hold.first = hold.second;
+          hold.second = std::min<uint32_t>(hold.second * 2, 4096);
+        }
+      }
+      if (log) ptx_exact_log(log, fn, blocks, width_threads, out.committed ? "committed" : "stopped", out.why, out.kept_bytes, out.shadow_pages);
+      if (!out.committed) return in_order(out.why);
+      LaunchStats total;
+      for (const auto& st : sums) total.add(st);   // (integer sums: the order of adding changes nothing)
+      return total;
+    }
+  }
 
   // Each worker gets its own interpreter and its own statistics; the only thing
   // they share is device memory, whose chunk table is lock-free for exactly
   // this. Progress reporting stays on one worker so the callback is never
   // re-entered.
-  std::vector<LaunchStats> per_thread(nthreads);
-  std::vector<std::thread> workers;
+  std::vector<LaunchStats> per_thread(width_threads);
   std::mutex err_mu;
   std::exception_ptr first_error;
-  workers.reserve(nthreads);
   // Divided by clusters when the launch has them, since a cluster's blocks
   // must run together.
   const uint64_t units = [&] {
@@ -12162,29 +18102,28 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   // slow ones finished theirs. Blocks are independent, so which thread runs
   // one changes nothing it computes.
   std::atomic<uint64_t> next_unit{0};
-  const uint64_t chunk = std::max<uint64_t>(1, units / (uint64_t{nthreads} * 8));
-  for (unsigned t = 0; t < nthreads; ++t) {
-    workers.emplace_back([&, t] {
-      try {
-        Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t],
-                           t == 0 ? progress : ProgressFn{});
-        interp.set_concurrent(true);
-        interp.set_worker(t);
-        interp.set_grid_id(grid_id);
-        interp.set_device_launches(dl);
-        for (;;) {
-          const uint64_t begin = next_unit.fetch_add(chunk, std::memory_order_relaxed);
-          if (begin >= units) break;
-          interp.run_units(begin, std::min(units, begin + chunk));
-        }
-      } catch (...) {
-        next_unit.store(units, std::memory_order_relaxed);   // the launch has failed; stop
-        std::lock_guard<std::mutex> lock(err_mu);
-        if (!first_error) first_error = std::current_exception();
+  const uint64_t chunk = std::max<uint64_t>(1, units / (uint64_t{width_threads} * 8));
+  // The host threads are the pool's (vgpu/exec/worker_pool.hpp): made once and
+  // parked between launches, where each launch used to create and join its own.
+  run_parallel(width_threads, [&](unsigned t) {
+    try {
+      Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t],
+                         t == 0 ? progress : ProgressFn{});
+      interp.set_concurrent(true);
+      interp.set_worker(t);
+      interp.set_grid_id(grid_id);
+      interp.set_device_launches(dl);
+      for (;;) {
+        const uint64_t begin = next_unit.fetch_add(chunk, std::memory_order_relaxed);
+        if (begin >= units) break;
+        interp.run_units(begin, std::min(units, begin + chunk));
       }
-    });
-  }
-  for (auto& w : workers) w.join();
+    } catch (...) {
+      next_unit.store(units, std::memory_order_relaxed);   // the launch has failed; stop
+      std::lock_guard<std::mutex> lock(err_mu);
+      if (!first_error) first_error = std::current_exception();
+    }
+  });
   if (first_error) std::rethrow_exception(first_error);
 
   LaunchStats total;
@@ -12192,70 +18131,82 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   return total;
 }
 
-// Runs the child grids `dl` holds, each to completion -- its own children
-// included, since a grid is complete only when they are -- before the next,
-// in the order they were launched.
-void run_children(DeviceLaunches& dl, const LaunchConfig& parent, MemoryManager& mem,
-                  const DeviceProfile& profile, const ProgressFn& progress, LaunchStats& stats,
-                  uint32_t depth) {
-  // Buffers taken and never launched go back.
-  for (auto& [buf, c] : dl.by_buffer) mem.free(buf);
-  dl.by_buffer.clear();
-  std::vector<ChildLaunch> queue = std::move(dl.queue);
-  dl.queue.clear();
-  std::stable_sort(queue.begin(), queue.end(),
-                   [](const ChildLaunch& a, const ChildLaunch& b) { return a.order < b.order; });
-  // Whatever happens, no parameter buffer outlives the launch.
-  struct Buffers {
-    MemoryManager& mem;
-    std::vector<ChildLaunch>& q;
-    ~Buffers() {
-      for (auto& c : q)
-        if (c.buffer) mem.free(c.buffer);
-    }
-  } guard{mem, queue};
-  for (ChildLaunch& c : queue) {
-    if (depth > kMaxLaunchDepth)
-      throw Error::make(Err::LaunchConfig, "kernel '", c.kernel.fn->name,
-                        "' launched at nesting depth ", depth, "; dynamic parallelism allows ",
-                        kMaxLaunchDepth);
-    std::vector<uint8_t> bytes(c.size);
-    if (c.size) mem.read(c.buffer, bytes.data(), c.size);
-    mem.free(c.buffer);
-    c.buffer = 0;
-    // The buffer back into one argument per parameter, at the offsets the
-    // parent wrote them to.
-    std::vector<std::vector<uint8_t>> args;
-    uint32_t off = 0;
-    for (const auto& p : c.kernel.fn->params) {
-      const uint32_t align = p.align ? p.align : (p.size < 8 ? std::max<uint32_t>(p.size, 1) : 8);
-      off = (off + align - 1) / align * align;
-      args.emplace_back(bytes.begin() + off, bytes.begin() + off + p.size);
-      off += p.size;
-    }
-    LaunchConfig cc = parent;
-    cc.grid = c.grid;
-    cc.block = c.block;
-    cc.shared_bytes = c.shared;
-    cc.cluster = {0, 0, 0};
-    cc.cooperative = false;
-    cc.coop_workspace = 0;
-    DeviceLaunches child;
-    stats.add(launch_grid(*c.kernel.fn, cc, args, mem, profile, c.kernel.symbols, progress, &child));
-    run_children(child, cc, mem, profile, progress, stats, depth + 1);
+}  // namespace
+
+namespace {
+
+// ParamDecl::local_mem: each work-group-memory pointer argument arrives as the number of bytes wanted; give it that
+// much shared memory past the block's own (static, dynamic) bytes, 16-byte aligned, and make the argument the
+// reservation's offset in the shared window. The block's shared size grows by what was reserved.
+void bind_local_mem(const EntryFn& fn, LaunchConfig& cfg, std::vector<std::vector<uint8_t>>& args) {
+  uint64_t at = uint64_t{std::max(fn.static_shared_size, fn.dynamic_shared_offset)} + cfg.shared_bytes;
+  const uint64_t base = at;
+  for (size_t i = 0; i < fn.params.size() && i < args.size(); ++i) {
+    const ParamDecl& p = fn.params[i];
+    if (!p.local_mem) continue;
+    if (args[i].size() != p.size)
+      throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "' parameter '", p.name, "' is ", p.size,
+                        " bytes, launch supplied ", args[i].size(), " bytes");
+    uint64_t want = 0;
+    for (size_t b = 0; b < args[i].size() && b < 8; ++b) want |= uint64_t{args[i][b]} << (8 * b);
+    at = (at + 15) / 16 * 16;
+    if (want > (uint64_t{1} << 31) || at + want > (uint64_t{1} << 31))
+      throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "' parameter '", p.name, "': ", want,
+                        " bytes of work-group memory is more than a block's shared memory can hold");
+    std::memset(args[i].data(), 0, args[i].size());
+    std::memcpy(args[i].data(), &at, std::min<size_t>(args[i].size(), sizeof at));
+    at += want;
   }
+  cfg.shared_bytes = static_cast<uint32_t>(cfg.shared_bytes + (at - base));
 }
 
 }  // namespace
 
-LaunchStats launch(const EntryFn& fn, const LaunchConfig& cfg,
-                   const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
-                   const DeviceProfile& profile, const SymbolTable* symbols,
+LaunchStats launch(const EntryFn& fn, const LaunchConfig& in_cfg,
+                   const std::vector<std::vector<uint8_t>>& in_args, MemoryManager& mem,
+                   const DeviceProfile& in_profile, const SymbolTable* symbols,
                    const ProgressFn& progress) {
-  refresh_modes();
+  const DeviceFpScope fp;   // host FP traps do not reach the kernel, nor its flags the host (vgpu/exec/host_fp.hpp, #605)
+  // The launch's warp width (LaunchConfig::warp_size): the grid runs on a copy of the profile that has it, so the
+  // interpreter, the occupancy figures and the child grids all see one width, and the caller's profile is untouched.
+  DeviceProfile widened;
+  const DeviceProfile* profile_p = &in_profile;
+  if (in_cfg.warp_size && in_cfg.warp_size != in_profile.warp_size) {
+    widened = in_profile;
+    widened.warp_size = in_cfg.warp_size;
+    profile_p = &widened;
+  }
+  const DeviceProfile& profile = *profile_p;
+  // Work-group memory arguments become shared offsets (ParamDecl::local_mem).
+  LaunchConfig cfg = in_cfg;
+  std::vector<std::vector<uint8_t>> patched;
+  const std::vector<std::vector<uint8_t>>* args_p = &in_args;
+  for (const ParamDecl& pd : fn.params)
+    if (pd.local_mem) {
+      patched = in_args;
+      bind_local_mem(fn, cfg, patched);
+      args_p = &patched;
+      break;
+    }
+  const std::vector<std::vector<uint8_t>>& args = *args_p;
+  // One pass over the environment for the whole launch, its child grids included: the caller's, or one made here.
+  LaunchEnv own_env;
+  LaunchConfig with_env;
+  const LaunchConfig* c = &cfg;
+  if (!cfg.env) {
+    own_env = read_launch_env();
+    with_env = cfg;
+    with_env.env = &own_env;
+    c = &with_env;
+  }
+  refresh_modes(*c->env);
   DeviceLaunches dl;
-  LaunchStats stats = launch_grid(fn, cfg, args, mem, profile, symbols, progress, &dl);
-  run_children(dl, cfg, mem, profile, progress, stats, 1);
+  dl.mem = &mem;
+  LaunchStats stats = launch_grid(fn, *c, args, mem, profile, symbols, progress, &dl);
+  if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
+    ChildRunner runner{*c, mem, profile, progress, &stats};
+    devrt::complete_children(dl, mem, runner);
+  }
   return stats;
 }
 
@@ -12282,18 +18233,246 @@ const TextureDesc& texture_lookup(const TextureTable* table, uint64_t handle, Te
 }
 
 void texture_fetch(const MemoryManager& mem, const TextureDesc& d, const TexFetch& f, uint32_t out[4]) {
-  fetch_texel(mem, d, f, out);
+  t_bc.valid = false;   // the memory a block was decoded from may have changed since the last fetch
+  if (!f.grad) {
+    if (fetch_plain(mem, d, f, out)) return;
+    fetch_texel(mem, d, f, out);
+    return;
+  }
+  // tex.grad: the level of detail comes from the gradients (see exec/texture_grad.hpp for what is reproduced).
+  TexFetch g = f;
+  g.grad = false;
+  if (d.max_anisotropy > 1)
+    tex_fail(Err::Unsupported,
+             "tex.grad on a texture with maxAnisotropy above 1: the card then filters along the major axis of "
+             "the gradients' ellipse, which is not reproduced (set maxAnisotropy to 0 or 1)");
+  if (d.mip_levels == 0) {   // one level: the gradients choose nothing
+    fetch_texel(mem, d, g, out);
+    return;
+  }
+  if (f.cube)
+    tex_fail(Err::Unsupported,
+             "tex.grad on a cube texture: the card finds the level of detail from the four coordinates of a quad "
+             "of normalized directions, which is not reproduced bit for bit");
+  if (f.dims == 3) {   // see exec/texture_grad.hpp: the card's unit sees (P + d) - P, scaled by the size
+    const uint32_t size[3] = {d.width, d.height, d.depth};
+    double dx[3], dy[3];
+    for (int i = 0; i < 3; ++i) {
+      const float p = std::bit_cast<float>(f.coord[i]);
+      dx[i] = std::clamp(tex_grad::scale_by_size(tex_grad::quad_difference(p, std::bit_cast<float>(f.ddx[i])), size[i]),
+                         -1e300, 1e300);
+      dy[i] = std::clamp(tex_grad::scale_by_size(tex_grad::quad_difference(p, std::bit_cast<float>(f.ddy[i])), size[i]),
+                         -1e300, 1e300);
+    }
+    g.explicit_lod = true;
+    g.lod = static_cast<double>(tex_grad::lod_q_3d(dx, dy)) / 256.0;
+    fetch_texel(mem, d, g, out);
+    return;
+  }
+  const bool one_d = f.dims == 1;
+  // A gradient in texels of the base level, as the card's multiplier gives it (exact for a power-of-two size);
+  // an infinite gradient (1e300 here) times a size stays finite.
+  auto c = [](uint32_t bits, uint32_t size) {
+    return std::clamp(tex_grad::scale_by_size(tex_grad::component(std::bit_cast<float>(bits)), size), -1e300, 1e300);
+  };
+  const uint32_t w = d.width, h = one_d ? 1u : d.height;
+  g.explicit_lod = true;
+  g.lod = static_cast<double>(tex_grad::lod_q_2d(c(f.ddx[0], w), one_d ? 0.0 : c(f.ddx[1], h), c(f.ddy[0], w),
+                                                 one_d ? 0.0 : c(f.ddy[1], h))) / 256.0;
+  fetch_texel(mem, d, g, out);
 }
 
 std::optional<uint64_t> surface_address(const TextureDesc& d, const SurfaceAccess& a) { return surface_at(d, a); }
+
+// A f32 rounded toward zero to a half: the top ten mantissa bits, a magnitude past the largest finite
+// half the largest finite one (an RTX 3060's sust.p), and a NaN keeping the top ten bits of its payload (quiet
+// or not; a payload that truncates to nothing becomes 1, so it stays a NaN).
+static uint16_t f32_to_f16_rz(uint32_t b) {
+  const uint32_t s = b >> 31, e = (b >> 23) & 0xFF, m = b & 0x7FFFFF;
+  if (e == 0xFF) return static_cast<uint16_t>((s << 15) | 0x7C00 | (m ? std::max<uint32_t>(m >> 13, 1u) : 0u));
+  const int ex = static_cast<int>(e) - 127;
+  if (ex > 15) return static_cast<uint16_t>((s << 15) | 0x7BFF);
+  if (ex >= -14) return static_cast<uint16_t>((s << 15) | (static_cast<uint32_t>(ex + 15) << 10) | (m >> 13));
+  const int shift = 13 + (-14 - ex);   // a half subnormal: the significand shifted right
+  if (e == 0 || shift >= 24) return static_cast<uint16_t>(s << 15);
+  return static_cast<uint16_t>((s << 15) | ((0x800000u | m) >> shift));
+}
+
+uint32_t surface_pack_texel(const TextureDesc& d, const uint32_t* values, uint32_t n, uint8_t out[16]) {
+  uint32_t at = 0;
+  for (uint32_t c = 0; c < 4 && d.channel_bits[c]; ++c) {
+    const uint32_t bits = d.channel_bits[c], v = c < n ? values[c] : 0;
+    uint64_t raw;
+    if (d.kind == ChannelKind::Float) {
+      raw = bits == 16 ? f32_to_f16_rz(v) : v;
+    } else if (d.kind == ChannelKind::Signed) {
+      const int64_t sv = static_cast<int32_t>(v), lo = -(int64_t{1} << (bits - 1)), hi = (int64_t{1} << (bits - 1)) - 1;
+      raw = static_cast<uint64_t>(std::clamp(sv, lo, hi)) & ((uint64_t{1} << bits) - 1);
+    } else {
+      raw = std::min<uint64_t>(v, (bits >= 32 ? uint64_t{0xFFFFFFFFull} : (uint64_t{1} << bits) - 1));
+    }
+    for (uint32_t i = 0; i < bits / 8; ++i) out[at + i] = static_cast<uint8_t>(raw >> (8 * i));
+    at += bits / 8;
+  }
+  return at;
+}
 
 // ---- FP8, for the SASS executor (vgpu/exec/numerics.hpp) ----
 
 double fp8_value(uint32_t byte, bool e5m2) { return fp8_to_double(byte & 0xFF, e5m2 ? kE5M2 : kE4M3); }
 double mx_float_value(uint32_t code, int eb, int mb, int bias) { return small_float_value(code, eb, mb, bias); }
 uint32_t fp8_bits(double v, bool e5m2, bool satfinite) { return double_to_fp8(v, e5m2 ? kE5M2 : kE4M3, satfinite); }
+uint32_t small_float_bits(double v, int eb, int mb, int bias) {
+  if (std::isnan(v)) return (((1u << eb) - 1) << mb) | ((1u << mb) - 1);   // .satfinite: the positive largest
+  return double_to_small_float(v, eb, mb, bias);
+}
+uint32_t ue8m0_bits(double v, bool round_up, bool satfinite) {
+  if (std::isnan(v)) return 0xFF;
+  if (v < 0) return ~0u;
+  if (v == 0) return 0;
+  if (std::isinf(v)) return satfinite ? 0xFE : 0xFF;
+  int e = std::ilogb(v);
+  if (round_up && std::ldexp(1.0, e) != v) ++e;
+  if (e + 127 < 0) return 0;
+  if (e + 127 > 254) return satfinite ? 0xFE : 0xFF;
+  return static_cast<uint32_t>(e + 127);
+}
+uint16_t f16_bits(double v) { return static_cast<uint16_t>(double_to_f16(v)); }
+uint16_t bf16_bits(double v) { return static_cast<uint16_t>(double_to_bf16(v)); }
+
+namespace {
+// The sum with libm calls for the exponents and the scaling: the form mma_narrow_sum below has when a term is a
+// subnormal double (never, from the narrow floats and their scales), and what its integer form is checked against.
+float mma_narrow_sum_libm(const double* terms, size_t n, float c);
+}  // namespace
+
+// The exact sum of the terms and c, rounded once toward zero to fp32: fixed-point in an __int128 whose unit is the
+// largest term's exponent less 118, the bits below it dropped toward minus infinity. The terms are taken apart with
+// integer operations rather than ilogb/ldexp/floor (a libm call or two per term, 8192 terms in one m16n8k32).
+float mma_narrow_sum(const double* terms, size_t n, float c) {
+  bool nan = std::isnan(c), pinf = std::isinf(c) && c > 0, ninf = std::isinf(c) && c < 0;
+  bool all_neg_zero = c == 0.0f && std::signbit(c);
+  int max_e = std::numeric_limits<int>::min();
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t b = std::bit_cast<uint64_t>(terms[i]);
+    const uint32_t e = static_cast<uint32_t>(b >> 52) & 0x7FF;
+    const uint64_t frac = b & ((uint64_t{1} << 52) - 1);
+    if (e == 0x7FF) {
+      if (frac) nan = true;
+      else (b >> 63 ? ninf : pinf) = true;
+      all_neg_zero = false;
+    } else if (e == 0) {
+      if (frac) return mma_narrow_sum_libm(terms, n, c);   // a subnormal double
+      if (!(b >> 63)) all_neg_zero = false;                 // +0
+    } else {
+      max_e = std::max(max_e, static_cast<int>(e) - 1023);
+      all_neg_zero = false;
+    }
+  }
+  if (std::isfinite(c) && c != 0.0f) max_e = std::max(max_e, std::ilogb(static_cast<double>(c)));
+  if (nan || (pinf && ninf)) return std::bit_cast<float>(0x7fffffffu);
+  if (pinf) return std::numeric_limits<float>::infinity();
+  if (ninf) return -std::numeric_limits<float>::infinity();
+  if (max_e == std::numeric_limits<int>::min()) return all_neg_zero ? -0.0f : 0.0f;
+  const int lsb = max_e - 118;
+  __int128 acc = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t b = std::bit_cast<uint64_t>(terms[i]);
+    const uint32_t e = static_cast<uint32_t>(b >> 52) & 0x7FF;
+    if (e == 0) continue;   // zero (a subnormal went to the libm form above)
+    const uint64_t m = (b & ((uint64_t{1} << 52) - 1)) | (uint64_t{1} << 52);
+    const int sh = static_cast<int>(e) - 1075 - lsb;   // |t| * 2^-lsb = m * 2^sh
+    const bool neg = b >> 63;
+    if (sh >= 0) {                                        // <= 66: m * 2^sh fits in 119 bits
+      const __int128 v = static_cast<__int128>(m) << sh;
+      acc += neg ? -v : v;
+    } else {                                              // floor: toward minus infinity
+      const int k = -sh;
+      if (!neg) acc += k >= 64 ? 0 : static_cast<__int128>(m >> k);
+      else acc -= k >= 64 ? 1 : static_cast<__int128>((m + ((uint64_t{1} << k) - 1)) >> k);
+    }
+  }
+  if (c != 0.0f) {   // c = m * 2^(ec - 150) with m of 24 bits (a subnormal float has its exponent field 0 and no implicit bit)
+    const uint32_t cb = std::bit_cast<uint32_t>(c);
+    const uint32_t ec = (cb >> 23) & 0xFF;
+    const uint64_t m = (cb & 0x7FFFFFu) | (ec ? 0x800000u : 0u);
+    const int sh = (ec ? static_cast<int>(ec) : 1) - 150 - lsb;
+    const bool neg = cb >> 31;
+    if (sh >= 0) {
+      const __int128 v = static_cast<__int128>(m) << sh;
+      acc += neg ? -v : v;
+    } else {
+      const int k = -sh;
+      if (!neg) acc += k >= 64 ? 0 : static_cast<__int128>(m >> k);
+      else acc -= k >= 64 ? 1 : static_cast<__int128>((m + ((uint64_t{1} << k) - 1)) >> k);
+    }
+  }
+  if (acc == 0) return 0.0f;
+  const bool neg = acc < 0;
+  unsigned __int128 mag = neg ? -static_cast<unsigned __int128>(acc) : static_cast<unsigned __int128>(acc);
+  const uint64_t hi = static_cast<uint64_t>(mag >> 64), lo = static_cast<uint64_t>(mag);
+  const int top = hi ? 127 - std::countl_zero(hi) : 63 - std::countl_zero(lo);
+  // fp32 keeps 24 bits and nothing below 2^-149
+  const int shift = std::max(top - 23, -149 - lsb);
+  // (A shift of 128 or more is undefined for a 128-bit type, and what x86 does with the count is not zero:
+  // everything below 2^-149 is zero.)
+  const uint64_t mm = shift >= 128 ? 0 : shift >= 0 ? static_cast<uint64_t>(mag >> shift) : static_cast<uint64_t>(mag << -shift);
+  if (mm == 0) return 0.0f;
+  // The float mm * 2^(lsb + shift): mm has at most 24 bits and the scale is at least 2^-149, so it is exact
+  // unless it reaches 2^128, which is infinity. Built from the bits rather than with ldexp.
+  const int scale = lsb + shift, width = 64 - std::countl_zero(mm), exponent = scale + width - 1;
+  uint32_t bits;
+  if (exponent >= 128) bits = 0x7F800000u;
+  else if (exponent >= -126) bits = (static_cast<uint32_t>(exponent + 127) << 23) | (static_cast<uint32_t>(mm << (24 - width)) & 0x7FFFFFu);
+  else bits = static_cast<uint32_t>(mm << (scale + 149));   // a subnormal: a multiple of 2^-149
+  return std::bit_cast<float>(bits | (neg ? 0x80000000u : 0u));
+}
+
+namespace {
+float mma_narrow_sum_libm(const double* terms, size_t n, float c) {
+  bool nan = std::isnan(c), pinf = std::isinf(c) && c > 0, ninf = std::isinf(c) && c < 0;
+  bool all_neg_zero = c == 0.0f && std::signbit(c);
+  int max_e = std::numeric_limits<int>::min();
+  auto look = [&](double t) {
+    if (std::isnan(t)) { nan = true; all_neg_zero = false; return; }
+    if (std::isinf(t)) { (t > 0 ? pinf : ninf) = true; all_neg_zero = false; return; }
+    if (t != 0) { max_e = std::max(max_e, std::ilogb(t)); all_neg_zero = false; }
+    else if (!std::signbit(t)) all_neg_zero = false;
+  };
+  for (size_t i = 0; i < n; ++i) look(terms[i]);
+  if (std::isfinite(c) && c != 0.0f) max_e = std::max(max_e, std::ilogb(static_cast<double>(c)));
+  if (nan || (pinf && ninf)) return std::bit_cast<float>(0x7fffffffu);
+  if (pinf) return std::numeric_limits<float>::infinity();
+  if (ninf) return -std::numeric_limits<float>::infinity();
+  if (max_e == std::numeric_limits<int>::min()) return all_neg_zero ? -0.0f : 0.0f;
+  const int lsb = max_e - 118;   // the unit of the fixed-point sum: 2^lsb, the largest term in 119 bits of an __int128
+  __int128 acc = 0;
+  auto add = [&](double t) {
+    if (t == 0) return;
+    acc += static_cast<__int128>(std::floor(std::ldexp(t, -lsb)));   // below the unit: toward minus infinity
+  };
+  for (size_t i = 0; i < n; ++i) add(terms[i]);
+  add(static_cast<double>(c));
+  if (acc == 0) return 0.0f;
+  const bool neg = acc < 0;
+  unsigned __int128 mag = neg ? -static_cast<unsigned __int128>(acc) : static_cast<unsigned __int128>(acc);
+  const uint64_t hi = static_cast<uint64_t>(mag >> 64), lo = static_cast<uint64_t>(mag);
+  const int top = hi ? 127 - std::countl_zero(hi) : 63 - std::countl_zero(lo);
+  // fp32 keeps 24 bits and nothing below 2^-149
+  const int shift = std::max(top - 23, -149 - lsb);
+  const uint64_t m = shift >= 128 ? 0 : shift >= 0 ? static_cast<uint64_t>(mag >> shift) : static_cast<uint64_t>(mag << -shift);
+  if (m == 0) return 0.0f;
+  const double v = std::ldexp(static_cast<double>(m), lsb + shift);
+  if (v >= 0x1p128) return neg ? -std::numeric_limits<float>::infinity() : std::numeric_limits<float>::infinity();
+  return neg ? -static_cast<float>(v) : static_cast<float>(v);
+}
+}  // namespace
 
 void validate_launch(const ptx::EntryFn& fn, const LaunchConfig& cfg, const DeviceProfile& profile) {
+  // A SASS kernel is NVIDIA machine code for 32-lane warps: it runs at the profile's width and no other.
+  if (fn.sass && cfg.warp_size && cfg.warp_size != profile.warp_size)
+    throw Error::make(Err::LaunchConfig, "kernel '", fn.name, "' is SASS and runs at the profile's warp size (",
+                      profile.warp_size, "), not at ", cfg.warp_size);
   validate(fn, cfg, profile);
 }
 
@@ -12320,27 +18499,6 @@ WgmmaDesc decode_wgmma_desc(uint64_t d) {
                 "a wgmma matrix descriptor with a nonzero base offset (bits 51-49); only swizzle "
                 "patterns that start on their repeat boundary are implemented");
   return out;
-}
-
-uint64_t wgmma_smem_offset(const WgmmaDesc& d, bool k_major, uint32_t eb, uint32_t mn, uint32_t k) {
-  const uint64_t W = d.swizzle;
-  uint64_t off;
-  if (k_major) {
-    const uint64_t kb = uint64_t{k} * eb;
-    // Absolute mode (sm_103a): a row's bytes run to the end of its swizzle
-    // row, then on at the same row of the atom at `lbo` -- how CUTLASS's
-    // SM103 kernels have a K = 96 fp4 block straddle two pipeline buffers.
-    if (d.lbo_abs && W && d.start % W + kb >= W)
-      return swizzle_address(d.lbo + (mn % 8) * W + (mn / 8) * d.sbo + (d.start % W + kb - W),
-                             static_cast<uint32_t>(W), d.atom);
-    off = W ? (mn % 8) * W + (mn / 8) * d.sbo + kb
-            : (mn % 8) * 16 + (mn / 8) * d.sbo + kb % 16 + (kb / 16) * d.lbo;
-  } else {
-    const uint64_t mb = uint64_t{mn} * eb;
-    off = W ? mb % W + (mb / W) * d.lbo + (k % 8) * W + (k / 8) * d.sbo
-            : mb % 16 + (mb / 16) * d.sbo + (k % 8) * 16 + (k / 8) * d.lbo;
-  }
-  return swizzle_address(d.start + off, static_cast<uint32_t>(W), d.atom);
 }
 
 }  // namespace vgpu::exec

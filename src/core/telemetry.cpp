@@ -98,18 +98,26 @@ Publisher::~Publisher() {
   if (!path_.empty()) ::unlink(path_.c_str());
 }
 
+// The writers of one segment take writers_, so the sequence number has one writer at a time and is bumped by a
+// load and a store (two atomic read-modify-writes a call before): odd while an update is in progress, the data
+// stores ordered after the odd number by the fence and before the even one by the release store.
 void Publisher::begin_update() {
-  if (shared_) __atomic_add_fetch(&shared_->update_seq, 1, __ATOMIC_ACQ_REL);
+  if (!shared_) return;
+  const uint64_t seq = __atomic_load_n(&shared_->update_seq, __ATOMIC_RELAXED);
+  __atomic_store_n(&shared_->update_seq, seq + 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
 }
-void Publisher::end_update() {
-  if (shared_) {
-    shared_->update_ns = now_ns();
-    __atomic_add_fetch(&shared_->update_seq, 1, __ATOMIC_ACQ_REL);
-  }
+int64_t Publisher::end_update(int64_t now) {
+  if (!shared_) return now;
+  const int64_t t = now >= 0 ? now : now_ns();
+  shared_->update_ns = t;
+  const uint64_t seq = __atomic_load_n(&shared_->update_seq, __ATOMIC_RELAXED);
+  __atomic_store_n(&shared_->update_seq, seq + 1, __ATOMIC_RELEASE);
+  return t;
 }
 
 void Publisher::set_device_count(uint32_t n) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+  std::lock_guard<std::mutex> lock(writers_);
   if (!shared_) return;
   begin_update();
   shared_->device_count = std::min<uint32_t>(n, kMaxDevices);
@@ -122,36 +130,34 @@ DeviceSample* Publisher::device(uint32_t ordinal) {
 }
 
 void Publisher::set_driver_version(const std::string& driver, const std::string& cuda) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+  std::lock_guard<std::mutex> lock(writers_);
   if (!shared_) return;
   std::snprintf(shared_->driver_version, sizeof shared_->driver_version, "%s", driver.c_str());
   std::snprintf(shared_->cuda_version, sizeof shared_->cuda_version, "%s", cuda.c_str());
 }
 
 void Publisher::note_memory(uint32_t ordinal, uint64_t used_bytes) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+  std::lock_guard<std::mutex> lock(writers_);
   DeviceSample* d = device(ordinal);
   if (!d) return;
   begin_update();
   d->vram_used_bytes = used_bytes;
-  end_update();
-  refresh(ordinal);
+  refresh_locked(ordinal, end_update());
 }
 
 void Publisher::note_kernel(uint32_t ordinal, double seconds_busy) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+  std::lock_guard<std::mutex> lock(writers_);
   DeviceSample* d = device(ordinal);
   if (!d) return;
   Accum& a = accum_[ordinal];
   a.busy_seconds += seconds_busy;
   begin_update();
   ++d->kernels_launched;
-  end_update();
-  refresh(ordinal);
+  refresh_locked(ordinal, end_update());
 }
 
-void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now) {
+  std::lock_guard<std::mutex> lock(writers_);
   DeviceSample* d = device(ordinal);
   if (!d) return;
   Accum& a = accum_[ordinal];
@@ -159,16 +165,31 @@ void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_b
   a.mem_busy_seconds += seconds_busy;
   begin_update();
   d->bytes_moved += bytes;
-  end_update();
-  refresh(ordinal);
+  refresh_locked(ordinal, end_update(now));
 }
 
-void Publisher::refresh(uint32_t ordinal) {
-  std::lock_guard<std::recursive_mutex> lock(writers_);
+void Publisher::note_peer_copy(uint32_t src, uint32_t dst, uint64_t bytes) {
+  if (src == dst || bytes == 0) return;
+  std::lock_guard<std::mutex> lock(writers_);
+  DeviceSample* s = device(src);
+  DeviceSample* d = device(dst);
+  if (!s || !d || src >= shared_->device_count || dst >= shared_->device_count) return;
+  begin_update();
+  s->peer_tx_bytes[dst] += bytes;
+  d->peer_rx_bytes[src] += bytes;
+  end_update();
+}
+
+void Publisher::refresh(uint32_t ordinal, int64_t now) {
+  std::lock_guard<std::mutex> lock(writers_);
+  refresh_locked(ordinal, now);
+}
+
+void Publisher::refresh_locked(uint32_t ordinal, int64_t now) {
   DeviceSample* d = device(ordinal);
   if (!d) return;
   Accum& a = accum_[ordinal];
-  int64_t t = now_ns();
+  int64_t t = now >= 0 ? now : now_ns();
   if (!a.primed) {
     a.window_start_ns = t;
     a.power_w = d->power_limit_mw / 1000.0 * 0.08;  // idle draw
@@ -277,6 +298,10 @@ void describe_device(const DeviceProfile& p, int ordinal, DeviceSample* d) {
   // Deterministic synthetic UUID/bus id, stable for a given profile+ordinal.
   uint32_t h = 2166136261u;
   for (char c : p.id) h = (h ^ static_cast<unsigned char>(c)) * 16777619u;
+  // NVIDIA's UUIDs are random, so two devices differ from the first digit and
+  // "GPU-<eight digits>" names one of them, as tools use it (CUDA_VISIBLE_DEVICES).
+  // Device 0 keeps the one it had.
+  if (p.vendor == "nvidia") h ^= static_cast<uint32_t>(ordinal) * 0x9E3779B1u;
   std::snprintf(d->uuid, sizeof d->uuid, "GPU-%08x-%04x-%04x-%04x-%08x%04x", h, (h >> 16) & 0xFFFF,
                 0x4000 | (h & 0x0FFF), 0x8000 | ((h >> 4) & 0x3FFF), h * 2654435761u,
                 static_cast<unsigned>(ordinal));
@@ -290,13 +315,27 @@ void describe_device(const DeviceProfile& p, int ordinal, DeviceSample* d) {
   // The framebuffer, as nvidia-smi and NVML report it -- not totalGlobalMem,
   // which is what CUDA reports and is a few hundred MiB smaller on real cards.
   d->vram_total_bytes = p.vram_bytes + p.telemetry.framebuffer_reserve_bytes;
+  d->vram_reserved_bytes = p.telemetry.framebuffer_reserve_bytes;
   d->vram_used_bytes = 0;
   d->power_limit_mw = p.telemetry.power_limit_w * 1000;
   d->temperature_max_c = p.telemetry.temperature_max_c;
   d->sm_clock_max_mhz = p.telemetry.sm_clock_max_mhz;
   d->mem_clock_max_mhz = p.telemetry.mem_clock_max_mhz;
   d->ecc_enabled = p.telemetry.ecc ? 1 : 0;
-  d->memory_retirement = !p.telemetry.ecc ? 0 : p.telemetry.hbm ? 2 : 1;
+  // How failing memory is taken out of service. NVIDIA's memory-error
+  // documentation (the "GPU Memory Error Management" guide and the nvidia-smi
+  // manual) has dynamic page retirement on Turing and earlier and row
+  // remapping from Ampere on, whatever the memory type: an A10, L4 or L40S has
+  // GDDR and remaps rows, while a T4 (also GDDR) retires pages. A profile that
+  // says hbm is remapped either way. A card without ECC has neither.
+  const std::string& arch = p.architecture;
+  // (A Volta V100 has HBM2 and still retires pages: row remapping starts with Ampere.)
+  const bool remaps = (p.telemetry.hbm && arch != "volta") || arch == "ampere" || arch == "ada" || arch == "ada_lovelace" ||
+                      arch == "hopper" || arch == "blackwell";
+  d->memory_retirement = !p.telemetry.ecc ? 0 : remaps ? 2 : 1;
+  d->nvlink_version = p.telemetry.nvlink_version;
+  d->peer_access = p.cuda.peer_access ? 1 : 0;
+  d->nvlink_count = p.telemetry.nvlink_count;
   d->has_memory_temperature = p.telemetry.memory_temperature ? 1 : 0;
   d->pcie_gen = d->pcie_gen_max = p.telemetry.pcie_gen;
   d->pcie_width = d->pcie_width_max = p.telemetry.pcie_width;
@@ -387,6 +426,8 @@ bool read_snapshot(Shared* out, const std::string& dir) {
     agg.vram_used_bytes = 0;
     agg.kernels_launched = 0;
     agg.bytes_moved = 0;
+    std::memset(agg.peer_tx_bytes, 0, sizeof agg.peer_tx_bytes);
+    std::memset(agg.peer_rx_bytes, 0, sizeof agg.peer_rx_bytes);
     agg.proc_count = 0;
     uint32_t util = 0, mem_util = 0;
     for (const Shared& p : pubs) {
@@ -395,6 +436,10 @@ bool read_snapshot(Shared* out, const std::string& dir) {
       agg.vram_used_bytes += s.vram_used_bytes;
       agg.kernels_launched += s.kernels_launched;
       agg.bytes_moved += s.bytes_moved;
+      for (int o = 0; o < kMaxDevices; ++o) {
+        agg.peer_tx_bytes[o] += s.peer_tx_bytes[o];
+        agg.peer_rx_bytes[o] += s.peer_rx_bytes[o];
+      }
       util = std::max(util, s.utilization_gpu);
       mem_util = std::max(mem_util, s.utilization_mem);
       // Report the busiest publisher's derived readings for this device.

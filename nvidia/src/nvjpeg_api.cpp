@@ -14,8 +14,13 @@
 // torchvision.io.decode_jpeg uses on CUDA), and the decoupled, three-phase one
 // (nvjpegDecodeJpegHost / TransferToDevice / Device, and nvjpegDecodeJpeg) with
 // its streams, decoder states, buffers and decode parameters (output format,
-// region of interest, CMYK). 12-bit samples, arithmetic coding, hierarchical
-// and lossless JPEG are refused by name (NVJPEG_STATUS_JPEG_NOT_SUPPORTED).
+// region of interest, CMYK). Lossless frames and samples of any precision but
+// 8 bits parse -- the card reports their encoding and precision -- and are
+// refused at decode (NVJPEG_STATUS_JPEG_NOT_SUPPORTED, as on the card);
+// arithmetic coding, differential frames and hierarchical streams are refused
+// by name at the parse as well. The card's lossless backend (batched API,
+// 16-bit output) answers wrongly after the first ~40 bytes of entropy-coded
+// data, which cannot be reproduced, so it is refused too.
 //
 // What a decode produces was checked against NVIDIA's nvJPEG 13.0 on an RTX
 // 3060, sample for sample: the inverse DCT is a single-precision one rounded
@@ -48,6 +53,13 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include <memory>
+
+#include "capture_defer.hpp"
+
+#include "host_jpeg.hpp"
+#include "host_parallel.hpp"
+#include "nvjpeg_codec.hpp"
 
 namespace {
 
@@ -71,6 +83,8 @@ struct HuffTable {
   uint8_t values[256] = {0};
   int mincode[17] = {0}, maxcode[18] = {0}, valptr[17] = {0};
   bool present = false;
+  // The walk's answer for every 9-bit prefix whose code is at most 9 bits long: (length << 8) | value, 0 where it is longer.
+  uint16_t lut[512] = {0};
 
   void build() {
     int code = 0, k = 0;
@@ -85,21 +99,36 @@ struct HuffTable {
     }
     maxcode[17] = 0x7FFFFFFF;
     present = true;
+    for (int v = 0; v < 512; ++v) {
+      lut[v] = 0;
+      for (int l = 1; l <= 9; ++l) {
+        const int c = v >> (9 - l);
+        if (maxcode[l] < 0 || c > maxcode[l]) continue;
+        const int idx = valptr[l] + c - mincode[l];
+        lut[v] = static_cast<uint16_t>((l << 8) | (idx >= 0 && idx < 256 ? values[idx] : 0));
+        break;
+      }
+    }
   }
 };
 
-// Reads entropy-coded data a bit at a time, unstuffing the 0xFF 0x00 pairs the
-// standard requires. Past the end of the data -- a scan cut short -- it reads
+// Reads entropy-coded data, unstuffing the 0xFF 0x00 pairs the standard
+// requires. Past the end of the data -- a scan cut short -- it reads
 // zeros, as a decoder must: NVIDIA's decodes a file truncated inside its
 // entropy-coded data and reports success.
+//
+// Bytes are taken into a 64-bit buffer ahead of the bits that are read, so a code is found from a peek at the next 16 bits
+// instead of one bit at a time. Taking them ahead moves `p` further than a byte-at-a-time reader would have, but never past a
+// marker (a marker ends the data: zeros are read in its place and p stays on it), and restart() looks for the next restart
+// marker from p, so it finds the marker the byte-at-a-time reader finds.
 struct BitReader {
   const uint8_t* p;
   const uint8_t* end;
-  uint32_t buf = 0;
-  int count = 0;
+  uint64_t acc = 0;   // the unread bits are its low `n`
+  int n = 0;
 
-  int bit() {
-    if (count == 0) {
+  void fill() {
+    while (n <= 56) {
       uint8_t b = 0;
       if (p < end) {
         b = *p;
@@ -113,36 +142,45 @@ struct BitReader {
           ++p;
         }
       }
-      buf = b;
-      count = 8;
+      acc = (acc << 8) | b;
+      n += 8;
     }
-    --count;
-    return (buf >> count) & 1;
   }
-  int bits(int n) {
-    if (n <= 0 || n > 16) return 0;
-    int v = 0;
-    for (int i = 0; i < n; ++i) v = (v << 1) | bit();
-    return v;
+  int bit() {
+    if (n < 1) fill();
+    --n;
+    return static_cast<int>((acc >> n) & 1);
+  }
+  int bits(int k) {
+    if (k <= 0 || k > 16) return 0;
+    if (n < k) fill();
+    n -= k;
+    return static_cast<int>((acc >> n) & ((1u << k) - 1));
   }
   // At a restart interval: drop the remaining bits and step over the RSTn.
   void restart() {
-    count = 0;
+    n = 0;
     while (p + 1 < end && !(p[0] == 0xFF && p[1] >= 0xD0 && p[1] <= 0xD7)) ++p;
     if (p + 1 < end) p += 2;
   }
 };
 
 int huff_decode(BitReader& br, const HuffTable& t) {
-  int code = br.bit();
-  int l = 1;
-  while (l <= 16 && (t.maxcode[l] < 0 || code > t.maxcode[l])) {
-    code = (code << 1) | br.bit();
-    ++l;
+  if (br.n < 17) br.fill();
+  const unsigned peek = static_cast<unsigned>((br.acc >> (br.n - 16)) & 0xFFFF);
+  if (const unsigned e = t.lut[peek >> 7]) {
+    br.n -= static_cast<int>(e >> 8);
+    return static_cast<int>(e & 0xFF);
   }
-  if (l > 16) return 0;
-  const int idx = t.valptr[l] + code - t.mincode[l];
-  return idx >= 0 && idx < 256 ? t.values[idx] : 0;
+  for (int l = 10; l <= 16; ++l) {
+    const int code = static_cast<int>(peek >> (16 - l));
+    if (t.maxcode[l] < 0 || code > t.maxcode[l]) continue;
+    br.n -= l;
+    const int idx = t.valptr[l] + code - t.mincode[l];
+    return idx >= 0 && idx < 256 ? t.values[idx] : 0;
+  }
+  br.n -= 17;   // no code of up to 16 bits: the walk has read 17 bits when it gives up
+  return 0;
 }
 
 // The sign convention of JPEG's variable-length integers: values whose top bit
@@ -156,58 +194,16 @@ int extend(int v, int n) {
 // a corrupt file from overflowing the dequantisation multiply.
 int16_t clamp16(int v) { return static_cast<int16_t>(v < -32768 ? -32768 : (v > 32767 ? 32767 : v)); }
 
-const double (*dct_basis())[8] {
-  static double c[8][8];
-  static std::once_flag once;
-  std::call_once(once, [] {
-    for (int u = 0; u < 8; ++u)
-      for (int x = 0; x < 8; ++x)
-        c[u][x] = (u == 0 ? std::sqrt(0.125) : 0.5) * std::cos((2 * x + 1) * u * M_PI / 16.0);
-  });
-  return c;
-}
-
 // Separable inverse DCT in single precision with fused multiply-adds, level
 // shifted and rounded half up, as a GPU computes one. Against NVIDIA's decoder
 // on an RTX 3060 this was identical on all but 10 of 5.5 million decoded
 // samples across twenty test images, those within two counts: NVIDIA's
 // transform rounds differently inside, where the standard leaves it free to.
-void idct8x8(const int* in, uint8_t* out, int stride) {
-  const double(*cd)[8] = dct_basis();
-  float c[8][8];
-  for (int u = 0; u < 8; ++u) for (int x = 0; x < 8; ++x) c[u][x] = static_cast<float>(cd[u][x]);
-  float tmp[64];
-  for (int y = 0; y < 8; ++y)
-    for (int x = 0; x < 8; ++x) {
-      float s = 0;
-      for (int u = 0; u < 8; ++u) s = std::fmaf(c[u][x], static_cast<float>(in[y * 8 + u]), s);
-      tmp[y * 8 + x] = s;
-    }
-  for (int x = 0; x < 8; ++x)
-    for (int y = 0; y < 8; ++y) {
-      float s = 0;
-      for (int v = 0; v < 8; ++v) s = std::fmaf(c[v][y], tmp[v * 8 + x], s);
-      const float r = std::floor(s + 128.5f);
-      out[y * stride + x] = static_cast<uint8_t>(r < 0 ? 0 : (r > 255 ? 255 : r));
-    }
-}
+// (host_jpeg.hpp: the eight lanes of a row at once, the same chain of fused
+// steps in each.)
+void idct8x8(const int* in, uint8_t* out, int stride) { vgpu::hostjpeg::idct8x8(in, out, stride); }
 
-void fdct8x8(const double* in, double* out) {
-  const double(*c)[8] = dct_basis();
-  double tmp[64];
-  for (int y = 0; y < 8; ++y)
-    for (int u = 0; u < 8; ++u) {
-      double s = 0;
-      for (int x = 0; x < 8; ++x) s += c[u][x] * in[y * 8 + x];
-      tmp[y * 8 + u] = s;
-    }
-  for (int u = 0; u < 8; ++u)
-    for (int v = 0; v < 8; ++v) {
-      double s = 0;
-      for (int y = 0; y < 8; ++y) s += c[v][y] * tmp[y * 8 + u];
-      out[v * 8 + u] = s;
-    }
-}
+void fdct8x8(const double* in, double* out) { vgpu::hostjpeg::fdct8x8(in, out); }
 
 /* ======================================================================== */
 /* The decoder                                                              */
@@ -235,6 +231,13 @@ struct Image {
   bool quant_set[4] = {false, false, false, false};
   HuffTable dc[4], ac[4];
   int scans = 0;
+  // False for what the parser reads and the decoder refuses: lossless frames
+  // and samples of any precision but 8 bits (NVJPEG_STATUS_JPEG_NOT_SUPPORTED
+  // at decode, though the card parses them: see parse_jpeg).
+  bool decodable = true;
+  // Every APPn segment in file order, payload only (the APP markers a
+  // transcode carries over; COM is not one of them).
+  std::vector<std::pair<uint8_t, std::vector<uint8_t>>> apps;
   bool frame() const { return !comps.empty(); }
 };
 
@@ -377,16 +380,20 @@ struct ScanDecoder {
 };
 
 void finish_image(Image& im) {
-  int deq[64];
   for (Component& c : im.comps) {
     c.plane.assign(static_cast<size_t>(c.bw) * 8 * c.bh * 8, 0);
     const uint16_t* q = im.quant[c.tq];
-    for (int by = 0; by < c.bh; ++by)
+    // Rows of blocks are independent (each writes its own eight rows of the plane).
+    const int64_t rows = c.bh;
+    const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(c.bw) * static_cast<uint64_t>(c.bh) * 600u, rows);
+    vgpu::hostpar::parallel_for(threads, rows, [&](int64_t by) {
+      int deq[64];
       for (int bx = 0; bx < c.bw; ++bx) {
         const int16_t* b = c.coef.data() + (static_cast<size_t>(by) * c.bw + bx) * 64;
         for (int k = 0; k < 64; ++k) deq[kZigZag[k]] = b[k] * q[k];
         idct8x8(deq, c.plane.data() + static_cast<size_t>(by) * 8 * c.bw * 8 + bx * 8, c.bw * 8);
       }
+    });
     std::vector<int16_t>().swap(c.coef);
   }
 }
@@ -419,13 +426,14 @@ int exif_orientation(const uint8_t* s, int n) {
 // before its first scan, is NVJPEG_STATUS_INCOMPLETE_BITSTREAM; one cut short
 // inside entropy-coded data decodes what is there and succeeds; bytes where a
 // marker must be are NVJPEG_STATUS_JPEG_NOT_SUPPORTED.
-nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decode) {
+nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decode, bool full_parse = false) {
   if (!data) return NVJPEG_STATUS_INVALID_PARAMETER;
   if (len < 2) return NVJPEG_STATUS_INCOMPLETE_BITSTREAM;
   if (data[0] != 0xFF || data[1] != 0xD8) return NVJPEG_STATUS_BAD_JPEG;
   size_t i = 2;
   const auto u16 = [&](size_t at) { return static_cast<int>(data[at]) << 8 | data[at + 1]; };
   bool sof_supported = true;
+  bool hierarchical = false;
   for (;;) {
     if (i >= len) break;
     if (data[i] != 0xFF) return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;
@@ -440,8 +448,9 @@ nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decod
     if (i + seglen > len) return NVJPEG_STATUS_INCOMPLETE_BITSTREAM;
     const uint8_t* seg = data + i + 2;
     const int segn = seglen - 2;
+    if (marker >= 0xE0 && marker <= 0xEF) im->apps.emplace_back(marker, std::vector<uint8_t>(seg, seg + segn));
     switch (marker) {
-      case 0xC0: case 0xC1: case 0xC2: {
+      case 0xC0: case 0xC1: case 0xC2: case 0xC3: {
         if (im->frame()) return NVJPEG_STATUS_BAD_JPEG;   // a second frame
         if (segn < 6) return NVJPEG_STATUS_BAD_JPEG;
         im->encoding = marker;
@@ -465,7 +474,11 @@ nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decod
         // 17 GB of planes. Refuse it here rather than in the allocator.
         if (im->width <= 0 || im->height <= 0 || static_cast<int64_t>(im->width) * im->height > 268435456LL)
           return NVJPEG_STATUS_BAD_JPEG;
-        if (im->precision != 8) sof_supported = false;   // 12-bit samples
+        // The card parses these and refuses to decode them (NVJPEG_STATUS_
+        // JPEG_NOT_SUPPORTED): lossless frames and samples of any precision
+        // but 8 bits, whatever the frame type. It reports the frame's own
+        // encoding and precision, and the components as for any other.
+        if (im->precision != 8 || marker == 0xC3) sof_supported = false;
         im->mcus_x = (im->width + im->hmax * 8 - 1) / (im->hmax * 8);
         im->mcus_y = (im->height + im->vmax * 8 - 1) / (im->vmax * 8);
         for (Component& co : im->comps) {
@@ -474,9 +487,14 @@ nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decod
         }
         break;
       }
-      case 0xC3: case 0xC5: case 0xC6: case 0xC7:
+      case 0xC5: case 0xC6: case 0xC7:
       case 0xC9: case 0xCA: case 0xCB: case 0xCD: case 0xCE: case 0xCF:
-        return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;   // lossless, arithmetic, hierarchical
+        return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;   // differential and arithmetic frames
+      case 0xDE:   // DHP, the hierarchical frame header
+        // The header parsers skip it (nvjpegGetImageInfo, ParseHeader); the
+        // stream parse and every decode refuse the stream at its first scan.
+        hierarchical = true;
+        break;
       case 0xC4: {   // DHT
         int p = 0;
         while (p < segn) {
@@ -527,8 +545,10 @@ nvjpegStatus_t parse_jpeg(const uint8_t* data, size_t len, Image* im, bool decod
         break;
       case 0xDA: {   // SOS: the entropy-coded data follows the segment
         if (!im->frame()) return NVJPEG_STATUS_BAD_JPEG;
-        if (!sof_supported) return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;
+        im->decodable = sof_supported && !hierarchical;
+        if (hierarchical && (decode || full_parse)) return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;
         if (!decode) return NVJPEG_STATUS_SUCCESS;
+        if (!sof_supported) return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;
         if (segn < 1) return NVJPEG_STATUS_BAD_JPEG;
         const int ns = seg[0];
         if (ns < 1 || ns > 4 || segn < 4 + 2 * ns) return NVJPEG_STATUS_BAD_JPEG;
@@ -695,34 +715,70 @@ nvjpegStatus_t write_image(const Image& im, const OutputSpec& o, nvjpegImage_t* 
   // RGB at (x, y) of the image.
   const bool rgb_components = nc == 3 && (im.adobe == 0 || (!im.jfif && im.adobe < 0 && im.comps[0].id == 'R' &&
                                                             im.comps[1].id == 'G' && im.comps[2].id == 'B'));
-  const auto rgb_at = [&](int x, int y, uint8_t* r, uint8_t* g, uint8_t* b) {
+  // Rows of the converted image. A component's sample for output column x is sample()'s: the plane column
+  // x * h / hmax (clamped to the plane), so the columns are found once per component instead of per pixel.
+  std::vector<std::vector<int>> xmap(nc);
+  for (size_t c = 0; c < nc; ++c) {
+    const Component& co = im.comps[c];
+    xmap[c].resize(static_cast<size_t>(w));
+    for (int xx = 0; xx < w; ++xx) xmap[c][static_cast<size_t>(xx)] = std::min((x0 + xx) * co.h / im.hmax, co.bw * 8 - 1);
+  }
+  const auto fill_row = [&](size_t c, int y, uint8_t* dst) {
+    const Component& co = im.comps[c];
+    const int sy = std::min((y0 + y) * co.v / im.vmax, co.bh * 8 - 1);
+    const uint8_t* row = co.plane.data() + static_cast<size_t>(sy) * co.bw * 8;
+    const int* m = xmap[c].data();
+    for (int xx = 0; xx < w; ++xx) dst[xx] = row[m[xx]];
+  };
+  // Row y of the image as R, G, B (w values each); `tmp` is scratch of 3 * w bytes.
+  const auto rgb_row = [&](int y, uint8_t* r, uint8_t* g, uint8_t* b, uint8_t* tmp) {
+    uint8_t* const t1 = tmp + w;
+    uint8_t* const t2 = tmp + 2 * static_cast<size_t>(w);
     if (nc == 1) {
-      *r = *g = *b = sample(im, 0, x, y);
+      fill_row(0, y, r);
+      std::memcpy(g, r, static_cast<size_t>(w));
+      std::memcpy(b, r, static_cast<size_t>(w));
     } else if (nc == 3) {
       if (rgb_components) {
-        *r = sample(im, 0, x, y);
-        *g = sample(im, 1, x, y);
-        *b = sample(im, 2, x, y);
+        fill_row(0, y, r);
+        fill_row(1, y, g);
+        fill_row(2, y, b);
       } else {
-        ycbcr_to_rgb(sample(im, 0, x, y), sample(im, 1, x, y), sample(im, 2, x, y), r, g, b);
+        fill_row(0, y, tmp);
+        fill_row(1, y, t1);
+        fill_row(2, y, t2);
+        vgpu::hostjpeg::ycc_to_rgb(tmp, t1, t2, r, g, b, w);
       }
     } else {
       // CMYK as Adobe stores it (inverted): R = C * K / 255, rounding a
       // remainder of exactly half down, as NVIDIA's (measured on every
       // pixel of a gradient). YCCK is converted to CMY first.
-      int c = sample(im, 0, x, y), m = sample(im, 1, x, y), ye = sample(im, 2, x, y);
-      const int k = sample(im, 3, x, y);
+      fill_row(0, y, tmp);
+      fill_row(1, y, t1);
+      fill_row(2, y, t2);
+      std::vector<uint8_t> kk(static_cast<size_t>(w));
+      fill_row(3, y, kk.data());
       if (im.adobe == 2) {
-        uint8_t rr, gg, bb;
-        ycbcr_to_rgb(static_cast<float>(c), static_cast<float>(m), static_cast<float>(ye), &rr, &gg, &bb);
-        c = rr;
-        m = gg;
-        ye = bb;
+        for (int xx = 0; xx < w; ++xx) {
+          uint8_t rr, gg, bb;
+          ycbcr_to_rgb(static_cast<float>(tmp[xx]), static_cast<float>(t1[xx]), static_cast<float>(t2[xx]), &rr, &gg, &bb);
+          tmp[xx] = rr;
+          t1[xx] = gg;
+          t2[xx] = bb;
+        }
       }
-      *r = static_cast<uint8_t>((c * k + 126) / 255);
-      *g = static_cast<uint8_t>((m * k + 126) / 255);
-      *b = static_cast<uint8_t>((ye * k + 126) / 255);
+      for (int xx = 0; xx < w; ++xx) {
+        const int k = kk[static_cast<size_t>(xx)];
+        r[xx] = static_cast<uint8_t>((tmp[xx] * k + 126) / 255);
+        g[xx] = static_cast<uint8_t>((t1[xx] * k + 126) / 255);
+        b[xx] = static_cast<uint8_t>((t2[xx] * k + 126) / 255);
+      }
     }
+  };
+  // Rows are independent.
+  const auto for_rows = [&](auto&& fn) {
+    const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 24u, h);
+    vgpu::hostpar::parallel_for(threads, h, [&](int64_t y) { fn(static_cast<int>(y)); });
   };
   switch (o.format) {
     case NVJPEG_OUTPUT_UNCHANGED:
@@ -739,17 +795,16 @@ nvjpegStatus_t write_image(const Image& im, const OutputSpec& o, nvjpegImage_t* 
     }
     case NVJPEG_OUTPUT_Y: {
       std::vector<uint8_t> plane(n);
-      for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-          uint8_t& out = plane[static_cast<size_t>(y) * w + x];
-          if (nc == 4 || rgb_components) {
-            uint8_t r, g, b;
-            rgb_at(x0 + x, y0 + y, &r, &g, &b);
-            out = to_byte(0.299f * r + 0.587f * g + 0.114f * b);
-          } else {
-            out = sample(im, 0, x0 + x, y0 + y);
-          }
+      for_rows([&](int y) {
+        uint8_t* out = plane.data() + static_cast<size_t>(y) * w;
+        if (nc == 4 || rgb_components) {
+          std::vector<uint8_t> r(static_cast<size_t>(w)), g(static_cast<size_t>(w)), b(static_cast<size_t>(w)), tmp(3 * static_cast<size_t>(w));
+          rgb_row(y, r.data(), g.data(), b.data(), tmp.data());
+          vgpu::hostjpeg::rgb_to_luma(r.data(), g.data(), b.data(), out, w);
+        } else {
+          fill_row(0, y, out);
         }
+      });
       return put_plane(dst->channel[0], dst->pitch[0], plane, w, h);
     }
     case NVJPEG_OUTPUT_RGB:
@@ -759,11 +814,11 @@ nvjpegStatus_t write_image(const Image& im, const OutputSpec& o, nvjpegImage_t* 
       const bool interleaved = o.format == NVJPEG_OUTPUT_RGBI || o.format == NVJPEG_OUTPUT_BGRI;
       const bool bgr = o.format == NVJPEG_OUTPUT_BGR || o.format == NVJPEG_OUTPUT_BGRI;
       std::vector<uint8_t> r(n), g(n), b(n);
-      for (int y = 0; y < h; ++y)
-        for (int x = 0; x < w; ++x) {
-          const size_t at = static_cast<size_t>(y) * w + x;
-          rgb_at(x0 + x, y0 + y, &r[at], &g[at], &b[at]);
-        }
+      for_rows([&](int y) {
+        std::vector<uint8_t> tmp(3 * static_cast<size_t>(w));
+        const size_t at = static_cast<size_t>(y) * w;
+        rgb_row(y, &r[at], &g[at], &b[at], tmp.data());
+      });
       if (interleaved) {
         std::vector<uint8_t> il(n * 3);
         for (size_t at = 0; at < n; ++at) {
@@ -881,6 +936,11 @@ struct Stream {
   std::vector<uint8_t> data;
   Image header;
   bool parsed = false;
+  bool attempted = false;   // a parse was tried, and perhaps failed
+  // What nvjpegJpegStreamParse(save_metadata) kept: every APPn segment, in
+  // file order. With save_metadata 0 only the markers are kept, with no
+  // payload (nvjpegEncoderParamsCopyMetadata then writes them empty).
+  std::vector<std::pair<uint8_t, std::vector<uint8_t>>> metadata;
 };
 
 struct DecodeParams {
@@ -1036,8 +1096,8 @@ struct EncTable {
 
 struct BitWriter {
   std::string out;
-  uint32_t buf = 0;
-  int count = 0;
+  uint64_t buf = 0;
+  int count = 0;           // bits waiting in buf (fewer than 8 between calls)
   bool counting = false;   // a first pass gathering symbol frequencies writes nothing
 
   void byte(uint8_t b) { out.push_back(static_cast<char>(b)); }
@@ -1049,33 +1109,63 @@ struct BitWriter {
     byte(0xFF);
     byte(m);
   }
+  // The low `len` bits of `code`, most significant first. They gather in a 64-bit buffer and leave a byte at a time (a 0xFF
+  // byte is followed by a stuffed 0x00, so it is not read as a marker); the bitstream is the one a bit-at-a-time writer makes.
   void put(int code, int len) {
     if (counting) return;
-    for (int i = len - 1; i >= 0; --i) {
-      buf = (buf << 1) | ((code >> i) & 1);
-      if (++count == 8) {
-        const uint8_t b = static_cast<uint8_t>(buf & 0xFF);
-        byte(b);
-        if (b == 0xFF) byte(0x00);   // stuffing, so the byte is not read as a marker
-        buf = 0;
-        count = 0;
+    if (len <= 0) return;
+    buf = (buf << len) | (static_cast<uint64_t>(static_cast<uint32_t>(code)) & ((uint64_t(1) << len) - 1));
+    count += len;
+    while (count >= 8) {
+      count -= 8;
+      const uint8_t b = static_cast<uint8_t>((buf >> count) & 0xFF);
+      byte(b);
+      if (b == 0xFF) byte(0x00);
+    }
+    buf &= (uint64_t(1) << count) - 1;   // (what has not left yet)
+  }
+  // put(c1, l1) then put(c2, l2), in one go (the two together are at most 32 bits: a Huffman code of up to 16 bits and a value of
+  // up to 15). The bits wait in the 64-bit buffer and go out four bytes at a time unless one of the four is 0xFF (which needs its
+  // stuffed 0x00, as put() writes it); the bytes written, and their order, are the ones a byte-at-a-time writer writes.
+  void put2(int c1, int l1, int c2, int l2) {
+    if (counting) return;
+    const int len = l1 + l2;
+    if (len <= 0) return;
+    const uint64_t b1 = l1 > 0 ? (static_cast<uint64_t>(static_cast<uint32_t>(c1)) & ((uint64_t(1) << l1) - 1)) : 0;
+    const uint64_t b2 = l2 > 0 ? (static_cast<uint64_t>(static_cast<uint32_t>(c2)) & ((uint64_t(1) << l2) - 1)) : 0;
+    buf = (buf << len) | (b1 << (l2 > 0 ? l2 : 0)) | b2;
+    count += len;
+    if (count >= 32) {
+      count -= 32;
+      const uint32_t w = static_cast<uint32_t>(buf >> count);
+      if (((~w - 0x01010101u) & w & 0x80808080u) == 0) {
+        const char bytes[4] = {static_cast<char>(w >> 24), static_cast<char>(w >> 16), static_cast<char>(w >> 8), static_cast<char>(w)};
+        out.append(bytes, 4);
+      } else {
+        for (int sh = 24; sh >= 0; sh -= 8) {
+          const uint8_t b = static_cast<uint8_t>(w >> sh);
+          byte(b);
+          if (b == 0xFF) byte(0x00);
+        }
       }
     }
+    while (count >= 8) {
+      count -= 8;
+      const uint8_t b = static_cast<uint8_t>((buf >> count) & 0xFF);
+      byte(b);
+      if (b == 0xFF) byte(0x00);
+    }
+    buf &= (uint64_t(1) << count) - 1;
   }
   void flush() {
     if (counting) return;
-    while (count) put(1, 1);   // pad with ones, as the standard says
+    if (count) put((1 << (8 - count)) - 1, 8 - count);   // pad with ones, as the standard says
   }
 };
 
 int magnitude(int v) {
-  int n = 0;
-  int a = v < 0 ? -v : v;
-  while (a) {
-    ++n;
-    a >>= 1;
-  }
-  return n;
+  const unsigned a = v < 0 ? 0u - static_cast<unsigned>(v) : static_cast<unsigned>(v);
+  return a ? 32 - __builtin_clz(a) : 0;   // the number of bits of |v|
 }
 
 void scale_quant(const uint8_t* base, int quality, uint16_t* out) {
@@ -1095,6 +1185,10 @@ struct EncoderParams {
   unsigned restart = 0;
   bool custom_quant = false;   // tables copied from a parsed image
   uint16_t quant[2][64] = {{0}};
+  // nvjpegEncoderParamsCopyMetadata: the APPn segments of a parsed stream,
+  // which replace the encoder's JFIF header.
+  bool copy_metadata = false;
+  std::vector<std::pair<uint8_t, std::vector<uint8_t>>> apps;
 };
 struct EncoderState {
   std::string bitstream;
@@ -1136,14 +1230,22 @@ Plane resample(const Plane& p, int w, int h) {
   o.h = h;
   o.s.resize(static_cast<size_t>(w) * h);
   const int fx = std::max(1, (p.w + w - 1) / w), fy = std::max(1, (p.h + h - 1) / h);
-  for (int y = 0; y < h; ++y)
+  // The source column of each destination column and the source row of each destination row, found once.
+  std::vector<int> xs(static_cast<size_t>(w)), ys(static_cast<size_t>(h));
+  for (int x = 0; x < w; ++x) xs[static_cast<size_t>(x)] = x * p.w / w;
+  for (int y = 0; y < h; ++y) ys[static_cast<size_t>(y)] = y * p.h / h;
+  const bool shrink = p.w >= w && p.h >= h;
+  // Rows are independent.
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * (shrink ? static_cast<uint64_t>(fx * fy) * 3u : 6u), h);
+  vgpu::hostpar::parallel_for(threads, h, [&](int64_t yi) {
+    const int y = static_cast<int>(yi);
     for (int x = 0; x < w; ++x) {
-      if (p.w >= w && p.h >= h) {
+      if (shrink) {
         float sum = 0;
         int n = 0;
         for (int dy = 0; dy < fy; ++dy)
           for (int dx = 0; dx < fx; ++dx) {
-            const int sx = x * p.w / w + dx, sy = y * p.h / h + dy;
+            const int sx = xs[static_cast<size_t>(x)] + dx, sy = ys[static_cast<size_t>(y)] + dy;
             if (sx < p.w && sy < p.h) {
               sum += p.s[static_cast<size_t>(sy) * p.w + sx];
               ++n;
@@ -1151,9 +1253,10 @@ Plane resample(const Plane& p, int w, int h) {
           }
         o.s[static_cast<size_t>(y) * w + x] = n ? sum / n : 0;
       } else {
-        o.s[static_cast<size_t>(y) * w + x] = p.at(x * p.w / w, y * p.h / h);
+        o.s[static_cast<size_t>(y) * w + x] = p.at(xs[static_cast<size_t>(x)], ys[static_cast<size_t>(y)]);
       }
     }
+  });
   return o;
 }
 
@@ -1187,15 +1290,30 @@ std::string encode_planes(const EncoderParams& prm, const std::vector<Plane>& pl
     b.q.assign(static_cast<size_t>(b.bw) * b.bh * 64, 0);
     const Plane& p = planes[c];
     const uint16_t* t = qt[c == 0 ? 0 : 1];
-    for (int by = 0; by < b.bh; ++by)
+    alignas(32) double tz[64];   // the table as doubles, in zig-zag order
+    for (int k = 0; k < 64; ++k) tz[k] = t[k];
+    // Rows of blocks are independent.
+    const unsigned threads =
+        vgpu::hostpar::plan(static_cast<uint64_t>(b.bw) * static_cast<uint64_t>(b.bh) * 700u, b.bh);
+    vgpu::hostpar::parallel_for(threads, b.bh, [&](int64_t by) {
       for (int bx = 0; bx < b.bw; ++bx) {
         double blk[64], coef[64];
-        for (int y = 0; y < 8; ++y)
-          for (int x = 0; x < 8; ++x) blk[y * 8 + x] = p.at(bx * 8 + x, by * 8 + y) - 128.0;
+        const int x0 = bx * 8, y0 = static_cast<int>(by) * 8;
+        if (x0 + 8 <= p.w && y0 + 8 <= p.h) {
+          // (A block inside the plane reads it straight: the clamping at the right and bottom edge is for the blocks that overhang.)
+          for (int y = 0; y < 8; ++y) {
+            const float* row = p.s.data() + static_cast<size_t>(y0 + y) * p.w + x0;
+            for (int x = 0; x < 8; ++x) blk[y * 8 + x] = row[x] - 128.0;
+          }
+        } else {
+          for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x) blk[y * 8 + x] = p.at(x0 + x, y0 + y) - 128.0;
+        }
         fdct8x8(blk, coef);
         int* out = b.q.data() + (static_cast<size_t>(by) * b.bw + bx) * 64;
-        for (int k = 0; k < 64; ++k) out[k] = static_cast<int>(std::lround(coef[kZigZag[k]] / t[k]));
+        vgpu::hostjpeg::quantize_block(coef, kZigZag, tz, out);
       }
+    });
   }
 
   const bool progressive = prm.encoding == 0xC2;
@@ -1227,17 +1345,19 @@ std::string encode_planes(const EncoderParams& prm, const std::vector<Plane>& pl
       pred[c] = q[0];
       const int s = magnitude(diff);
       if (counting) ++dc_freq[t][s];
-      e.put(dct[t].code[s], dct[t].len[s]);
-      if (s) e.put(diff > 0 ? diff : diff + (1 << s) - 1, s);
+      e.put2(dct[t].code[s], dct[t].len[s], diff > 0 ? diff : diff + (1 << s) - 1, s);
     };
     const auto ac = [&](int c, const int* q, int ss) {
       const int t = c == 0 ? 0 : 1;
-      int run = 0;
-      for (int k = ss; k < 64; ++k) {
-        if (q[k] == 0) {
-          ++run;
-          continue;
-        }
+      // The nonzero coefficients from ss on, in order: a run of zeros before each, then at the end the end-of-block code if any
+      // zeros are left (the loop this replaces counted the zeros one at a time).
+      uint64_t nz = vgpu::hostjpeg::nonzero_mask(q) & (~uint64_t(0) << ss);
+      int prev = ss - 1;
+      while (nz) {
+        const int k = __builtin_ctzll(nz);
+        nz &= nz - 1;
+        int run = k - prev - 1;
+        prev = k;
         while (run > 15) {
           if (counting) ++ac_freq[t][0xF0];
           e.put(act[t].code[0xF0], act[t].len[0xF0]);
@@ -1246,11 +1366,9 @@ std::string encode_planes(const EncoderParams& prm, const std::vector<Plane>& pl
         const int sz = magnitude(q[k]);
         const int sym = (run << 4) | sz;
         if (counting) ++ac_freq[t][sym];
-        e.put(act[t].code[sym], act[t].len[sym]);
-        e.put(q[k] > 0 ? q[k] : q[k] + (1 << sz) - 1, sz);
-        run = 0;
+        e.put2(act[t].code[sym], act[t].len[sym], q[k] > 0 ? q[k] : q[k] + (1 << sz) - 1, sz);
       }
-      if (run) {
+      if (prev < 63) {
         if (counting) ++ac_freq[t][0x00];
         e.put(act[t].code[0x00], act[t].len[0x00]);
       }
@@ -1291,17 +1409,31 @@ std::string encode_planes(const EncoderParams& prm, const std::vector<Plane>& pl
 
   BitWriter e;
   e.marker(0xD8);
-  // JFIF APP0, which is what every decoder expects to see first.
-  e.marker(0xE0);
-  e.word(16);
-  for (char ch : {'J', 'F', 'I', 'F', '\0'}) e.byte(static_cast<uint8_t>(ch));
-  e.byte(1);
-  e.byte(1);
-  e.byte(0);
-  e.word(1);
-  e.word(1);
-  e.byte(0);
-  e.byte(0);
+  // The encoder's own JFIF APP0 -- which is what every decoder expects to see
+  // first -- unless the APPn segments copied from a parsed stream include an
+  // APP0 (a JFXX one counts: measured on nvJPEG 13.0), which then takes its
+  // place among them; the copied segments follow, verbatim and in file order.
+  bool app0 = false;
+  if (prm.copy_metadata)
+    for (const auto& a : prm.apps) app0 = app0 || a.first == 0xE0;
+  if (!app0) {
+    e.marker(0xE0);
+    e.word(16);
+    for (char ch : {'J', 'F', 'I', 'F', '\0'}) e.byte(static_cast<uint8_t>(ch));
+    e.byte(1);
+    e.byte(1);
+    e.byte(0);
+    e.word(1);
+    e.word(1);
+    e.byte(0);
+    e.byte(0);
+  }
+  if (prm.copy_metadata)
+    for (const auto& a : prm.apps) {
+      e.marker(a.first);
+      e.word(static_cast<int>(a.second.size()) + 2);
+      for (uint8_t b : a.second) e.byte(b);
+    }
   for (int t = 0; t < (gray ? 1 : 2); ++t) {
     e.marker(0xDB);
     e.word(2 + 65);
@@ -1357,22 +1489,16 @@ std::string encode_planes(const EncoderParams& prm, const std::vector<Plane>& pl
 // converted to YCbCr.
 nvjpegStatus_t read_rgb(const nvjpegImage_t* src, nvjpegInputFormat_t fmt, int width, int height, std::vector<Plane>* ycc) {
   const size_t n = static_cast<size_t>(width) * height;
-  std::vector<uint8_t> r(n), g(n), b(n);
   const auto read = [&](int idx, std::vector<uint8_t>* dst, int w) -> bool {
     if (!src->channel[idx] || src->pitch[idx] < static_cast<size_t>(w)) return false;
     dst->assign(static_cast<size_t>(w) * height, 0);
     return cudaMemcpy2D(dst->data(), w, src->channel[idx], src->pitch[idx], w, height, cudaMemcpyDeviceToHost) ==
            cudaSuccess;
   };
-  if (fmt == NVJPEG_INPUT_RGBI || fmt == NVJPEG_INPUT_BGRI) {
-    std::vector<uint8_t> il;
+  std::vector<uint8_t> il, r, g, b;
+  const bool interleaved = fmt == NVJPEG_INPUT_RGBI || fmt == NVJPEG_INPUT_BGRI;
+  if (interleaved) {
     if (!read(0, &il, width * 3)) return NVJPEG_STATUS_INVALID_PARAMETER;
-    const bool bgr = fmt == NVJPEG_INPUT_BGRI;
-    for (size_t i = 0; i < n; ++i) {
-      r[i] = il[i * 3 + (bgr ? 2 : 0)];
-      g[i] = il[i * 3 + 1];
-      b[i] = il[i * 3 + (bgr ? 0 : 2)];
-    }
   } else if (fmt == NVJPEG_INPUT_RGB || fmt == NVJPEG_INPUT_BGR) {
     const bool bgr = fmt == NVJPEG_INPUT_BGR;
     if (!read(0, bgr ? &b : &r, width) || !read(1, &g, width) || !read(2, bgr ? &r : &b, width))
@@ -1386,11 +1512,16 @@ nvjpegStatus_t read_rgb(const nvjpegImage_t* src, nvjpegInputFormat_t fmt, int w
     p.h = height;
     p.s.resize(n);
   }
-  for (size_t i = 0; i < n; ++i) {
-    (*ycc)[0].s[i] = 0.299f * r[i] + 0.587f * g[i] + 0.114f * b[i];
-    (*ycc)[1].s[i] = 128.0f - 0.168736f * r[i] - 0.331264f * g[i] + 0.5f * b[i];
-    (*ycc)[2].s[i] = 128.0f + 0.5f * r[i] - 0.418688f * g[i] - 0.081312f * b[i];
-  }
+  // (Rows are independent: pieces of the image go to the host's threads.)
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(n) * 12u, height);
+  vgpu::hostpar::parallel_for(threads, height, [&](int64_t row) {
+    const size_t i0 = static_cast<size_t>(row) * width;
+    float* y = (*ycc)[0].s.data() + i0;
+    float* cb = (*ycc)[1].s.data() + i0;
+    float* cr = (*ycc)[2].s.data() + i0;
+    if (interleaved) vgpu::hostjpeg::ycc_from_interleaved(il.data() + i0 * 3, fmt == NVJPEG_INPUT_BGRI ? 2 : 0, fmt == NVJPEG_INPUT_BGRI ? 0 : 2, width, y, cb, cr);
+    else vgpu::hostjpeg::ycc_from_planes(r.data() + i0, g.data() + i0, b.data() + i0, width, y, cb, cr);
+  });
   return NVJPEG_STATUS_SUCCESS;
 }
 
@@ -1426,21 +1557,29 @@ VGPU_EXPORT nvjpegStatus_t nvjpegCreateSimple(nvjpegHandle_t* handle) {
 }
 // The hardware backends need the JPEG engine an A100 or H100 has and an RTX
 // 3060 does not; there the card's library answers NVJPEG_STATUS_ARCH_MISMATCH,
-// and so does this one, on every profile.
+// and so does this one, on every profile. A backend outside the enum is
+// NVJPEG_STATUS_INVALID_PARAMETER; every other one, the lossless backend
+// included, makes a handle (measured on nvJPEG 13.0, backends -1 to 7).
 static bool hardware_backend(int b) { return b == 3 || b == 5; }   // NVJPEG_BACKEND_HARDWARE(_DEVICE)
+static nvjpegStatus_t create_with_backend(nvjpegBackend_t backend, nvjpegHandle_t* handle) {
+  const int b = static_cast<int>(backend);
+  if (!handle) return NVJPEG_STATUS_INVALID_PARAMETER;
+  if (b < 0 || b > 6) return NVJPEG_STATUS_INVALID_PARAMETER;
+  if (hardware_backend(b)) return NVJPEG_STATUS_ARCH_MISMATCH;
+  const nvjpegStatus_t st = nvjpegCreateSimple(handle);
+  if (st == NVJPEG_STATUS_SUCCESS) reinterpret_cast<Handle*>(*handle)->backend = b;
+  return st;
+}
 VGPU_EXPORT nvjpegStatus_t nvjpegCreate(nvjpegBackend_t backend, nvjpegDevAllocator_t*, nvjpegHandle_t* handle) {
-  if (hardware_backend(backend)) return NVJPEG_STATUS_ARCH_MISMATCH;
-  return nvjpegCreateSimple(handle);
+  return create_with_backend(backend, handle);
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegCreateEx(nvjpegBackend_t backend, nvjpegDevAllocator_t*, nvjpegPinnedAllocator_t*,
                                           unsigned int, nvjpegHandle_t* handle) {
-  if (hardware_backend(backend)) return NVJPEG_STATUS_ARCH_MISMATCH;
-  return nvjpegCreateSimple(handle);
+  return create_with_backend(backend, handle);
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegCreateExV2(nvjpegBackend_t backend, nvjpegDevAllocatorV2_t*, nvjpegPinnedAllocatorV2_t*,
                                             unsigned int, nvjpegHandle_t* handle) {
-  if (hardware_backend(backend)) return NVJPEG_STATUS_ARCH_MISMATCH;
-  return nvjpegCreateSimple(handle);
+  return create_with_backend(backend, handle);
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegDestroy(nvjpegHandle_t h) { return destroy<Handle>(h, Kind::Handle); }
 VGPU_EXPORT nvjpegStatus_t nvjpegGetProperty(libraryPropertyType type, int* value) {
@@ -1510,17 +1649,37 @@ VGPU_EXPORT nvjpegStatus_t nvjpegGetImageInfo(nvjpegHandle_t h, const unsigned c
   return NVJPEG_STATUS_SUCCESS;
 }
 
+// On a capturing stream the device half of a decode is recorded: the bitstream is parsed now (host work, as
+// NVIDIA's does at the call) and the pixels are written to the destination at each launch of the graph.
+// Measured on an RTX 3060: nvjpegDecode records and the capture goes on; the encoders do not (below).
+static bool record_decode(cudaStream_t stream, std::shared_ptr<Image> im, OutputSpec o, const nvjpegImage_t* dst) {
+  if (!vgpu_capture::stream_capturing(stream)) return false;
+  const nvjpegImage_t where = *dst;
+  return vgpu_record_host_op_if_capturing(stream, [im, o, where] {
+    nvjpegImage_t d = where;
+    write_image(*im, o, &d);
+  });
+}
+
+// A wait on the stream, which a capturing stream does not allow: the call fails, as NVIDIA's encoders do
+// there, and the capture is invalidated (the runtime's wait did that).
+static bool stream_wait_refused(cudaStream_t stream) { return cudaStreamSynchronize(stream) != cudaSuccess; }
+
 VGPU_EXPORT nvjpegStatus_t nvjpegDecode(nvjpegHandle_t h, nvjpegJpegState_t s, const unsigned char* data,
                                         size_t length, nvjpegOutputFormat_t fmt, nvjpegImage_t* dst,
                                         cudaStream_t stream) {
   if (!known(h, Kind::Handle) || !known(s, Kind::State) || !dst || !data) return NVJPEG_STATUS_INVALID_PARAMETER;
-  if (static_cast<int>(fmt) < 0 || static_cast<int>(fmt) > kOutYUY2) return NVJPEG_STATUS_INVALID_PARAMETER;
+  // The 16-bit interleaved output belongs to the lossless backend's batched
+  // decode: nvjpegDecode refuses it for every image, before it looks at one.
+  if (static_cast<int>(fmt) < 0 || static_cast<int>(fmt) > kOutYUY2 || static_cast<int>(fmt) == kOutUnchangedU16)
+    return NVJPEG_STATUS_INVALID_PARAMETER;
   Image im;
   nvjpegStatus_t st = parse_jpeg(data, length, &im, /*decode=*/true);
   if (st != NVJPEG_STATUS_SUCCESS) return st;
-  cudaStreamSynchronize(stream);
   OutputSpec o;
   o.format = fmt;
+  if (record_decode(stream, std::make_shared<Image>(im), o, dst)) return NVJPEG_STATUS_SUCCESS;
+  cudaStreamSynchronize(stream);
   return write_image(im, o, dst);
 }
 
@@ -1537,7 +1696,11 @@ VGPU_EXPORT nvjpegStatus_t nvjpegDecodeBatchedInitialize(nvjpegHandle_t h, nvjpe
                                                          int max_cpu_threads, nvjpegOutputFormat_t fmt) {
   if (!known(h, Kind::Handle) || !known(s, Kind::State)) return NVJPEG_STATUS_INVALID_PARAMETER;
   if (batch_size <= 0 || max_cpu_threads <= 0) return NVJPEG_STATUS_INVALID_PARAMETER;
-  if (static_cast<int>(fmt) < 0 || static_cast<int>(fmt) > kOutYUY2 || static_cast<int>(fmt) == kOutUnchangedU16)
+  // The lossless backend takes the 16-bit interleaved output and nothing else;
+  // every other backend takes anything but that (measured, nvJPEG 13.0).
+  const bool lossless = reinterpret_cast<Handle*>(h)->backend == 6;
+  if (static_cast<int>(fmt) < 0 || static_cast<int>(fmt) > kOutYUY2 ||
+      (static_cast<int>(fmt) == kOutUnchangedU16) != lossless)
     return NVJPEG_STATUS_INVALID_PARAMETER;
   auto& st = *reinterpret_cast<State*>(s);
   st.batch_size = batch_size;
@@ -1554,6 +1717,38 @@ VGPU_EXPORT nvjpegStatus_t nvjpegDecodeBatched(nvjpegHandle_t h, nvjpegJpegState
     return NVJPEG_STATUS_INVALID_PARAMETER;
   auto& st = *reinterpret_cast<State*>(s);
   if (st.batch_size <= 0) return NVJPEG_STATUS_INVALID_PARAMETER;
+  // The lossless backend decodes lossless JPEG only: NVIDIA's answers
+  // NVJPEG_STATUS_JPEG_NOT_SUPPORTED for a lossy image, and for a lossless one
+  // returns samples that are right for the first ~40 bytes of entropy-coded
+  // data and wrong after (and zeros for a restart interval, and refuses every
+  // predictor but 1) -- nothing a simulator can reproduce. Lossless JPEG is
+  // refused with the same status.
+  if (reinterpret_cast<Handle*>(h)->backend == 6) {
+    for (int i = 0; i < st.batch_size; ++i)
+      if (!data[i]) return NVJPEG_STATUS_INVALID_PARAMETER;
+    if (!quiet())
+      std::fprintf(stderr, "[vgpu] nvJPEG: lossless JPEG decode is not supported by VirtualGPU\n");
+    return NVJPEG_STATUS_JPEG_NOT_SUPPORTED;
+  }
+  if (vgpu_capture::stream_capturing(stream)) {
+    // Parsed now, written at each launch; a failure in the batch is the call's answer now.
+    auto images = std::make_shared<std::vector<std::shared_ptr<Image>>>();
+    auto wheres = std::make_shared<std::vector<nvjpegImage_t>>(dst, dst + st.batch_size);
+    nvjpegStatus_t first = NVJPEG_STATUS_SUCCESS;
+    for (int i = 0; i < st.batch_size; ++i) {
+      auto im = std::make_shared<Image>();
+      const nvjpegStatus_t r = data[i] ? parse_jpeg(data[i], lengths[i], im.get(), /*decode=*/true) : NVJPEG_STATUS_INVALID_PARAMETER;
+      if (r != NVJPEG_STATUS_SUCCESS && first == NVJPEG_STATUS_SUCCESS) first = r;
+      images->push_back(r == NVJPEG_STATUS_SUCCESS ? im : nullptr);
+    }
+    OutputSpec o;
+    o.format = st.batch_format;
+    if (vgpu_record_host_op_if_capturing(stream, [images, wheres, o] {
+          for (size_t i = 0; i < images->size(); ++i)
+            if ((*images)[i]) write_image(*(*images)[i], o, &(*wheres)[i]);
+        }))
+      return first;
+  }
   cudaStreamSynchronize(stream);
   nvjpegStatus_t first = NVJPEG_STATUS_SUCCESS;
   for (int i = 0; i < st.batch_size; ++i) {
@@ -1605,25 +1800,34 @@ VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamCreate(nvjpegHandle_t h, nvjpegJpegSt
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamDestroy(nvjpegJpegStream_t js) { return destroy<Stream>(js, Kind::Stream); }
 
-static nvjpegStatus_t stream_parse(nvjpegHandle_t h, const unsigned char* data, size_t length, nvjpegJpegStream_t js) {
+static nvjpegStatus_t stream_parse(nvjpegHandle_t h, const unsigned char* data, size_t length, nvjpegJpegStream_t js,
+                                   int save_metadata = 0, bool full = true) {
   if (!known(h, Kind::Handle) || !known(js, Kind::Stream) || !data) return NVJPEG_STATUS_INVALID_PARAMETER;
   auto& s = *reinterpret_cast<Stream*>(js);
   s.parsed = false;
+  s.attempted = true;
+  s.metadata.clear();
   s.header = Image{};
-  const nvjpegStatus_t st = parse_jpeg(data, length, &s.header, /*decode=*/false);
+  const nvjpegStatus_t st = parse_jpeg(data, length, &s.header, /*decode=*/false, full);
   if (st != NVJPEG_STATUS_SUCCESS) return st;
+  s.metadata = s.header.apps;
+  if (!save_metadata)
+    for (auto& m : s.metadata) m.second.clear();
   // The data is kept, whatever save_stream says: the decode reads it later.
   s.data.assign(data, data + length);
   s.parsed = true;
   return NVJPEG_STATUS_SUCCESS;
 }
-VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamParse(nvjpegHandle_t h, const unsigned char* data, size_t length, int, int,
-                                                 nvjpegJpegStream_t js) {
-  return stream_parse(h, data, length, js);
+VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamParse(nvjpegHandle_t h, const unsigned char* data, size_t length,
+                                                 int save_metadata, int, nvjpegJpegStream_t js) {
+  return stream_parse(h, data, length, js, save_metadata);
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamParseHeader(nvjpegHandle_t h, const unsigned char* data, size_t length,
                                                        nvjpegJpegStream_t js) {
-  return stream_parse(h, data, length, js);
+  const nvjpegStatus_t st = stream_parse(h, data, length, js, 0, /*full=*/false);
+  // A header parse looks no further than the frame: nothing to carry over.
+  if (st == NVJPEG_STATUS_SUCCESS) reinterpret_cast<Stream*>(js)->metadata.clear();
+  return st;
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegJpegStreamParseTables(nvjpegHandle_t h, const unsigned char* data, size_t length,
                                                        nvjpegJpegStream_t js) {
@@ -1739,9 +1943,12 @@ VGPU_EXPORT nvjpegStatus_t nvjpegDecodeParamsSetExifOrientation(nvjpegDecodePara
 
 VGPU_EXPORT nvjpegStatus_t nvjpegDecoderCreate(nvjpegHandle_t h, nvjpegBackend_t backend, nvjpegJpegDecoder_t* d) {
   if (!known(h, Kind::Handle) || !d) return NVJPEG_STATUS_INVALID_PARAMETER;
-  if (hardware_backend(backend)) return NVJPEG_STATUS_ARCH_MISMATCH;
-  if (static_cast<int>(backend) == 6) return NVJPEG_STATUS_IMPLEMENTATION_NOT_SUPPORTED;   // lossless
-  if (static_cast<int>(backend) < 0 || static_cast<int>(backend) > 6) return NVJPEG_STATUS_INVALID_PARAMETER;
+  // A decoder takes the default, hybrid and GPU-hybrid backends whatever the
+  // handle's backend; the hardware one is an engine this GPU lacks, and the
+  // device-input and lossless ones are not decoders (INVALID_PARAMETER on the
+  // card, backends -1 to 8 measured).
+  if (static_cast<int>(backend) == 3) return NVJPEG_STATUS_ARCH_MISMATCH;
+  if (static_cast<int>(backend) < 0 || static_cast<int>(backend) > 2) return NVJPEG_STATUS_INVALID_PARAMETER;
   auto* dec = new Decoder();
   dec->backend = backend;
   *d = reinterpret_cast<nvjpegJpegDecoder_t>(track(dec, Kind::Decoder));
@@ -1754,25 +1961,28 @@ VGPU_EXPORT nvjpegStatus_t nvjpegDecoderStateCreate(nvjpegHandle_t h, nvjpegJpeg
   return NVJPEG_STATUS_SUCCESS;
 }
 
-// Whether a decoder takes a stream: 0 for yes (the API's convention), as the
-// card answered for baseline, progressive, grey and CMYK alike.
-static int supported(const Stream* s) {
-  if (!s) return 1;
-  const Image& im = s->header;
-  return im.precision == 8 && (im.encoding == 0xC0 || im.encoding == 0xC1 || im.encoding == 0xC2) &&
-                 im.comps.size() != 2
-             ? 0
-             : 1;
+// Whether a decoder takes a stream: the flag is 0 for yes, as the card
+// answered for baseline, progressive, extended-sequential, grey and CMYK
+// alike, and 2 for what it parses and will not decode (lossless frames, and
+// samples of any precision but 8 bits). A stream that was never parsed is 2 as
+// well, and one whose parse failed 7 -- except for the batched queries, which
+// answer 0 for it (all measured on nvJPEG 13.0, the status always 0).
+static int supported_flag(const Stream* s, bool batched) {
+  if (!s->parsed) {
+    if (!s->attempted) return 2;
+    return batched ? 0 : 7;
+  }
+  return s->header.decodable ? 0 : 2;
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegDecoderJpegSupported(nvjpegJpegDecoder_t d, nvjpegJpegStream_t js,
                                                       nvjpegDecodeParams_t, int* is_supported) {
-  if (!known(d, Kind::Decoder) || !parsed(js) || !is_supported) return NVJPEG_STATUS_INVALID_PARAMETER;
-  *is_supported = supported(parsed(js));
+  if (!known(d, Kind::Decoder) || !known(js, Kind::Stream) || !is_supported) return NVJPEG_STATUS_INVALID_PARAMETER;
+  *is_supported = supported_flag(reinterpret_cast<Stream*>(js), false);
   return NVJPEG_STATUS_SUCCESS;
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegDecodeBatchedSupported(nvjpegHandle_t h, nvjpegJpegStream_t js, int* is_supported) {
-  if (!known(h, Kind::Handle) || !parsed(js) || !is_supported) return NVJPEG_STATUS_INVALID_PARAMETER;
-  *is_supported = supported(parsed(js));
+  if (!known(h, Kind::Handle) || !known(js, Kind::Stream) || !is_supported) return NVJPEG_STATUS_INVALID_PARAMETER;
+  *is_supported = supported_flag(reinterpret_cast<Stream*>(js), true);
   return NVJPEG_STATUS_SUCCESS;
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegDecodeBatchedSupportedEx(nvjpegHandle_t h, nvjpegJpegStream_t js,
@@ -1900,6 +2110,7 @@ VGPU_EXPORT nvjpegStatus_t nvjpegDecodeJpegDevice(nvjpegHandle_t h, nvjpegJpegDe
     return NVJPEG_STATUS_INVALID_PARAMETER;
   auto& st = *reinterpret_cast<State*>(s);
   if (st.phase < 2 || !st.image) return NVJPEG_STATUS_INVALID_PARAMETER;
+  if (record_decode(stream, std::make_shared<Image>(*st.image), st.out, dst)) return NVJPEG_STATUS_SUCCESS;
   cudaStreamSynchronize(stream);
   return write_image(*st.image, st.out, dst);
 }
@@ -1923,9 +2134,9 @@ VGPU_EXPORT nvjpegStatus_t nvjpegEncoderStateCreate(nvjpegHandle_t h, nvjpegEnco
 }
 // NVJPEG_ENC_BACKEND_HARDWARE needs a JPEG engine: NVJPEG_STATUS_ARCH_MISMATCH,
 // as on an RTX 3060.
-// (nvjpegEncBackend_t is CUDA 13's; CUDA 12.0's header has neither it nor
-// this function.)
-#if NVJPEG_VER_MAJOR >= 13
+// (nvjpegEncBackend_t and this function arrived in nvJPEG 12.4, CUDA 12.8; the
+// headers of CUDA 12.0 to 12.6 have neither, and declare it with the enum there.)
+#if NVJPEG_VER_MAJOR >= 13 || (NVJPEG_VER_MAJOR == 12 && NVJPEG_VER_MINOR >= 4)
 #define VGPU_ENC_BACKEND nvjpegEncBackend_t
 #else
 #define VGPU_ENC_BACKEND int
@@ -2013,7 +2224,7 @@ VGPU_EXPORT nvjpegStatus_t nvjpegEncodeImage(nvjpegHandle_t h, nvjpegEncoderStat
   if (!known(h, Kind::Handle) || !known(st, Kind::EncoderState) || !known(pp, Kind::EncoderParams) || !src)
     return NVJPEG_STATUS_INVALID_PARAMETER;
   if (width <= 0 || height <= 0) return NVJPEG_STATUS_INVALID_PARAMETER;
-  cudaStreamSynchronize(stream);
+  if (stream_wait_refused(stream)) return NVJPEG_STATUS_EXECUTION_FAILED;
   std::vector<Plane> ycc;
   if (const nvjpegStatus_t r = read_rgb(src, ifmt, width, height, &ycc); r != NVJPEG_STATUS_SUCCESS) return r;
   const auto& prm = *reinterpret_cast<const EncoderParams*>(pp);
@@ -2069,7 +2280,7 @@ VGPU_EXPORT nvjpegStatus_t nvjpegEncodeYUV(nvjpegHandle_t h, nvjpegEncoderState_
   if (!known(h, Kind::Handle) || !known(st, Kind::EncoderState) || !known(pp, Kind::EncoderParams) || !src)
     return NVJPEG_STATUS_INVALID_PARAMETER;
   if (width <= 0 || height <= 0) return NVJPEG_STATUS_INVALID_PARAMETER;
-  cudaStreamSynchronize(stream);
+  if (stream_wait_refused(stream)) return NVJPEG_STATUS_EXECUTION_FAILED;
   return encode_yuv(*reinterpret_cast<EncoderState*>(st), *reinterpret_cast<const EncoderParams*>(pp), src, css,
                     false, width, height);
 }
@@ -2140,12 +2351,22 @@ VGPU_EXPORT nvjpegStatus_t nvjpegEncoderParamsCopyQuantizationTables(nvjpegEncod
   prm.custom_quant = true;
   return NVJPEG_STATUS_SUCCESS;
 }
-// Metadata (JFIF, EXIF) is not carried over: the encoder writes its own JFIF
-// header. Huffman tables are the encoder's own, standard or optimised.
+// The APPn segments (JFIF, Exif, XMP, ICC, Adobe, ...) of a stream parsed with
+// save_metadata come with the encoder, in file order, ahead of the encoder's
+// own JFIF header -- which is dropped if one of them is an APP0. COM segments
+// are not carried. Parsed with save_metadata 0, the stream remembers only
+// which APP markers it saw, and the encoder writes each of them with an empty
+// payload (a length of 2). A stream never parsed, or parsed with
+// nvjpegJpegStreamParseHeader, has none: the call succeeds and copies
+// nothing. A second call replaces the first, and the copy outlives the
+// stream. All measured on nvJPEG 13.0.
 VGPU_EXPORT nvjpegStatus_t nvjpegEncoderParamsCopyMetadata(nvjpegEncoderState_t st, nvjpegEncoderParams_t p,
                                                            nvjpegJpegStream_t js, cudaStream_t) {
-  if (!known(st, Kind::EncoderState) || !known(p, Kind::EncoderParams) || !parsed(js))
+  if (!known(st, Kind::EncoderState) || !known(p, Kind::EncoderParams) || !known(js, Kind::Stream))
     return NVJPEG_STATUS_INVALID_PARAMETER;
+  auto& prm = *reinterpret_cast<EncoderParams*>(p);
+  prm.copy_metadata = true;
+  prm.apps = reinterpret_cast<Stream*>(js)->metadata;
   return NVJPEG_STATUS_SUCCESS;
 }
 VGPU_EXPORT nvjpegStatus_t nvjpegEncoderParamsCopyHuffmanTables(nvjpegEncoderState_t st, nvjpegEncoderParams_t p,
@@ -2154,3 +2375,32 @@ VGPU_EXPORT nvjpegStatus_t nvjpegEncoderParamsCopyHuffmanTables(nvjpegEncoderSta
     return NVJPEG_STATUS_INVALID_PARAMETER;
   return NVJPEG_STATUS_SUCCESS;
 }
+
+/* ======================================================================== */
+/* The decoder for the other libraries                                      */
+/* ======================================================================== */
+
+namespace vgpu_jpeg {
+
+bool decode_planes(const uint8_t* data, size_t length, Decoded* out) {
+  Image im;
+  if (parse_jpeg(data, length, &im, /*decode=*/true) != NVJPEG_STATUS_SUCCESS || !im.decodable) return false;
+  if (im.comps.size() != 1 && im.comps.size() != 3) return false;
+  out->width = im.width;
+  out->height = im.height;
+  out->hmax = im.hmax;
+  out->vmax = im.vmax;
+  out->planes.clear();
+  for (Component& c : im.comps) {
+    Plane p;
+    p.h_samp = c.h;
+    p.v_samp = c.v;
+    p.width = c.bw * 8;
+    p.height = c.bh * 8;
+    p.data = std::move(c.plane);
+    out->planes.push_back(std::move(p));
+  }
+  return true;
+}
+
+}  // namespace vgpu_jpeg

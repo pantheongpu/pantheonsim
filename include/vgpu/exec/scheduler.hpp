@@ -23,6 +23,14 @@
 // report, and with no interleaving it also produces no wrong answer. It simply
 // does not show up. Preempting mid-warp is what makes those visible.
 //
+// One exception to "until it yields": under every scheduler a warp's first
+// store to global memory ends its turn once (a block of one warp excepted), so
+// that the block's other warps issue their prologue loads before it lands. A
+// card starts the warps of a block within a few cycles of each other and a
+// store posts only after a load's round trip, so code that has every warp load,
+// add and store the same word in place (Triton's `step += 1` on a one-element
+// tensor) is right on a card, and added one per warp under run-to-the-end.
+//
 // Keeping every legal execution order expressible here is a hard architectural
 // requirement (see ARCHITECTURE.md: race detection roadmap).
 #pragma once
@@ -57,6 +65,8 @@ std::unique_ptr<Scheduler> make_scheduler(SchedulerKind kind, uint64_t seed = 0)
 // running the default -- a mode nobody selected is worse than an error, since
 // the whole point is knowing which order produced a result.
 bool scheduler_from_env(SchedulerKind* kind, uint64_t* seed);
+// The same from the two values already read (a launch's one pass over the environment): VGPU_SCHEDULER and VGPU_SCHEDULER_SEED.
+bool scheduler_from_env(SchedulerKind* kind, uint64_t* seed, const char* mode, const char* seed_value);
 
 const char* scheduler_name(SchedulerKind kind);
 

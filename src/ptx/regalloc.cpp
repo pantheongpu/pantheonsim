@@ -1,3 +1,4 @@
+#include <cstring>
 #include "vgpu/ptx/regalloc.hpp"
 
 #include <algorithm>
@@ -28,6 +29,7 @@ void collect(const Instr& ins, std::vector<uint32_t>& defs, std::vector<uint32_t
   };
   auto use_addr = [&](const Addr& a) {
     if (a.base_kind == Addr::Base::Reg && a.base_id != kNoReg) uses.push_back(keyed ? a.base_id * 2 + (a.base_wide ? 1u : 0u) : a.base_id);
+    if (a.index_id != kNoReg) uses.push_back(keyed ? a.index_id * 2 + (a.index_wide ? 1u : 0u) : a.index_id);   // var[%reg]
   };
   if (ins.has_pred && ins.pred.id != kNoReg) uses.push_back(K(ins.pred));
 
@@ -108,6 +110,35 @@ void collect(const Instr& ins, std::vector<uint32_t>& defs, std::vector<uint32_t
           for (const auto& c : op.coords) use_operand(c);
         }
         if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpCvtFp8>) use_operand(op.sf);
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpSpCompress>) {
+          for (const auto& r : op.mdata) defs.push_back(K(r));
+          for (const auto& r : op.cdata) defs.push_back(K(r));
+          for (const auto& o : op.data) use_operand(o);
+          use_operand(op.spdesc);
+        }
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpSpDecompress>) {
+          for (const auto& r : op.data) defs.push_back(K(r));
+          for (const auto& o : op.mdata) use_operand(o);
+          for (const auto& o : op.cdata) use_operand(o);
+        }
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpTex>) {
+          use_operand(op.obj);
+          for (const auto& c : op.coords) use_operand(c);
+          if (op.level) use_operand(op.lod);
+          for (const auto& o : op.ddx) use_operand(o);
+          for (const auto& o : op.ddy) use_operand(o);
+          for (const auto& o : op.offset) use_operand(o);
+          if (op.has_dref) use_operand(op.dref);
+        }
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpTxq>) {
+          use_operand(op.obj);
+          if (op.level) use_operand(op.lod);
+        }
+        if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpSuld> ||
+                      std::is_same_v<std::decay_t<decltype(op)>, OpSust>) {
+          use_operand(op.obj);
+          for (const auto& c : op.coords) use_operand(c);
+        }
         if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpMma>)
           for (const Operand* o : {&op.sfa, &op.sfa_byte, &op.sfa_thread, &op.sfb, &op.sfb_byte, &op.sfb_thread})
             use_operand(*o);
@@ -123,6 +154,7 @@ void collect(const Instr& ins, std::vector<uint32_t>& defs, std::vector<uint32_t
         if constexpr (std::is_same_v<std::decay_t<decltype(op)>, OpTcgen05>) {
           for (const auto& r : op.regs) (op.kind == Tcgen05Kind::Ld ? defs : uses).push_back(K(r));
           if (op.red) defs.push_back(K(op.red_dst));
+          for (const auto& r : op.sp_mdata) defs.push_back(K(r));
           for (const Operand* o : {&op.taddr, &op.ncols, &op.cta_mask, &op.d_tmem, &op.b_desc,
                                    &op.idesc, &op.enable_d, &op.scale_a, &op.scale_b, &op.sp_meta,
                                    &op.zero_mask})
@@ -170,12 +202,21 @@ RegisterUsage analyze_registers(const EntryFn& fn) {
 
   // Successors. An unpredicated branch goes only to its target; a predicated
   // one may also fall through; ret ends the path.
-  auto successors = [&](size_t i, size_t* buf) -> int {
+  auto successors = [&](size_t i, size_t* buf) -> int {   // buf: room for succ_cap entries
     const Instr& ins = fn.body[i];
     if (std::holds_alternative<OpRet>(ins.op)) return 0;
     if (const auto* br = std::get_if<OpBra>(&ins.op)) {
       int cnt = 0;
       if (br->target < n) buf[cnt++] = br->target;
+      if (ins.has_pred && i + 1 < n) buf[cnt++] = i + 1;
+      return cnt;
+    }
+    if (const auto* bx = std::get_if<OpBrx>(&ins.op)) {
+      // Any entry of the list may be taken, so all of them are successors;
+      // the buffer is sized for that below.
+      int cnt = 0;
+      for (size_t t : bx->targets)
+        if (t < n) buf[cnt++] = t;
       if (ins.has_pred && i + 1 < n) buf[cnt++] = i + 1;
       return cnt;
     }
@@ -196,13 +237,18 @@ RegisterUsage analyze_registers(const EntryFn& fn) {
   auto bit_set = [](uint64_t* w, uint32_t id) { w[id >> 6] |= 1ull << (id & 63); };
   auto bit_clear = [](uint64_t* w, uint32_t id) { w[id >> 6] &= ~(1ull << (id & 63)); };
 
+  // A branch list can name any number of entries; every other instruction has at most two successors.
+  size_t succ_cap = 2;
+  for (const Instr& in : fn.body)
+    if (const auto* bx = std::get_if<OpBrx>(&in.op)) succ_cap = std::max(succ_cap, bx->targets.size() + 1);
+  std::vector<size_t> succ(succ_cap);
+
   bool changed = true;
   while (changed) {
     changed = false;
     for (size_t ii = n; ii-- > 0;) {
       std::fill(scratch.begin(), scratch.end(), 0ull);
-      size_t succ[2];
-      const int ns = successors(ii, succ);
+      const int ns = successors(ii, succ.data());
       for (int k = 0; k < ns; ++k) {
         const uint64_t* in = &live_in[succ[k] * words];
         for (size_t w = 0; w < words; ++w) scratch[w] |= in[w];
@@ -263,11 +309,47 @@ RegisterUsage analyze_registers(const EntryFn& fn) {
   return out;
 }
 
+static Occupancy compute_occupancy_uncached(uint32_t regs_per_thread, uint32_t threads_per_block,
+                                            uint32_t static_shared_bytes, uint32_t dynamic_shared_bytes,
+                                            uint32_t regs_per_sm, uint32_t max_threads_per_sm,
+                                            uint32_t max_blocks_per_sm, uint32_t shared_per_sm,
+                                            uint32_t warp_size, const OccupancyRules& rules);
+
+// (A launch asks for this each time, with the same numbers as the one before in a loop of launches of one kernel, and the
+// answer takes a handful of 64-bit divisions: the last answer of the thread is kept.)
 Occupancy compute_occupancy(uint32_t regs_per_thread, uint32_t threads_per_block,
                             uint32_t static_shared_bytes, uint32_t dynamic_shared_bytes,
                             uint32_t regs_per_sm, uint32_t max_threads_per_sm,
                             uint32_t max_blocks_per_sm, uint32_t shared_per_sm,
                             uint32_t warp_size, const OccupancyRules& rules) {
+  struct Last {
+    uint32_t in[9] = {};
+    OccupancyRules rules;
+    Occupancy out;
+    bool valid = false;
+  };
+  thread_local Last last;
+  const uint32_t in[9] = {regs_per_thread, threads_per_block, static_shared_bytes, dynamic_shared_bytes,
+                          regs_per_sm, max_threads_per_sm, max_blocks_per_sm, shared_per_sm, warp_size};
+  if (last.valid && std::memcmp(last.in, in, sizeof in) == 0 && last.rules.reg_alloc_unit == rules.reg_alloc_unit &&
+      last.rules.sub_partitions == rules.sub_partitions && last.rules.regs_per_block == rules.regs_per_block &&
+      last.rules.smem_alloc_unit == rules.smem_alloc_unit && last.rules.reserved_smem == rules.reserved_smem)
+    return last.out;
+  const Occupancy o = compute_occupancy_uncached(regs_per_thread, threads_per_block, static_shared_bytes, dynamic_shared_bytes,
+                                                 regs_per_sm, max_threads_per_sm, max_blocks_per_sm, shared_per_sm, warp_size,
+                                                 rules);
+  std::memcpy(last.in, in, sizeof in);
+  last.rules = rules;
+  last.out = o;
+  last.valid = true;
+  return o;
+}
+
+static Occupancy compute_occupancy_uncached(uint32_t regs_per_thread, uint32_t threads_per_block,
+                                            uint32_t static_shared_bytes, uint32_t dynamic_shared_bytes,
+                                            uint32_t regs_per_sm, uint32_t max_threads_per_sm,
+                                            uint32_t max_blocks_per_sm, uint32_t shared_per_sm,
+                                            uint32_t warp_size, const OccupancyRules& rules) {
   Occupancy o;
   if (threads_per_block == 0 || warp_size == 0) return o;
   o.warps_per_block = (threads_per_block + warp_size - 1) / warp_size;

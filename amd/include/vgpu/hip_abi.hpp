@@ -40,16 +40,17 @@ struct Dim3 {
   uint32_t x, y, z;
 };
 
-// What __hipRegisterFatBinary is handed: a small wrapper in the executable's
-// .hipFatBinSegment section, pointing at the clang offload bundle in its
-// .hip_fatbin section that holds the device code for each target.
+// What __hipRegisterFatBinary is handed: the binary points to an embedded
+// bundle for HIPF or MessagePack kpack metadata for HIPK. HIPK uses the
+// reserved word as its code-object index within the referenced archive.
 struct FatbinWrapper {
   uint32_t magic;     // "HIPF"
   uint32_t version;   // 1
   const void* binary;
-  const void* unused;
+  const void* unused; // HIPK: integer code-object index
 };
 inline constexpr uint32_t kFatbinMagic = 0x48495046;
+inline constexpr uint32_t kKpackMagic = 0x4b504948;
 
 struct Uuid {
   char bytes[16];

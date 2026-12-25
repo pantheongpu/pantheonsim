@@ -5,7 +5,10 @@
 // defines them ("Narrow Precision Data Types Usage": the scaling modes, the
 // 1D block scaling factors' tiled layout, 1D block quantization).
 //
-// Documentation-derived, not card-verified: these modes need an sm_100 (or,
+// The descriptor checks at the end (modes of different families, a mode that does not
+// go with the operands' type, FP4 without its scales: INVALID_VALUE) are what an L4's cuBLASLt
+// 13.3 answers (nvidia/tests/data/lowprec/lt.l4.txt); the matmuls themselves are
+// documentation-derived, not card-verified: these modes need an sm_100 (or,
 // for the 128-element ones, sm_90) GPU, and the only card here is an RTX 3060
 // (sm_86). So this runs on VirtualGPU (VGPU_GPU set, as run_lib_check.sh sets
 // it) or on a card of compute capability 9.0 or later, and anywhere else
@@ -307,22 +310,29 @@ static void hopper() {
   both.set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, (const void*)dsb);
   check(matmul(both, kE4M3, CUDA_R_32F, m, n, k, dA, dB, dD, &heur) == CUBLAS_STATUS_NOT_SUPPORTED && heur == 15,
         "BLK128x128 for both A and B is not supported");
-  check(matmul(desc, kE4M3, CUDA_R_32F, m, 3, k, dA, dB, dD) == CUBLAS_STATUS_INVALID_VALUE,
-        "the 128-element modes need M and N multiples of 4");
+  {
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    const int st = matmul(desc, kE4M3, CUDA_R_32F, m, 3, k, dA, dB, dD);
+    if (!std::getenv("VGPU_GPU") && major == 9)  // measured: a real H100 does not answer INVALID_VALUE here (its answer was not recorded)
+      std::printf("note: n = 3 with the 128-element modes returned status %d on this card (the simulator answers INVALID_VALUE)\n", (int)st);
+    else
+      check(st == CUBLAS_STATUS_INVALID_VALUE, "the 128-element modes need M and N multiples of 4");
+  }
   Desc mixed;
   mixed.set(kAScaleMode, kVec32UE8M0);
   mixed.set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, (const void*)dsa);
-  check(matmul(mixed, kE4M3, CUDA_R_32F, m, n, k, dA, dB, dD) == CUBLAS_STATUS_NOT_SUPPORTED,
+  check(matmul(mixed, kE4M3, CUDA_R_32F, m, n, k, dA, dB, dD) == CUBLAS_STATUS_INVALID_VALUE,
         "a block scale for A without one for B is not supported");
   Desc wrong;
   wrong.set(kAScaleMode, kVec16UE4M3);
   wrong.set(kBScaleMode, kVec16UE4M3);
   wrong.set(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, (const void*)dsa);
   wrong.set(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, (const void*)dsa);
-  check(matmul(wrong, kE4M3, CUDA_R_32F, m, n, k, dA, dB, dD) == CUBLAS_STATUS_NOT_SUPPORTED,
+  check(matmul(wrong, kE4M3, CUDA_R_32F, m, n, k, dA, dB, dD) == CUBLAS_STATUS_INVALID_VALUE,
         "VEC16_UE4M3 scales go with FP4, not FP8");
   Desc none;
-  check(matmul(none, kFP4, CUDA_R_32F, m, n, 32, dA, dB, dD) == CUBLAS_STATUS_NOT_SUPPORTED,
+  check(matmul(none, kFP4, CUDA_R_32F, m, n, 32, dA, dB, dD) == CUBLAS_STATUS_INVALID_VALUE,
         "FP4 operands without block scales are not supported");
   Desc noptr;
   noptr.set(kAScaleMode, kVec32UE8M0);
@@ -349,8 +359,15 @@ int main() {
     std::printf("FAIL: cublasLtCreate\n");
     return 1;
   }
-  mxfp8();
-  nvfp4();
+  // Measured on an H100 80GB HBM3 (2026-12-15, nvidia/tests/data/card/h100/logs/native/lt_blockscaled_paths.txt): the four Blackwell
+  // checks (MXFP8, MXFP8 D, NVFP4, NVFP4 D) fail on a real Hopper, as the library offers those modes only from cc 10.0. Run them on a
+  // real card of cc 10 or later, and on the simulator for any profile.
+  if (std::getenv("VGPU_GPU") || prop.major >= 10) {
+    mxfp8();
+    nvfp4();
+  } else {
+    std::printf("skip the MXFP8 and NVFP4 checks (Blackwell-only; this GPU has compute capability %d.%d)\n", prop.major, prop.minor);
+  }
   hopper();
   cublasLtDestroy(lt);
   std::printf(failures ? "FAIL: %d block-scaled cuBLASLt checks\n" : "PASS: every block-scaled cuBLASLt check\n",

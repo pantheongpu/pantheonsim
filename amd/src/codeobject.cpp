@@ -3,7 +3,10 @@
 #include <cstring>
 #include <algorithm>
 #include <map>
+#include <string_view>
+#include <unordered_map>
 
+#include "load_pages.hpp"
 #include "vgpu/error.hpp"
 
 namespace vgpu::amd {
@@ -15,7 +18,7 @@ namespace {
 // than reading whatever follows: a code object is a file, and files are
 // truncated.
 struct Reader {
-  const std::string& b;
+  std::string_view b;
   const std::string& origin;
 
   void need(uint64_t at, uint64_t n) const {
@@ -26,19 +29,36 @@ struct Reader {
     need(at, 1);
     return static_cast<uint8_t>(b[at]);
   }
-  uint16_t u16(uint64_t at) const { return static_cast<uint16_t>(u8(at) | u8(at + 1) << 8); }
-  uint32_t u32(uint64_t at) const { return u16(at) | static_cast<uint32_t>(u16(at + 2)) << 16; }
-  uint64_t u64(uint64_t at) const { return u32(at) | static_cast<uint64_t>(u32(at + 4)) << 32; }
+  // A field of n bytes: in range, one read (the file is little-endian, as is every host this runs on); out of range, the
+  // byte-by-byte reads, which refuse at the first byte that is not there.
+  template <typename T>
+  T field(uint64_t at) const {
+    if (at + sizeof(T) <= b.size() && at + sizeof(T) >= at) {
+      T v;
+      std::memcpy(&v, b.data() + at, sizeof(T));
+      return v;
+    }
+    T v = 0;
+    for (size_t i = 0; i < sizeof(T); ++i) v |= static_cast<T>(u8(at + i)) << (8 * i);
+    return v;
+  }
+  uint16_t u16(uint64_t at) const { return field<uint16_t>(at); }
+  uint32_t u32(uint64_t at) const { return field<uint32_t>(at); }
+  uint64_t u64(uint64_t at) const { return field<uint64_t>(at); }
   std::string str(uint64_t at, uint64_t n) const {
     need(at, n);
-    return b.substr(at, n);
+    return std::string(b.substr(at, n));
   }
-  // A NUL-terminated string in a table.
-  std::string cstr(uint64_t at) const {
-    std::string s;
-    for (uint64_t i = at; u8(i); ++i) s += static_cast<char>(u8(i));
-    return s;
+  // A NUL-terminated string in a table, as a view of the file's own bytes.
+  std::string_view cview(uint64_t at) const {
+    if (at < b.size()) {
+      const char* p = b.data() + at;
+      if (const void* z = std::memchr(p, 0, b.size() - at)) return {p, static_cast<size_t>(static_cast<const char*>(z) - p)};
+    }
+    for (uint64_t i = at; u8(i); ++i) {}   // (no terminator before the end of the file: refuses, as it always did)
+    return {};
   }
+  std::string cstr(uint64_t at) const { return std::string(cview(at)); }
 };
 
 // ---- MessagePack ----------------------------------------------------------------
@@ -57,18 +77,19 @@ struct Msgpack {
   bool b = false;
   std::string s;
   std::vector<Msgpack> list;
-  std::vector<std::pair<Msgpack, Msgpack>> map;
+  // A map's keys and values side by side (a vector of pairs of Msgpack is a vector of an incomplete type here, which clang's libstdc++ refuses).
+  std::vector<Msgpack> map_keys, map_values;
 
-  const Msgpack* at(const std::string& key) const {
-    for (const auto& [k, v] : map)
-      if (k.kind == Kind::Str && k.s == key) return &v;
+  const Msgpack* at(std::string_view key) const {
+    for (size_t n = 0; n < map_keys.size(); ++n)
+      if (map_keys[n].kind == Kind::Str && map_keys[n].s == key) return &map_values[n];
     return nullptr;
   }
-  int64_t number(const std::string& key, int64_t fallback = 0) const {
+  int64_t number(std::string_view key, int64_t fallback = 0) const {
     const Msgpack* v = at(key);
     return v && v->kind == Kind::Int ? v->i : fallback;
   }
-  std::string text(const std::string& key) const {
+  std::string text(std::string_view key) const {
     const Msgpack* v = at(key);
     return v && v->kind == Kind::Str ? v->s : "";
   }
@@ -87,19 +108,26 @@ Msgpack parse_msgpack(const Reader& r, uint64_t& at, uint64_t end, int depth = 0
   Msgpack v;
   const uint8_t tag = r.u8(at++);
   const auto bytes = [&](uint64_t n) {
-    const std::string s = r.str(at, n);
+    std::string s = r.str(at, n);
     at += n;
     return s;
   };
+  // (A count is the document's claim, not a size to allocate for: room for no more than the bytes left could hold, at
+  // least a byte an element.)
+  const auto room = [&](uint64_t n) { return static_cast<size_t>(std::min<uint64_t>(n, end > at ? end - at : 0)); };
   const auto fill_array = [&](uint64_t n) {
     v.kind = Msgpack::Kind::Array;
+    v.list.reserve(room(n));
     for (uint64_t i = 0; i < n; ++i) v.list.push_back(parse_msgpack(r, at, end, depth + 1));
   };
   const auto fill_map = [&](uint64_t n) {
     v.kind = Msgpack::Kind::Map;
+    v.map_keys.reserve(room(n));
+    v.map_values.reserve(room(n));
     for (uint64_t i = 0; i < n; ++i) {
       Msgpack key = parse_msgpack(r, at, end, depth + 1);
-      v.map.emplace_back(std::move(key), parse_msgpack(r, at, end, depth + 1));
+      v.map_keys.push_back(std::move(key));
+      v.map_values.push_back(parse_msgpack(r, at, end, depth + 1));
     }
   };
   if (tag <= 0x7F) {   // positive fixint
@@ -163,13 +191,13 @@ struct Descriptor {
   uint32_t group_segment = 0, private_segment = 0, kernarg_size = 0;
   int64_t entry_offset = 0;
   uint32_t rsrc1 = 0, rsrc2 = 0;
-  uint16_t properties = 0;
+  uint16_t properties = 0, preload = 0;   // preload: kernarg_preload, bytes 58-59 of the descriptor
   uint64_t at = 0;   // the .kd symbol's value: its address, in a linked object
 };
 
 }  // namespace
 
-CodeObject load_code_object(const std::string& bytes, const std::string& origin) {
+CodeObject load_code_object(std::string_view bytes, const std::string& origin) {
   const Reader r{bytes, origin};
   if (bytes.size() < 64 || bytes.compare(0, 4, "\x7F" "ELF") != 0)
     throw Error::make(Err::ProfileParse, origin, ": not an ELF file");
@@ -210,8 +238,10 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
   CodeObject out;
   if (const Section* text = section(".text")) {
     r.need(text->offset, text->size);
-    out.text.assign(bytes.begin() + static_cast<long>(text->offset),
-                    bytes.begin() + static_cast<long>(text->offset + text->size));
+    const auto* from = reinterpret_cast<const uint8_t*>(bytes.data()) + text->offset;
+    out.text.reserve(text->size);
+    prefer_huge_pages(out.text.data(), text->size);
+    out.text.assign(from, from + text->size);   // (one pass: no zeroes written first)
     out.text_addr = text->addr;
   } else {
     throw Error::make(Err::ProfileParse, origin, ": no .text section");
@@ -228,11 +258,33 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
     uint64_t end = 0;
     for (const Section& sec : sections)
       if (sec.flags & 2 /* SHF_ALLOC */) end = std::max(end, sec.addr + sec.size);
-    out.image.assign(end, 0);
+    std::vector<const Section*> filled;   // the sections with bytes in the file, in the file's order
     for (const Section& sec : sections) {
       if (!(sec.flags & 2) || sec.type == 8 /* SHT_NOBITS */ || !sec.size) continue;
       r.need(sec.offset, sec.size);
-      std::memcpy(out.image.data() + sec.addr, bytes.data() + sec.offset, sec.size);
+      filled.push_back(&sec);
+    }
+    std::vector<const Section*> by_address = filled;
+    std::stable_sort(by_address.begin(), by_address.end(), [](const Section* a, const Section* b) { return a->addr < b->addr; });
+    bool apart = !plain_load();
+    for (size_t i = 1; i < by_address.size(); ++i)
+      if (by_address[i]->addr < by_address[i - 1]->addr + by_address[i - 1]->size) apart = false;
+    out.image.reserve(end);
+    prefer_huge_pages(out.image.data(), end);
+    if (apart) {
+      // Each section's bytes once, and zeroes only between them (a library's image is tens of megabytes: writing it
+      // all with zeroes first was one more pass over it, pantheonsim #565).
+      for (const Section* sec : by_address) {
+        out.image.resize(sec->addr);
+        const auto* from = reinterpret_cast<const uint8_t*>(bytes.data()) + sec->offset;
+        out.image.insert(out.image.end(), from, from + sec->size);
+      }
+      out.image.resize(end);
+    } else {
+      // Sections that overlap (or VGPU_LOAD_PLAIN=1): each written over the zeroed image in the file's order, the later
+      // one winning.
+      out.image.assign(end, 0);
+      for (const Section* sec : filled) std::memcpy(out.image.data() + sec->addr, bytes.data() + sec->offset, sec->size);
     }
   }
 
@@ -258,17 +310,22 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
   // and where each kernel's code is, from the function symbol of its name.
   // The descriptor's entry offset is a relocation in an object that has not
   // been linked, so the symbol is what says where the code starts.
-  std::map<std::string, Descriptor> descriptors;
-  std::map<std::string, std::pair<uint64_t, uint64_t>> code;   // name -> address, size
-  std::map<std::string, uint64_t> symbol_at;                   // a global's offset in the data image
-  std::map<uint32_t, std::string> symbol_name;                 // by index, for the relocations
+  // (Names are views of the file's own bytes, which outlive this function's tables; lookups are by name only.)
+  std::unordered_map<std::string_view, Descriptor> descriptors;
+  std::unordered_map<std::string_view, std::pair<uint64_t, uint64_t>> code;   // name -> address, size
+  std::unordered_map<std::string_view, uint64_t> symbol_at;                   // a global's offset in the data image
+  std::vector<std::string_view> symbol_name;                                  // by index, for the relocations
+  std::vector<uint8_t> symbol_named;                                          // (which indices have been set)
   for (const auto& s : sections) {
     if (s.type != 2 /* SHT_SYMTAB */ || !s.entsize) continue;
     if (s.link >= sections.size()) continue;
     const uint64_t strtab = sections[s.link].offset;
     for (uint64_t at = s.offset; at + s.entsize <= s.offset + s.size; at += s.entsize) {
-      const std::string name = r.cstr(strtab + r.u32(at));
-      symbol_name[static_cast<uint32_t>((at - s.offset) / s.entsize)] = name;
+      const std::string_view name = r.cview(strtab + r.u32(at));
+      const size_t index = static_cast<size_t>((at - s.offset) / s.entsize);
+      if (index >= symbol_name.size()) symbol_name.resize(index + 1), symbol_named.resize(index + 1, 0);
+      symbol_name[index] = name;
+      symbol_named[index] = 1;
       const uint8_t type = r.u8(at + 4) & 0xF;
       const uint16_t shndx = r.u16(at + 6);
       const uint64_t value = r.u64(at + 8), size = r.u64(at + 16);
@@ -277,11 +334,11 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
       const bool loaded = out.linked && shndx < sections.size() && (sections[shndx].flags & 2);
       if (type == 1 /* STT_OBJECT */ && !name.empty() && (data_at.count(shndx) || loaded)) {
         GlobalVar g;
-        g.name = name;
+        g.name = std::string(name);
         g.offset = out.linked ? value : data_at[shndx] + value;   // linked: its address in the image
         g.size = size;
         out.globals.push_back(std::move(g));
-        symbol_at[name] = g.offset;
+        symbol_at[name] = out.globals.back().offset;
       }
       if (name.size() < 4 || name.compare(name.size() - 3, 3, ".kd") != 0) continue;
       if (shndx >= sections.size() || size < 64) continue;
@@ -294,6 +351,7 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
       d.rsrc1 = r.u32(kd + 48);
       d.rsrc2 = r.u32(kd + 52);
       d.properties = r.u16(kd + 56);
+      d.preload = r.u16(kd + 58);
       d.at = value;
       descriptors[name.substr(0, name.size() - 3)] = d;
     }
@@ -311,19 +369,20 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
       const uint32_t kind = static_cast<uint32_t>(info), sym = static_cast<uint32_t>(info >> 32);
       // R_AMDGPU_REL32_LO and _HI: the halves of an address relative to the
       // instruction that reads it.
-      if (kind != 10 && kind != 11) continue;
-      const auto named = symbol_name.find(sym);
-      if (named == symbol_name.end()) continue;
-      if (const auto found = symbol_at.find(named->second); found != symbol_at.end()) {
-        out.relocations.push_back({where, found->second, addend, kind == 11, false});
+      // R_AMDGPU_REL64 (5): all of it, in the 64-bit literal gfx1250 adds to the program counter.
+      if (kind != 10 && kind != 11 && kind != 5) continue;
+      if (sym >= symbol_name.size() || !symbol_named[sym]) continue;
+      const std::string_view named = symbol_name[sym];
+      if (const auto found = symbol_at.find(named); found != symbol_at.end()) {
+        out.relocations.push_back({where, found->second, addend, kind == 11, false, kind == 5});
         continue;
       }
       // A call: the symbol is a function in this module's own code.
-      const auto called = code.find(named->second);
+      const auto called = code.find(named);
       if (called == code.end())
-        throw Error::make(Err::ProfileParse, origin, ": the code refers to ", named->second,
+        throw Error::make(Err::ProfileParse, origin, ": the code refers to ", named,
                           ", which is not a variable or a function this module defines");
-      out.relocations.push_back({where, called->second.first, addend, kind == 11, true});
+      out.relocations.push_back({where, called->second.first, addend, kind == 11, true, kind == 5});
     }
   }
 
@@ -390,6 +449,12 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
     out.abi_minor = static_cast<uint32_t>(v->list[1].i);
   }
 
+  {
+    // (A Kernel is copied, not moved, when the vector grows, so room for them all up front.)
+    size_t total = 0;
+    for (const Msgpack& note : notes) total += note.at("amdhsa.kernels")->list.size();
+    out.kernels.reserve(total);
+  }
   for (const Msgpack& note : notes)
   for (const Msgpack& k : note.at("amdhsa.kernels")->list) {
     if (k.kind != Msgpack::Kind::Map) continue;
@@ -406,6 +471,9 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
     kern.max_flat_workgroup_size = static_cast<uint32_t>(k.number(".max_flat_workgroup_size", 1024));
     kern.wavefront_size = static_cast<uint32_t>(k.number(".wavefront_size", 64));
     kern.uniform_work_group_size = k.number(".uniform_work_group_size") != 0;
+    if (const Msgpack* cd = k.at(".cluster_dims"); cd && cd->kind == Msgpack::Kind::Array && cd->list.size() == 3)
+      for (size_t i = 0; i < 3; ++i)
+        if (cd->list[i].kind == Msgpack::Kind::Int && cd->list[i].i > 0) kern.cluster_dims[i] = static_cast<uint32_t>(cd->list[i].i);
     if (const Msgpack* args = k.at(".args"); args && args->kind == Msgpack::Kind::Array)
       for (const Msgpack& a : args->list) {
         KernelArg arg;
@@ -442,6 +510,7 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
     kern.dispatch_id = d.properties & (1u << 4);
     kern.flat_scratch_init = d.properties & (1u << 5);
     kern.wave32 = d.properties & (1u << 10);
+    kern.uses_dynamic_stack = d.properties & (1u << 11);   // (KERNEL_CODE_PROPERTY_USES_DYNAMIC_STACK, LLVM's AMDHSAKernelDescriptor.h)
     kern.group_id_x = (d.rsrc2 >> 7) & 1;
     kern.group_id_y = (d.rsrc2 >> 8) & 1;
     kern.group_id_z = (d.rsrc2 >> 9) & 1;
@@ -456,6 +525,11 @@ CodeObject load_code_object(const std::string& bytes, const std::string& origin)
     kern.user_sgpr_count = 2 * kern.private_segment_buffer + 2 * kern.dispatch_ptr + 2 * kern.queue_ptr +
                            2 * kern.kernarg_segment_ptr + 2 * kern.dispatch_id + 2 * kern.flat_scratch_init;
     kern.user_sgpr_count = std::max(kern.user_sgpr_count, (d.rsrc2 >> 1) & 0x1F);
+    // The kernarg preload: the first `length` dwords of arguments from dword `offset` of the segment, which the hardware
+    // puts in the last user SGPRs. (Where the compiler adds the compatibility prologue -- gfx942 -- the kernel also
+    // loads them itself; gfx1250's does not.)
+    kern.kernarg_preload_length = d.preload & 0x7F;
+    kern.kernarg_preload_offset = (d.preload >> 7) & 0x1FF;
     out.kernels.push_back(std::move(kern));
   }
   // An object may have no kernels at all: a translation unit of a hipcc
@@ -499,8 +573,12 @@ void place_globals(CodeObject& o, uint64_t base) {
     const uint64_t place = o.text_addr + rel.at;
     const uint64_t value = symbol + static_cast<uint64_t>(rel.addend) - place;
     const uint32_t half = static_cast<uint32_t>(rel.high ? value >> 32 : value);
-    if (rel.at + 4 > o.text.size())
+    if (rel.at + (rel.wide ? 8 : 4) > o.text.size())
       throw Error::make(Err::ProfileParse, "a relocation points past the end of the code");
+    if (rel.wide) {
+      for (uint32_t b = 0; b < 8; ++b) o.text[rel.at + b] = static_cast<uint8_t>(value >> (8 * b));
+      continue;
+    }
     for (uint32_t b = 0; b < 4; ++b) o.text[rel.at + b] = static_cast<uint8_t>(half >> (8 * b));
   }
   o.placed = true;

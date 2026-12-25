@@ -11,7 +11,9 @@
 //
 // Built for gfx942 (smfmac.gfx942: its fourteen forms, 8-bit floats the FNUZ
 // ones) and gfx950 (smfmac.gfx950, -DVGPU_GFX950: its own fourteen with K
-// doubled, and some of gfx942's, 8-bit floats the OCP ones).
+// doubled, and some of gfx942's, 8-bit floats the OCP ones). gfx950's float
+// forms are held to the bit: the stored values' products, in the order they are
+// stored, summed by the rule an MI350X's recorded words gave (mfma_models.hpp).
 #include <hip/hip_runtime.h>
 
 #include <cmath>
@@ -19,6 +21,10 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#ifdef VGPU_GFX950
+#include "../../src/mfma_models.hpp"
+#endif
 
 typedef __fp16 v4h __attribute__((vector_size(8)));
 typedef __fp16 v8h __attribute__((vector_size(16)));
@@ -127,14 +133,21 @@ void fill(int* words, char type, int n) {
     if (type == 'h' || type == 'b') {
       // A small integer or half-integer, as a half or a bfloat16.
       const float f = static_cast<float>(static_cast<int>(next() % 33) - 16) / 2;
+#ifdef VGPU_GFX950
+      // (any significand, over 16 binades: sums that have to be rounded)
+      (void)f;
+      const float x = std::ldexp(static_cast<float>(1024 + next() % 1024), static_cast<int>(next() >> 28) - 18) * (next() >> 31 ? -1.0f : 1.0f);
+#else
+      const float x = f;
+#endif
       if (type == 'h') {
-        const _Float16 h = static_cast<_Float16>(f);
+        const _Float16 h = static_cast<_Float16>(x);
         uint16_t bits;
         std::memcpy(&bits, &h, 2);
         v = bits;
       } else {
         uint32_t bits;
-        std::memcpy(&bits, &f, 4);
+        std::memcpy(&bits, &x, 4);
         v = bits >> 16;
       }
       words[e / 2] |= static_cast<int>(v << (16 * (e % 2)));
@@ -160,13 +173,12 @@ int check(const char* what, int m, int per_lane, char ta, char tb, bool integer,
   for (int l = 0; l < 64; ++l) {
     fill(&a[8 * l], ta, per_lane / 2);
     fill(&b[8 * l], tb, per_lane);
-    // Two different places of four, in order, for each pair of A's values;
-    // every set, so the one chosen is the one read.
+    // Two places of four for each pair of A's values, in either order and
+    // now and then the same one twice (an MI350X and an MI300X add both
+    // values there); every set, so the one chosen is the one read.
     uint32_t reg = 0;
     for (int p = 0; p < 16; ++p) {
-      static const int pairs[6][2] = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
-      const int* q = pairs[next() % 6];
-      reg |= static_cast<uint32_t>(q[0] | q[1] << 2) << (4 * p);
+      reg |= (next() >> 28) << (4 * p);
     }
     idx[l] = static_cast<int>(reg);
     for (int r = 0; r < outs; ++r) {
@@ -184,7 +196,7 @@ int check(const char* what, int m, int per_lane, char ta, char tb, bool integer,
     const uint32_t ix = static_cast<uint32_t>(idx[lane]) >> (set * per_lane);
     double x = 0;
     for (int v = 0; v < per_lane / 2; ++v)
-      if (4 * (v / 2) + static_cast<int>(ix >> (2 * v) & 3) == e) x = element(&a[8 * lane], ta, v);
+      if (4 * (v / 2) + static_cast<int>(ix >> (2 * v) & 3) == e) x += element(&a[8 * lane], ta, v);
     return x;
   };
   int wrong = 0;
@@ -216,6 +228,25 @@ int check(const char* what, int m, int per_lane, char ta, char tb, bool integer,
         std::memcpy(&f, &d[16 * l + r], 4);
         got = f;
       }
+#ifdef VGPU_GFX950
+      if (!integer) {
+        std::vector<double> x, y;
+        for (int g = 0; g < groups; ++g)
+          for (int v = 0; v < half; ++v) {
+            const int e = 4 * (v / 2) + static_cast<int>(static_cast<uint32_t>(idx[i + m * g]) >> (set * per_lane) >> (2 * v) & 3);
+            const int kk = g * per_lane + e;
+            const int gb = split ? kk % (K / 2) / half : g, eb = split ? kk / (K / 2) * half + kk % half : e;
+            x.push_back(element(&a[8 * (i + m * g)], ta, v));
+            y.push_back(element(&b[8 * (j + m * gb)], tb, eb));
+          }
+        const auto model = ta == 'h' || ta == 'b' ? vgpu::amd::khattak::Model::Cdna3 : vgpu::amd::khattak::Model::Cdna3Ocp;
+        float c0;
+        std::memcpy(&c0, &c[16 * l + r], 4);
+        want = static_cast<float>(vgpu::amd::khattak::dot(model, ta, tb, x.data(), y.data(), 1, static_cast<uint32_t>(x.size()), c0));
+        if (got != want && wrong++ < 2) std::printf("  %s: D[%d][%d] is %a, not %a\n", what, i, j, got, want);
+        continue;
+      }
+#endif
       // Integers, and sums of halves and bfloat16s, are exact; 8-bit floats'
       // products carry more bits than a float's sum can keep.
       const bool right = integer || ta == 'h' || ta == 'b' ? got == want

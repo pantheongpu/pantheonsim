@@ -44,28 +44,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceSetComputeMode(nvmlDevice_t device, nvmlCompu
   overlay_set(d->uuid, Life::Volatile, "compute_mode", std::to_string(m));
   return NVML_SUCCESS;
 }
-// The ECC mode takes effect after the next reboot or GPU reset, neither of which
-// is simulated: a change shows as the pending mode (nvmlDeviceGetEccMode), the
-// current one stays.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceSetEccMode(nvmlDevice_t device, nvmlEnableState_t ecc) {
-  NVML_DEV(device);
-  const int e = static_cast<int>(ecc);
-  if (e != 0 && e != 1) return NVML_ERROR_INVALID_ARGUMENT;
-  if (!d->ecc_enabled) return NVML_ERROR_NOT_SUPPORTED;
-  NVML_SETTER_PERMISSION();
-  overlay_set(d->uuid, Life::Persistent, "ecc_pending", e ? "1" : "0");
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceSetAccountingMode(nvmlDevice_t device, nvmlEnableState_t mode) {
-  NVML_DEV(device);
-  const int m = static_cast<int>(mode);
-  if (m != 0 && m != 1) return NVML_ERROR_INVALID_ARGUMENT;
-  NVML_SETTER_PERMISSION();
-  const bool was = accounting_on(*d);
-  overlay_set(d->uuid, Life::Volatile, "accounting", m ? "1" : "0");
-  if (was && !m) accounting_clear(*d, false);   // disabling clears every record
-  return NVML_SUCCESS;
-}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceClearAccountingPids(nvmlDevice_t device) {
   NVML_DEV(device);
   NVML_SETTER_PERMISSION();
@@ -312,23 +290,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceSetDefaultFanSpeed_v2(nvmlDevice_t device, un
 
 /* ---- ECC counters, fields, inforom ---- */
 
-// VOLATILE counts since the driver loaded, AGGREGATE for the life of the card
-// (vgpu/ras.hpp); the retired pages and remapped rows stay, as memory taken out
-// of service.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceClearEccErrorCounts(nvmlDevice_t device, nvmlEccCounterType_t counterType) {
-  NVML_DEV(device);
-  const int c = static_cast<int>(counterType);
-  if (c < 0 || c > 1) return NVML_ERROR_INVALID_ARGUMENT;
-  if (!d->ecc_enabled) return NVML_ERROR_NOT_SUPPORTED;
-  NVML_SETTER_PERMISSION();
-  try {
-    if (c == 0) vgpu::ras::reset_volatile(d->uuid, false);
-    else vgpu::ras::reset_aggregate(d->uuid);
-  } catch (const std::exception&) {
-    return NVML_ERROR_UNKNOWN;
-  }
-  return NVML_SUCCESS;
-}
 // The call succeeds and each field says what became of it. The fields that count
 // something VirtualGPU keeps (the PCIe and ECC counters) are cleared by
 // nvmlDeviceClearEccErrorCounts and nvidia-smi's reset, not one at a time.
@@ -336,13 +297,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceClearFieldValues(nvmlDevice_t device, int val
   NVML_DEV(device);
   if (valuesCount < 0 || (valuesCount > 0 && !values)) return NVML_ERROR_INVALID_ARGUMENT;
   for (int i = 0; i < valuesCount; ++i) values[i].nvmlReturn = NVML_ERROR_NOT_SUPPORTED;
-  return NVML_SUCCESS;
-}
-// The inforom that was read from the card verifies; a profile with none recorded
-// has nothing to verify.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceValidateInforom(nvmlDevice_t device) {
-  NVML_DEV(device);
-  if (nvml_facts(*d).inforom_image.empty()) return NVML_ERROR_NOT_SUPPORTED;
   return NVML_SUCCESS;
 }
 
@@ -372,13 +326,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceClearCpuAffinity(nvmlDevice_t device) {
 
 /* ---- NVLink ---- */
 
-// Nothing here is connected: the same NOT_SUPPORTED as the NVLink getters, after
-// the same checks.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceResetNvLinkErrorCounters(nvmlDevice_t device, unsigned int link) {
-  NVML_DEV(device);
-  if (const nvmlReturn_t rc = link_checked(*d, link); rc != NVML_SUCCESS) return rc;
-  return NVML_ERROR_NOT_SUPPORTED;
-}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceResetNvLinkUtilizationCounter(nvmlDevice_t device, unsigned int link,
                                                                  unsigned int counter) {
   NVML_DEV(device);

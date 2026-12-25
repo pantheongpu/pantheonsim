@@ -25,7 +25,6 @@ class SharedState {
 
   void* payload() { return payload_; }
   uint64_t* words() { return static_cast<uint64_t*>(payload_); }
-  size_t word_count() const { return words_; }
 
  private:
   int fd_ = -1;

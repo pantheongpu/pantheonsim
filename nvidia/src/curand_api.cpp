@@ -17,17 +17,23 @@
 // full, and the unscrambled ones produce NVIDIA's integers and uniforms bit
 // for bit (see "Sobol' sequences" below).
 #include <curand.h>
+#include <curand_discrete.h>
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
 
 #include <cuda_runtime.h>
+
+#include "capture_defer.hpp"
+#include "host_parallel.hpp"
 
 namespace {
 
@@ -43,6 +49,8 @@ struct Generator {
   unsigned long long counter = 0;
   curandOrdering_t ordering = CURAND_ORDERING_PSEUDO_DEFAULT;   // kept; see curandSetGeneratorOrdering
   unsigned dims = 1;   // a quasirandom generator's dimensions
+  cudaStream_t stream = nullptr;   // curandSetStream
+  bool host = false;   // curandCreateGeneratorHost: the output pointer is host memory, and nothing is a stream's
 
   bool quasi() const { return type >= CURAND_RNG_QUASI_DEFAULT; }
   bool quasi64() const { return type == CURAND_RNG_QUASI_SOBOL64 || type == CURAND_RNG_QUASI_SCRAMBLED_SOBOL64; }
@@ -59,6 +67,41 @@ bool valid(curandGenerator_t g) {
   return g && g_gens.count(reinterpret_cast<Generator*>(g));
 }
 
+// On a capturing stream a generate call is recorded, not made. Measured on an RTX 3060 (cuRAND 13): the
+// capture takes its place in the generator's stream -- the next eager call carries on after it -- the
+// first launch of the graph draws exactly what an eager call would have at that point, the launches
+// after it draw other numbers (a pseudorandom generator's state moves on in device memory, apart from the
+// position the host sees), and a quasirandom generator repeats the same points at every launch. Here the
+// later launches of a pseudorandom generator draw from a far part of the same stream. The generator has to
+// outlive the graph.
+template <class Call>
+bool record_generate(curandGenerator_t gen, size_t n, Call call) {
+  auto* g = reinterpret_cast<Generator*>(gen);
+  if (g->host || !vgpu_capture::stream_capturing(g->stream)) return false;
+  struct Replay {
+    unsigned long long c0 = 0, launches = 0;
+  };
+  auto state = std::make_shared<Replay>();
+  state->c0 = g->counter;
+  const bool quasi = g->quasi();
+  const unsigned long long consumed = quasi ? n / g->dims : n;
+  constexpr unsigned long long kFar = 1ull << 48;
+  if (!vgpu_record_host_op_if_capturing(g->stream, [g, state, consumed, quasi, call] {
+        const unsigned long long saved = g->counter;
+        g->counter = quasi || state->launches == 0 ? state->c0 : kFar + (state->launches - 1) * consumed;
+        call();
+        g->counter = saved;
+        ++state->launches;
+      }))
+    return false;
+  g->counter += consumed;
+  return true;
+}
+#define VGPU_RECORD_IF_CAPTURING(gen, n, call) \
+  do {                                         \
+    if (record_generate((gen), (n), [=] { (void)(call); })) return CURAND_STATUS_SUCCESS; \
+  } while (0)
+
 // Philox-style counter-based bijection. Counter-based generation is what makes
 // this reproducible without carrying hidden state: value i depends only on
 // (seed, offset + i).
@@ -73,6 +116,20 @@ inline uint32_t draw32(uint64_t seed, uint64_t index) {
   return static_cast<uint32_t>(mix(seed ^ mix(index)) >> 32);
 }
 
+// Calls fn(begin, end) over [0, n) in pieces on as many threads as the work warrants. Value i of every generator below depends
+// only on (seed, offset + counter + i), so the pieces are independent and the numbers are the same whatever the split.
+// `cost` is a rough number of nanoseconds per element.
+template <class Fn>
+void for_pieces(size_t n, unsigned cost, Fn&& fn) {
+  constexpr size_t kPiece = 1 << 14;
+  const int64_t pieces = static_cast<int64_t>((n + kPiece - 1) / kPiece);
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(n) * cost, pieces, 2000000);
+  vgpu::hostpar::parallel_for(threads, pieces, [&](int64_t p) {
+    const size_t b = static_cast<size_t>(p) * kPiece;
+    fn(b, std::min(n, b + kPiece));
+  });
+}
+
 // (0, 1] like cuRAND: never returns 0, may return 1.
 inline float uniform_float(uint32_t r) {
   return (static_cast<float>(r) + 1.0f) * 2.3283064e-10f;
@@ -81,9 +138,18 @@ inline double uniform_double(uint64_t r) {
   return (static_cast<double>(r >> 11) + 1.0) * (1.0 / 9007199254740992.0);
 }
 
+// A generator's output goes where its caller pointed: device memory, or host memory for a host generator.
 template <class T>
-void store(void* dev, const std::vector<T>& host) {
-  if (!host.empty()) cudaMemcpy(dev, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
+void store(const Generator* g, void* dst, const std::vector<T>& host) {
+  if (host.empty()) return;
+  if (g->host) std::memcpy(dst, host.data(), host.size() * sizeof(T));
+  else cudaMemcpy(dst, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice);
+}
+template <class T>
+void load(const Generator* g, std::vector<T>& host, const void* src) {
+  if (host.empty()) return;
+  if (g->host) std::memcpy(host.data(), src, host.size() * sizeof(T));
+  else cudaMemcpy(host.data(), src, host.size() * sizeof(T), cudaMemcpyDeviceToHost);
 }
 
 // ---- Sobol' direction vectors ----
@@ -228,14 +294,35 @@ curandStatus_t quasi_fill(Generator* g, T* out, size_t n, F&& convert) {
   if (n % g->dims) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
   const size_t per = n / g->dims;
   std::vector<T> h(n);
-  for (unsigned d = 0; d < g->dims; ++d)
-    for (size_t k = 0; k < per; ++k) {
-      const uint64_t i = g->offset + g->counter + k;
-      h[d * per + k] = g->quasi64() ? convert(sobol_point<unsigned long long>(*g, d, i))
-                                    : convert(sobol_point<uint32_t>(*g, d, i));
-    }
+  // Point i of a dimension is the XOR of the direction vectors its Gray code picks, so the next point differs from this one by
+  // exactly one vector (that of the lowest set bit of the next index): each piece of a dimension starts with one point worked out
+  // whole and steps from it. Pieces are independent, so they go to the host's threads.
+  auto fill = [&](auto raw_tag) {
+    using Raw = decltype(raw_tag);
+    constexpr unsigned bits = sizeof(Raw) * 8;
+    const std::vector<Raw>& v = direction_table<Raw>(g->scrambled());
+    constexpr size_t kPiece = 1 << 14;
+    const size_t pieces_per_dim = (per + kPiece - 1) / kPiece;
+    const int64_t items = static_cast<int64_t>(pieces_per_dim * g->dims);
+    const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(n) * 12, items, 2000000);
+    vgpu::hostpar::parallel_for(threads, items, [&](int64_t it) {
+      const unsigned d = static_cast<unsigned>(it / static_cast<int64_t>(pieces_per_dim));
+      const size_t k0 = static_cast<size_t>(it % static_cast<int64_t>(pieces_per_dim)) * kPiece, k1 = std::min(per, k0 + kPiece);
+      const Raw* vd = v.data() + static_cast<size_t>(d) * bits;
+      uint64_t i = g->offset + g->counter + k0;
+      Raw x = sobol_point<Raw>(*g, d, i);
+      h[d * per + k0] = convert(x);
+      for (size_t k = k0 + 1; k < k1; ++k) {
+        ++i;
+        x ^= vd[__builtin_ctzll(i)];
+        h[d * per + k] = convert(x);
+      }
+    });
+  };
+  if (g->quasi64()) fill(static_cast<unsigned long long>(0));
+  else fill(static_cast<uint32_t>(0));
   g->counter += per;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
@@ -279,6 +366,127 @@ double normal_quantile(double p) {
   return x - u / (1 + x * u / 2);
 }
 
+// ---- Poisson ----
+//
+// What an RTX 3060's cuRAND 13 does, measured (pantheonsim #629; nvidia/docs/libraries.md, "cuRAND Poisson"):
+//  * curandCreatePoissonDistribution builds, for lambda below 2000, the Marsaglia-Tsang-Wang square histogram
+//    (method CURAND_M2) that curand_discrete in curand_poisson.h reads; from 2000 on it stores mean and standard
+//    deviation instead (CURAND_DISCRETE_GAUSS).
+//  * curandGeneratePoisson on a pseudorandom generator, below lambda 2000, is that histogram looked up with the
+//    generator's own 32-bit integers, one per value -- curandGenerate's at the same positions.
+//  * on a 32-bit Sobol' generator: the histogram below lambda 10, the inversion of curand_poisson.h
+//    (_curand_poisson_ITR_double, on a (0, 1] uniform) up to 8000, and above that lambda + sqrt(lambda) * (the float normal
+//    curandGenerateNormal gives at that point), rounded; on a 64-bit Sobol' generator the inversion below 2000
+//    and the rounded normal from there.
+// The histogram here is built the way the card's is (its range, its aliases, the same order of filling): the
+// aliases equal the card's for every lambda tried, and the cut-offs differ from its in the last bits only, which
+// no 32-bit integer's uniform falls between. So a Sobol' generator's Poisson integers are the card's, and device
+// code that calls curand_discrete with this histogram draws what it draws on the card.
+constexpr double kPoissonGaussFrom = 2000.0;   // curandCreatePoissonDistribution: a normal from here on
+
+bool poisson_lambda_ok(double lambda) { return lambda > 0 && lambda <= 400000.0; }   // NaN fails too
+
+struct PoissonHistogram {
+  unsigned shift = 0;
+  std::vector<double> V;     // cut-off of each column, on the uniform's own scale
+  std::vector<unsigned> K;   // the column's alias, from shift
+};
+
+// The values whose probability is not 0 in double precision (exp of the log of the pmf), and the square histogram
+// of them: each column holds 1/n of the mass; a column below that (scanning upwards, again until none is left)
+// is topped up from the highest-numbered column above it, which moves on once it falls below 1/n itself.
+PoissonHistogram poisson_histogram(double lambda) {
+  auto pmf = [lambda](unsigned k) { return std::exp(k * std::log(lambda) - lambda - std::lgamma(k + 1.0)); };
+  unsigned lo = 0;
+  while (pmf(lo) == 0) ++lo;
+  unsigned hi = lo;
+  while (pmf(hi + 1) > 0) ++hi;
+  PoissonHistogram h;
+  h.shift = lo;
+  const unsigned n = hi - lo + 1;
+  std::vector<double> p(n);
+  for (unsigned i = 0; i < n; ++i) p[i] = pmf(lo + i);
+  const double a = 1.0 / n;
+  h.V.resize(n);
+  h.K.resize(n);
+  for (unsigned i = 0; i < n; ++i) {
+    h.V[i] = (i + 1) * a;
+    h.K[i] = i;
+  }
+  std::vector<unsigned> large;
+  for (unsigned i = 0; i < n; ++i)
+    if (!(p[i] < a)) large.push_back(i);
+  std::vector<char> done(n, 0);
+  for (bool moved = true; moved && !large.empty();) {
+    moved = false;
+    for (unsigned i = 0; i < n && !large.empty(); ++i) {
+      if (done[i] || !(p[i] < a)) continue;
+      const unsigned g = large.back();
+      h.K[i] = g;
+      h.V[i] = i * a + p[i];
+      done[i] = 1;
+      moved = true;
+      p[g] = p[g] - (a - p[i]);
+      if (p[g] < a) large.pop_back();
+    }
+  }
+  for (unsigned g : large) h.V[g] = g * a + p[g];
+  return h;
+}
+
+// _curand_M2_double: column floor(n u) of the uniform (0, 1] the integer gives. The card's u can be exactly 1 (for
+// 0xffffffff), which reads one column past the table there; here it takes the last column.
+inline unsigned poisson_m2(const PoissonHistogram& h, uint32_t x) {
+  const double u = x * 2.3283064365386963e-10 + 2.3283064365386963e-10;
+  const unsigned n = static_cast<unsigned>(h.V.size());
+  unsigned j = static_cast<unsigned>(std::floor(n * u));
+  if (j >= n) j = n - 1;
+  return h.shift + (u < h.V[j] ? j : h.K[j]);
+}
+
+// _curand_poisson_ITR_double -- but on the uniform in (0, 1] of _curand_uniform_double, which is what the card's
+// library feeds it (measured: a million Sobol' points each, 32- and 64-bit, lambda 10 to 7999, all equal; the
+// header's (0, 1) form differs in the far tails). For a uniform of exactly 1, which q may never pass (not measured on
+// the card), the walk stops where p has run out; that changes nothing else.
+inline unsigned poisson_itr(double u, double lambda) {
+  double p = 1.0, q = 1.0;
+  unsigned k = 0;
+  int step = 0;
+  do {
+    const double L = lambda > step + 500.0 ? std::exp(-500.0) : std::exp(static_cast<double>(step) - lambda);
+    p *= L;
+    q *= L;
+    step += 500;
+    while (u > q) {
+      ++k;
+      p *= lambda / static_cast<double>(k);
+      q += p;
+      if (p == 0) break;
+    }
+  } while (static_cast<double>(step) < lambda);
+  return k;
+}
+inline double uniform_01(uint32_t x) { return x * 2.3283064365386963e-10 + 2.3283064365386963e-10; }
+inline double uniform_01(unsigned long long x) {
+  return static_cast<double>(x >> 11) * 1.1102230246251565e-16 + 1.1102230246251565e-16 / 2.0;
+}
+inline double excluding_one(uint32_t x) { return x * 2.3283064365386963e-10 + 2.3283064365386963e-10 / 2.0; }
+inline unsigned poisson_from_normal(double lambda, double z) {
+  return static_cast<unsigned>(std::sqrt(lambda) * z + lambda + 0.5);
+}
+
+// The device-memory image of a curandDiscreteDistribution_st and what it points to, as curand_discrete reads them,
+// with the host copies the host_* fields name.
+struct PoissonDistribution {
+  void* device = nullptr;
+  curandDiscreteDistribution_st host_dist{};
+  curandDistributionM2Shift_st host_m2{};
+  curandHistogramM2_st host_hist{};
+  std::vector<double> V;
+  std::vector<unsigned> K;
+};
+std::map<void*, std::unique_ptr<PoissonDistribution>> g_dists;   // under g_mu, by the device pointer the caller holds
+
 }  // namespace
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
@@ -298,8 +506,12 @@ VGPU_EXPORT curandStatus_t curandCreateGenerator(curandGenerator_t* gen, curandR
                          "from NVIDIA's -- see nvidia/docs/libraries.md)\n");
   return CURAND_STATUS_SUCCESS;
 }
+// The same generators, run on the CPU: the output goes to host memory, and the numbers are the device
+// generator's for the same seed and offset (MersenneTwisterGP11213 compares one with the other).
 VGPU_EXPORT curandStatus_t curandCreateGeneratorHost(curandGenerator_t* g, curandRngType_t t) {
-  return curandCreateGenerator(g, t);
+  const curandStatus_t rc = curandCreateGenerator(g, t);
+  if (rc == CURAND_STATUS_SUCCESS) reinterpret_cast<Generator*>(*g)->host = true;
+  return rc;
 }
 
 VGPU_EXPORT curandStatus_t curandDestroyGenerator(curandGenerator_t gen) {
@@ -401,8 +613,10 @@ VGPU_EXPORT curandStatus_t curandGetScrambleConstants64(unsigned long long** con
   return CURAND_STATUS_SUCCESS;
 }
 
-VGPU_EXPORT curandStatus_t curandSetStream(curandGenerator_t gen, cudaStream_t) {
-  return valid(gen) ? CURAND_STATUS_SUCCESS : CURAND_STATUS_NOT_INITIALIZED;
+VGPU_EXPORT curandStatus_t curandSetStream(curandGenerator_t gen, cudaStream_t stream) {
+  if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  reinterpret_cast<Generator*>(gen)->stream = stream;
+  return CURAND_STATUS_SUCCESS;
 }
 VGPU_EXPORT curandStatus_t curandGetVersion(int* version) {
   if (version) *version = CURAND_VERSION;
@@ -413,11 +627,14 @@ VGPU_EXPORT curandStatus_t curandGenerate(curandGenerator_t gen, unsigned int* o
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
   auto* g = reinterpret_cast<Generator*>(gen);
   if (g->quasi64()) return CURAND_STATUS_TYPE_ERROR;   // curandGenerateLongLong's
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerate(gen, out, n));
   if (g->quasi()) return quasi_fill(g, out, n, [](auto x) { return static_cast<unsigned int>(x); });
   std::vector<unsigned int> h(n);
-  for (size_t i = 0; i < n; ++i) h[i] = draw32(g->seed, g->offset + g->counter + i);
+  for_pieces(n, 4, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) h[i] = draw32(g->seed, g->offset + g->counter + i);
+  });
   g->counter += n;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
@@ -426,17 +643,21 @@ VGPU_EXPORT curandStatus_t curandGenerateLongLong(curandGenerator_t gen, unsigne
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
   auto* g = reinterpret_cast<Generator*>(gen);
   if (!g->quasi64()) return CURAND_STATUS_TYPE_ERROR;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateLongLong(gen, out, n));
   return quasi_fill(g, out, n, [](auto x) { return static_cast<unsigned long long>(x); });
 }
 
 VGPU_EXPORT curandStatus_t curandGenerateUniform(curandGenerator_t gen, float* out, size_t n) {
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
   auto* g = reinterpret_cast<Generator*>(gen);
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateUniform(gen, out, n));
   if (g->quasi()) return quasi_fill(g, out, n, [](auto x) { return quasi_float(x); });
   std::vector<float> h(n);
-  for (size_t i = 0; i < n; ++i) h[i] = uniform_float(draw32(g->seed, g->offset + g->counter + i));
+  for_pieces(n, 4, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) h[i] = uniform_float(draw32(g->seed, g->offset + g->counter + i));
+  });
   g->counter += n;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
@@ -444,12 +665,14 @@ VGPU_EXPORT curandStatus_t curandGenerateUniformDouble(curandGenerator_t gen, do
                                                        size_t n) {
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
   auto* g = reinterpret_cast<Generator*>(gen);
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateUniformDouble(gen, out, n));
   if (g->quasi()) return quasi_fill(g, out, n, [](auto x) { return quasi_double(x); });
   std::vector<double> h(n);
-  for (size_t i = 0; i < n; ++i)
-    h[i] = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i)));
+  for_pieces(n, 4, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) h[i] = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i)));
+  });
   g->counter += n;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
@@ -459,6 +682,8 @@ VGPU_EXPORT curandStatus_t curandGenerateUniformDouble(curandGenerator_t gen, do
 VGPU_EXPORT curandStatus_t curandGenerateNormal(curandGenerator_t gen, float* out, size_t n,
                                                 float mean, float stddev) {
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!reinterpret_cast<Generator*>(gen)->quasi() && n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateNormal(gen, out, n, mean, stddev));
   if (auto* q = reinterpret_cast<Generator*>(gen); q->quasi())
     return quasi_fill(q, out, n, [&](auto x) {
       return mean + stddev * static_cast<float>(normal_quantile(quasi_float(x)));
@@ -466,56 +691,250 @@ VGPU_EXPORT curandStatus_t curandGenerateNormal(curandGenerator_t gen, float* ou
   if (n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
   auto* g = reinterpret_cast<Generator*>(gen);
   std::vector<float> h(n);
-  for (size_t i = 0; i < n; i += 2) {
-    float u1 = uniform_float(draw32(g->seed, g->offset + g->counter + i));
-    float u2 = uniform_float(draw32(g->seed, g->offset + g->counter + i + 1));
-    float r = std::sqrt(-2.0f * std::log(u1)), theta = 6.2831853f * u2;
-    h[i] = mean + stddev * r * std::cos(theta);
-    h[i + 1] = mean + stddev * r * std::sin(theta);
-  }
+  // (Pieces are even in length, so a pair of normals is never split.)
+  for_pieces(n, 30, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; i += 2) {
+      float u1 = uniform_float(draw32(g->seed, g->offset + g->counter + i));
+      float u2 = uniform_float(draw32(g->seed, g->offset + g->counter + i + 1));
+      float r = std::sqrt(-2.0f * std::log(u1)), theta = 6.2831853f * u2;
+      h[i] = mean + stddev * r * std::cos(theta);
+      h[i + 1] = mean + stddev * r * std::sin(theta);
+    }
+  });
   g->counter += n;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
 VGPU_EXPORT curandStatus_t curandGenerateNormalDouble(curandGenerator_t gen, double* out, size_t n,
                                                       double mean, double stddev) {
   if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!reinterpret_cast<Generator*>(gen)->quasi() && n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateNormalDouble(gen, out, n, mean, stddev));
   if (auto* q = reinterpret_cast<Generator*>(gen); q->quasi())
     return quasi_fill(q, out, n, [&](auto x) { return mean + stddev * normal_quantile(quasi_double(x)); });
   if (n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
   auto* g = reinterpret_cast<Generator*>(gen);
   std::vector<double> h(n);
-  for (size_t i = 0; i < n; i += 2) {
-    double u1 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i)));
-    double u2 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i + 1)));
-    double r = std::sqrt(-2.0 * std::log(u1)), theta = 6.283185307179586 * u2;
-    h[i] = mean + stddev * r * std::cos(theta);
-    h[i + 1] = mean + stddev * r * std::sin(theta);
-  }
+  for_pieces(n, 40, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; i += 2) {
+      double u1 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i)));
+      double u2 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i + 1)));
+      double r = std::sqrt(-2.0 * std::log(u1)), theta = 6.283185307179586 * u2;
+      h[i] = mean + stddev * r * std::cos(theta);
+      h[i + 1] = mean + stddev * r * std::sin(theta);
+    }
+  });
   g->counter += n;
-  store(out, h);
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
 VGPU_EXPORT curandStatus_t curandGenerateLogNormal(curandGenerator_t gen, float* out, size_t n,
                                                    float mean, float stddev) {
+  if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!reinterpret_cast<Generator*>(gen)->quasi() && n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateLogNormal(gen, out, n, mean, stddev));
+  auto* g = reinterpret_cast<Generator*>(gen);
+  if (!g->quasi()) {
+    // Each normal (as the float it is) goes through exp in the same pass, instead of a pass over the stored normals.
+    std::vector<float> h(n);
+    for_pieces(n, 45, [&](size_t b, size_t e) {
+      for (size_t i = b; i < e; i += 2) {
+        float u1 = uniform_float(draw32(g->seed, g->offset + g->counter + i));
+        float u2 = uniform_float(draw32(g->seed, g->offset + g->counter + i + 1));
+        float r = std::sqrt(-2.0f * std::log(u1)), theta = 6.2831853f * u2;
+        const float n0 = mean + stddev * r * std::cos(theta);
+        const float n1 = mean + stddev * r * std::sin(theta);
+        h[i] = std::exp(n0);
+        h[i + 1] = std::exp(n1);
+      }
+    });
+    g->counter += n;
+    store(g, out, h);
+    return CURAND_STATUS_SUCCESS;
+  }
   curandStatus_t s = curandGenerateNormal(gen, out, n, mean, stddev);
   if (s != CURAND_STATUS_SUCCESS) return s;
   std::vector<float> h(n);
-  cudaMemcpy(h.data(), out, n * sizeof(float), cudaMemcpyDeviceToHost);
-  for (auto& v : h) v = std::exp(v);
-  store(out, h);
+  load(g, h, out);
+  for_pieces(n, 15, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) h[i] = std::exp(h[i]);
+  });
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
 }
 
 VGPU_EXPORT curandStatus_t curandGenerateLogNormalDouble(curandGenerator_t gen, double* out,
                                                          size_t n, double mean, double stddev) {
+  if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!reinterpret_cast<Generator*>(gen)->quasi() && n % 2) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGenerateLogNormalDouble(gen, out, n, mean, stddev));
+  auto* g = reinterpret_cast<Generator*>(gen);
+  if (!g->quasi()) {
+    std::vector<double> h(n);
+    for_pieces(n, 60, [&](size_t b, size_t e) {
+      for (size_t i = b; i < e; i += 2) {
+        double u1 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i)));
+        double u2 = uniform_double(mix(g->seed ^ mix(g->offset + g->counter + i + 1)));
+        double r = std::sqrt(-2.0 * std::log(u1)), theta = 6.283185307179586 * u2;
+        const double n0 = mean + stddev * r * std::cos(theta);
+        const double n1 = mean + stddev * r * std::sin(theta);
+        h[i] = std::exp(n0);
+        h[i + 1] = std::exp(n1);
+      }
+    });
+    g->counter += n;
+    store(g, out, h);
+    return CURAND_STATUS_SUCCESS;
+  }
   curandStatus_t s = curandGenerateNormalDouble(gen, out, n, mean, stddev);
   if (s != CURAND_STATUS_SUCCESS) return s;
   std::vector<double> h(n);
-  cudaMemcpy(h.data(), out, n * sizeof(double), cudaMemcpyDeviceToHost);
-  for (auto& v : h) v = std::exp(v);
-  store(out, h);
+  load(g, h, out);
+  for_pieces(n, 20, [&](size_t b, size_t e) {
+    for (size_t i = b; i < e; ++i) h[i] = std::exp(h[i]);
+  });
+  store(g, out, h);
   return CURAND_STATUS_SUCCESS;
+}
+
+// ---- Poisson (pantheonsim #629; see "Poisson" above) ----
+
+VGPU_EXPORT curandStatus_t curandCreatePoissonDistribution(double lambda, curandDiscreteDistribution_t* discrete_distribution) {
+  if (!discrete_distribution) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!poisson_lambda_ok(lambda)) return CURAND_STATUS_OUT_OF_RANGE;
+  auto d = std::make_unique<PoissonDistribution>();
+  const bool m2 = lambda < kPoissonGaussFrom;
+  if (m2) {
+    PoissonHistogram h = poisson_histogram(lambda);
+    d->V = std::move(h.V);
+    d->K = std::move(h.K);
+    d->host_m2.shift = h.shift;
+    d->host_m2.length = static_cast<unsigned>(d->V.size());
+  }
+  // One allocation: the distribution, the M2 record, the histogram record, then K and V.
+  const size_t n = d->V.size();
+  const size_t o_m2 = 64, o_hist = 128, o_k = 192, o_v = o_k + ((n * sizeof(unsigned) + 63) / 64) * 64;
+  const size_t bytes = m2 ? o_v + n * sizeof(double) : o_m2;
+  if (cudaMalloc(&d->device, bytes) != cudaSuccess) return CURAND_STATUS_ALLOCATION_FAILED;
+  char* base = static_cast<char*>(d->device);
+  curandDiscreteDistribution_st dev{};
+  dev.self_host_ptr = &d->host_dist;
+  dev.method = m2 ? CURAND_M2 : CURAND_DISCRETE_GAUSS;
+  dev.mean = m2 ? 0.0 : lambda;
+  dev.stddev = m2 ? 0.0 : std::sqrt(lambda);
+  std::vector<char> image(bytes, 0);
+  if (m2) {
+    curandHistogramM2_st hist{};
+    hist.V = reinterpret_cast<curandHistogramM2V_t>(base + o_v);
+    hist.K = reinterpret_cast<curandHistogramM2K_t>(base + o_k);
+    hist.host_V = d->V.data();
+    hist.host_K = d->K.data();
+    d->host_hist = hist;   // the host copy points at the host arrays
+    d->host_hist.V = hist.host_V;
+    d->host_hist.K = hist.host_K;
+    curandDistributionM2Shift_st m{};
+    m.histogram = reinterpret_cast<curandHistogramM2_t>(base + o_hist);
+    m.host_histogram = &d->host_hist;
+    m.shift = d->host_m2.shift;
+    m.length = d->host_m2.length;
+    d->host_m2.histogram = &d->host_hist;
+    d->host_m2.host_histogram = &d->host_hist;
+    dev.M2 = reinterpret_cast<curandDistributionM2Shift_t>(base + o_m2);
+    dev.host_M2 = &d->host_m2;
+    std::memcpy(image.data() + o_m2, &m, sizeof m);
+    std::memcpy(image.data() + o_hist, &hist, sizeof hist);
+    std::memcpy(image.data() + o_k, d->K.data(), n * sizeof(unsigned));
+    std::memcpy(image.data() + o_v, d->V.data(), n * sizeof(double));
+  }
+  std::memcpy(image.data(), &dev, sizeof dev);
+  d->host_dist = dev;
+  d->host_dist.M2 = m2 ? &d->host_m2 : nullptr;
+  if (cudaMemcpy(d->device, image.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    cudaFree(d->device);
+    return CURAND_STATUS_INITIALIZATION_FAILED;
+  }
+  *discrete_distribution = static_cast<curandDiscreteDistribution_t>(d->device);
+  std::lock_guard<std::mutex> lock(g_mu);
+  void* key = d->device;
+  g_dists[key] = std::move(d);
+  return CURAND_STATUS_SUCCESS;
+}
+
+VGPU_EXPORT curandStatus_t curandDestroyDistribution(curandDiscreteDistribution_t discrete_distribution) {
+  std::unique_ptr<PoissonDistribution> d;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    auto it = g_dists.find(discrete_distribution);
+    if (it == g_dists.end()) return CURAND_STATUS_NOT_INITIALIZED;
+    d = std::move(it->second);
+    g_dists.erase(it);
+  }
+  cudaFree(d->device);
+  return CURAND_STATUS_SUCCESS;
+}
+
+// One unsigned int per value, from the generator's numbers at the positions curandGenerate would use (n of them,
+// or n / dimensions points of a quasirandom generator), by the rule the card follows for that generator and lambda.
+VGPU_EXPORT curandStatus_t curandGeneratePoisson(curandGenerator_t gen, unsigned int* out, size_t n, double lambda) {
+  if (!valid(gen)) return CURAND_STATUS_NOT_INITIALIZED;
+  if (!poisson_lambda_ok(lambda)) return CURAND_STATUS_OUT_OF_RANGE;
+  auto* g = reinterpret_cast<Generator*>(gen);
+  if (g->quasi() && n % g->dims) return CURAND_STATUS_LENGTH_NOT_MULTIPLE;
+  VGPU_RECORD_IF_CAPTURING(gen, n, curandGeneratePoisson(gen, out, n, lambda));
+  if (g->quasi()) {
+    const bool wide = g->quasi64();
+    const bool table = !wide && lambda < 10.0;
+    const bool normal = wide ? lambda >= kPoissonGaussFrom : lambda > 8000.0;
+    PoissonHistogram h;
+    if (table) h = poisson_histogram(lambda);
+    return quasi_fill(g, out, n, [&](auto x) -> unsigned int {
+      if (table) return poisson_m2(h, static_cast<uint32_t>(x));
+      if (normal) return poisson_from_normal(lambda, static_cast<float>(normal_quantile(quasi_float(x))));
+      return poisson_itr(uniform_01(x), lambda);
+    });
+  }
+  std::vector<unsigned int> h(n);
+  if (lambda < kPoissonGaussFrom) {
+    const PoissonHistogram t = poisson_histogram(lambda);
+    for_pieces(n, 6, [&](size_t b, size_t e) {
+      for (size_t i = b; i < e; ++i) h[i] = poisson_m2(t, draw32(g->seed, g->offset + g->counter + i));
+    });
+  } else {
+    // The card's own normal here is none of its normal generators' (measured); the generator's integer at the
+    // position, through the normal quantile, gives the same distribution.
+    for_pieces(n, 30, [&](size_t b, size_t e) {
+      for (size_t i = b; i < e; ++i)
+        h[i] = poisson_from_normal(lambda, normal_quantile(excluding_one(draw32(g->seed, g->offset + g->counter + i))));
+    });
+  }
+  g->counter += n;
+  store(g, out, h);
+  return CURAND_STATUS_SUCCESS;
+}
+
+// "Just for internal usage" in curand.h. The card takes only CURAND_DEVICE_API and CURAND_3RD and answers
+// CURAND_STATUS_INTERNAL_ERROR to every other method; both are curandGeneratePoisson here.
+VGPU_EXPORT curandStatus_t curandGeneratePoissonMethod(curandGenerator_t gen, unsigned int* out, size_t n, double lambda,
+                                                       curandMethod_t method) {
+  if (method != CURAND_DEVICE_API && method != CURAND_3RD) return CURAND_STATUS_INTERNAL_ERROR;
+  return curandGeneratePoisson(gen, out, n, lambda);
+}
+
+// The card's cuRAND sets up a device generator's states here; these generators have none to set up.
+VGPU_EXPORT curandStatus_t curandGenerateSeeds(curandGenerator_t gen) {
+  return valid(gen) ? CURAND_STATUS_SUCCESS : CURAND_STATUS_NOT_INITIALIZED;
+}
+
+// MAJOR_VERSION, MINOR_VERSION and PATCH_LEVEL of the headers built against (10, 4, 0 for CUDA 13.0), as the card's
+// library answers; anything else is OUT_OF_RANGE. (The card's crashes on a null value pointer.)
+VGPU_EXPORT curandStatus_t curandGetProperty(libraryPropertyType type, int* value) {
+  if (!value) return CURAND_STATUS_OUT_OF_RANGE;
+  switch (type) {
+    case MAJOR_VERSION: *value = CURAND_VER_MAJOR; return CURAND_STATUS_SUCCESS;
+    case MINOR_VERSION: *value = CURAND_VER_MINOR; return CURAND_STATUS_SUCCESS;
+    case PATCH_LEVEL: *value = CURAND_VER_PATCH; return CURAND_STATUS_SUCCESS;
+    default: return CURAND_STATUS_OUT_OF_RANGE;
+  }
 }

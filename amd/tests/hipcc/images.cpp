@@ -12,7 +12,9 @@
 //     hipTexObjectCreate), pitched memory through tex2D;
 //   - 3D, 2D layered and 1D layered arrays, with hipMemcpy3D into them and
 //     hipMemcpy3DBatchAsync between them;
-//   - gathers, and surfaces written and read;
+//   - gathers, and surfaces written and read (gfx90a, MI200, has one sample
+//     instruction, image_sample: the compiler drops explicit levels of
+//     detail and gathers there, so those two checks do not run on it);
 //   - the copies to and from arrays, and what the API answers about them.
 #include <hip/hip_runtime.h>
 
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -151,6 +154,10 @@ int main() {
   report("image support and texture limits", (images != 1) + (p.maxTexture2D[0] != 16384) +
                                                  (p.maxTexture3D[2] != 8192) + (p.textureAlignment != 256),
          4);
+  // The MI200 guide (12.15, IMAGE_SAMPLE): "This is the only sample instruction supported on this ASIC". There is no
+  // image_sample_l or image_gather4, and hipcc drops tex2DLod and tex2Dgather from the kernels it builds for it (they
+  // are empty), so a result left in the output buffer by an earlier check would pass for them.
+  const bool mi200 = std::strncmp(p.gcnArchName, "gfx90a", 6) == 0;
 
   // ---- A 2D float array, sampled every way ----
   std::vector<float> texels(W * H);
@@ -217,13 +224,15 @@ int main() {
     for (int i = 0; i < n; ++i) wrong += r[i] != f2d(i % W, i / W);
     report("point samples at texel centers", wrong, 2 * n);
     // An explicit level of detail with no mipmaps reads the only level.
-    for (int i = 0; i < n; ++i) at[i] = make_float2((i % W + 0.5f) / W, (i / W + 0.5f) / H);
-    (void)hipMemcpy(d_at, at.data(), n * sizeof(float2), hipMemcpyHostToDevice);
-    sample2d_lod<<<1, 64>>>(tn, d_at, d_out, n);
-    r = host_copy(d_out, n);
-    wrong = 0;
-    for (int i = 0; i < n; ++i) wrong += r[i] != f2d(i % W, i / W);
-    report("a level of detail with no mipmaps", wrong, n);
+    if (!mi200) {
+      for (int i = 0; i < n; ++i) at[i] = make_float2((i % W + 0.5f) / W, (i / W + 0.5f) / H);
+      (void)hipMemcpy(d_at, at.data(), n * sizeof(float2), hipMemcpyHostToDevice);
+      sample2d_lod<<<1, 64>>>(tn, d_at, d_out, n);
+      r = host_copy(d_out, n);
+      wrong = 0;
+      for (int i = 0; i < n; ++i) wrong += r[i] != f2d(i % W, i / W);
+      report("a level of detail with no mipmaps", wrong, n);
+    }
     CHECK(hipDestroyTextureObject(tn));
     CHECK(hipDestroyTextureObject(tu));
   }
@@ -276,6 +285,7 @@ int main() {
     }
     report("wrap, clamp, mirror and border", wrong, 4 * W);
   }
+  if (!mi200) {
   // Gathers: at each texel's bottom-right corner, the four texels around it.
   {
     hipTextureObject_t t = 0;
@@ -300,6 +310,7 @@ int main() {
     for (int i = 0; i < n; ++i) wrong += r[i].x != 1 || r[i].y != 1 || r[i].z != 1 || r[i].w != 1;
     report("gathers", wrong, 2 * n);
     CHECK(hipDestroyTextureObject(t));
+  }
   }
 
   // ---- 8-bit texels, as normalized floats and as integers ----
@@ -334,7 +345,15 @@ int main() {
     for (int i = 0; i < n; ++i)
       wrong += ri[i].x != px[i].x || ri[i].y != px[i].y || ri[i].z != px[i].z || ri[i].w != px[i].w;
     report("8-bit texels read as integers", wrong, n);
-    // sRGB: the color channels come back linear, alpha as it is.
+    // sRGB: the color channels come back linear, alpha as it is. A real
+    // gfx103x card converts approximately: an RX 6800 and an RX 6700 XT are
+    // within 2e-3 of the exact curve (about half an 8-bit step) where it is
+    // steepest, so there this allows 4e-3, still well under what leaving the
+    // channels unconverted would be off by (0.025 at the second texel). The
+    // simulator (VGPU_GPU set) and the other generations are held to the exact
+    // curve.
+    const bool real_gfx103x = std::strncmp(p.gcnArchName, "gfx103", 6) == 0 && !std::getenv("VGPU_GPU");
+    const float srgb_tolerance = real_gfx103x ? 4e-3f : 1e-5f;
     hipTextureObject_t ts = 0;
     d.readMode = hipReadModeNormalizedFloat;
     d.sRGB = 1;
@@ -347,8 +366,8 @@ int main() {
     };
     wrong = 0;
     for (int i = 0; i < n; ++i)
-      wrong += std::fabs(rs[i].x - linear(px[i].x)) > 1e-5f || std::fabs(rs[i].y - linear(px[i].y)) > 1e-5f ||
-               std::fabs(rs[i].z - linear(px[i].z)) > 1e-5f || std::fabs(rs[i].w - px[i].w / 255.0f) > 1e-6f;
+      wrong += std::fabs(rs[i].x - linear(px[i].x)) > srgb_tolerance || std::fabs(rs[i].y - linear(px[i].y)) > srgb_tolerance ||
+               std::fabs(rs[i].z - linear(px[i].z)) > srgb_tolerance || std::fabs(rs[i].w - px[i].w / 255.0f) > 1e-6f;
     report("8-bit sRGB texels read as linear floats", wrong, n);
     CHECK(hipDestroyTextureObject(ts));
     CHECK(hipDestroyTextureObject(tf));

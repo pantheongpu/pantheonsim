@@ -1,15 +1,23 @@
 #include "vgpu/ras.hpp"
 #include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <cerrno>
 #include <atomic>
 #include <thread>
 #include <mutex>
 #include <algorithm>
 #include <utility>
 #include "vgpu/runtime/runtime.hpp"
+#include "vgpu/runtime/memo.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <cstring>
 #include <cstdio>
 
@@ -18,6 +26,10 @@
 
 #include "vgpu/ptx/parser.hpp"
 #include "vgpu/sass/exec.hpp"
+#include "vgpu/exec/launch_env.hpp"
+#include "vgpu/host_stats.hpp"
+#include "vgpu/memory_backing.hpp"
+#include "vgpu/exec/lockstep.hpp"
 
 #include <map>
 #include <set>
@@ -48,7 +60,16 @@ int target_arch(const std::string& target) {
 // parsed, with the device functions it can reach, the first time it is
 // looked up. The module's declarations (globals, .shared, prototypes) are
 // parsed once, so its globals exist once, whichever kernels run.
-constexpr size_t kLazyModuleBytes = 2u << 20;   // below this, parse whole
+//
+// The threshold is not only about the giants. Parsing costs about 0.9 k host
+// instructions a byte, so a program whose module is 80 KB spends 14 ms of its
+// start parsing every kernel (77 M instructions on the PTX engine, 6.4 M lazily,
+// measured with the benchmark program's startup workload) to launch one or two
+// of them. Below 16 KiB the whole parse is under 3 ms and a module keeps the
+// stricter behaviour of the whole parse: a kernel the simulator cannot parse is
+// refused when the module loads, as the driver refuses bad PTX, instead of when
+// the kernel is first looked up.
+constexpr size_t kLazyModuleBytes = 16u << 10;   // below this, parse whole
 
 struct Piece {
   enum Kind { Header, Decl, Entry, Func } kind;
@@ -173,15 +194,27 @@ void digest_launch(const MemoryManager& mem, const std::string& name, const std:
       std::memcpy(&v, &a[i], 8);
       if (v && mem.find_allocation(v, &base, &size)) allocs[base] = size;
     }
+  // VGPU_KERNEL_DIGEST_DUMP=<directory>: also each allocation's bytes, as
+  // <launch>.<base> files, so `cmp` of two runs' files names the first byte
+  // that differs once the digest has named the kernel and the allocation.
+  static const char* const dump_dir = std::getenv("VGPU_KERNEL_DIGEST_DUMP");
   std::string line;
   std::vector<uint8_t> buf;
   for (const auto& [base, size] : allocs) {
+    FILE* dump = nullptr;
+    if (dump_dir && *dump_dir) {
+      char dn[512];
+      std::snprintf(dn, sizeof dn, "%s/%llu.%llx", dump_dir, static_cast<unsigned long long>(seq),
+                    static_cast<unsigned long long>(base));
+      dump = std::fopen(dn, "wb");
+    }
     uint64_t h = 0xcbf29ce484222325ull;   // FNV-1a
     uint64_t nans = 0, infs = 0;          // aligned words that are f32 NaNs and infinities: where one first appears
     for (uint64_t at = 0; at < size;) {
       const uint64_t n = std::min<uint64_t>(size - at, uint64_t{1} << 20);
       buf.resize(n);
       mem.read(base + at, buf.data(), n);
+      if (dump) std::fwrite(buf.data(), 1, n, dump);
       for (uint8_t c : buf) h = (h ^ c) * 0x100000001b3ull;
       for (uint64_t i = 0; i + 4 <= n; i += 4) {
         uint32_t v;
@@ -191,6 +224,7 @@ void digest_launch(const MemoryManager& mem, const std::string& name, const std:
       }
       at += n;
     }
+    if (dump) std::fclose(dump);
     char b[96];
     std::snprintf(b, sizeof b, " %llx:%016llx:nan%llu:inf%llu", static_cast<unsigned long long>(base),
                   static_cast<unsigned long long>(h), static_cast<unsigned long long>(nans), static_cast<unsigned long long>(infs));
@@ -202,6 +236,7 @@ void digest_launch(const MemoryManager& mem, const std::string& name, const std:
     std::fclose(f);
   }
 }
+
 
 }  // namespace
 
@@ -262,6 +297,9 @@ uint64_t Device::load_module(const std::string& ptx_src) {
       }
     }
     auto mod = std::make_shared<ptx::Module>(ptx::parse(lazy ? lazy->decls : ptx_src));
+    // A whole-program load has nothing to resolve an unsized extern variable against; the driver's ptxas refuses it.
+    if (!mod->unresolved_externs.empty())
+      throw Error::make(Err::PtxParse, "Unresolved extern variable '", mod->unresolved_externs.front(), "' in whole program compilation");
     if (lazy) {
       lazy->text = ptx_src;
       for (const auto& g : mod->globals)
@@ -295,59 +333,8 @@ uint64_t Device::load_module(const std::string& ptx_src) {
                         suffix == 'a' ? std::to_string(want / 10) + "." + std::to_string(want % 10)
                                       : std::to_string(want / 10) + ".x",
                         ", and this device is ", profile_.cc_major, ".", profile_.cc_minor);
-    LoadedModule lm;
-    lm.id = next_module_id_++;
-    // Materialize module .global variables into device memory.
-    for (const auto& g : mod->globals) {
-      uint64_t va = mem_.alloc(g.size);
-      if (!g.init.empty()) mem_.write(va, g.init.data(), g.init.size());
-      lm.symbols[g.name] = va;
-      lm.global_vas.push_back(va);
-    }
-    // Device functions get an address so a function pointer can be stored in a
-    // global, loaded and called. The address encodes the index, which is what
-    // an indirect call decodes to find the function again.
-    for (size_t i = 0; i < mod->funcs.size(); ++i)
-      lm.symbols[mod->funcs[i]->name] = kFuncVaBase + i * kFuncVaStride;
-    if (lazy)  // the same addresses, from the definitions' order in the text
-      for (size_t i = 0; i < lazy->func_order.size(); ++i)
-        lm.symbols[lazy->func_order[i]] = kFuncVaBase + i * kFuncVaStride;
-    // Kernels too, which is what a device-side launch names its child by.
-    // Addresses are never reused, so a stale one cannot name another kernel.
-    for (const auto& e : mod->entries) {
-      const uint64_t va = next_kernel_va_;
-      next_kernel_va_ += kKernelVaStride;
-      lm.symbols[e.name] = va;
-      lm.kernels.emplace_back(va, &e);
-    }
-    if (lazy)
-      for (const std::string& name : lazy->entry_order) {
-        const uint64_t va = next_kernel_va_;
-        next_kernel_va_ += kKernelVaStride;
-        lm.symbols[name] = va;
-        lm.kernels.emplace_back(va, nullptr);
-      }
-    // Second pass: a global initialised with another symbol's address can only
-    // be filled in once every global has one. A kernel's address is its
-    // entry in the kernel window; PTX that only uses it to carry a mangled
-    // name (which is what NVRTC's name expressions compile to) never
-    // dereferences it.
-    for (const auto& g : mod->globals) {
-      if (g.init_symbols.empty()) continue;
-      const uint64_t slot = lm.symbols[g.name];
-      for (const auto& si : g.init_symbols) {
-        auto it = lm.symbols.find(si.name);
-        const uint64_t target = it == lm.symbols.end() ? 0 : it->second;
-        const uint64_t room = g.size > si.offset ? g.size - si.offset : 0;
-        const uint64_t bytes = room < sizeof(uint64_t) ? room : sizeof(uint64_t);
-        if (bytes) mem_.write(slot + si.offset, &target, bytes);
-      }
-    }
-    lm.mod = std::move(mod);
-    lm.lazy = std::move(lazy);
-    uint64_t id = lm.id;
-    modules_.push_back(std::move(lm));
-    return id;
+    const memo::Hash128 code = memo::hash_bytes(ptx_src.data(), ptx_src.size());
+    return install_module(std::move(mod), std::move(lazy), &code);
   } catch (const Error& e) {
     if (e.code() == Err::UnsupportedPtx)
       throw Error::make(e.code(), e.message(), "\n  GPU profile: ", profile_.id);
@@ -355,10 +342,93 @@ uint64_t Device::load_module(const std::string& ptx_src) {
   }
 }
 
+// Gives a parsed (or built) module its device memory and addresses and records it: the part of loading that does not
+// depend on where the module came from. `lazy` is a lazily parsed module's bookkeeping, null for the others.
+uint64_t Device::install_module(std::shared_ptr<ptx::Module> mod, std::shared_ptr<LazyModule> lazy, const memo::Hash128* code) {
+  LoadedModule lm;
+  lm.id = next_module_id_++;
+  // Materialize module .global variables into device memory.
+  for (const auto& g : mod->globals) {
+    uint64_t va = mem_.alloc(g.size);
+    if (!g.init.empty()) mem_.write(va, g.init.data(), g.init.size());
+    lm.symbols[g.name] = va;
+    lm.global_vas.push_back(va);
+  }
+  // Device functions get an address so a function pointer can be stored in a
+  // global, loaded and called. The address encodes the index, which is what
+  // an indirect call decodes to find the function again.
+  for (size_t i = 0; i < mod->funcs.size(); ++i)
+    lm.symbols[mod->funcs[i]->name] = kFuncVaBase + i * kFuncVaStride;
+  if (lazy)  // the same addresses, from the definitions' order in the text
+    for (size_t i = 0; i < lazy->func_order.size(); ++i)
+      lm.symbols[lazy->func_order[i]] = kFuncVaBase + i * kFuncVaStride;
+  // Kernels too, which is what a device-side launch names its child by.
+  // Addresses are never reused, so a stale one cannot name another kernel.
+  for (const auto& e : mod->entries) {
+    const uint64_t va = next_kernel_va_;
+    next_kernel_va_ += kKernelVaStride;
+    lm.symbols[e.name] = va;
+    lm.kernels.emplace_back(va, &e);
+  }
+  if (lazy)
+    for (const std::string& name : lazy->entry_order) {
+      const uint64_t va = next_kernel_va_;
+      next_kernel_va_ += kKernelVaStride;
+      lm.symbols[name] = va;
+      lm.kernels.emplace_back(va, nullptr);
+    }
+  // Second pass: a global initialised with another symbol's address can only
+  // be filled in once every global has one. A kernel's address is its
+  // entry in the kernel window; PTX that only uses it to carry a mangled
+  // name (which is what NVRTC's name expressions compile to) never
+  // dereferences it.
+  for (const auto& g : mod->globals) {
+    if (g.init_symbols.empty()) continue;
+    const uint64_t slot = lm.symbols[g.name];
+    for (const auto& si : g.init_symbols) {
+      auto it = lm.symbols.find(si.name);
+      const uint64_t target = it == lm.symbols.end() ? 0 : it->second;
+      const uint64_t room = g.size > si.offset ? g.size - si.offset : 0;
+      const uint64_t bytes = room < sizeof(uint64_t) ? room : sizeof(uint64_t);
+      if (bytes) mem_.write(slot + si.offset, &target, bytes);
+    }
+  }
+  lm.mod = std::move(mod);
+  lm.lazy = std::move(lazy);
+  uint64_t id = lm.id;
+  modules_.push_back(std::move(lm));
+  module_index_[id] = std::prev(modules_.end());
+  {
+    std::lock_guard<std::mutex> g(memo_modules_mu_);
+    MemoModule mm;
+    if (code) mm.code = *code, mm.ok = true;
+    memo_modules_[&modules_.back().symbols] = std::move(mm);
+  }
+  forget_kernel_table();
+  return id;
+}
+
+// A module a frontend built with ptx::ModuleBuilder (no PTX text, so no .target to check against the device).
+uint64_t Device::load_built_module(ptx::Module module) {
+  return install_module(std::make_shared<ptx::Module>(std::move(module)), nullptr);
+}
+
 uint64_t Device::load_cubin(const uint8_t* image, size_t size) {
   std::shared_ptr<sass::Module> sm = sass::load(image, size, mem_, profile_);
   auto mod = std::make_shared<ptx::Module>();
   mod->target = "sm_" + std::to_string(sm->sm);
+  // From sm_90 ptxas puts the driver's reserved shared memory (1 KiB) inside
+  // each kernel's own .nv.shared section -- a kernel with none of its own has
+  // 0x400 there, whether CUDA 12.0 built it or CUDA 13 (which also adds a
+  // .nv.shared.reserved.0 section beside it) -- where before sm_90 the
+  // section is the kernel's static shared memory alone. The profile adds
+  // that reservation to every block itself (reserved_smem_per_block), so the
+  // kernel's static size, for occupancy, the per-block limit and
+  // cudaFuncGetAttributes, leaves it out, as the kernel's PTX does; counted
+  // twice, a block asking for the most shared memory the part allows (as
+  // CUTLASS's Hopper kernels do) could not be placed. Dynamic shared memory
+  // still starts past the whole section.
+  const uint32_t in_section = sm->sm >= 90 ? profile_.reserved_smem_per_block() : 0;
   for (const sass::CubinKernel& k : sm->cubin.kernels) {
     ptx::EntryFn e;
     e.name = k.name;
@@ -380,8 +450,9 @@ uint64_t Device::load_cubin(const uint8_t* image, size_t size) {
       end = p.offset + p.size;
       e.params.push_back(d);
     }
-    e.static_shared_size = static_cast<uint32_t>(k.shared_bytes);
-    e.dynamic_shared_offset = e.static_shared_size;
+    const uint32_t section = static_cast<uint32_t>(k.shared_bytes);
+    e.static_shared_size = section >= in_section ? section - in_section : section;
+    e.dynamic_shared_offset = section;
     e.local_frame_size = std::max(k.frame_size, k.min_stack);
     if (k.max_threads) e.max_ntid = {k.max_threads, 1, 1};
     e.req_cluster = k.cluster;
@@ -401,10 +472,19 @@ uint64_t Device::load_cubin(const uint8_t* image, size_t size) {
     lm.symbols[e.name] = va;
     lm.kernels.emplace_back(va, &e);
   }
+  for (size_t i = 0; i < mod->entries.size(); ++i) lm.entry_index.emplace(mod->entries[i].name, i);   // the first of a name stays
   lm.mod = std::move(mod);
   lm.sass = std::move(sm);
   const uint64_t id = lm.id;
   modules_.push_back(std::move(lm));
+  module_index_[id] = std::prev(modules_.end());
+  {
+    std::lock_guard<std::mutex> g(memo_modules_mu_);
+    MemoModule mm;
+    mm.code = memo::hash_bytes(image, size), mm.ok = true;
+    memo_modules_[&modules_.back().symbols] = std::move(mm);
+  }
+  forget_kernel_table();
   return id;
 }
 
@@ -419,22 +499,27 @@ void Device::reset() {
 }
 
 void Device::unload_module(uint64_t module_id) {
-  for (auto it = modules_.begin(); it != modules_.end(); ++it) {
-    if (it->id == module_id) {
-      for (uint64_t va : it->global_vas) mem_.free(va);
-      if (it->sass) sass::unload(*it->sass, mem_);
-      modules_.erase(it);
-      return;
-    }
+  const auto found = module_index_.find(module_id);
+  if (found == module_index_.end())
+    throw Error::make(Err::NotFound, "module handle ", module_id, " is not loaded on device ", ordinal_);
+  const auto it = found->second;
+  for (uint64_t va : it->global_vas) mem_.free(va);
+  if (it->sass) sass::unload(*it->sass, mem_);
+  {
+    std::lock_guard<std::mutex> g(memo_modules_mu_);
+    memo_modules_.erase(&it->symbols);
   }
-  throw Error::make(Err::NotFound, "module handle ", module_id, " is not loaded on device ", ordinal_);
+  if (memo_) memo_->forget_kernels();
+  module_index_.erase(found);
+  modules_.erase(it);
+  unload_epoch_.fetch_add(1, std::memory_order_release);
+  forget_kernel_table();
 }
 
 int Device::module_arch(uint64_t module_id) const {
-  for (const auto& lm : modules_) {
-    if (lm.id != module_id) continue;
+  if (const LoadedModule* lm = find_module(module_id)) {
     // ".target sm_86" -- and it may carry more, as in ".target sm_86, debug".
-    const std::string& t = lm.mod->target;
+    const std::string& t = lm->mod->target;
     const size_t at = t.find("sm_");
     if (at == std::string::npos) return 0;
     int v = 0;
@@ -444,11 +529,47 @@ int Device::module_arch(uint64_t module_id) const {
   return 0;
 }
 
+namespace {
+// The constant memory a module's kernels share: the __constant__ variables (.const globals laid out in order with
+// their alignment; a cubin's .nv.constant3). A cubin's kernel has its own constants on top (.nv.constant2.<kernel>).
+template <class Module>
+uint64_t module_user_constants(const Module& lm) {
+  uint64_t total = 0;
+  if (lm.sass) {
+    if (const sass::CubinSection* user = lm.sass->cubin.section(".nv.constant3")) total = user->size;
+    return total;
+  }
+  for (const auto& g : lm.mod->globals) {
+    if (!g.is_const) continue;
+    const uint64_t align = std::max<uint64_t>(1, g.align);
+    total = (total + align - 1) / align * align + g.size;
+  }
+  return total;
+}
+template <class Module>
+uint64_t kernel_constants(const Module& lm, uint64_t user, const std::string& kernel) {
+  if (!lm.sass) return user;
+  const sass::CubinSection* mine = lm.sass->cubin.section(".nv.constant2." + kernel);
+  return user + (mine ? mine->size : 0);
+}
+}  // namespace
+
+uint64_t Device::module_const_bytes(uint64_t module_id, const std::string& kernel) const {
+  for (const auto& lm : modules_)
+    if (lm.id == module_id) return kernel_constants(lm, module_user_constants(lm), kernel);
+  return 0;
+}
+
 const ptx::EntryFn* Device::get_function(uint64_t module_id, const std::string& name) const {
-  for (auto& lm : modules_) {
-    if (lm.id != module_id) continue;
+  if (LoadedModule* found = find_module(module_id)) {
+    LoadedModule& lm = *found;
     if (lm.lazy) return lazy_function(lm, name);
-    const ptx::EntryFn* fn = lm.mod->find_entry(name);
+    const ptx::EntryFn* fn = nullptr;
+    if (!lm.entry_index.empty()) {
+      if (const auto it = lm.entry_index.find(name); it != lm.entry_index.end()) fn = &lm.mod->entries[it->second];
+    } else {
+      fn = lm.mod->find_entry(name);
+    }
     if (!fn) {
       std::string names;
       for (const auto& e : lm.mod->entries) names += "\n  " + e.name;
@@ -509,6 +630,7 @@ const ptx::EntryFn* Device::lazy_function(LoadedModule& lm, const std::string& n
   fn.module_entry_names = lz.entry_order;
   for (auto& [va, k] : lm.kernels)
     if (!k && va == lm.symbols.at(name)) k = &fn;
+  forget_kernel_table();
   lz.parsed.emplace(name, part);
   // The kernels this one launches from the device (dynamic parallelism) have
   // to be in the launch's kernel table, so they are parsed now too.
@@ -521,18 +643,22 @@ const ptx::EntryFn* Device::lazy_function(LoadedModule& lm, const std::string& n
 }
 
 const exec::SymbolTable* Device::symbols(uint64_t module_id) const {
-  for (const auto& lm : modules_)
-    if (lm.id == module_id) return &lm.symbols;
+  if (const LoadedModule* lm = find_module(module_id)) return &lm->symbols;
   throw Error::make(Err::NotFound, "module handle ", module_id, " is not loaded on device ", ordinal_);
 }
 
 void Device::rebind_global(uint64_t module_id, const std::string& name, uint64_t addr) {
-  for (auto& lm : modules_) {
-    if (lm.id != module_id) continue;
+  if (LoadedModule* found = find_module(module_id)) {
+    LoadedModule& lm = *found;
     const auto it = lm.symbols.find(name);
     if (it == lm.symbols.end() || !lm.mod)
       throw Error::make(Err::NotFound, "module ", module_id, " has no global '", name, "'");
     it->second = addr;
+    if (memo_) memo_->on_poison("rebind_global");   // the module's variable now lives somewhere the history does not describe
+    {
+      std::lock_guard<std::mutex> g(memo_modules_mu_);
+      if (const auto m = memo_modules_.find(&lm.symbols); m != memo_modules_.end()) m->second.globals_built = false;
+    }
     if (lm.sass) {   // a cubin: its code and banks hold the address, patched again
       sass::rebind(*lm.sass, mem_, name, addr);
       return;
@@ -551,8 +677,8 @@ void Device::rebind_global(uint64_t module_id, const std::string& name, uint64_t
 }
 
 std::vector<std::string> Device::managed_globals(uint64_t module_id) const {
-  for (const auto& lm : modules_) {
-    if (lm.id != module_id) continue;
+  if (const LoadedModule* found = find_module(module_id)) {
+    const LoadedModule& lm = *found;
     if (lm.sass) return lm.sass->managed;
     std::vector<std::string> out;
     if (lm.mod)
@@ -564,8 +690,8 @@ std::vector<std::string> Device::managed_globals(uint64_t module_id) const {
 }
 
 bool Device::global(uint64_t module_id, const std::string& name, uint64_t* addr, uint64_t* size) const {
-  for (const auto& lm : modules_) {
-    if (lm.id != module_id) continue;
+  if (const LoadedModule* found = find_module(module_id)) {
+    const LoadedModule& lm = *found;
     const auto it = lm.symbols.find(name);
     if (it == lm.symbols.end() || !lm.mod) return false;
     if (lm.sass) {   // a cubin's variables
@@ -586,19 +712,54 @@ bool Device::global(uint64_t module_id, const std::string& name, uint64_t* addr,
   throw Error::make(Err::NotFound, "module handle ", module_id, " is not loaded on device ", ordinal_);
 }
 
-bool Device::has_kernel(uint64_t module_id, const std::string& name) const {
-  for (const auto& lm : modules_) {
-    if (lm.id != module_id || !lm.mod) continue;
-    for (const auto& e : lm.mod->entries)
-      if (e.name == name) return true;
-    if (!lm.lazy) return false;
-    try {  // a lazy module parses the kernel on lookup, and says when there is none
-      return get_function(module_id, name) != nullptr;
-    } catch (const Error&) {
-      return false;
+std::vector<std::string> Device::kernel_names(uint64_t module_id) const {
+  std::vector<std::string> names;
+  if (const LoadedModule* found = find_module(module_id)) {
+    const LoadedModule& lm = *found;
+    if (lm.lazy) {
+      std::lock_guard<std::recursive_mutex> lock(lm.lazy->mu);
+      names.assign(lm.lazy->entry_order.begin(), lm.lazy->entry_order.end());
+    } else if (lm.mod) {
+      for (const auto& e : lm.mod->entries) names.push_back(e.name);
     }
   }
-  return false;
+  return names;
+}
+
+bool Device::has_kernel(uint64_t module_id, const std::string& name) const {
+  const LoadedModule* found = find_module(module_id);
+  if (!found || !found->mod) return false;
+  const LoadedModule& lm = *found;
+  for (const auto& e : lm.mod->entries)
+    if (e.name == name) return true;
+  if (!lm.lazy) return false;
+  try {  // a lazy module parses the kernel on lookup, and says when there is none
+    return get_function(module_id, name) != nullptr;
+  } catch (const Error&) {
+    return false;
+  }
+}
+
+// The "by opcode" line of the counters report: the ten most-issued opcodes,
+// most-used first, and how many more there were. Opcode ids are handed out in
+// the order the parser first meets a mnemonic, which depends on which kernels
+// were parsed first (a lazily parsed module meets them as kernels are looked
+// up), so equal counts are ordered by name: the line is the same whichever way
+// a module was parsed.
+std::string opcode_summary(const std::vector<uint64_t>& issues, const std::vector<std::string>& names) {
+  std::vector<std::pair<uint64_t, std::string>> ops;
+  for (size_t i = 1; i < issues.size() && i < names.size(); ++i)
+    if (issues[i]) ops.emplace_back(issues[i], names[i]);
+  if (ops.empty()) return {};
+  std::sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) {
+    return a.first != b.first ? a.first > b.first : a.second < b.second;
+  });
+  std::string line = "    by opcode";
+  const size_t show = std::min<size_t>(ops.size(), 10);
+  for (size_t i = 0; i < show; ++i)
+    line += " " + ops[i].second + "=" + std::to_string(ops[i].first);
+  if (ops.size() > show) line += "  (+" + std::to_string(ops.size() - show) + " more)";
+  return line;
 }
 
 namespace {
@@ -724,19 +885,8 @@ void report_counters(int device, const std::string& kernel, const exec::LaunchCo
   // memory-heavy; this says it is memory-heavy because of ld.global.nc, which
   // is the difference between a number and a lead. Truncated because a long
   // tail of ones is noise, and the total says what was left out.
-  const auto& names = ptx::opcode_names();
-  std::vector<std::pair<uint64_t, std::string>> ops;
-  for (size_t i = 1; i < st.inst_by_opcode.size() && i < names.size(); ++i)
-    if (st.inst_by_opcode[i]) ops.emplace_back(st.inst_by_opcode[i], names[i]);
-  if (!ops.empty()) {
-    std::sort(ops.begin(), ops.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    std::string line = "    by opcode";
-    const size_t show = std::min<size_t>(ops.size(), 10);
-    for (size_t i = 0; i < show; ++i)
-      line += " " + ops[i].second + "=" + std::to_string(ops[i].first);
-    if (ops.size() > show) line += "  (+" + std::to_string(ops.size() - show) + " more)";
-    std::fprintf(stderr, "%s\n", line.c_str());
-  }
+  const std::string line = opcode_summary(st.inst_by_opcode, ptx::opcode_names());
+  if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
 }
 
 }  // namespace
@@ -958,12 +1108,25 @@ class FaultHook final : public MemoryManager::AccessFault {
   std::atomic<uint64_t> flips_{0};
 };
 
+void Device::enable_memo(const memo::Config& cfg) {
+  mem_.set_memo_sink(nullptr);
+  memo_.reset();
+  if (!cfg.enabled || profile_.vendor != "nvidia") return;
+  memo_ = std::make_unique<memo::DeviceMemo>(mem_, cfg, profile_);
+  mem_.set_memo_sink(memo_.get());
+}
+
 Device::Device(DeviceProfile profile, int ordinal, telemetry::Publisher* telemetry, int physical)
     : profile_(std::move(profile)), ordinal_(ordinal), physical_(physical < 0 ? ordinal : physical),
       mem_(profile_.vram_bytes, static_cast<uint32_t>(physical_)), telemetry_(telemetry) {
+  host_stats_start();   // VGPU_HOST_STATS (vgpu/host_stats.hpp)
+  backing::tune_host_heap();   // glibc's heap thresholds (vgpu/memory_backing.hpp, #551)
+  if (const char* c = std::getenv("VGPU_LAUNCH_CACHE"); c && c[0] == '0' && c[1] == 0) launch_cache_ = false;
   // AMD's HIP allocates device memory by the 4 KB page (MemoryManager::
   // set_page_size says what that lets a kernel read).
   if (profile_.vendor == "amd") mem_.set_page_size(4096);
+  // cudaMalloc's pointers are as aligned as a texture asks (cudaDeviceProp::textureAlignment, 512 bytes).
+  if (profile_.vendor == "nvidia") mem_.set_alloc_alignment(512);
   if (telemetry_) {
     int ord = physical_;
     telemetry::Publisher* pub = telemetry_;
@@ -971,9 +1134,15 @@ Device::Device(DeviceProfile profile, int ordinal, telemetry::Publisher* telemet
         [pub, ord](uint64_t used) { pub->note_memory(static_cast<uint32_t>(ord), used); });
   }
   install_fault_hook();
+  if (const char* fh = std::getenv("VGPU_MEMO_FINAL_HASH"); fh && *fh) memo::final_hash_register(&mem_);
+  // VGPU_MEMO=1: launch-level result caching (vgpu/runtime/memo.hpp). Not with a real GPU in the loop.
+  if (const memo::Config mc = memo::Config::from_env(); mc.enabled) enable_memo(mc);
 }
 
-Device::~Device() = default;
+Device::~Device() {
+  memo::final_hash_write(&mem_);
+  mem_.set_memo_sink(nullptr);
+}
 
 void Device::install_fault_hook() {
   // Without a writable runtime directory no fault can be armed for this device;
@@ -986,6 +1155,28 @@ void Device::install_fault_hook() {
   }
 }
 
+std::shared_ptr<const exec::KernelTable> Device::kernel_table() const {
+  std::lock_guard<std::mutex> lock(kernel_table_mu_);
+  if (kernel_table_) return kernel_table_;
+  auto table = std::make_shared<exec::KernelTable>();
+  for (const auto& lm : modules_) {
+    const int arch = lm.mod ? target_arch(lm.mod->target) : 0;
+    const uint64_t user = module_user_constants(lm);
+    for (const auto& [va, fn] : lm.kernels)
+      if (fn) (*table)[va] = exec::KernelRef{fn, &lm.symbols, arch, kernel_constants(lm, user, fn->name)};
+  }
+  if (!launch_cache_) return table;   // VGPU_LAUNCH_CACHE=0: built for this launch alone, as it always was
+  kernel_table_ = std::move(table);
+  return kernel_table_;
+}
+
+// Called after anything that changes what kernel_table() would hold. After,
+// not before: a table built while the change was being made is dropped too.
+void Device::forget_kernel_table() const {
+  std::lock_guard<std::mutex> lock(kernel_table_mu_);
+  kernel_table_.reset();
+}
+
 void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
                     const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms) {
   // Texture objects belong to the device, so the launch does not have to be
@@ -994,21 +1185,81 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
   exec::LaunchConfig cfg = in_cfg;
   cfg.device_ordinal = ordinal_;
   cfg.device_count = device_count_;
+  // Peer accesses of the kernel (loads and stores through a peer pointer) become NVLink traffic when the launch ends, however it ends.
+  struct PeerFlush {
+    Device* d;
+    ~PeerFlush() { d->flush_peer_access(); }
+  } peer_flush{this};
   if (!cfg.textures && !textures_.empty()) cfg.textures = &textures_;
   // Every kernel loaded on the device, for the child grids a kernel launches.
-  exec::KernelTable kernels;
+  std::shared_ptr<const exec::KernelTable> kernels;
   if (!cfg.kernels) {
-    for (const auto& lm : modules_)
-      for (const auto& [va, fn] : lm.kernels)
-        if (fn) kernels[va] = exec::KernelRef{fn, &lm.symbols};
-    cfg.kernels = &kernels;
+    kernels = kernel_table();
+    cfg.kernels = kernels.get();
   }
   if (fault_) {
     fault_->check_lost(fn.name);
     fault_->maybe_hang(fn.name, telemetry_, static_cast<uint32_t>(physical_));
   }
   try {
-    run_kernel(fn, cfg, args, syms);
+    // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
+    memo::Ticket mt;
+    exec::LaunchStats mstats;
+    if (memo_) {
+      memo::KernelRef kr;
+      const exec::LaunchEnv* env = cfg.env;
+      exec::LaunchEnv own_env;
+      if (!env) {
+        own_env = exec::read_launch_env();
+        env = &own_env;
+      }
+      MemoModule* mm = nullptr;
+      std::lock_guard<std::mutex> g(memo_modules_mu_);
+      if (syms) {
+        const auto f = memo_modules_.find(syms);
+        if (f != memo_modules_.end()) mm = &f->second;
+      }
+      if (mm) {
+        if (!mm->globals_built) {
+          mm->globals.clear();
+          for (const auto& [name, va] : *syms)
+            if (va >= kDeviceVaBase && va < kDeviceVaEnd) mm->globals.push_back(va);
+          mm->globals_built = true;
+        }
+        kr.code = mm->code;
+        kr.code_ok = mm->ok;
+        kr.module_globals = &mm->globals;
+        kr.symbols_known = true;
+      }
+      kr.name = &fn.name;
+      kr.sass = fn.sass != nullptr;
+      kr.fn = &fn;
+      kr.cfg = &cfg;
+      kr.args = &args;
+      kr.env = env;
+      kr.device_count = device_count_;
+      if (memo_->begin(kr, mt, &mstats)) {
+        report_counters(ordinal_, fn.name, cfg, mstats);
+        if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+        digest_launch(mem_, fn.name, args);
+        return;
+      }
+    }
+    const auto sim_t0 = std::chrono::steady_clock::now();
+    if (mt.active) {
+      exec::LaunchStats rstats;
+      try {
+        memo::ScopeGuard engine(memo::kEngine);   // the launch's own stores are not events in the device's history
+        run_kernel(fn, cfg, args, syms, &rstats);
+      } catch (...) {
+        memo_->abort(mt, "launch-threw");
+        throw;
+      }
+      memo_->end(mt, rstats,
+                 static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - sim_t0).count()));
+    } else {
+      run_kernel(fn, cfg, args, syms);
+    }
     digest_launch(mem_, fn.name, args);
   } catch (const Error& e) {
     if (fault_) {
@@ -1022,8 +1273,36 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
   }
 }
 
-void Device::run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
-                        const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms) {
+void Device::check_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg) const {
+  // Both engines apply the kernel's __cluster_dims__ when the launch names no cluster, then validate.
+  exec::LaunchConfig c = in_cfg;
+  if (c.cluster == std::array<uint32_t, 3>{0, 0, 0}) c.cluster = fn.req_cluster;
+  exec::validate_launch(fn, c, profile_);
+}
+
+void Device::run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+                        const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms, exec::LaunchStats* stats_out) {
+  // How many of this kernel's blocks the device holds at once: what a kernel whose blocks wait on one
+  // another needs to know (vgpu/exec/lockstep.hpp). The same figure cudaOccupancyMaxActiveBlocksPerMultiprocessor
+  // gives, times the SMs.
+  exec::LaunchConfig cfg = in_cfg;
+  // The environment is read in one pass for the whole launch: the caller's (the runtime's), or one made here.
+  exec::LaunchEnv own_env;
+  if (!cfg.env) {
+    own_env = exec::read_launch_env();
+    cfg.env = &own_env;
+  }
+  if (!cfg.resident_blocks && exec::lockstep_mode(cfg.env->lockstep) != exec::LockstepMode::Off) {
+    const uint64_t threads = uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2];
+    if (threads && threads <= profile_.limits.max_threads_per_block) {
+      try {
+        const exec::KernelResources res = exec::kernel_resources(fn, profile_, static_cast<uint32_t>(threads), cfg.shared_bytes, true);
+        cfg.resident_blocks = uint64_t{res.occupancy.blocks_per_sm} * profile_.limits.multiprocessors;
+      } catch (const Error&) {
+        // The launch's own checks report what is wrong with the kernel; the blocks just run as before.
+      }
+    }
+  }
   if (fn.sass) {
     // SASS: the executor for machine code (nvidia/docs/sass.md), after the
     // launch checks both engines make. __cluster_dims__ applies whether or
@@ -1031,12 +1310,16 @@ void Device::run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
     exec::LaunchConfig c = cfg;
     if (c.cluster == std::array<uint32_t, 3>{0, 0, 0}) c.cluster = fn.req_cluster;
     exec::validate_launch(fn, c, profile_);
-    report_counters(ordinal_, fn.name, c, sass::launch(*fn.sass, fn.name, c, args, mem_, profile_));
-    if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(ordinal_), 0.0);
+    exec::LaunchStats st = sass::launch(*fn.sass, fn.name, c, args, mem_, profile_);
+    if (stats_out) *stats_out = st;
+    report_counters(ordinal_, fn.name, c, st);
+    if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);   // the machine's slot, not the program's index
     return;
   }
   if (!telemetry_) {
-    report_counters(ordinal_, fn.name, cfg, exec::launch(fn, cfg, args, mem_, profile_, syms));
+    exec::LaunchStats st = exec::launch(fn, cfg, args, mem_, profile_, syms);
+    if (stats_out) *stats_out = st;
+    report_counters(ordinal_, fn.name, cfg, st);
     return;
   }
   // Utilization is the real fraction of wall time spent executing kernels. The
@@ -1044,13 +1327,11 @@ void Device::run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
   // live telemetry rather than freezing until it returns.
   uint32_t ord = static_cast<uint32_t>(physical_);
   telemetry::Publisher* pub = telemetry_;
-  auto start = std::chrono::steady_clock::now();
   const exec::LaunchStats st = exec::launch(fn, cfg, args, mem_, profile_, syms,
                [pub, ord](double dt) { pub->note_kernel(ord, dt); });
+  if (stats_out) *stats_out = st;
   report_counters(ordinal_, fn.name, cfg, st);
-  double busy = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
   pub->note_kernel(ord, 0.0);
-  (void)busy;
 }
 
 void Runtime::publish_identity(const DeviceProfile& p, int ordinal) {
@@ -1090,3 +1371,4 @@ Device& Runtime::device(int ordinal) {
 }
 
 }  // namespace vgpu::runtime
+

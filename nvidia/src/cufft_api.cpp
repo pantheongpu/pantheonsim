@@ -29,6 +29,7 @@
 #include <cufftXt.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstdio>
@@ -46,8 +47,12 @@
 
 #include <cuda_runtime.h>
 
+#include "capture_defer.hpp"
 #include "fatbin.hpp"
+#include "host_fft.hpp"
+#include "host_parallel.hpp"
 #include "ptx_link.hpp"
+#include "toolkit_nvjitlink.hpp"
 
 namespace {
 
@@ -110,63 +115,50 @@ size_t complex_elems(const std::vector<int>& n) {
   return p * (size_t)(n.back() / 2 + 1);
 }
 
-int smallest_factor(int n) {
-  for (int p = 2; (long long)p * p <= n; ++p)
-    if (n % p == 0) return p;
-  return n;  // prime
-}
-
-// Generic Cooley-Tukey. `in` is read with `stride`, `out` is packed. The
-// scratch buffer is sized once by the caller and never grown here: a resize
-// mid-recursion would invalidate the `tmp` pointers held by every level above.
-void fft_rec(const cd* in, cd* out, int n, int stride, int sign, cd* scratch) {
-  if (n == 1) { out[0] = in[0]; return; }
-  const int p = smallest_factor(n);
-  const int m = n / p;
-  cd* tmp = scratch;
-  // Children run one after another and hand their results up into `tmp` before
-  // the next starts, so they can all share the region past this level's.
-  for (int j = 0; j < p; ++j)
-    fft_rec(in + (size_t)j * stride, tmp + (size_t)j * m, m, stride * p, sign, scratch + n);
-  const double base = sign * 2.0 * M_PI / n;
-  for (int q = 0; q < p; ++q)
-    for (int k = 0; k < m; ++k) {
-      cd acc = tmp[k];  // j = 0 has a unit twiddle
-      for (int j = 1; j < p; ++j) {
-        const double ang = base * (double)j * (double)(k + q * m);
-        acc += tmp[(size_t)j * m + k] * cd(std::cos(ang), std::sin(ang));
-      }
-      out[(size_t)q * m + k] = acc;
-    }
+// The transform of a line is host_fft.hpp's: the same mixed-radix Cooley-Tukey (split on the smallest prime factor
+// at each level, so every size works and only a large prime factor degrades to the O(n*p) direct sum), with the
+// same complex arithmetic in the same order, but bottom-up over arrays and with the twiddle factors looked up in
+// tables kept per size.
+void fft_1d_plan(const vgpu::hostfft::Plan& pl, cd* data) {
+  thread_local std::vector<cd> scratch;
+  if (scratch.size() < (size_t)pl.n * 2) scratch.resize((size_t)pl.n * 2);
+  vgpu::hostfft::run(pl, data, scratch.data());
 }
 
 void fft_1d(cd* data, int n, int sign) {
   if (n <= 1) return;
-  // Each recursion level needs n slots and every level at least halves n, so
-  // 2n bounds the whole tree.
-  std::vector<cd> out((size_t)n), scratch((size_t)n * 2 + 8);
-  fft_rec(data, out.data(), n, 1, sign, scratch.data());
-  std::memcpy(data, out.data(), sizeof(cd) * (size_t)n);
+  fft_1d_plan(*vgpu::hostfft::plan_1d(n, sign), data);
 }
 
 // Multi-dimensional transform of a packed array: 1-D transforms along each
 // axis. With `skip_last` the fastest axis is left alone, which is what the
-// complex-to-real inverse needs before its last, Hermitian, step.
-void fft_nd(std::vector<cd>& a, const std::vector<int>& n, int sign, bool skip_last = false) {
+// complex-to-real inverse needs before its last, Hermitian, step. The lines of
+// an axis are independent, so `threads` (0: as many as the work warrants and
+// the host has to spare) take them in turn.
+void fft_nd(std::vector<cd>& a, const std::vector<int>& n, int sign, bool skip_last = false, unsigned threads = 0) {
   const size_t total = a.size();
   size_t inner = 1;
   for (size_t d = n.size(); d-- > 0;) {
     const int len = n[d];
     if (skip_last && d + 1 == n.size()) { inner *= (size_t)len; continue; }
     const size_t outer = total / (inner * (size_t)len);
-    std::vector<cd> line((size_t)len);
-    for (size_t o = 0; o < outer; ++o)
-      for (size_t i = 0; i < inner; ++i) {
-        const size_t base = o * inner * (size_t)len + i;
-        for (int k = 0; k < len; ++k) line[k] = a[base + (size_t)k * inner];
-        fft_1d(line.data(), len, sign);
-        for (int k = 0; k < len; ++k) a[base + (size_t)k * inner] = line[k];
-      }
+    if (len > 1) {
+      const auto pl = vgpu::hostfft::plan_1d(len, sign);
+      const int64_t lines = (int64_t)(outer * inner);
+      const uint64_t work = (uint64_t)total * (uint64_t)(1 + std::bit_width((unsigned)len)) * 4;
+      cd* const base_ptr = a.data();
+      const size_t in = inner;
+      vgpu::hostpar::parallel_for(threads ? std::min<unsigned>(threads, (unsigned)lines) : vgpu::hostpar::plan(work, lines),
+                                  lines, [&, in](int64_t it) {
+        thread_local std::vector<cd> line;
+        line.resize((size_t)len);
+        const size_t o = (size_t)it / in, i = (size_t)it % in;
+        const size_t base = o * in * (size_t)len + i;
+        for (int k = 0; k < len; ++k) line[k] = base_ptr[base + (size_t)k * in];
+        fft_1d_plan(*pl, line.data());
+        for (int k = 0; k < len; ++k) base_ptr[base + (size_t)k * in] = line[k];
+      });
+    }
     inner *= (size_t)len;
   }
 }
@@ -371,16 +363,16 @@ void transform(const Plan& p, const Geometry& g, const std::vector<char>& hin,
   const int sign = c2r ? CUFFT_INVERSE : r2c ? CUFFT_FORWARD : direction;
   const int last = p.n.back();
   const std::vector<int>& half = g.half;
-  std::vector<cd> work;
-  for (long long b = 0; b < p.batch; ++b) {
+  // One batch: load, transform, store. `threads` is what its axes may spread over (0: as the work warrants).
+  auto one_batch = [&](long long b, unsigned threads) {
     const size_t ib = (size_t)b * g.idist, ob = (size_t)b * g.odist;
-    work.resize(g.ioff.size());
+    std::vector<cd> work(g.ioff.size());
     for (size_t k = 0; k < g.ioff.size(); ++k) work[k] = g.ie.load(hin, ib + g.ioff[k]);
 
     if (c2r) {
       // Invert every axis but the fastest on the stored half, then each
       // fastest-axis line is the half spectrum of a real signal.
-      fft_nd(work, half, CUFFT_INVERSE, /*skip_last=*/true);
+      fft_nd(work, half, CUFFT_INVERSE, /*skip_last=*/true, threads);
       const size_t lines = work.size() / (size_t)half.back();
       std::vector<cd> full((size_t)lines * (size_t)last);
       for (size_t l = 0; l < lines; ++l) {
@@ -390,7 +382,7 @@ void transform(const Plan& p, const Geometry& g, const std::vector<char>& hin,
       }
       work.swap(full);
     } else {
-      fft_nd(work, p.n, sign);
+      fft_nd(work, p.n, sign, false, threads);
       if (r2c) {  // keep the non-redundant half of the fastest dimension
         const size_t lines = work.size() / (size_t)last, h = (size_t)half.back();
         for (size_t l = 0; l < lines; ++l)
@@ -399,11 +391,26 @@ void transform(const Plan& p, const Geometry& g, const std::vector<char>& hin,
       }
     }
     for (size_t k = 0; k < g.ooff.size(); ++k) g.oe.store(hout, ob + g.ooff[k], work[k]);
+  };
+  // Batches write disjoint parts of the output when the distance between them clears one batch's furthest element
+  // (an overlapping layout keeps the batches in order, as before); then they go to threads, each batch on one.
+  const bool disjoint = p.batch > 1 && g.odist > g.ooff.back();
+  if (disjoint) {
+    const uint64_t work = (uint64_t)p.batch * g.ioff.size() * (uint64_t)(1 + std::bit_width((unsigned)last)) * 4;
+    const unsigned n = vgpu::hostpar::plan(work, p.batch);
+    if (n > 1) {
+      vgpu::hostpar::parallel_for(n, p.batch, [&](int64_t b) { one_batch(b, 1); });
+      return;
+    }
   }
+  for (long long b = 0; b < p.batch; ++b) one_batch(b, 0);
 }
 
 // The single implementation behind every single-GPU Exec entry point. Reads
 // the whole input, transforms batch by batch, writes the whole output.
+cufftResult exec_plan(const Plan* p, const void* idata, void* odata, int direction, bool wait);
+Plan host_plan(const Plan& p, bool packed_real_side);   // below, with the multi-GPU code that shares it
+
 cufftResult exec(cufftHandle handle, const void* idata, void* odata, int direction) {
   Plan* p = find(handle);
   if (!p) return CUFFT_INVALID_PLAN;
@@ -413,7 +420,34 @@ cufftResult exec(cufftHandle handle, const void* idata, void* odata, int directi
   // INTERNAL_ERROR (RTX 3060 pair).
   if (p->gpus.size() > 1) return CUFFT_INTERNAL_ERROR;
   if (!idata || !odata) return CUFFT_INVALID_VALUE;
-  cudaStreamSynchronize(p->stream);
+  // On a capturing stream the transform is recorded and runs at each launch of the graph, over what the
+  // graph's kernels have written by then: it cannot wait for the stream, and it reads nothing now. A copy
+  // of the plan goes with it, since the program may destroy the plan once the capture is over.
+  if (vgpu_capture::stream_capturing(p->stream)) {
+    auto snapshot = std::make_shared<Plan>(*p);
+    if (vgpu_record_host_op_if_capturing(p->stream, [snapshot, idata, odata, direction] {
+          exec_plan(snapshot.get(), idata, odata, direction, false);
+        }))
+      return CUFFT_SUCCESS;
+  }
+  return exec_plan(p, idata, odata, direction, true);
+}
+
+// The transform itself, past the checks. `wait` is whether the stream is waited for first (not when the
+// graph that runs this is itself on that stream).
+cufftResult exec_plan(const Plan* plan, const void* idata, void* odata, int direction, bool wait) {
+  if (wait) cudaStreamSynchronize(plan->stream);
+  // An in-place real transform (R2C, D2Z, C2R, Z2D on one buffer, default layout) keeps its real side padded: every
+  // row of the fastest axis is 2 * (n / 2 + 1) reals, so the real array is as wide as the complex one it turns into
+  // (and a batch's distance is the complex one, in reals). Reading it as dense, as an out-of-place plan does, takes
+  // every row after the first from the wrong place (pantheonsim #548; on an RTX 3060 in-place and out-of-place give the
+  // same bits). A plan with an advanced layout (cufftPlanMany with embeds) says where its elements are itself.
+  Plan padded;
+  const Plan* p = plan;
+  if (idata == odata && !is_c2c(plan->type) && plan->iembed.empty() && plan->oembed.empty() && plan->gpus.size() <= 1) {
+    padded = host_plan(*plan, false);
+    p = &padded;
+  }
   const Geometry g = geometry(*p);
   // The output is read first so the gaps a strided or padded layout leaves
   // keep what they held; an in-place transform reads the input just after.
@@ -864,7 +898,7 @@ Placement place(const Plan& p, int fmt) {
   }
   // Slabs: natural order splits axis 0, shuffled order axis 1.
   const std::vector<int> u = unit_shape(p);
-  const size_t inner = logical_elems(std::vector<int>(u.begin() + 2, u.end()));
+  const size_t inner = logical_elems(std::vector<int>(u.begin() + std::min<size_t>(2, u.size()), u.end()));
   for (int g = 0; g < G; ++g) {
     long long s0, c;
     if (fmt == CUFFT_XT_FORMAT_INPLACE_SHUFFLED) {
@@ -1474,6 +1508,20 @@ std::string image_ptx(const std::vector<char>& image) {
   }
 }
 
+// Whether a callback image is LTO-IR: raw NVVM bitcode, or a fatbin whose entries are it.
+bool image_is_ltoir(const std::vector<char>& image) {
+  using namespace vgpu::cuda;
+  try {
+    switch (classify_blob(image.data(), image.size())) {
+      case BlobKind::LtoIr: return true;
+      case BlobKind::Fatbin: return !extract_images(image.data(), image.size(), nullptr, kFatbinLtoIr).empty();
+      default: return false;
+    }
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
 // Whether `ptx` defines function `sym` (rather than only declaring it).
 bool defines(const std::string& ptx, const std::string& sym) {
   size_t at = 0;
@@ -1595,46 +1643,12 @@ std::vector<std::unique_ptr<JitModule>> g_jit_modules;
 }  // namespace
 
 namespace {
-cufftResult jit_prepare(Plan& p) {
-  // On several GPUs: a single transform's plan fails (INTERNAL_ERROR), a
-  // batched one is made and fails to execute (RTX 3060 pair).
-  if (p.gpus.size() > 1) return p.spread == kBatches ? CUFFT_SUCCESS : CUFFT_INTERNAL_ERROR;
-  if (p.prec == 16) return kLinkFailure;
-  std::map<int, std::string> ptx;
-  for (const auto& [type, cb] : p.jit) {
-    std::string text = image_ptx(cb.image);
-    if (text.empty() || cb.name.empty() || !defines(text, mangle(cb.name, type))) return kLinkFailure;
-    ptx[type] = std::move(text);
-  }
-  const int lt = load_type(p.type), st = store_type(p.type);
-  const bool load = p.jit.count(lt), store = p.jit.count(st);
-  if (!load && !store) return CUFFT_SUCCESS;
-  // The callbacks' modules first (the first one's .target is the module's),
-  // then the kernels that call them.
-  std::vector<vgpu::cuda::PtxInput> inputs;
-  std::set<std::string> seen;
-  for (int t : {lt, st})
-    if (p.jit.count(t) && seen.insert(ptx[t]).second) inputs.push_back({p.jit[t].name, ptx[t]});
-  std::string kernels = ".version 7.0\n.target sm_52\n.address_size 64\n"
-                        ".extern .shared .align 16 .b8 vgpu_cufft_cb_smem[];\n";
-  if (load) kernels += callback_kernel(true, mangle(p.jit[lt].name, lt), cb_kind(lt));
-  if (store) kernels += callback_kernel(false, mangle(p.jit[st].name, st), cb_kind(st));
-  inputs.push_back({"cuFFT callback kernels", kernels});
-  const vgpu::cuda::PtxLinkResult linked = vgpu::cuda::link_ptx(inputs, "");
-  if (!linked.ok) {
-    if (!quiet()) std::fprintf(stderr, "[vgpu] cuFFT LTO callback link failed:\n%s", linked.errors.c_str());
-    return kLinkFailure;
-  }
+
+// A module made of `fatbin`, registered with the runtime, with the load and store kernels
+// the plan calls.
+cufftResult register_jit_module(Plan& p, std::string fatbin, bool load, bool store, int lt, int st) {
   auto m = std::make_unique<JitModule>();
-  vgpu::cuda::FatbinImage img;
-  img.kind = vgpu::cuda::kFatbinPtx;
-  uint32_t target = 52;
-  char suffix = 0;
-  vgpu::cuda::ptx_module_target(linked.ptx, &target, &suffix);
-  img.arch = target;
-  img.major = 7;
-  img.data = linked.ptx;
-  m->fatbin = vgpu::cuda::write_fatbin({img});
+  m->fatbin = std::move(fatbin);
   m->wrapper = {0x466243b1, 1, m->fatbin.data(), nullptr};
   void** handle = __cudaRegisterFatBinary(&m->wrapper);
   if (!handle) return kLinkFailure;
@@ -1654,6 +1668,107 @@ cufftResult jit_prepare(Plan& p) {
   p.jit_module = m.get();
   g_jit_modules.push_back(std::move(m));
   return CUFFT_SUCCESS;
+}
+
+// Callbacks given as LTO-IR (what nvcc -dlto writes, and the only form NVIDIA documents for
+// cufftXtSetJITCallback). NVVM bitcode is not something VirtualGPU can read, so, as its NVRTC
+// does, it uses the CUDA toolkit on the host: libnvJitLink links the LTO-IR with the kernels
+// that call it into a cubin for the simulated device, and the simulator runs that SASS.
+// Without the toolkit's library, or with the PTX-only engine (VGPU_SASS=0), such a plan
+// fails to link, as it did before.
+cufftResult jit_prepare_lto(Plan& p, const std::map<int, std::string>& ptx, const std::set<int>& lto) {
+  const char* engine = std::getenv("VGPU_SASS");
+  if (engine && engine[0] == '0') {
+    if (!quiet()) std::fprintf(stderr, "[vgpu] cuFFT LTO-IR callbacks run as machine code; VGPU_SASS=0 asks for PTX only\n");
+    return kLinkFailure;
+  }
+  const int lt = load_type(p.type), st = store_type(p.type);
+  const bool load = p.jit.count(lt), store = p.jit.count(st);
+  int dev = 0, major = 0, minor = 0;
+  cudaGetDevice(&dev);
+  cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+  const int cc = major * 10 + minor;
+  std::vector<vgpu::cuda::ToolkitLinkInput> inputs;
+  std::string kernels = ".version 7.0\n.target sm_52\n.address_size 64\n"
+                        ".extern .shared .align 16 .b8 vgpu_cufft_cb_smem[];\n";
+  if (load) kernels += callback_kernel(true, mangle(p.jit[lt].name, lt), cb_kind(lt));
+  if (store) kernels += callback_kernel(false, mangle(p.jit[st].name, st), cb_kind(st));
+  kernels.push_back('\0');
+  inputs.push_back({vgpu::cuda::ToolkitLinkInput::Ptx, "cuFFT callback kernels", {kernels.begin(), kernels.end()}});
+  // Each callback brings its image, and the linker sees both: images that define the same symbol
+  // twice fail to link, as NVIDIA's plan does (CUFFT_INTERNAL_ERROR on an RTX 3060, CUDA 13.0).
+  for (int t : {lt, st}) {
+    if (!p.jit.count(t)) continue;
+    if (lto.count(t)) {
+      using vgpu::cuda::BlobKind;
+      const std::vector<char>& im = p.jit[t].image;
+      const bool container = vgpu::cuda::classify_blob(im.data(), im.size()) == BlobKind::Fatbin;
+      inputs.push_back({container ? vgpu::cuda::ToolkitLinkInput::Fatbin : vgpu::cuda::ToolkitLinkInput::LtoIr,
+                        p.jit[t].name, im});
+    } else {
+      std::string text = ptx.at(t);
+      text.push_back('\0');
+      inputs.push_back({vgpu::cuda::ToolkitLinkInput::Ptx, p.jit[t].name, {text.begin(), text.end()}});
+    }
+  }
+  const vgpu::cuda::ToolkitLinkResult linked = vgpu::cuda::toolkit_lto_link(inputs, cc);
+  if (!linked.ok) {
+    if (!quiet()) std::fprintf(stderr, "[vgpu] cuFFT LTO callback link failed:\n%s\n", linked.log.c_str());
+    return kLinkFailure;
+  }
+  vgpu::cuda::FatbinImage img;
+  img.kind = vgpu::cuda::kFatbinElf;
+  img.arch = (uint32_t)cc;
+  img.data = linked.cubin;
+  return register_jit_module(p, vgpu::cuda::write_fatbin({img}), load, store, lt, st);
+}
+
+cufftResult jit_prepare(Plan& p) {
+  // On several GPUs: a single transform's plan fails (INTERNAL_ERROR), a
+  // batched one is made and fails to execute (RTX 3060 pair).
+  if (p.gpus.size() > 1) return p.spread == kBatches ? CUFFT_SUCCESS : CUFFT_INTERNAL_ERROR;
+  if (p.prec == 16) return kLinkFailure;
+  std::map<int, std::string> ptx;
+  std::set<int> lto;  // callbacks given as LTO-IR: the toolkit's nvJitLink makes them machine code
+  for (const auto& [type, cb] : p.jit) {
+    std::string text = image_ptx(cb.image);
+    if (text.empty() && !cb.name.empty() && image_is_ltoir(cb.image)) {
+      lto.insert(type);
+      continue;
+    }
+    if (text.empty() || cb.name.empty() || !defines(text, mangle(cb.name, type))) return kLinkFailure;
+    ptx[type] = std::move(text);
+  }
+  const int lt = load_type(p.type), st = store_type(p.type);
+  const bool load = p.jit.count(lt), store = p.jit.count(st);
+  if (!load && !store) return CUFFT_SUCCESS;
+  if (!lto.empty()) return jit_prepare_lto(p, ptx, lto);
+  // The callbacks' modules first (the first one's .target is the module's),
+  // then the kernels that call them.
+  std::vector<vgpu::cuda::PtxInput> inputs;
+  std::set<std::string> seen;
+  for (int t : {lt, st})
+    if (p.jit.count(t) && seen.insert(ptx[t]).second) inputs.push_back({p.jit[t].name, ptx[t]});
+  std::string kernels = ".version 7.0\n.target sm_52\n.address_size 64\n"
+                        ".extern .shared .align 16 .b8 vgpu_cufft_cb_smem[];\n";
+  if (load) kernels += callback_kernel(true, mangle(p.jit[lt].name, lt), cb_kind(lt));
+  if (store) kernels += callback_kernel(false, mangle(p.jit[st].name, st), cb_kind(st));
+  inputs.push_back({"cuFFT callback kernels", kernels});
+  const vgpu::cuda::PtxLinkResult linked = vgpu::cuda::link_ptx(inputs, "");
+  if (!linked.ok) {
+    if (!quiet()) std::fprintf(stderr, "[vgpu] cuFFT LTO callback link failed:\n%s", linked.errors.c_str());
+    return kLinkFailure;
+  }
+  vgpu::cuda::FatbinImage img;
+  img.kind = vgpu::cuda::kFatbinPtx;
+  uint32_t target = 52;
+  char suffix = 0;
+  vgpu::cuda::ptx_module_target(linked.ptx, &target, &suffix);
+  img.arch = target;
+  img.major = 7;
+  img.data = linked.ptx;
+  return register_jit_module(p, vgpu::cuda::write_fatbin({img}), load, store, lt, st);
 }
 
 // Runs a callback kernel over `count` elements: their offsets in the user's

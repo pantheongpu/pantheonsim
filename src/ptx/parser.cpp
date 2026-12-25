@@ -3,7 +3,9 @@
 // Anything outside the subset throws Err::UnsupportedPtx naming the exact
 // instruction, source line, and kernel — never a silent wrong answer.
 #include "vgpu/ptx/parser.hpp"
+#include "vgpu/ptx/builder.hpp"
 #include "vgpu/ptx/contract.hpp"
+#include "vgpu/ptx/sync_masks.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -69,6 +71,8 @@ const std::unordered_map<std::string, Sreg>& sreg_table() {
       {"%cluster_nctarank", Sreg::ClusterNCtaRank},
       {"%is_explicit_cluster", Sreg::IsExplicitCluster},
       {"%current_graph_exec", Sreg::CurrentGraphExec},
+      {"%locality_domain_id", Sreg::LocalityDomainId},
+      {"%locality_domain_supplemental_sm", Sreg::LocalityDomainSupplementalSm},
   };
   return t;
 }
@@ -106,19 +110,6 @@ std::string normalize_scope(std::string part) {
   if (part.size() > cta.size() && part.compare(part.size() - cta.size(), cta.size(), cta) == 0)
     part.resize(part.size() - cta.size());
   return part;
-}
-
-// Dynamic shared memory lives above every static allocation, at the
-// alignment its declaration states. Every extern .shared names the same
-// bytes, so they share one offset. Starting it at the unaligned end of the
-// static data put a TMA destination declared .align 16 at offset 8.
-void place_dynamic_shared(EntryFn& fn) {
-  uint32_t align = 1;
-  for (const auto& [name, d] : fn.shared)
-    if (d.dynamic) align = std::max(align, d.align);
-  fn.dynamic_shared_offset = (fn.static_shared_size + align - 1) / align * align;
-  for (auto& [name, d] : fn.shared)
-    if (d.dynamic) d.offset = fn.dynamic_shared_offset;
 }
 
 std::vector<std::string> split_dots(const std::string& s) {
@@ -187,6 +178,7 @@ class Parser {
 
   Module parse_module() {
     Module m;
+    bool linkage = false;   // a .visible, .weak or .common was the last thing read
     while (!at_end()) {
       const Token& t = peek();
       if (t.kind != Token::Kind::Word) fail(t.line, "expected directive, got '" + t.text + "'");
@@ -219,6 +211,7 @@ class Parser {
       // link time. Once a module is loaded there is nothing left to merge with,
       // so it declares exactly what ".global" does. Numba emits one per kernel.
       if (t.text == ".visible" || t.text == ".weak" || t.text == ".common") {
+        linkage = true;
         next();
         continue;
       }
@@ -252,6 +245,10 @@ class Parser {
         }
         continue;
       }
+      if (t.text == ".metadata_section") {
+        parse_metadata_section();
+        continue;
+      }
       if (t.text == ".extern") {
         // ".extern .shared ..." declares dynamic shared memory; ".extern .func"
         // declares an external function (vprintf), which we skip.
@@ -263,8 +260,37 @@ class Parser {
           m.module_shared.push_back(std::move(d));
           continue;
         }
+        // ".extern .global" / ".extern .const" with a size: nothing in a whole-program module defines it, so it becomes a zero-initialised
+        // definition (the driver does the same, with a ptxas warning). Two forms the driver refuses: an initialiser ("No initial value is
+        // allowed for external symbol"), and an unsized array ("x[]"), which has no size to give and which a whole-program load
+        // refuses as an unresolved extern (recorded here; a module linked in later may define it).
+        if (peek(1).kind == Token::Kind::Word && (peek(1).text == ".global" || peek(1).text == ".const")) {
+          bool unsized = false;
+          std::string unsized_name;
+          for (size_t k = 2; peek(k).kind != Token::Kind::End && !(peek(k).kind == Token::Kind::Punct && peek(k).text == ";"); ++k)
+            if (peek(k).kind == Token::Kind::Punct && peek(k).text == "[" && peek(k + 1).kind == Token::Kind::Punct && peek(k + 1).text == "]") {
+              unsized = true;
+              unsized_name = peek(k - 1).text;
+            }
+          if (!unsized) {
+            const bool is_const = peek(1).text == ".const";
+            const size_t line = t.line;
+            next();  // .extern
+            next();  // .global or .const
+            GlobalVar g = parse_global(line);
+            if (!g.init.empty() || !g.init_symbols.empty())
+              fail(line, "No initial value is allowed for external symbol '" + g.name + "'");
+            g.is_const = is_const;
+            g.extern_decl = true;
+            m.globals.push_back(std::move(g));
+            linkage = false;
+            continue;
+          }
+          m.unresolved_externs.push_back(unsized_name);
+        }
         while (!at_end() && !peek_punct(";")) next();
         if (!at_end()) next();
+        linkage = false;
         continue;
       }
       if (t.text == ".shared") {
@@ -278,11 +304,17 @@ class Parser {
         // A prototype (".entry name(params);") declares a kernel defined later
         // or elsewhere; only a definition carries a body worth keeping.
         if (parse_entry(&fn)) m.entries.push_back(std::move(fn));
+        linkage = false;
         continue;
       }
       if (t.text == ".global" || t.text == ".const") {
+        const bool is_const = t.text == ".const";
+        const size_t line = t.line;
         next();
-        m.globals.push_back(parse_global(t.line));
+        m.globals.push_back(parse_global(line));
+        m.globals.back().is_const = is_const;
+        m.globals.back().linkage = linkage;
+        linkage = false;
         continue;
       }
       if (t.text == ".func" || t.text == ".weak" || t.text == ".visible") {
@@ -300,58 +332,109 @@ class Parser {
         if (t.text != ".func") next();  // consume ".func" after the qualifier
         auto fn = std::make_shared<EntryFn>();
         if (parse_device_func(fn.get())) m.funcs.push_back(std::move(fn));
+        linkage = false;
         continue;
       }
+      // A word that is no directive at all ("this is not valid ptx") is a
+      // syntax error, which is CUDA_ERROR_INVALID_PTX; only a directive is
+      // valid PTX this engine may lack.
+      if (t.text[0] != '.') fail(t.line, "Parsing error near '" + t.text + "': syntax error");
       fail_unsupported(t.line, t.text, "",
                        "directive not in the implemented PTX subset (supported: .version .target "
                        ".address_size .visible .weak .common .extern .global .const .entry .file .loc "
                        ".section)");
     }
-    resolve_calls(m);
+    // An ".extern" declaration of a variable is resolved by a definition with linkage (.visible, .weak, .common), never by a plain one:
+    // NVIDIA's ptxas refuses ".extern variable cannot be resolved by a .static". (Measured with the declaration first; a plain definition
+    // first and an .extern after it is not checked.)
+    {
+      std::set<std::string> declared_extern;
+      for (const GlobalVar& g : m.globals) {
+        if (g.extern_decl) declared_extern.insert(g.name);
+        else if (!g.linkage && declared_extern.count(g.name))
+          throw Error::make(Err::PtxParse, ".extern variable '", g.name, "' cannot be resolved by a .static variable (give the definition .visible)");
+      }
+    }
+    // An ".extern" declaration of a name the module defines (before or after it) is only the declaration: drop it, and the duplicates of it.
+    std::set<std::string> defined;
+    for (const GlobalVar& g : m.globals)
+      if (!g.extern_decl) defined.insert(g.name);
+    for (auto it = m.globals.begin(); it != m.globals.end();) {
+      if (it->extern_decl && !defined.insert(it->name).second) it = m.globals.erase(it);
+      else ++it;
+    }
+    // An unsized extern array the module defines is not unresolved.
+    for (auto it = m.unresolved_externs.begin(); it != m.unresolved_externs.end();)
+      it = defined.count(*it) ? m.unresolved_externs.erase(it) : std::next(it);
+    // trace.mark's event-label "must be declared using .metadata_label in exactly one .metadata element within the PTX
+    // .metadata_section" (PTX ISA 9.5, 9.7.21.6).
+    for (const auto& [line, label] : trace_labels_used_)
+      if (!metadata_labels_.count(label))
+        fail(line, "trace.mark's event label '" + label + "' is not declared by a .metadata_label in the module's .metadata_section");
     return m;
   }
 
- private:
-  // Point every call at the function it names. Done after the whole module is
-  // parsed because PTX declares prototypes first and a call can precede the
-  // definition -- resolving eagerly would refuse a forward reference that is
-  // perfectly well defined thirty lines later.
-  void resolve_calls(Module& m) {
-    std::unordered_map<std::string, std::shared_ptr<EntryFn>> by_name;
-    for (auto& f : m.funcs) by_name[f->name] = f;
-    // `with_tables` is false for the device functions themselves. Giving every
-    // EntryFn a list of shared_ptrs to all of them makes each function hold a
-    // shared_ptr to itself -- a reference cycle, so no .func is ever freed and
-    // every module leaks its whole body. Nothing needs it there anyway: an
-    // indirect call resolves against the *kernel's* table, which is the one
-    // the interpreter reads.
-    auto fix = [&](EntryFn& fn, bool with_tables) {
-      if (with_tables) {
-        fn.module_funcs.assign(m.funcs.begin(), m.funcs.end());
-        fn.module_entry_names.clear();
-        for (const auto& e : m.entries) fn.module_entry_names.push_back(e.name);
-      }
-      for (Instr& ins : fn.body) {
-        auto* call = std::get_if<OpCall>(&ins.op);
-        if (!call || call->indirect || call->callee.empty()) continue;
-        if (call->callee == "vprintf" || call->callee == "__assertfail" ||
-            call->callee == "malloc" || call->callee == "free")
-          continue;
-        // An unresolved name is left unresolved rather than refused here. A
-        // separately compiled build links in CUDA's device-runtime library,
-        // which declares functions the driver supplies (cnpGetLastError and
-        // friends) and defines them nowhere in the module -- so refusing at
-        // parse time rejected a whole program because a library function
-        // nobody calls had no body. Execution reports it if it is ever
-        // reached, which is the point at which it actually matters.
-        auto it = by_name.find(call->callee);
-        if (it != by_name.end()) call->target = it->second.get();
-      }
+  // .metadata_section { .metadata_domain N  .metadata <index> { "<string>", <value>, ... } ... }  (PTX ISA 9.5, 11.2.1)
+  //   value = "<string>" | .b32 <integer> | .metadata_index <index> | .metadata_label "<label>"
+  // Metadata for performance tools (domain 1 is trace.mark's): it describes the events trace.mark raises and changes nothing a
+  // kernel computes, so it is checked as the ISA states it and kept only for trace.mark's labels.
+  void parse_metadata_section() {
+    const size_t line = next().line;   // .metadata_section
+    // "a module level directive implying redefinition of this directive within a module is not allowed."
+    if (metadata_section_seen_) fail(line, ".metadata_section is defined more than once in the module");
+    metadata_section_seen_ = true;
+    if (!version_at_least(9, 5)) fail(line, ".metadata_section requires PTX ISA .version 9.5 or later; this module is " + version_);
+    const auto quoted = [&](const std::string& what) {
+      const Token& s = next();
+      if (s.kind != Token::Kind::Word || s.text.size() < 2 || s.text.front() != '"' || s.text.back() != '"')
+        fail(s.line, what + " must be a double-quoted string, got '" + s.text + "'");
+      return s.text.substr(1, s.text.size() - 2);
     };
-    for (auto& e : m.entries) fix(e, /*with_tables=*/true);
-    for (auto& f : m.funcs) fix(*f, /*with_tables=*/false);
+    expect_punct("{");
+    if (expect_word(".metadata_domain") != ".metadata_domain") fail(line, ".metadata_section starts with .metadata_domain");
+    const int64_t domain = expect_int(".metadata_domain's domain id");
+    // Table 71: the one supported domain, "trace.mark metadata domain", on sm_107f or higher in the same family.
+    if (domain != 1) fail(line, ".metadata_domain " + std::to_string(domain) + " is not a metadata domain the PTX ISA defines");
+    if (target_sm() != 107 || (target_suffix() != 'f' && target_suffix() != 'a'))
+      fail(line, ".metadata_domain 1 requires an sm_107f target (or sm_107a); this module targets " +
+                     (target_.empty() ? std::string("nothing") : target_));
+    std::set<int64_t> indices;
+    while (!peek_punct("}")) {
+      const Token& d = next();
+      if (d.kind != Token::Kind::Word || d.text != ".metadata")
+        fail(d.line, "expected .metadata or '}' in .metadata_section, got '" + d.text + "'");
+      const int64_t index = expect_int(".metadata's element index");
+      if (index < 0 || !indices.insert(index).second)
+        fail(d.line, ".metadata index " + std::to_string(index) + " is negative or not unique");
+      expect_punct("{");
+      quoted(".metadata's element string");
+      while (peek_punct(",")) {
+        next();
+        const Token& v = peek();
+        if (v.kind == Token::Kind::Word && v.text == ".b32") {
+          next();
+          expect_int(".b32 value");
+        } else if (v.kind == Token::Kind::Word && v.text == ".metadata_index") {
+          next();
+          const int64_t ref = expect_int(".metadata_index");
+          // "referring to the elem-index of an already-defined .metadata element"
+          if (!indices.count(ref) || ref == index)
+            fail(v.line, ".metadata_index " + std::to_string(ref) + " names no earlier .metadata element");
+        } else if (v.kind == Token::Kind::Word && v.text == ".metadata_label") {
+          next();
+          const std::string label = quoted(".metadata_label");
+          if (!metadata_labels_.insert(label).second)
+            fail(v.line, ".metadata_label \"" + label + "\" is declared more than once");
+        } else {
+          quoted(".metadata value");
+        }
+      }
+      expect_punct("}");
+    }
+    expect_punct("}");
   }
 
+ private:
   [[noreturn]] void fail(size_t line, const std::string& msg) {
     throw Error::make(Err::PtxParse, "line ", line, ": ", msg);
   }
@@ -588,6 +671,7 @@ class Parser {
     g.size = checked_size(elems, storage_bytes(ty, line, "global '" + g.name + "'"), uint64_t{1} << 40, line,
                           "global '" + g.name + "'");
     if (g.size == 0) fail(line, "zero-sized global '" + g.name + "'");
+    note_array(g.name, ty.bytes(), elems, true);
     if (peek_punct("=")) {
       next();
       if (peek_punct("{")) {
@@ -664,17 +748,31 @@ class Parser {
     EntryFn& fn = *out;
     cur_fn_ = &fn;
     fn.is_device_func = true;
+    reg_retval_.clear();
     call_slots_.clear();
     declared_regs_.clear();
+    fn_arrays_.clear();
     if (peek_punct("(")) {
       next();
-      const std::string kw = expect_word("'.param'");
-      if (kw != ".param") fail(peek().line, "expected .param in a .func return value");
+      const std::string kw = expect_word("'.param' or '.reg'");
+      if (kw != ".param" && kw != ".reg") fail(peek().line, "expected .param or .reg in a .func return value");
       if (peek().kind == Token::Kind::Word && peek().text == ".align") {
         next();
         expect_int("alignment");
       }
       const Type rty = expect_type("return value declaration");
+      if (kw == ".reg") {
+        // A value returned in a register: the name is a register of the function, and each `ret`
+        // passes its value out through a slot (see the "ret" case).
+        const std::string rname = expect_word("return value name");
+        declare_reg(fn, rname, rty, peek().line);
+        fn.retval_slot_name = rname + "$reg";
+        fn.retval_bytes = std::max<uint32_t>(rty.bytes(), 4);
+        reg_retval_ = rname;
+        reg_retval_ty_ = rty;
+        call_slots_.insert(fn.retval_slot_name);
+        expect_punct(")");
+      } else {
       fn.retval_slot_name = expect_word("return value name");
       // An aggregate return: ".param .align 4 .b8 func_retval0[16]". The
       // element type is .b8 and the bracket carries the byte count.
@@ -687,14 +785,40 @@ class Parser {
       }
       call_slots_.insert(fn.retval_slot_name);
       expect_punct(")");
+      }
     }
     fn.name = expect_word("device function name");
     current_kernel_ = fn.name;
+    std::vector<Instr> reg_param_loads;  // the body's first instructions, one per .reg parameter
     if (peek_punct("(")) {
       next();
       while (!peek_punct(")")) {
-        const std::string kw = expect_word("'.param'");
-        if (kw != ".param") fail(peek().line, "expected .param in a .func signature");
+        const std::string kw = expect_word("'.param' or '.reg'");
+        if (kw == ".reg") {
+          // A parameter passed in a register: ".func f(.reg .u64 data)". It travels as a call slot like a
+          // .param does, and the body starts by loading it into the register of that name.
+          const Type rty = expect_type("parameter declaration");
+          while (peek().kind == Token::Kind::Word && peek().text[0] == '.') next();  // ptr annotations
+          const std::string rname = expect_word("parameter name");
+          declare_reg(fn, rname, rty, peek().line);
+          const std::string slot = rname + "$reg";
+          fn.param_slot_bytes.push_back(std::max<uint32_t>(rty.bytes(), 4));
+          fn.param_slot_names.push_back(slot);
+          call_slots_.insert(slot);
+          Instr ld;
+          ld.line = peek().line;
+          ld.opcode_id = intern_opcode("ld");
+          ld.text = "ld.param " + rname;
+          OpLdSlot lop;
+          lop.slot = slot;
+          lop.ty = rty;
+          lop.dsts.push_back(intern(rname));
+          ld.op = std::move(lop);
+          reg_param_loads.push_back(std::move(ld));
+          if (peek_punct(",")) next();
+          continue;
+        }
+        if (kw != ".param") fail(peek().line, "expected .param or .reg in a .func signature");
         if (peek().kind == Token::Kind::Word && peek().text == ".align") {
           next();
           expect_int("alignment");
@@ -741,6 +865,7 @@ class Parser {
       break;
     }
     expect_punct("{");
+    for (Instr& ld : reg_param_loads) fn.body.push_back(std::move(ld));
     parse_body(fn);
     current_kernel_.clear();
     cur_fn_ = nullptr;
@@ -754,6 +879,7 @@ class Parser {
     current_kernel_ = fn.name;
     call_slots_.clear();
     declared_regs_.clear();
+    fn_arrays_.clear();
     if (peek_punct("(")) {
       next();
       while (!peek_punct(")")) {
@@ -843,8 +969,10 @@ class Parser {
     }
     expect_punct("{");
     parse_body(fn);
-    contract_mul_add(fn);
-    place_dynamic_shared(fn);
+    FinalizeOptions passes;
+    passes.contract_mul_add = true;   // ptxas contracts; no other frontend does (builder.hpp)
+    passes.drop_dead_wmma_loads = true;   // and removes a wmma.load nothing reads
+    finalize_function(fn, passes);
     current_kernel_.clear();
     cur_fn_ = nullptr;
     return true;
@@ -858,6 +986,13 @@ class Parser {
     // A label is keyed by name and the block it was defined in, and a branch
     // takes the innermost definition visible from where it stands.
     std::unordered_map<std::string, size_t> labels;
+    // "tlist: .branchtargets L1, L2, ...;" -- the lists brx.idx indexes, keyed
+    // like a label (name and the block that declared it). `pending_label` is
+    // the label just consumed and `pending_pos` the token after it: the
+    // directive belongs to a label only when it follows one directly.
+    std::unordered_map<std::string, std::vector<std::string>> branch_tables;
+    std::string pending_label;
+    size_t pending_pos = static_cast<size_t>(-1);
     std::vector<std::pair<size_t, std::string>> bra_fixups;
     std::vector<std::vector<int>> fixup_scopes;   // the scope chain at each branch
     std::vector<int> scopes{0};                   // innermost last
@@ -960,6 +1095,28 @@ class Parser {
         if (peek_punct(";")) next();
         continue;
       }
+      if (t.kind == Token::Kind::Word && (t.text == ".branchtargets" || t.text == ".calltargets")) {
+        // "tlist: .branchtargets $L1, $L2;" declares the labels a brx.idx
+        // chooses among. ".calltargets" is the same for an indirect call: it
+        // narrows what the call may reach, which a call through a register
+        // already resolves exactly, so only the list's syntax is checked.
+        const bool branch = t.text == ".branchtargets";
+        if (pending_pos != pos_ || pending_label.empty())
+          fail(t.line, t.text + " must follow the label that names the list");
+        const std::string table = pending_label;
+        next();
+        std::vector<std::string> entries;
+        while (true) {
+          entries.push_back(expect_word(branch ? "branch target" : "call target"));
+          if (!peek_punct(",")) break;
+          next();
+        }
+        expect_punct(";");
+        if (branch &&
+            !branch_tables.emplace(key(table, scopes.back()), std::move(entries)).second)
+          fail(t.line, "duplicate branch target list '" + table + "'");
+        continue;
+      }
       if (t.kind == Token::Kind::Word && (t.text == ".loc" || t.text == ".pragma")) {
         next();
         while (!at_end() && !peek_punct(";") && peek().line == t.line) next();
@@ -973,26 +1130,61 @@ class Parser {
       if (t.kind == Token::Kind::Word && peek_punct(":", 1)) {
         if (!labels.emplace(key(t.text, scopes.back()), fn.body.size()).second)
           fail(t.line, "duplicate label '" + t.text + "'");
+        pending_label = t.text;
         next();
         next();
+        pending_pos = pos_;
         continue;
       }
-      fn.body.push_back(parse_instruction(fn, bra_fixups));
+      Instr parsed = parse_instruction(fn, bra_fixups);
+      for (Instr& pre : pending_pre_) fn.body.push_back(std::move(pre));
+      pending_pre_.clear();
+      fn.body.push_back(std::move(parsed));
+      for (Instr& post : pending_post_) fn.body.push_back(std::move(post));
+      pending_post_.clear();
       while (fixup_scopes.size() < bra_fixups.size()) fixup_scopes.push_back(scopes);
     }
 
     for (size_t f = 0; f < bra_fixups.size(); ++f) {
       const auto& [idx, label] = bra_fixups[f];
       const std::vector<int>& chain = fixup_scopes[f];
-      auto it = labels.end();
-      for (size_t i = chain.size(); i-- > 0 && it == labels.end();) it = labels.find(key(label, chain[i]));
+      auto find_label = [&](const std::string& name) {
+        auto it = labels.end();
+        for (size_t i = chain.size(); i-- > 0 && it == labels.end();) it = labels.find(key(name, chain[i]));
+        return it;
+      };
+      if (auto* bx = std::get_if<OpBrx>(&fn.body[idx].op)) {
+        // The list is looked up like a label, then each entry like a branch target.
+        std::vector<std::string>* entries = nullptr;
+        for (size_t i = chain.size(); i-- > 0 && !entries;) {
+          auto t = branch_tables.find(key(label, chain[i]));
+          if (t != branch_tables.end()) entries = &t->second;
+        }
+        if (!entries)
+          fail(fn.body[idx].line, "brx.idx names '" + label + "', which no .branchtargets declares in kernel '" +
+                                      fn.name + "'");
+        bx->labels = *entries;
+        for (const std::string& name : *entries) {
+          auto it = find_label(name);
+          if (it == labels.end())
+            fail(fn.body[idx].line, "branch target list '" + label + "' names undefined label '" + name +
+                                        "' in kernel '" + fn.name + "'");
+          bx->targets.push_back(it->second);
+        }
+        continue;
+      }
+      auto it = find_label(label);
       if (it == labels.end())
         fail(fn.body[idx].line, "branch to undefined label '" + label + "' in kernel '" + fn.name + "'");
       std::get<OpBra>(fn.body[idx].op).target = it->second;
     }
   }
 
-  static constexpr int64_t kMaxRegisterBank = 1 << 16;
+  // The declared (virtual) count of one .reg range. ptxas turns virtual registers
+  // into physical ones and only counts what a kernel uses, so nvcc's fully
+  // unrolled field arithmetic declares well over 65,536 (Zyklop: 125,511) and is
+  // accepted; the bound is only there against an unbounded allocation.
+  static constexpr int64_t kMaxRegisterBank = 1 << 20;
 
   // Declares one register. Its id is fixed the first time the name is interned,
   // in the register file its width selects. A second declaration at another
@@ -1151,6 +1343,7 @@ class Parser {
       d.size = 0;
     }
     if (d.align == 0) d.align = 8;
+    note_array(d.name, ty.bytes(), elems, sized);
     expect_punct(";");
     return d;
   }
@@ -1192,6 +1385,7 @@ class Parser {
     d.offset = static_cast<uint32_t>(off);
     fn.local_frame_size = static_cast<uint32_t>(off + d.size);
     if (!fn.locals.emplace(d.name, d).second) fail(line, "duplicate .local '" + d.name + "'");
+    note_array(d.name, ty.bytes(), elems, true);
     expect_punct(";");
   }
 
@@ -1227,8 +1421,31 @@ class Parser {
     return ImmFloatBits{b, 32};
   }
 
+  // The operand of a unary '~' in an integer constant: a literal, another unary
+  // '-' or '~', or any of those in parentheses ("~0x2", "~~5", "~-1", "~(0x2)").
+  // Evaluated on the 64-bit value, as ptxas does; the instruction's type then
+  // keeps the low bits it needs, so ~0x2 is 0xfffffffd for .b32 and
+  // 0xfffffffffffffffd for .b64.
+  int64_t parse_unary_int_constant(size_t line) {
+    const Token& t = next();
+    if (t.kind == Token::Kind::Punct && t.text == "~") return ~parse_unary_int_constant(t.line);
+    if (t.kind == Token::Kind::Punct && t.text == "-") return negate(parse_unary_int_constant(t.line));
+    if (t.kind == Token::Kind::Punct && t.text == "(") {
+      const int64_t v = parse_unary_int_constant(t.line);
+      if (!peek_punct(")")) fail(t.line, "expected ')' to close the constant after '('");
+      next();
+      return v;
+    }
+    if (t.kind != Token::Kind::Word || !isdigit(static_cast<unsigned char>(t.text[0])) || decimal_float(t.text) ||
+        (t.text.size() == 10 && t.text[0] == '0' && (t.text[1] == 'f' || t.text[1] == 'F')) ||
+        (t.text.size() == 18 && t.text[0] == '0' && (t.text[1] == 'd' || t.text[1] == 'D')))
+      fail(t.kind == Token::Kind::End ? line : t.line, "'~' needs an integer constant, got '" + t.text + "'");
+    return parse_int_literal(t.text, t.line);
+  }
+
   Operand parse_operand() {
     const Token& t = next();
+    if (t.kind == Token::Kind::Punct && t.text == "~") return ImmInt{~parse_unary_int_constant(t.line)};
     if (t.kind == Token::Kind::Punct && t.text == "-") {
       std::string w = expect_word("number after '-'");
       if (decimal_float(w)) return decimal_float_operand(w, true, t.line);
@@ -1256,6 +1473,9 @@ class Parser {
             fail(t.line, "%aggr_smem_size requires PTX ISA .version 8.1 or later; this module is " +
                              version_);
         }
+        // PTX ISA 9.5 (10.36, 10.37): sm_100 and later.
+        if (it->second == Sreg::LocalityDomainId || it->second == Sreg::LocalityDomainSupplementalSm)
+          require_95(t.line, w, 100);
         return SregOperand{it->second};
       }
       // Performance-monitor counters, 32- and 64-bit. They count hardware
@@ -1384,10 +1604,57 @@ class Parser {
     return ops;
   }
 
-  Addr parse_addr(const EntryFn& fn) {
+  // `[imm]` or `[%reg]` after an array's name: the element index. The element is the declared type's size (PTX ISA
+  // 5.1.5, "a[1]" is the address of the second element). A constant index comes back as the byte offset it names, and
+  // one outside the declared array is refused rather than addressed. A register index (`st.local.b32 arr[%r0], %f0;`,
+  // which ptxas and the driver accept although the ISA's address-operand list does not name it, and which Dr.Jit
+  // emits for every opaque-index array access; pantheonsim #530) comes back as the register and the element size:
+  // the interpreter adds register * size to the variable's address, unchecked as on the card.
+  struct ArrayIndex {
+    int64_t byte_offset = 0;
+    bool by_reg = false;
+    Reg reg;
+    uint32_t scale = 0;
+  };
+  ArrayIndex parse_array_index(const std::string& base, size_t line) {
     expect_punct("[");
+    ArrayIndex out;
+    const bool reg_index = peek().kind == Token::Kind::Word &&
+                           (peek().text[0] == '%' || declared_regs_.count(peek().text));
+    int64_t idx = 0;
+    if (reg_index) {
+      out.reg = intern(expect_word("array element index register"));
+      out.by_reg = true;
+    } else {
+      idx = expect_int("array element index");
+    }
+    expect_punct("]");
+    auto it = fn_arrays_.find(base);
+    if (it == fn_arrays_.end()) it = module_arrays_.find(base);
+    if (it == fn_arrays_.end() && it == module_arrays_.end())
+      fail(line, "'" + base + "[...]' needs '" + base + "' declared as an array before this instruction");
+    const ArrayInfo& info = it->second;
+    if (reg_index) {
+      out.scale = info.elem_bytes;
+      return out;
+    }
+    if (idx < 0 || (info.sized && static_cast<uint64_t>(idx) >= info.count))
+      fail(line, "element " + std::to_string(idx) + " is outside '" + base + "', which has " +
+                     std::to_string(info.count) + " element(s)");
+    out.byte_offset = idx * static_cast<int64_t>(info.elem_bytes);
+    return out;
+  }
+
+  Addr parse_addr(const EntryFn& fn) {
+    // The element form without the outer brackets: "st.local.b32 arr[0], %f0;".
+    const bool bare = !peek_punct("[");
+    const size_t addr_line = peek().line;
+    if (!bare) next();
     Addr a;
     std::string base = expect_word("address base");
+    ArrayIndex array_index;
+    if (bare || peek_punct("[")) array_index = parse_array_index(base, addr_line);
+    const int64_t array_off = array_index.byte_offset;
     if (base[0] == '%' || declared_regs_.count(base)) {
       a.base_kind = Addr::Base::Reg;
       Reg r = intern(base);
@@ -1399,10 +1666,19 @@ class Parser {
       a.base_kind = Addr::Base::CallSlot;
     } else {
       bool is_param = false;
-      for (const auto& p : fn.params) is_param = is_param || p.name == base;
+      uint32_t param_index = kNoReg;
+      for (size_t i = 0; i < fn.params.size(); ++i)
+        if (fn.params[i].name == base) {
+          // The last of that name, which is the one the launch's name -> slot
+          // map ends up holding (build_params overwrites); a PTX parameter
+          // name is unique, so this only matters for malformed input.
+          param_index = static_cast<uint32_t>(i);
+          is_param = true;
+        }
       if (is_param) {
         a.base = base;
         a.base_kind = Addr::Base::EntryParam;
+        a.param_index = param_index;
       } else {
         // A variable addressed by name (.shared/.local/.global). Resolution
         // happens at launch, when the module's symbol table is available.
@@ -1410,11 +1686,18 @@ class Parser {
         a.base_kind = Addr::Base::Symbol;
       }
     }
-    if (peek_punct("+")) {
-      next();
-      a.offset = expect_int("address offset");
+    a.offset = array_off;
+    if (array_index.by_reg) {
+      a.index_id = array_index.reg.id;
+      a.index_wide = array_index.reg.wide;
+      a.index_scale = array_index.scale;
+      a.index = array_index.reg.name;
     }
-    expect_punct("]");
+    if (!bare && peek_punct("+")) {
+      next();
+      a.offset += expect_int("address offset");
+    }
+    if (!bare) expect_punct("]");
     return a;
   }
 
@@ -1425,6 +1708,34 @@ class Parser {
   std::string cur_opcode_;   // the instruction being parsed, for literal sizes
   // And its .version, for the one instruction whose operand changed meaning.
   std::string version_;
+  // Labels trace.mark names, to be declared by the module's .metadata_section (checked when the module ends), and the
+  // labels that section declares.
+  std::vector<std::pair<size_t, std::string>> trace_labels_used_;
+  std::set<std::string> metadata_labels_;
+  bool metadata_section_seen_ = false;
+
+  bool version_at_least(int major, int minor) const {
+    int ma = 0, mi = 0;
+    std::sscanf(version_.c_str(), "%d.%d", &ma, &mi);
+    return ma > major || (ma == major && mi >= minor);
+  }
+  // The target's compute capability (sm_100a is 100) and its suffix ('a', 'f' or ' ').
+  int target_sm() const {
+    int sm = 0;
+    std::sscanf(target_.c_str(), "sm_%d", &sm);
+    return sm;
+  }
+  char target_suffix() const {
+    const std::string arch = target_.substr(0, target_.find(','));
+    return arch.empty() || std::isdigit(static_cast<unsigned char>(arch.back())) ? ' ' : arch.back();
+  }
+  // What the PTX ISA 9.5 additions require of a module, as ptxas refuses them.
+  void require_95(size_t line, const std::string& what, int min_sm) {
+    if (!version_at_least(9, 5)) fail(line, what + " requires PTX ISA .version 9.5 or later; this module is " + version_);
+    if (target_sm() < min_sm)
+      fail(line, what + " requires .target sm_" + std::to_string(min_sm) + " or higher; this module targets " +
+                     (target_.empty() ? std::string("nothing") : target_));
+  }
 
   Instr parse_instruction(const EntryFn& fn, std::vector<std::pair<size_t, std::string>>& bra_fixups) {
     Instr ins;
@@ -1445,6 +1756,11 @@ class Parser {
     cur_opcode_ = opcode;
     std::vector<std::string> parts = split_dots(opcode);
     if (parts.empty()) fail(ins.line, "bad opcode '" + opcode + "'");
+    // ldu (a load whose address is the same in every lane of the warp, PTX ISA "ldu") is an ld: the
+    // uniformity is a promise about the address, and a plain load of it reads the same bytes.
+    // Only .global (and the .v2/.v4 forms) exist.
+    const bool is_ldu = parts[0] == "ldu";
+    if (is_ldu) parts[0] = "ld";
 
     auto unsupported = [&](const std::string& hint) -> Instr {
       fail_unsupported(ins.line, reconstruct_from(start_tok), fn.name, hint);
@@ -1498,6 +1814,103 @@ class Parser {
         if (a->base_kind == Addr::Base::CallSlot || a->base_kind == Addr::Base::EntryParam)
           return unsupported(op0 + ".async through a parameter/slot name");
       ins.op = op;
+    } else if ((op0 == "add" || op0 == "sub" || op0 == "mul" || op0 == "fma") &&
+               std::any_of(parts.begin() + 1, parts.end(), [](const std::string& p) {
+                 return p == "e5m2x4" || p == "e4m3x4" || p == "e3m2x4" || p == "e2m3x4" || p == "e2m1x4" ||
+                        p == "e2m1p4x4" || p == "ue8m0x4";
+               })) {
+      // add/sub{.rn}{.satfinite}.cdtype.atype d, a, c; mul{...}.dtype.atype.ctype d, a, c;
+      // fma{...}.cdtype.atype.btype d, a, b, c (PTX ISA 9.7.6, 9.4; sm_100a and sm_103a).
+      {
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        const std::string arch = target_.substr(0, target_.find(','));
+        if (!((sm == 100 || sm == 103) && arch.back() == 'a'))
+          fail(ins.line, opcode + " (PTX ISA 9.4) requires an sm_100a or sm_103a target; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+      }
+      OpF8x4Arith op;
+      op.kind = op0 == "add" ? F8x4Op::Add : op0 == "sub" ? F8x4Op::Sub : op0 == "mul" ? F8x4Op::Mul : F8x4Op::Fma;
+      std::vector<std::string> types;
+      for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "rn") ;
+        else if (p == "satfinite") op.satfinite = true;
+        else if (p == "e5m2x4" || p == "e4m3x4" || p == "e3m2x4" || p == "e2m3x4" || p == "e2m1x4" ||
+                 p == "e2m1p4x4" || p == "ue8m0x4")
+          types.push_back(p);
+        else return unsupported(opcode + " modifier '." + p + "'");
+      }
+      const size_t want = (op.kind == F8x4Op::Add || op.kind == F8x4Op::Sub) ? 2 : 3;
+      if (types.size() != want) return unsupported(opcode + " takes " + std::to_string(want) + " types");
+      if (types[0] != "e5m2x4" && types[0] != "e4m3x4") return unsupported(opcode + "'s destination type is .e5m2x4 or .e4m3x4");
+      op.dfmt = types[0] == "e5m2x4" ? NarrowFmt::E5M2 : NarrowFmt::E4M3;
+      const auto src = [&](const std::string& t) {
+        F8x4Src r;
+        r.fmt = t == "e5m2x4" ? NarrowFmt::E5M2 : t == "e4m3x4" ? NarrowFmt::E4M3 : t == "e3m2x4" ? NarrowFmt::E3M2
+                : t == "e2m3x4" ? NarrowFmt::E2M3 : t == "ue8m0x4" ? NarrowFmt::UE8M0 : NarrowFmt::E2M1;
+        r.nibbles = t == "e2m1x4";
+        r.padded_nibble = t == "e2m1p4x4";
+        return r;
+      };
+      op.asrc = src(types[1]);
+      op.bsrc = (op.kind == F8x4Op::Mul || op.kind == F8x4Op::Fma) ? src(types[2]) : src(types[0]);   // add and sub's c is the destination's type
+      op.dst = expect_reg_operand("destination");
+      expect_punct(",");
+      op.a = parse_operand();
+      expect_punct(",");
+      op.b = parse_operand();
+      if (op.kind == F8x4Op::Fma) {
+        expect_punct(",");
+        op.c = parse_operand();
+      }
+      ins.op = std::move(op);
+    } else if ((op0 == "add" || op0 == "sub" || op0 == "min" || op0 == "max" || op0 == "neg" || op0 == "set") &&
+               std::any_of(parts.begin() + 1, parts.end(), [](const std::string& p) {
+                 return p == "u8x4" || p == "s8x4" || p == "u16x2" || p == "s16x2";
+               })) {
+      // add{.sat}, sub{.sat}, neg, min{.relu}, max{.relu} and set.CmpOp on .u8x4/.s8x4/.u16x2/.s16x2
+      // (PTX ISA 8.0 for add/min/max.{u,s}16x2 on sm_90; 9.2 and 9.4 for the rest, sm_107f and sm_120f).
+      OpPackedInt op;
+      bool have_ty = false, have_cmp = false;
+      for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "u8x4" || p == "s8x4" || p == "u16x2" || p == "s16x2") {
+          op.lane_bits = p[1] == '8' ? 8 : 16;
+          op.is_signed = p[0] == 's';
+          have_ty = true;
+        } else if (p == "sat") op.sat = true;
+        else if (p == "relu") op.relu = true;
+        else if (op0 == "set" && cmp_table().count(p)) { op.cmp = cmp_table().at(p); have_cmp = true; }
+        else return unsupported(opcode + " modifier '." + p + "'");
+      }
+      (void)have_ty;
+      if (op0 == "set" && !have_cmp) fail(ins.line, "set needs a comparison");
+      op.kind = op0 == "add" ? PackedIntOp::Add : op0 == "sub" ? PackedIntOp::Sub : op0 == "neg" ? PackedIntOp::Neg
+                : op0 == "min" ? PackedIntOp::Min : op0 == "max" ? PackedIntOp::Max : PackedIntOp::Set;
+      if (op.kind == PackedIntOp::Neg && !(op.is_signed && op.lane_bits == 8)) return unsupported("neg on a packed type other than .s8x4");
+      if (op.kind == PackedIntOp::Sub && op.lane_bits == 16) return unsupported("sub on a 16-bit packed type (the ISA has .u8x4 and .s8x4)");
+      if (op.relu && (!op.is_signed || (op.kind != PackedIntOp::Min && op.kind != PackedIntOp::Max)))
+        return unsupported(".relu is for min and max on a signed packed type");
+      if (op.sat && op.kind != PackedIntOp::Add && op.kind != PackedIntOp::Sub) return unsupported(".sat on " + op0 + " of a packed type");
+      {
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        const bool v8 = op.lane_bits == 16 && !op.sat && (op.kind == PackedIntOp::Add || op.kind == PackedIntOp::Min || op.kind == PackedIntOp::Max);
+        const bool ok = v8 ? sm >= 90 : (sm == 107 || sm == 120 || sm == 121);
+        if (!ok)
+          fail(ins.line, opcode + (v8 ? " requires an sm_90 or later target; this module targets "
+                                      : " (PTX ISA 9.2 and 9.4) requires an sm_107f or sm_120f target; this module targets ") +
+                             (target_.empty() ? std::string("nothing") : target_));
+      }
+      op.dst = expect_reg_operand("destination");
+      expect_punct(",");
+      op.a = parse_operand();
+      if (op.kind != PackedIntOp::Neg) {
+        expect_punct(",");
+        op.b = parse_operand();
+      }
+      ins.op = std::move(op);
     } else if (op0 == "st" && parts.size() > 1 && parts[1] == "bulk") {
       // st.bulk{.weak}{.shared::cta} [a], size, initval (PTX ISA 9.7.10.14,
       // sm_100): zero `size` bytes of shared memory from a.
@@ -1533,6 +1946,10 @@ class Parser {
         if (p == "acquire") acquire = true;
         else if (p == "release") release = true;
         else if (p == "param") space = Space::Param;
+        // The explicit spellings of .param (PTX ISA 8.3; the XLA of jax 0.12 writes ld.param::entry: #589): ld.param::entry reads
+        // a kernel's parameter and ld.param::func a function's, what ld.param reads in the one and the other; st takes
+        // only ::func, a kernel's parameters being read-only.
+        else if (p == "param::func" || (p == "param::entry" && op0 == "ld")) space = Space::Param;
         else if (p == "global") space = Space::Global;
         // __constant__ variables are parsed into the module's globals, so a
         // constant-bank read is a global read of a range nothing writes. The
@@ -1544,6 +1961,9 @@ class Parser {
         else if (p == "shared" || p == "shared::cluster") space = Space::Shared;
         else if (p == "local") space = Space::Local;
         else if (inert_mem_modifier(p)) ;
+        // .weak is the semantics an unqualified ld/st already has (PTX ISA 6.0
+        // and later); GiMMiK's PTX writes it explicitly.
+        else if (p == "weak") ;
         else if (p == "v2") vec = 2;
         else if (p == "v4") vec = 4;
         // 256-bit accesses (PTX ISA 8.8, sm_100 and later): eight 32-bit
@@ -1566,6 +1986,7 @@ class Parser {
         vec = 2;
       }
       if (!have_ty) fail(ins.line, "ld/st missing type: " + opcode);
+      if (is_ldu && space != Space::Global) return unsupported("ldu outside .global (the ISA defines only ldu.global)");
       storage_bytes(ty, ins.line, opcode);
       if (vec == 8 && (ty.bytes() != 4 || space != Space::Global))
         return unsupported(".v8 " + op0 + " of other than 32-bit elements in global memory");
@@ -1757,7 +2178,7 @@ class Parser {
       std::string packed;  // "f16x2"/"bf16x2": two f32 sources packed into one register
       std::string fp8;     // the narrow side: e4m3x2, e2m1x2, ue8m0x2, s2f6x2, ...
       bool satfinite = false, sat = false, ftz = false, relu = false, scaled = false, tf32 = false,
-           rna = false;
+           rna = false, pzo = false, scaled_n1 = false;
       Round round = Round::None;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
@@ -1786,8 +2207,12 @@ class Parser {
           return unsupported("cvt.rs (stochastic rounding): for the x4 types the ISA's figures 41-42 "
                              "give a and b one shared field of random bits without saying how they "
                              "split it, so it is not implemented");
-        else if (p == "pzo" || p == "scaled::n1::ue8m0" || p == "ue5m3x2")
-          return unsupported("cvt ." + p + " (sm_107f) is not implemented");
+        else if (p == "pzo") pzo = true;
+        else if (p == "scaled::n1::ue8m0") scaled_n1 = true;
+        else if (p == "ue5m3x2")
+          return unsupported("cvt .ue5m3x2 (sm_107f): the ISA gives the format's width (5 exponent bits, 3 mantissa "
+                             "bits, no infinity, NaN 0xff) but not its exponent bias, so its values cannot be "
+                             "worked out from the documentation");
         else if (auto t2 = parse_type_token(p)) tys.push_back(*t2);
         else return unsupported("unrecognized cvt modifier '." + p + "'");
       }
@@ -1801,6 +2226,7 @@ class Parser {
         op.rz = round == Round::Rz;
         op.satfinite = satfinite;
         op.relu = relu;
+        op.pzo = pzo;
         op.dst = expect_reg_operand("cvt destination");
         expect_punct(",");
         op.src = parse_operand();
@@ -1809,6 +2235,16 @@ class Parser {
         return ins;
       }
       if (rna) return unsupported("cvt .rna is for tf32");
+      // PTX ISA 9.4's additions -- .pzo, .scaled::n1::ue8m0, and .rz to the narrow floating-point
+      // types -- are sm_107f's.
+      if (pzo || scaled_n1 || (round == Round::Rz && !fp8.empty() && fp8 != "ue8m0x2" && fp8 != "s2f6x2")) {
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        if (sm != 107)
+          fail(ins.line, "cvt ." + std::string(pzo ? "pzo" : scaled_n1 ? "scaled::n1::ue8m0" : "rz to a narrow floating-point type") +
+                             " (PTX ISA 9.4) requires an sm_107a or sm_107f target; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+      }
       if (!fp8.empty()) {
         OpCvtFp8 op;
         op.fmt = fp8 == "e4m3x2"  ? NarrowFmt::E4M3
@@ -1822,6 +2258,8 @@ class Parser {
         op.satfinite = satfinite;
         op.relu = relu;
         op.scaled = scaled;
+        op.scaled_n1 = scaled_n1;
+        op.pzo = pzo;
         // Which side of the dot the narrow type sat on decides the direction,
         // and `packed`/`tys` carry whatever the other side was.
         const size_t fp8_pos = opcode.find("." + fp8);
@@ -1838,19 +2276,19 @@ class Parser {
         if (!op.to_fp8 && op.src_f32_pair)
           return unsupported("cvt from " + fp8 + " to f32 (PTX unpacks to f16x2 or bf16x2)");
         // Rounding: .rn, and .rz for s2f6; ue8m0 is .rz or .rp. (.rz on the
-        // floating-point types is sm_107f's.)
+        // floating-point types is PTX ISA 9.4's, for sm_107f; derived from the
+        // documentation, not checked against a card.)
         const bool ue8m0 = op.fmt == NarrowFmt::UE8M0, s2f6 = op.fmt == NarrowFmt::S2F6;
         op.rz = round == Round::Rz;
         op.rp = round == Round::Rp;
         const bool round_ok = !op.to_fp8     ? round == Round::Rn
                               : ue8m0        ? (op.rz || op.rp)
                               : s2f6         ? (round == Round::Rn || op.rz)
-                                             : round == Round::Rn || (round == Round::None && fp8 != "e2m1x2" &&
-                                                                     (op.fmt == NarrowFmt::E4M3 || op.e5m2));
+                                             : round == Round::Rn || round == Round::Rz ||
+                                                   (round == Round::None && fp8 != "e2m1x2" &&
+                                                    (op.fmt == NarrowFmt::E4M3 || op.e5m2));
         if (!round_ok)
-          return round == Round::Rz ? unsupported("cvt.rz to " + fp8 + " (sm_107f) is not implemented")
-                                    : unsupported("cvt with " + fp8 + " takes " +
-                                                  std::string(ue8m0 && op.to_fp8 ? ".rz or .rp" : ".rn"));
+          return unsupported("cvt with " + fp8 + " takes " + std::string(ue8m0 && op.to_fp8 ? ".rz or .rp" : ".rn or .rz"));
         if (op.to_fp8 && !ue8m0 && !satfinite && op.fmt != NarrowFmt::E4M3 && !op.e5m2)
           return unsupported("cvt to " + fp8 + " requires .satfinite");
         if (ue8m0 && (relu || (op.to_fp8 && !packed.empty() && !op.bf16) || (!op.to_fp8 && !op.bf16)))
@@ -1861,6 +2299,11 @@ class Parser {
         if (s2f6 && !op.to_fp8 && !op.bf16) return unsupported("cvt from s2f6x2 is to bf16x2 only");
         if (scaled && !s2f6 && (op.to_fp8 || !op.bf16))
           return unsupported("cvt .scaled::n2::ue8m0 goes with a bf16x2 destination or s2f6x2");
+        if (scaled_n1 && (!op.to_fp8 || ue8m0 || s2f6))
+          return unsupported("cvt .scaled::n1::ue8m0 goes with a conversion to fp8, fp6 or fp4");
+        if (scaled_n1 && scaled) return unsupported("cvt with both .scaled::n1 and .scaled::n2");
+        if (op.pzo && (!op.to_fp8 || ue8m0 || s2f6))
+          return unsupported("cvt .pzo goes with a conversion to a narrow floating-point type");
         op.dst = expect_reg_operand("cvt destination");
         expect_punct(",");
         op.a = parse_operand();
@@ -1868,12 +2311,15 @@ class Parser {
           expect_punct(",");
           op.b = parse_operand();
         }
-        if (scaled && peek_punct(",")) {
+        if ((scaled || scaled_n1) && peek_punct(",")) {
           next();
           op.sf = parse_operand();
         } else if (scaled) {
           op.sf = ImmInt{0x7F7F};   // the default: 1 for both
+        } else if (scaled_n1) {
+          op.sf = ImmInt{0x7F};     // the default: 1
         }
+        op.scaled = scaled || scaled_n1;
         ins.op = op;
         expect_punct(";");
         return ins;
@@ -1893,6 +2339,7 @@ class Parser {
         op.rz = round == Round::Rz;
         op.relu = relu;
         op.satfinite = satfinite;
+        op.pzo = pzo;
         op.dst = expect_reg_operand("cvt destination");
         expect_punct(",");
         op.a = parse_operand();
@@ -1913,6 +2360,9 @@ class Parser {
       op.sat = sat;
       op.ftz = ftz;
       op.relu = relu;
+      op.pzo = pzo;
+      if (pzo && !(tys[0].bits == 16 && tys[0].is_real() && tys[1].bits == 32 && tys[1].is_float()))
+        return unsupported("cvt .pzo goes with a conversion to a smaller floating-point type");
       op.dst = expect_reg_operand("cvt destination");
       expect_punct(",");
       op.src = parse_operand();
@@ -1936,6 +2386,7 @@ class Parser {
         OpNotPred op;
         op.dst = expect_reg_operand("not.pred destination");
         expect_punct(",");
+        if (peek_punct("!")) { next(); op.src_neg = true; }
         op.src = expect_reg_operand("not.pred source");
         ins.op = op;
       } else {
@@ -2089,7 +2540,6 @@ class Parser {
         if (shape == WmmaShape{8, 8, 4}) return t == WmmaType::F64;
         return t == WmmaType::S32;
       };
-      const bool legacy_shape = shape == WmmaShape{16, 16, 16} || shape == WmmaShape{16, 16, 8};
       auto arity = [&](char f, WmmaType t, size_t have) -> bool { return wmma_geom(f, shape, t).regs == have; };
       // The stride is optional: the matrix's own leading dimension otherwise.
       auto stride_or_default = [&](char f, WmmaType t, MatLayout lay) -> Operand {
@@ -2114,10 +2564,7 @@ class Parser {
         if ((t == WmmaType::S4 || t == WmmaType::U4 || t == WmmaType::B1) &&
             op.layout != (frag == 'a' ? MatLayout::Row : MatLayout::Col))
           return unsupported("sub-byte and single-bit wmma loads A row-major and B column-major");
-        // The layouts this simulator has always used stay as they were.
-        if (frag == 'c') op.generic = !(legacy_shape && t == WmmaType::F32);
-        else op.generic = !((shape == WmmaShape{16, 16, 16} && (t == WmmaType::F16 || t == WmmaType::BF16)) ||
-                            t == WmmaType::TF32);
+        op.generic = true;
         op.f32 = frag == 'c';
         op.elem = t == WmmaType::BF16 ? WmmaElem::BF16 : t == WmmaType::TF32 ? WmmaElem::TF32 : WmmaElem::F16;
         op.dsts = parse_reg_vector_any();
@@ -2136,7 +2583,7 @@ class Parser {
         op.space = space;
         op.shape = shape;
         op.type = types[0];
-        op.generic = !(legacy_shape && op.type == WmmaType::F32);
+        op.generic = true;
         op.addr = parse_addr(fn);
         expect_punct(",");
         for (auto& r : parse_reg_vector_any()) op.src.push_back(Operand{RegOperand{r}});
@@ -2197,9 +2644,7 @@ class Parser {
         op.satfinite = satfinite;
         op.b1_and = b1_and;
         op.rnd = rnd;
-        op.generic = !((shape == WmmaShape{16, 16, 16} && (fp16 || at == WmmaType::BF16) &&
-                        op.ctype == WmmaType::F32 && op.dtype == WmmaType::F32) ||
-                       at == WmmaType::TF32);
+        op.generic = true;
         op.elem = at == WmmaType::BF16 ? WmmaElem::BF16 : at == WmmaType::TF32 ? WmmaElem::TF32 : WmmaElem::F16;
         op.d = parse_reg_vector_any();
         expect_punct(",");
@@ -2238,12 +2683,20 @@ class Parser {
       bool have_ty = false;
       bool packed_half = false;
       FRound mround = FRound::Nearest;
-      bool exact = false, mftz = false;
+      bool exact = false, mftz = false, two_pi = false;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
+        // sin.approx.2pi / cos.approx.2pi (PTX ISA 9.5, 9.7.3.18-19): "the input operand a is interpreted in cycles, i.e. in a
+        // normalized domain where 1.0 represents one complete turn. The .ftz qualifier is required when .2pi is specified."
+        if (p == "2pi" && (op0 == "sin" || op0 == "cos")) {
+          two_pi = true;
+          continue;
+        }
         // .approx/.full select a hardware approximation, computed here at host
         // precision (documented divergence). .rn/.rz/.rm/.rp on sqrt and rcp
         // are the IEEE forms: correctly rounded in that mode, so applied.
+        // (Where ptxas makes more than one MUFU of an approximate form -- sin, cos, ex2 and lg2 without .ftz, the
+        // double-precision rcp and rsqrt -- the interpreter forms what ptxas makes: interpreter.cpp, OpMath.)
         if (p == "approx" || p == "full") ;
         else if (p == "ftz") mftz = true;
         else if (p == "rn" || p == "rz" || p == "rm" || p == "rp") {
@@ -2260,13 +2713,22 @@ class Parser {
       if (!have_ty) fail(ins.line, opcode + " missing type");
       if (!ty.is_real() || (ty.bits != 16 && ty.bits != 32 && ty.bits != 64))
         return unsupported(op0 + " on '" + parts.back() + "'");
+      if (two_pi) {
+        // As ptxas 13.5 refuses them: ".ftz modifier required for instruction 'sin' with modifier '.2pi'".
+        if (!version_at_least(9, 5)) fail(ins.line, opcode + " requires PTX ISA .version 9.5 or later; this module is " + version_);
+        if (!mftz) fail(ins.line, ".ftz modifier required for instruction '" + op0 + "' with modifier '.2pi'");
+        if (ty.bits != 32 || packed_half || ty.is_bfloat()) fail(ins.line, op0 + ".approx.2pi takes .f32 only");
+      }
       OpMath op;
+      op.two_pi = two_pi;
       op.op = mops.at(op0);
       op.ty = ty;
       op.packed = packed_half;
       op.round = mround;
       op.exact = exact && (op.op == MathOp::Sqrt || op.op == MathOp::Rcp) && ty.bits >= 32;
-      op.ftz = mftz && ty.bits == 32;
+      // (.ftz on a double form flushes nothing; it tells rcp.approx.ftz.f64 and rsqrt.approx.ftz.f64, the upper-word
+      // approximations, from the forms without it.)
+      op.ftz = mftz && ty.bits >= 32;
       op.dst = expect_reg_operand("destination");
       expect_punct(",");
       op.src = parse_operand();
@@ -2329,7 +2791,7 @@ class Parser {
       if (op.shape == LdmShape::M8N8) ok = ok && src == "b16";
       if (op.shape == LdmShape::M16N16) ok = ok && trans && count <= 2 && (src == "b8" || sub);
       if (op.shape == LdmShape::M8N16) ok = ok && !trans && (sub || src == "s4");
-      if (!ok) return unsupported("ldmatrix " + opcode.substr(9) + " is not a form the ISA defines");
+      if (!ok) return unsupported("ldmatrix " + opcode.substr(std::min<size_t>(9, opcode.size())) + " is not a form the ISA defines");
       op.count = count;
       op.trans = trans;
       op.shared_space = shared_space;
@@ -2921,6 +3383,8 @@ class Parser {
         else if (p == "kind::tf32") { op.mma_kind = Tcgen05MmaKind::TF32; have_kind = true; }
         else if (p == "kind::f8f6f4") { op.mma_kind = Tcgen05MmaKind::F8F6F4; have_kind = true; }
         else if (p == "kind::i8") { op.mma_kind = Tcgen05MmaKind::I8; have_kind = true; }
+        // .kind::ti16 (PTX ISA 9.4, sm_107f and its family): 16-bit s1z4m11 integers into s32.
+        else if (p == "kind::ti16") { op.mma_kind = Tcgen05MmaKind::TI16; have_kind = true; }
         // The collector buffer lets the tensor core keep A or B between MMAs
         // instead of reading it again. Reuse is only ever permission -- the
         // ISA says the operand may be reloaded anyway and must not change
@@ -2944,12 +3408,13 @@ class Parser {
           return unsupported("tcgen05.mma.ws takes a B collector (.collector::b0-b3::op), not '." + p + "'");
         else if (p.rfind("collector::", 0) == 0) ;
         else if (p == "red" && op.kind == Tcgen05Kind::Ld) op.red = true;
-        else if (op.red && (p == "min" || p == "max")) { op.red_max = p == "max"; have_red_op = true; }
-        else if (op.red && p == "abs") op.red_abs = true;
+        else if (p == "spcompress" && op.kind == Tcgen05Kind::Ld) op.spcompress = true;
+        else if ((op.red || op.spcompress) && (p == "min" || p == "max")) { op.red_max = p == "max"; have_red_op = true; }
+        else if ((op.red || op.spcompress) && p == "abs") op.red_abs = true;
         else if (op.red && p == "NaN") op.red_nan = true;
-        else if (op.red && (p == "f32" || p == "u32" || p == "s32")) { op.red_type = p[0]; have_red_ty = true; }
-        else if (p == "spcompress")
-          return unsupported("tcgen05.ld." + p + " (sm_107) is not implemented");
+        else if ((op.red || op.spcompress) && (p == "f32" || p == "u32" || p == "s32")) { op.red_type = p[0]; have_red_ty = true; }
+        else if (op.spcompress && p == "sp::2:4") ;
+        else if (op.spcompress && p == "b2") ;
         else if (p == "sp" && op.kind == Tcgen05Kind::Mma) op.sparse = true;
         else if (p == "ws" && op.kind == Tcgen05Kind::Mma) op.ws = true;
         else if (p == "kind::mxf8f6f4") { op.mma_kind = Tcgen05MmaKind::MXF8F6F4; have_kind = true; }
@@ -2982,7 +3447,7 @@ class Parser {
                              "for the last row\" -- not whether the MMA reads A before or after the "
                              "shift, whether rows cross the 32-lane quarters, or what row 0 holds -- "
                              "and no public code uses it to check against, so it is not implemented");
-        else if (p.rfind("decompress", 0) == 0 || p == "kind::ti16")
+        else if (p.rfind("decompress", 0) == 0)
           return unsupported("tcgen05.mma." + p + " (sm_107) is not implemented");
         else if (p.rfind("multicast::cluster::32b", 0) == 0 || p.rfind("sync_restrict", 0) == 0)
           return unsupported("tcgen05.commit." + p + " (sm_107) is not implemented");
@@ -3022,6 +3487,38 @@ class Parser {
             if (!imm || imm->value < 0) fail(ins.line, ".16x32bx2 needs an immediate immHalfSplitoff");
             op.half_split = static_cast<uint32_t>(imm->value);
           };
+          if (op.spcompress) {
+            // tcgen05.ld{.red}.spcompress (9.7.18.8.3, PTX ISA 9.4): sm_107a only; .32x32b over f32,
+            // .x4 to .x128, 2:4 with b2 indices. From the documentation, not checked against a card.
+            const std::string arch = target_.substr(0, target_.find(','));
+            if (arch != "sm_107a")
+              fail(ins.line, "tcgen05.ld.spcompress requires an sm_107a target; this module targets " +
+                                 (arch.empty() ? std::string("nothing") : arch));
+            if (op.kind != Tcgen05Kind::Ld) return unsupported("spcompress on tcgen05.st");
+            if (op.shape != Tcgen05Shape::S32x32b) return unsupported("tcgen05.ld.spcompress takes .32x32b only");
+            if (op.num < 4) return unsupported("tcgen05.ld.spcompress needs .x4 or more");
+            if (!have_red_op || !have_red_ty || op.red_type != 'f')
+              return unsupported("tcgen05.ld.spcompress needs .min or .max and .f32");
+            if (op.pack16) return unsupported("tcgen05.ld.spcompress takes no .pack::16b");
+            if (op.red_nan && !op.red) return unsupported("tcgen05.ld.spcompress's .NaN goes with .red");
+            op.sp_mdata = parse_reg_vector_any();
+            expect_punct(",");
+            op.regs = parse_reg_vector_any();
+            expect_punct(",");
+            if (op.red) {
+              op.red_dst = expect_reg_operand("tcgen05.ld.red.spcompress's redval");
+              if (op.red_dst.wide) return unsupported("tcgen05.ld.red's redval is a 32-bit register");
+              expect_punct(",");
+            }
+            op.taddr = bracketed();
+            if (op.regs.size() != op.num / 2 || op.sp_mdata.size() != (op.num + 31) / 32)
+              return unsupported("tcgen05.ld.spcompress with " + std::to_string(op.sp_mdata.size()) + " mdata and " +
+                                 std::to_string(op.regs.size()) + " cdata registers; .x" + std::to_string(op.num) +
+                                 " takes " + std::to_string((op.num + 31) / 32) + " and " + std::to_string(op.num / 2));
+            for (const Reg& r : op.regs)
+              if (r.wide) return unsupported("tcgen05.ld registers are .b32");
+            break;
+          }
           if (op.red) {
             // tcgen05.ld.red (9.7.18.8.3): sm_103f and the family targets after
             // it, and sm_101a/sm_110a -- not the B200's sm_100.
@@ -3145,6 +3642,8 @@ class Parser {
               return unsupported("scale-input-d is for .kind::f16 and .kind::tf32 only");
             op.scale_d = static_cast<int>(imm->value);
           }
+          if (op.mma_kind == Tcgen05MmaKind::TI16 && op.target_sm != 107)
+            fail(ins.line, "tcgen05.mma.kind::ti16 requires an sm_107a or sm_107f target; this module targets " + target_);
           // .kind::i8 is sm_100a/sm_101a/sm_110a only, not the family targets.
           if (op.mma_kind == Tcgen05MmaKind::I8 && !target_.empty() && target_.back() != 'a')
             fail(ins.line, "tcgen05.mma.kind::i8 requires an sm_100a, sm_101a or sm_110a target; "
@@ -3554,10 +4053,17 @@ class Parser {
       OpElect op;
       // The syntax is "d|p" or just "|p": the leader's lane id, the predicate,
       // or both. A bare "|" means only the predicate is wanted.
-      if (!peek_punct("|")) op.dst = expect_reg_operand("elect destination");
+      // Either side may be the sink `_` (ptxas accepts it, and nvcc's
+      // cubecl-style plane_elect emits `elect.sync _|%p, mask`): the result
+      // is simply not written.
+      if (!peek_punct("|")) {
+        if (peek().text == "_") next();
+        else op.dst = expect_reg_operand("elect destination");
+      }
       if (peek_punct("|")) {
         next();
-        op.pred_dst = expect_reg_operand("elect predicate destination");
+        if (peek().text == "_") next();
+        else op.pred_dst = expect_reg_operand("elect predicate destination");
       }
       expect_punct(",");
       op.membermask = parse_operand();
@@ -3573,16 +4079,42 @@ class Parser {
           {"elemtype", TmapField::ElemType}, {"interleave_layout", TmapField::InterleaveLayout},
           {"swizzle_mode", TmapField::SwizzleMode}, {"swizzle_atomicity", TmapField::SwizzleAtomicity},
           {"fill_mode", TmapField::FillMode}};
+      // .alloc_class = { .alloc_small, .alloc_large, .alloc_same } (PTX ISA 9.5): "can be specified with the .global_address
+      // field or without any field, to represent the underlying tensor allocation size as small, large, or unchanged". With
+      // .global_address all three; without a field, .alloc_small and .alloc_large; no type and no new_val then.
+      bool have_alloc = false;
+      bool alloc_same = false;
       for (size_t i = 2; i < parts.size(); ++i) {
         const std::string& p = parts[i];
         if (p == "tile") tile = true;
         else if (auto f = fields.find(p); f != fields.end()) { op.field = f->second; have_field = true; }
+        else if (p == "alloc_small" || p == "alloc_large" || p == "alloc_same") {
+          if (have_alloc) return unsupported("tensormap.replace with two allocation classes");
+          have_alloc = true;
+          alloc_same = p == "alloc_same";
+          op.alloc = p == "alloc_large" ? TmapAlloc::Large : p == "alloc_small" ? TmapAlloc::Small : TmapAlloc::Unchanged;
+        }
         else if (p == "global") op.space = Space::Global;
         else if (p == "shared") op.space = Space::Shared;
         else if (p == "b1024") b1024 = true;
         else if (p == "b32") have_ty = true;
         else if (p == "b64") { have_ty = true; b64 = true; }
         else return unsupported("tensormap.replace modifier '." + p + "'");
+      }
+      if (have_alloc) {
+        require_95(ins.line, "tensormap.replace's .alloc_class", 90);
+        if (have_field && op.field != TmapField::GlobalAddress)
+          fail(ins.line, "tensormap.replace takes an .alloc_class only with .global_address or without a field");
+        if (!have_field) {
+          if (alloc_same) fail(ins.line, "tensormap.replace without a field takes .alloc_small or .alloc_large, not .alloc_same");
+          if (have_ty) fail(ins.line, "tensormap.replace.tile.<alloc_class> takes no type and no new value");
+          op.field = TmapField::AllocClass;
+          have_field = have_ty = true;
+        }
+      } else if (have_field && op.field == TmapField::GlobalAddress) {
+        // "When the field is .global_address and .alloc_class is not specified, the Tensor Allocation Size of the descriptor
+        // is set to Small." (ptxas 13.5 clears the class bit for this form whatever the module's .version.)
+        op.alloc = TmapAlloc::Small;
       }
       if (!tile || !have_field || !b1024 || !have_ty)
         return unsupported("tensormap.replace form (expected tensormap.replace.tile.<field>.b1024.<type>)");
@@ -3594,6 +4126,15 @@ class Parser {
         if (sm < 90 || (last != 'a' && last != 'f'))
           fail(ins.line, "tensormap.replace requires an arch-specific target (.target sm_90a or "
                          "later a/f targets); this module targets " + (target_.empty() ? std::string("nothing") : target_));
+      }
+      if (op.field == TmapField::AllocClass) {
+        op.value = ImmInt{0};   // (no new value)
+        op.addr = parse_addr(fn);
+        if (op.addr.base_kind == Addr::Base::CallSlot) return unsupported("tensormap.replace through a call slot");
+        ins.op = op;
+        expect_punct(";");
+        ins.text = reconstruct_from(start_tok);
+        return ins;
       }
       const bool wide_field = op.field == TmapField::GlobalAddress || op.field == TmapField::GlobalStride;
       if (b64 != wide_field)
@@ -3627,6 +4168,31 @@ class Parser {
       }
       if (op.addr.base_kind == Addr::Base::CallSlot)
         return unsupported("tensormap.replace through a call slot");
+      ins.op = op;
+    } else if (op0 == "tensormap" && parts.size() > 2 && parts[1] == "query" && parts[2] == "alloc_class_large") {
+      // tensormap.query.alloc_class_large{.ss}.b1024 p, [addr];   .ss = { .global, .shared::cta, .const, .param{::entry} }
+      // PTX ISA 9.5, 9.7.10.30: "The resulting predicate operand p is set to True only if the tensor-map object's allocation
+      // class has been set to large (see tensormap.replace)." sm_90a, and the f targets of sm_100, sm_110 and sm_120.
+      require_95(ins.line, "tensormap.query.alloc_class_large", 90);
+      if (target_suffix() != 'a' && target_suffix() != 'f')
+        fail(ins.line, "tensormap.query.alloc_class_large requires an arch-specific target (.target sm_90a or later a/f "
+                       "targets); this module targets " + (target_.empty() ? std::string("nothing") : target_));
+      OpTensormapQuery op;
+      bool b1024 = false;
+      for (size_t i = 3; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "global") op.space = Space::Global;
+        else if (p == "shared") op.space = Space::Shared;
+        else if (p == "const") op.space = Space::Global;   // (constant memory is in the global window here)
+        else if (p == "param" || p == "param::entry") op.space = Space::Param;
+        else if (p == "b1024") b1024 = true;
+        else return unsupported("tensormap.query.alloc_class_large modifier '." + p + "'");
+      }
+      if (!b1024) fail(ins.line, "tensormap.query.alloc_class_large takes the type .b1024");
+      op.dst = expect_reg_operand("tensormap.query's predicate");
+      expect_punct(",");
+      op.addr = parse_addr(fn);
+      if (op.addr.base_kind == Addr::Base::CallSlot) return unsupported("tensormap.query through a call slot");
       ins.op = op;
     } else if (op0 == "tensormap" && parts.size() > 1 && parts[1] == "cp_fenceproxy") {
       // tensormap.cp_fenceproxy.global.shared::cta.tensormap::generic.release.<scope>.sync.aligned [dst], [src], 128
@@ -3981,9 +4547,14 @@ class Parser {
       Type ty{};
       bool have_ty = false;
       bool packed_half = false, b128 = false;
+      uint8_t vec = 1;
+      bool explicit_global = false;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
-        if (p == "global") space = Space::Global;
+        if (p == "v2") vec = 2;
+        else if (p == "v4") vec = 4;
+        else if (p == "v8") vec = 8;
+        else if (p == "global") { space = Space::Global; explicit_global = true; }
         else if (p == "shared" || p == "shared::cluster") space = Space::Shared;
         else if (inert_mem_modifier(p)) ;
         else if (p == "add") aop = AtomOp::Add;
@@ -4005,6 +4576,29 @@ class Parser {
         } else return unsupported("atom operation '." + p + "'");
       }
       if (!aop || !have_ty) return unsupported("atom form");
+      if (vec > 1) {
+        // The vector atomics (PTX ISA 8.1, sm_90, .global only): .add on .f32 in
+        // two or four, and .add/.min/.max on 16-bit floats in two, four or
+        // eight, or on packed pairs in two or four words. Each 32-bit word is
+        // its own atomic; nothing makes the whole vector one.
+        const std::string what = op0 + ".v" + std::to_string(vec);
+        if (b128) return unsupported(what + ".b128");
+        if (!explicit_global) return unsupported(what + " outside .global");
+        if (*aop != AtomOp::Add && *aop != AtomOp::Min && *aop != AtomOp::Max)
+          return unsupported(what + " defined for .add, .min and .max only");
+        const bool f32v = ty.kind == Type::Kind::F && ty.bits == 32;
+        const bool halfv = (ty.kind == Type::Kind::F || ty.kind == Type::Kind::BF) && ty.bits == 16;
+        if (!f32v && !halfv) return unsupported(what + " on a type other than .f32, .f16, .bf16, .f16x2, .bf16x2");
+        if (f32v && (*aop != AtomOp::Add || vec == 8))
+          return unsupported(what + ".f32 (only .add in .v2 and .v4)");
+        if (packed_half && vec == 8) return unsupported(what + " on a packed type (.v2 and .v4 only)");
+        const std::string arch = target_.substr(0, target_.find(','));
+        int sm = 0;
+        std::sscanf(arch.c_str(), "sm_%d", &sm);
+        if (sm < 90)
+          fail(ins.line, what + " requires sm_90 or later; this module targets " +
+                             (arch.empty() ? std::string("nothing") : arch));
+      }
       if (b128) {
         // .b128 (PTX ISA 8.3, sm_90): .exch and .cas only.
         if (*aop != AtomOp::Exch && *aop != AtomOp::Cas)
@@ -4030,8 +4624,10 @@ class Parser {
             *aop != AtomOp::Max)
           return unsupported("atom." + std::string(*aop == AtomOp::Cas ? "cas" : "bitwise") +
                              " on a float type (CUDA has no such instruction; use .b32)");
-        if (ty.bits == 16 && *aop != AtomOp::Add)
-          return unsupported("only atom.add is defined for f16/bf16");
+        if (ty.bits == 16 && *aop != AtomOp::Add && vec == 1)
+          return unsupported("only atom.add is defined for f16/bf16 without a vector form");
+        if (ty.bits == 16 && *aop != AtomOp::Add && vec > 1 && *aop != AtomOp::Min && *aop != AtomOp::Max)
+          return unsupported("vector atom on f16/bf16 is .add, .min or .max");
         if (ty.bits != 16 && ty.bits != 32 && ty.bits != 64)
           return unsupported("float atomics are implemented for f16, bf16, f32 and f64");
       }
@@ -4045,7 +4641,18 @@ class Parser {
       op.discards_result = discards;
       op.packed_half = packed_half;
       op.b128 = b128;
-      if (b128) {
+      op.vec = vec;
+      if (vec > 1) {
+        if (!discards) {
+          op.dsts = parse_reg_vector(vec);
+          expect_punct(",");
+        }
+        op.addr = parse_addr(fn);
+        if (op.addr.base_kind == Addr::Base::CallSlot || op.addr.base_kind == Addr::Base::EntryParam)
+          return unsupported("atom through a parameter/slot name");
+        expect_punct(",");
+        op.srcs = parse_operand_vector(vec);
+      } else if (b128) {
         const auto [lo, hi] = b128_halves("atom.b128 destination");
         op.dst = lo;
         op.dst_hi = hi;
@@ -4078,6 +4685,12 @@ class Parser {
           op.c = parse_operand();
         }
       }
+      // A trailing cache policy (.L2::cache_hint, which the splitter drops):
+      // a hint, read by nothing.
+      if (peek_punct(",")) {
+        next();
+        (void)parse_operand();
+      }
       ins.op = op;
     } else if (op0 == "add" || op0 == "sub" || op0 == "mul" || op0 == "min" || op0 == "max" ||
                op0 == "div" || op0 == "rem" || op0 == "and" || op0 == "or" || op0 == "xor" ||
@@ -4087,11 +4700,12 @@ class Parser {
       const std::string base_op = carry_in ? op0.substr(0, 3) : op0;
       bool carry_out = false;
       bool nan_propagate = false;
-      bool sat = false, xorsign_abs = false, ftz = false;
+      bool sat = false, xorsign_abs = false, ftz = false, relu = false;
+      bool abs_seen = false, xorsign_seen = false;
       bool wide = false, lo = false, hi = false;
       FRound frnd = FRound::Nearest;
       bool frnd_explicit = false;
-      bool div_approx = false;
+      bool div_approx = false, div_full = false;
       Type ty{};
       bool have_ty = false;
       for (size_t i = 1; i < parts.size(); ++i) {
@@ -4112,22 +4726,51 @@ class Parser {
         // formula, a * (1/b), with its own rule for a huge divisor; it is
         // carried to execution, which follows both.
         else if (p == "approx") div_approx = true;
-        else if (p == "full") ;
+        else if (p == "full") div_full = true;
         // min.NaN/max.NaN propagate a NaN operand instead of returning the
         // other one. That is exactly what fmin/fmax do NOT do, so it cannot be
         // dropped -- it is handled at execution, and recorded here.
         else if (p == "NaN") nan_propagate = true;
         // .xorsign.abs takes the magnitude and xors the signs; a semantic
         // change rather than an accuracy one, so it is carried to execution.
-        else if (p == "xorsign" || p == "abs") xorsign_abs = true;
+        else if (p == "xorsign" || p == "abs") { xorsign_abs = true; if (p == "abs") abs_seen = true; else xorsign_seen = true; }
         // .sat clamps: floats into [0,1], add/sub.s32 into the s32 range.
         else if (p == "sat") sat = true;
+        // min/max{.relu}.s32 (PTX ISA 8.0, sm_90): the result, or 0 when it is negative.
+        // Either order of the type and .relu is accepted, as ptxas does (NVIDIA's own
+        // __vimax_s32_relu writes max.s32.relu).
+        else if (p == "relu") relu = true;
         else if (auto t2 = parse_type_token(p)) {
           ty = *t2;
           have_ty = true;
         } else return unsupported("unrecognized modifier '." + p + "'");
       }
       if (!have_ty) fail(ins.line, opcode + " missing type");
+      if (relu) {
+        if ((base_op != "min" && base_op != "max") || ty.is_float() || !ty.is_signed() || ty.bits != 32)
+          return unsupported(".relu is for min and max on .s32 and the packed .s16x2");
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        if (sm < 90)
+          fail(ins.line, opcode + " requires an sm_90 or later target; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+        // A one-lane packed minimum or maximum: the executor's packed integer path.
+        OpPackedInt op;
+        op.kind = base_op == "min" ? PackedIntOp::Min : PackedIntOp::Max;
+        op.lane_bits = 32;
+        op.is_signed = true;
+        op.relu = true;
+        op.dst = expect_reg_operand("destination");
+        expect_punct(",");
+        op.a = parse_operand();
+        expect_punct(",");
+        op.b = parse_operand();
+        ins.op = std::move(op);
+        expect_punct(";");
+        ins.text = reconstruct_from(start_tok);
+        ins.opcode_id = intern_opcode(parts[0]);
+        return ins;
+      }
       if (xorsign_abs && (!ty.is_float() || (base_op != "min" && base_op != "max")))
         return unsupported(".xorsign.abs is a modifier of float min and max");
       if (sat && ty.is_float() ? (ty.bits != 32 || (base_op != "add" && base_op != "sub" && base_op != "mul"))
@@ -4160,16 +4803,17 @@ class Parser {
         OpPredBin op;
         op.op = *pop;
         op.dst = expect_reg_operand("predicate destination");
-        auto pred_source = [&](Reg& r, int8_t& imm) {
+        auto pred_source = [&](Reg& r, int8_t& imm, bool& neg) {
+          if (peek_punct("!")) { next(); neg = true; }
           const Operand o = parse_operand();
           if (const auto* reg = std::get_if<RegOperand>(&o)) r = reg->reg;
           else if (const auto* i = std::get_if<ImmInt>(&o)) imm = i->value != 0 ? 1 : 0;
           else fail(ins.line, base_op + ".pred takes predicate registers or immediates");
         };
         expect_punct(",");
-        pred_source(op.a, op.a_imm);
+        pred_source(op.a, op.a_imm, op.a_neg);
         expect_punct(",");
-        pred_source(op.b, op.b_imm);
+        pred_source(op.b, op.b_imm, op.b_neg);
         ins.op = op;
       } else if (ty.is_float()) {
         if (ty.bits != 16 && ty.bits != 32 && ty.bits != 64)
@@ -4179,6 +4823,31 @@ class Parser {
             {"min", FloatBinOp::Min}, {"max", FloatBinOp::Max}, {"div", FloatBinOp::Div}};
         auto it = fops.find(base_op);
         if (it == fops.end()) return unsupported("float op '" + base_op + "'");
+        if ((base_op == "min" || base_op == "max") && ty.bits == 32 && (abs_seen && !xorsign_seen)) {
+          // min/max{.ftz}{.NaN}{.abs}.f32 d, a, b, c (PTX ISA 8.8, sm_100): three inputs; a bare .abs is this form's.
+          OpFloatMinMax3 m3;
+          m3.is_min = base_op == "min";
+          m3.nan_propagate = nan_propagate;
+          m3.ftz = ftz;
+          m3.abs = true;
+          int sm = 0;
+          std::sscanf(target_.c_str(), "sm_%d", &sm);
+          if (sm < 100)
+            fail(ins.line, opcode + " requires an sm_100 or later target; this module targets " +
+                               (target_.empty() ? std::string("nothing") : target_));
+          m3.dst = expect_reg_operand("destination");
+          expect_punct(",");
+          m3.a = parse_operand();
+          expect_punct(",");
+          m3.b = parse_operand();
+          expect_punct(",");
+          m3.c = parse_operand();
+          ins.op = std::move(m3);
+          expect_punct(";");
+          ins.text = reconstruct_from(start_tok);
+          ins.opcode_id = intern_opcode(parts[0]);
+          return ins;
+        }
         OpFloatBin op;
         op.round = frnd;
         op.round_explicit = frnd_explicit;
@@ -4188,13 +4857,34 @@ class Parser {
         op.xorsign_abs = xorsign_abs;
         op.ftz = ftz && ty.bits == 32;
         op.approx = div_approx && op.op == FloatBinOp::Div && ty.bits == 32;
+        op.full = div_full && op.op == FloatBinOp::Div && ty.bits == 32;
         op.ty = ty;
         op.dst = expect_reg_operand("destination");
         expect_punct(",");
         op.a = parse_operand();
         expect_punct(",");
         op.b = parse_operand();
-        ins.op = op;
+        if ((base_op == "min" || base_op == "max") && ty.bits == 32 && peek_punct(",")) {
+          // min/max{.ftz}{.NaN}.f32 d, a, b, c (PTX ISA 8.8, sm_100) without .abs.
+          if (xorsign_abs) return unsupported(opcode + " with three inputs takes .abs only");
+          int sm = 0;
+          std::sscanf(target_.c_str(), "sm_%d", &sm);
+          if (sm < 100)
+            fail(ins.line, opcode + " requires an sm_100 or later target; this module targets " +
+                               (target_.empty() ? std::string("nothing") : target_));
+          next();
+          OpFloatMinMax3 m3;
+          m3.is_min = base_op == "min";
+          m3.nan_propagate = nan_propagate;
+          m3.ftz = ftz;
+          m3.dst = op.dst;
+          m3.a = op.a;
+          m3.b = op.b;
+          m3.c = parse_operand();
+          ins.op = std::move(m3);
+        } else {
+          ins.op = op;
+        }
       } else if (wide) {
         // .wide doubles the operand width: 16-bit sources give a 32-bit result,
         // 32-bit give 64. Quantized kernels use the 16-bit form for byte-pair
@@ -4270,7 +4960,12 @@ class Parser {
       Operand c = parse_operand();
       if ((carry_in || carry_out) && !lo && !hi)
         return unsupported("the carry bit is only defined for mad.lo and mad.hi");
-      if (ty.is_float()) {
+      if (wide) {
+        if (op0 != "mad" || (ty.kind != Type::Kind::S && ty.kind != Type::Kind::U) || (ty.bits != 16 && ty.bits != 32))
+          return unsupported("mad.wide requires .s16, .u16, .s32 or .u32");
+        if (hi || lo || sat) return unsupported("mad.wide cannot combine with .hi, .lo or .sat");
+        ins.op = OpMadWide{ty.bits, ty.is_signed(), dst, a, b, c};
+      } else if (ty.is_float()) {
         if (carry_in || carry_out) return unsupported("the carry bit is integer-only");
         if (ty.bits != 32 && ty.bits != 64) return unsupported("only f32/f64 fma implemented");
         if (sat && ty.bits != 32) return unsupported("fma/mad .sat is for .f32");
@@ -4281,9 +4976,6 @@ class Parser {
         ins.op = f;
       } else if (sat && !(hi && ty.is_signed() && ty.bits == 32)) {
         return unsupported("integer mad .sat is for mad.hi.sat.s32");
-      } else if (wide) {
-        if (ty.bits != 32) return unsupported("only mad.wide.{s32,u32} implemented");
-        ins.op = OpMadWide{ty.is_signed(), dst, a, b, c};
       } else if (hi) {
         if (sat && (carry_in || carry_out)) return unsupported("mad.hi.sat with the carry bit");
         ins.op = OpMadHi{ty, dst, a, b, c, carry_in, carry_out, sat};
@@ -4399,18 +5091,57 @@ class Parser {
       expect_punct(",");
       op.b = parse_operand();
       expect_punct(",");
+      if (peek_punct("!")) { next(); op.pred_negated = true; }
       op.pred = expect_reg_operand("selp predicate");
       ins.op = op;
     } else if (op0 == "bra") {
       std::string label = expect_word("branch target");
       bra_fixups.emplace_back(fn.body.size(), label);
       ins.op = OpBra{0, label};
+    } else if (op0 == "brx") {
+      // brx.idx{.uni} index, tlist;  (PTX ISA 9.7.13.2). The list is resolved
+      // with the branches, once every label is known.
+      if (parts.size() < 2 || parts.size() > 3 || parts[1] != "idx" || (parts.size() == 3 && parts[2] != "uni"))
+        return unsupported("brx form (brx.idx{.uni} is the one the ISA defines)");
+      OpBrx op;
+      op.a = parse_operand();
+      if (std::holds_alternative<ImmFloatBits>(op.a)) return unsupported("brx.idx with a floating-point index");
+      expect_punct(",");
+      op.table = expect_word("branch target list");
+      bra_fixups.emplace_back(fn.body.size(), op.table);
+      ins.op = op;
     } else if (op0 == "call") {
       // call.uni (retval0), vprintf, (param0, param1);
       OpCall op;
+      // An operand written as a register (or, for an argument, a number) is a .reg parameter: it
+      // goes through a slot of its own that this call makes up, so that the callee sees the same
+      // call as with a .param.
+      const int site = reg_call_count_++;
+      auto is_reg_token = [&] {
+        const Token& t = peek();
+        return t.kind == Token::Kind::Word && !t.text.empty() && (t.text[0] == '%' || declared_regs_.count(t.text));
+      };
+      auto side_instr = [&](const char* mnemonic, const char* text) {
+        Instr side = ins;  // keeps the guard, the line
+        side.opcode_id = intern_opcode(mnemonic);
+        side.text = text;
+        return side;
+      };
       if (peek_punct("(")) {
         next();
-        op.retval_slot = expect_word("return value slot");
+        if (is_reg_token()) {
+          const Reg rr = expect_reg_operand("return value register");
+          op.retval_slot = "__regret" + std::to_string(site);
+          Instr ld = side_instr("ld", "ld.param (call return)");
+          OpLdSlot lop;
+          lop.slot = op.retval_slot;
+          lop.ty = Type{Type::Kind::B, rr.wide ? 64u : 32u};
+          lop.dsts.push_back(rr);
+          ld.op = std::move(lop);
+          pending_post_.push_back(std::move(ld));
+        } else {
+          op.retval_slot = expect_word("return value slot");
+        }
         expect_punct(")");
         expect_punct(",");
       }
@@ -4424,7 +5155,32 @@ class Parser {
       expect_punct(",");
       expect_punct("(");
       while (!peek_punct(")")) {
-        op.param_slots.push_back(expect_word("call argument slot"));
+        const bool imm_arg = peek().kind == Token::Kind::Word && !peek().text.empty() &&
+                             isdigit(static_cast<unsigned char>(peek().text[0]));
+        if (is_reg_token() || imm_arg || peek_punct("-")) {
+          // A number travels as 64 bits: a callee that reads fewer takes the low bytes.
+          Operand src;
+          Type sty{Type::Kind::B, 64};
+          if (!imm_arg && !peek_punct("-")) {
+            const Reg ar = expect_reg_operand("call argument register");
+            src = RegOperand{ar};
+            sty = Type{Type::Kind::B, ar.wide ? 64u : 32u};
+          } else {
+            src = parse_operand();
+            if (const auto* f = std::get_if<ImmFloatBits>(&src)) sty = Type{Type::Kind::B, f->width == 64 ? 64u : 32u};
+          }
+          const std::string slot = "__regarg" + std::to_string(site) + "_" + std::to_string(op.param_slots.size());
+          Instr st = side_instr("st", "st.param (call argument)");
+          OpStSlot sop;
+          sop.slot = slot;
+          sop.ty = sty;
+          sop.srcs.push_back(std::move(src));
+          st.op = std::move(sop);
+          pending_pre_.push_back(std::move(st));
+          op.param_slots.push_back(slot);
+        } else {
+          op.param_slots.push_back(expect_word("call argument slot"));
+        }
         if (peek_punct(",")) next();
       }
       next();
@@ -4434,7 +5190,7 @@ class Parser {
         expect_word("call prototype name");
       }
       // Whether this names a builtin or a device function defined elsewhere in
-      // the module is settled after parsing, by resolve_calls.
+      // the module is settled after parsing, by link_calls.
       ins.op = op;
     } else if (op0 == "activemask") {
       OpActiveMask op;
@@ -4450,13 +5206,14 @@ class Parser {
       op.breakpoint = true;
       ins.op = op;
     } else if (op0 == "tex" || op0 == "tld4") {
-      // tex.<geom>[.level|.grad].v4.<dtype>.<ctype> {d,d,d,d}, [obj, {c,...}]
+      // tex.<geom>[.base|.level|.grad].v4.<dtype>.<ctype> d[|p], [obj, {c,...}] [, lod | , dPdx, dPdy] [, {offset}] [, depth_ref]
+      // tex.<geom>.v2.f16x2.<ctype> {d0,d1}[|p], ...
+      // tld4.<comp>.<geom>.v4.<dtype>.f32 d[|p], [obj, {c,...}] [, {offset}] [, depth_ref]
       uint32_t dims = 0;
       TexGeom geom = TexGeom::D1;
-      bool level = false;
+      bool level = false, grad = false, f16x2 = false, v2 = false;
       int gather = -1;
       Type dtype{}, ctype{};
-      bool have_d = false;
       std::vector<std::string> types;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
@@ -4468,34 +5225,42 @@ class Parser {
         else if (p == "cube") { dims = 3; geom = TexGeom::Cube; }
         else if (p == "acube") { dims = 3; geom = TexGeom::ACube; }
         else if (p == "v4") ;
+        else if (p == "v2") v2 = true;
+        else if (p == "f16x2") f16x2 = true;
         else if (p == "2dms" || p == "a2dms")
-          return unsupported("multi-sample textures are not implemented");
+          return unsupported("multi-sample textures (tex.2dms, tex.a2dms): CUDA has no way to create "
+                             "a multi-sample texture (they come from graphics interop), so there is "
+                             "no layout to read and nothing on a card to measure it against");
         else if (op0 == "tld4" && p.size() == 1 && std::string("rgba").find(p[0]) != std::string::npos)
           gather = static_cast<int>(std::string("rgba").find(p[0]));
         else if (p == "level") level = true;
         else if (p == "base") ;
-        else if (p == "grad")
-          return unsupported("tex.grad: the level of detail a GPU derives from gradients goes "
-                             "through its approximate log2 and length units, which are not "
-                             "documented, so it is refused rather than approximated (tex.level "
-                             "and plain fetches of mipmapped textures are implemented)");
+        else if (p == "grad") grad = true;
         else if (auto t2 = parse_type_token(p)) types.push_back(p);
         else return unsupported("tex modifier '." + p + "'");
       }
+      if (grad && level) return unsupported("tex with both .level and .grad");
+      if (grad && op0 == "tld4") return unsupported("tld4 takes no gradients");
       if (!dims) return unsupported("tex geometry");
-      if (types.size() != 2) return unsupported("tex needs a destination and a coordinate type");
-      dtype = *parse_type_token(types[0]);
-      ctype = *parse_type_token(types[1]);
-      have_d = true;
-      (void)have_d;
+      if (f16x2) {
+        if (!v2 || op0 == "tld4") return unsupported("f16x2 results are tex.v2.f16x2");
+        if (types.size() != 1) return unsupported("tex.v2.f16x2 needs a coordinate type");
+        dtype = Type{Type::Kind::F, 16};
+        ctype = *parse_type_token(types[0]);
+      } else {
+        if (types.size() != 2) return unsupported("tex needs a destination and a coordinate type");
+        if (v2) return unsupported("tex.v2 is the .f16x2 form");
+        dtype = *parse_type_token(types[0]);
+        ctype = *parse_type_token(types[1]);
+      }
       if (op0 == "tld4") {
         if (gather < 0) return unsupported("tld4 needs a component (.r, .g, .b or .a)");
-        // The ISA also has .a2d, .cube and .acube, but gather is allowed only
-        // on 2D arrays (a layered or cubemap array with cudaArrayTextureGather
-        // is refused by the runtime), so there is nothing to measure them on.
-        if (geom != TexGeom::D2)
-          return unsupported("tld4 on a layered or cubemap texture (only .2d is implemented)");
-        if (level) return unsupported("tld4 with a level of detail");
+        if (dtype.bits == 16) return unsupported("tld4 returns .u32, .s32 or .f32");
+        // The ISA also has .a2d, .cube and .acube. They are checked against
+        // the texture when they run: the CUDA runtime refuses a gather
+        // texture that is layered or a cubemap, so a program that gets one
+        // has built it some other way.
+        if (geom == TexGeom::D1 || geom == TexGeom::D3) return unsupported("tld4 gathers 2D textures (.2d, .a2d, .cube, .acube)");
       }
       OpTex op;
       op.gather = gather;
@@ -4503,10 +5268,16 @@ class Parser {
       op.dims = dims;
       op.dtype = dtype;
       op.ctype = ctype;
+      op.f16x2 = f16x2;
       if ((geom == TexGeom::Cube || geom == TexGeom::ACube) && !ctype.is_float())
         return unsupported("a cubemap fetch takes float coordinates");
       op.dsts = parse_reg_vector_any();
-      if (op.dsts.size() != 4) return unsupported("tex destination arity (ptxas emits .v4)");
+      if (op.dsts.size() != (f16x2 ? 2u : 4u))
+        return unsupported(f16x2 ? "tex.v2.f16x2 has two destination registers" : "tex destination arity (ptxas emits .v4)");
+      if (peek_punct("|")) {
+        next();
+        op.pred_dst = expect_reg_operand("tex predicate destination");
+      }
       expect_punct(",");
       expect_punct("[");
       op.obj = parse_operand();
@@ -4521,17 +5292,87 @@ class Parser {
         expect_punct(",");
         op.lod = parse_operand();
       }
+      if (grad) {
+        // dPdx, dPdy: a vector of floats each, as many as the geometry has coordinates (a 3D or cube texture's
+        // are four wide, the last one unused).
+        op.grad = true;
+        expect_punct(",");
+        op.ddx = parse_operand_vector_any();
+        expect_punct(",");
+        op.ddy = parse_operand_vector_any();
+        if (op.ddx.size() < dims || op.ddy.size() < dims)
+          return unsupported("tex.grad's gradient vectors are shorter than the texture's dimensions");
+        if (!ctype.is_float()) return unsupported("tex.grad takes float coordinates");
+      }
+      // {, e} {, f}: a braced offset vector, then a scalar depth reference
+      // (either may come alone).
+      if (peek_punct(",")) {
+        next();
+        if (peek_punct("{")) {
+          op.offset = parse_operand_vector_any();
+          if (geom == TexGeom::Cube || geom == TexGeom::ACube)
+            return unsupported("tex offsets on a cubemap (the ISA does not support them)");
+          if (op.offset.size() < dims)
+            return unsupported("tex offset vector shorter than the texture's dimensions");
+          if (peek_punct(",")) {
+            next();
+            op.dref = parse_operand();
+            op.has_dref = true;
+          }
+        } else {
+          op.dref = parse_operand();
+          op.has_dref = true;
+        }
+      }
+      ins.op = std::move(op);
+    } else if (op0 == "txq") {
+      // txq.<query>.b32 d, [tex]  /  txq.level.<query>.b32 d, [tex], lod
+      // A texture object answers width, height and depth, level by level. The other queries the ISA lists
+      // (channel_data_type, channel_order, normalized_coords, array_size, num_mipmap_levels, filter_mode,
+      // addr_mode_*) assemble but do not run: a kernel using one for a texture object fails to launch on an
+      // RTX 3060 (CUDA_ERROR_NOT_FOUND, measured with txq.* on texture objects from cudaCreateTextureObject),
+      // so there is no answer to reproduce.
+      OpTxq op;
+      bool have_query = false;
+      for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "level") op.level = true;
+        else if (p == "width") { op.query = TxqQuery::Width; have_query = true; }
+        else if (p == "height") { op.query = TxqQuery::Height; have_query = true; }
+        else if (p == "depth") { op.query = TxqQuery::Depth; have_query = true; }
+        else if (p == "b32") ;
+        else
+          return unsupported("txq." + p + ": a kernel with this query does not launch on a card for a texture "
+                             "object (an RTX 3060 returns CUDA_ERROR_NOT_FOUND), so only width, height and depth "
+                             "are implemented");
+      }
+      if (!have_query) return unsupported("txq without a query");
+      op.dst = expect_reg_operand("txq destination");
+      expect_punct(",");
+      expect_punct("[");
+      op.obj = parse_operand();
+      expect_punct("]");
+      if (op.level) {
+        expect_punct(",");
+        op.lod = parse_operand();
+      }
       ins.op = std::move(op);
     } else if (op0 == "suld" || op0 == "sust") {
       // suld.b.<geom>.<type>.<clamp> {d,...}, [obj, {x,y}]
       // sust.b.<geom>.<type>.<clamp> [obj, {x,y}], {s,...}
-      uint32_t dims = 0, bytes = 0;
-      bool layered = false;
+      uint32_t dims = 0, bytes = 0, vec = 1;   // vec: components per access, from .v2/.v4 (none is one)
+      bool layered = false, formatted = false;
       uint8_t oob = kSurfTrap;
       for (size_t i = 1; i < parts.size(); ++i) {
         const std::string& p = parts[i];
         if (p == "b") ;              // byte-addressed, the only form ptxas emits
-        else if (p == "p") return unsupported("suld/sust '.p' (formatted) is not implemented");
+        else if (p == "p") {
+          // sust.p (PTX ISA 9.7.13.2): the values converted to the surface's format. There is no
+          // suld.p: ptxas of CUDA 13 does not assemble one.
+          if (op0 == "suld")
+            return unsupported("suld.p: ptxas assembles no formatted surface load (the ISA has sust.p only)");
+          formatted = true;
+        }
         else if (p == "1d") dims = 1;
         else if (p == "2d") dims = 2;
         else if (p == "3d") dims = 3;
@@ -4543,7 +5384,8 @@ class Parser {
         else if (p == "trap") oob = kSurfTrap;
         else if (p == "clamp") oob = kSurfClamp;
         else if (p == "zero") oob = kSurfZero;
-        else if (p == "v2" || p == "v4") ;
+        else if (p == "v2") vec = 2;
+        else if (p == "v4") vec = 4;
         else if (p == "b8") bytes = 1;
         else if (p == "b16") bytes = 2;
         else if (p == "b32") bytes = 4;
@@ -4552,13 +5394,18 @@ class Parser {
       }
       if (!dims) return unsupported(op0 + " geometry");
       if (!bytes) return unsupported(op0 + " component width");
+      if (formatted && (layered || bytes != 4)) return unsupported("sust.p takes .1d, .2d or .3d and .b32 components");
       if (op0 == "suld") {
         OpSuld op;
         op.dims = dims;
         op.oob = oob;
         op.layered = layered;
         op.bytes = bytes;
-        op.dsts = parse_reg_vector_any();
+        // The destination is a braced list for .v2/.v4 and a lone register without a vector suffix
+        // (NVRTC writes `suld.b.2d.b32.zero %f1, [...]` for a scalar read).
+        if (peek_punct("{")) op.dsts = parse_reg_vector_any();
+        else op.dsts.push_back(expect_reg_operand("suld destination"));
+        if (op.dsts.size() != vec) return unsupported("suld destination count does not match its vector suffix");
         expect_punct(",");
         expect_punct("[");
         op.obj = parse_operand();
@@ -4573,13 +5420,17 @@ class Parser {
         op.oob = oob;
         op.layered = layered;
         op.bytes = bytes;
+        op.formatted = formatted;
         expect_punct("[");
         op.obj = parse_operand();
         expect_punct(",");
         op.coords = parse_operand_vector_any();
         expect_punct("]");
         expect_punct(",");
-        op.srcs = parse_operand_vector_any();
+        // A braced list for .v2/.v4, a lone operand without a vector suffix.
+        if (peek_punct("{")) op.srcs = parse_operand_vector_any();
+        else op.srcs.push_back(parse_operand());
+        if (op.srcs.size() != vec) return unsupported("sust source count does not match its vector suffix");
         if (op.coords.size() < dims + (layered ? 1 : 0)) return unsupported("sust coordinate count");
         ins.op = std::move(op);
       }
@@ -4593,13 +5444,166 @@ class Parser {
       // warp in the block.
       // fence.proxy.tensormap::generic takes the map's address and size; the
       // other proxy fences take nothing. Either way it orders, and orders only.
+      // fence.alias.sync_restrict::read.release.sys (PTX ISA 9.5, sm_90): a generic-proxy to generic-proxy alias fence whose
+      // "qualifier sync_restrict::read builds a release pattern that only releases prior reads". The host fence orders every
+      // prior access, reads among them, so it is a stronger fence than this one asks for. (ptxas 13.5 makes a NOP of it for
+      // sm_90a and sm_100a.)
+      if (opcode == "fence.alias.sync_restrict::read.release.sys")
+        require_95(ins.line, "fence.alias.sync_restrict::read.release.sys", 90);
       while (!at_end() && !peek_punct(";")) next();
       ins.op = OpFence{};
+    } else if (op0 == "trace" && parts.size() > 1 && parts[1] == "mark") {
+      // trace.mark{.payload_size} event-id {, payload} {, event-label};
+      // trace.mark.cond{.payload_size} event-id, {!}predicate {, payload} {, event-label};      .payload_size = { .b32, .b64 }
+      // PTX ISA 9.5, 9.7.21.6: "creates and marks an event for performance monitoring. The resulting event record consists
+      // of two components: timestamp and event information". The record goes to the performance tools, not to anything the
+      // kernel can read, and a simulator without a timing model has no timestamp to give it, so the instruction is checked as
+      // the ISA states it and runs as nothing. (ptxas 13.5 makes ELECT and a UIADD3 into URZ of it: no register, predicate
+      // the program reads, or memory changes.)
+      // The ISA's example omits the comma before the label; ptxas 13.5 takes the label only after one, as the syntax line has it.
+      if (target_sm() != 107 || (target_suffix() != 'f' && target_suffix() != 'a'))
+        fail(ins.line, "trace.mark requires an sm_107f target (or sm_107a); this module targets " +
+                           (target_.empty() ? std::string("nothing") : target_));
+      require_95(ins.line, "trace.mark", 107);
+      bool cond = false;
+      int payload_bits = 0;
+      for (size_t i = 2; i < parts.size(); ++i) {
+        if (parts[i] == "cond") cond = true;
+        else if (parts[i] == "b32") payload_bits = 32;
+        else if (parts[i] == "b64") payload_bits = 64;
+        else return unsupported("trace.mark modifier '." + parts[i] + "'");
+      }
+      const Operand id = parse_operand();
+      const auto* imm = std::get_if<ImmInt>(&id);
+      // "It must be an immediate non-negative integer in the range [0..4095]."
+      if (!imm || imm->value < 0 || imm->value > 4095)
+        fail(ins.line, "trace.mark's event-id must be an immediate from 0 to 4095");
+      if (cond) {
+        expect_punct(",");
+        if (peek_punct("!")) next();
+        (void)expect_reg_operand("trace.mark.cond's predicate");
+      }
+      if (payload_bits) {
+        expect_punct(",");
+        (void)parse_operand();
+      }
+      if (peek_punct(",")) {
+        next();
+        trace_labels_used_.emplace_back(ins.line, expect_word("trace.mark's event label"));
+      }
+      ins.op = OpNop{};
+    } else if (op0 == "fabric" && parts.size() > 1 && parts[1] == "submit") {
+      // fabric.submit{.op_restrict::fetching};  fabric.submit.commit_group;  (sm_100; .commit_group PTX ISA 9.5, 9.7.11.5.5)
+      // "Instruction fabric.submit submits prior fabric operations issued by the current thread." No fabric operation
+      // (fabric.try_get, try_put, try_red, try_pullred, try_atom and the .tensor forms) runs in this simulator -- each is refused
+      // by name -- so a thread never has one to submit: fabric.submit has nothing to do, and "fabric.submit.commit_group starts
+      // a new fabric submit group, tracking the submit of all prior fabric operations issued by the current thread", a group
+      // that is therefore empty and complete when made.
+      int min_sm = 100;
+      if (parts.size() == 3 && parts[2] == "commit_group") require_95(ins.line, "fabric.submit.commit_group", min_sm);
+      else if (parts.size() > 3 || (parts.size() == 3 && parts[2] != "op_restrict::fetching"))
+        return unsupported("fabric.submit form '" + opcode + "'");
+      else if (target_sm() < min_sm)
+        fail(ins.line, "fabric.submit requires .target sm_100 or higher; this module targets " +
+                           (target_.empty() ? std::string("nothing") : target_));
+      ins.op = OpNop{};
+    } else if (op0 == "fabric" && parts.size() > 1 && parts[1] == "wait") {
+      // fabric.wait.sync_restrict::read N;  fabric.wait.sync_restrict::reads;  (sm_100; ::read is PTX ISA 9.5, 9.7.11.5.6)
+      // "causes the executing thread to wait until only N or fewer of the most recent fabric submit groups are pending and all
+      // the prior fabric submit groups committed by the executing thread are complete." Every submit group here is empty and so
+      // complete (fabric.submit above), so the wait returns at once. The deprecated ::reads "has no effect".
+      if (parts.size() == 3 && parts[2] == "sync_restrict::read") {
+        require_95(ins.line, "fabric.wait.sync_restrict::read", 100);
+        const Operand n = parse_operand();
+        const auto* imm = std::get_if<ImmInt>(&n);
+        if (!imm || imm->value < 0) fail(ins.line, "fabric.wait.sync_restrict::read's N is a non-negative integer constant");
+      } else if (parts.size() == 3 && parts[2] == "sync_restrict::reads") {
+        if (target_sm() < 100)
+          fail(ins.line, "fabric.wait requires .target sm_100 or higher; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+      } else {
+        return unsupported("fabric.wait form '" + opcode + "'");
+      }
+      ins.op = OpNop{};
     } else if (op0 == "nanosleep") {
       // A backoff hint. Consuming it as a no-op is correct; the operand is a
       // duration nothing here can meaningfully honour.
       (void)parse_operand();
       ins.op = OpNop{};
+    } else if (op0 == "spcompress" || op0 == "spdecompress") {
+      // spcompress.{b8,b16}.{b2,b4}.sp::2:4.xN {mdata}, {cdata}, {data}, spdesc
+      // spdecompress.{b8,b16}.{b2,b4}.sp::S:T.xN {data}, {mdata}, {cdata}
+      // PTX ISA 9.4, sm_107a (9.7.10.30-31). Derived from the documentation and its figures 43
+      // and 44; not checked against a card.
+      {
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        const std::string arch = target_.substr(0, target_.find(','));
+        if (sm != 107 || arch.back() != 'a')
+          fail(ins.line, opcode + " requires an sm_107a target; this module targets " +
+                             (target_.empty() ? std::string("nothing") : target_));
+      }
+      uint32_t elem = 0, idx = 0, num = 0, src = 0, target = 0;
+      for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& p = parts[i];
+        if (p == "b8") elem = 8;
+        else if (p == "b16") elem = 16;
+        else if (p == "b2") idx = 2;
+        else if (p == "b4") idx = 4;
+        else if (p.rfind("sp::", 0) == 0 && std::sscanf(p.c_str(), "sp::%u:%u", &src, &target) == 2) ;
+        else if (p.size() > 1 && p[0] == 'x' && std::isdigit(static_cast<unsigned char>(p[1]))) num = static_cast<uint32_t>(std::atoi(p.c_str() + 1));
+        else return unsupported(op0 + " modifier '." + p + "'");
+      }
+      if (!elem || !idx || !num || !src) fail(ins.line, opcode + " needs .elemsize, .idxsize, .sp::N:M and .xN");
+      if (num != 1 && num != 2 && num != 4 && num != 8 && num != 16 && num != 32 && num != 64)
+        fail(ins.line, opcode + ": .num must be x1, x2, x4, x8, x16, x32 or x64");
+      const auto ceil_div = [](uint32_t a, uint32_t b) { return (a + b - 1) / b; };
+      if (op0 == "spcompress") {
+        if (src != 2 || target != 4) return unsupported("spcompress with a sparsity factor other than .sp::2:4 (the ISA has only that)");
+        OpSpCompress op;
+        op.elem_bits = elem;
+        op.idx_bits = idx;
+        op.num = num;
+        op.mdata = parse_reg_vector_any();
+        expect_punct(",");
+        op.cdata = parse_reg_vector_any();
+        expect_punct(",");
+        op.data = parse_operand_vector_any();
+        expect_punct(",");
+        op.spdesc = parse_operand();
+        const uint32_t m_regs = ceil_div(num * idx, elem);
+        if (op.mdata.size() != m_regs || op.cdata.size() != num || op.data.size() != 2 * num)
+          fail(ins.line, opcode + " takes " + std::to_string(m_regs) + " mdata, " + std::to_string(num) + " cdata and " +
+                             std::to_string(2 * num) + " data registers");
+        if (op.mdata.size() + op.cdata.size() + op.data.size() > 253) fail(ins.line, opcode + ": more than 253 registers in all");
+        ins.op = std::move(op);
+      } else {
+        static const uint32_t ok[][2] = {{1, 2}, {1, 4}, {1, 8}, {1, 16}, {2, 4}, {2, 8}, {2, 16}, {4, 8}, {4, 16}};
+        bool valid = false;
+        for (const auto& f : ok) valid = valid || (f[0] == src && f[1] == target);
+        if (!valid) fail(ins.line, opcode + ": .sp::" + std::to_string(src) + ":" + std::to_string(target) + " is not a sparsity factor");
+        if (src * elem > 32) fail(ins.line, opcode + ": a source span of " + std::to_string(src * elem) + " bits does not fit one register");
+        if (idx == 2 && target > 4) fail(ins.line, opcode + ": .b2 indices cannot address " + std::to_string(target) + " elements");
+        if (target * elem * num < 32 || target * elem * num > 4096) fail(ins.line, opcode + ": the data operand must be 1 to 128 registers");
+        OpSpDecompress op;
+        op.elem_bits = elem;
+        op.idx_bits = idx;
+        op.num = num;
+        op.n_src = src;
+        op.n_target = target;
+        op.data = parse_reg_vector_any();
+        expect_punct(",");
+        op.mdata = parse_operand_vector_any();
+        expect_punct(",");
+        op.cdata = parse_operand_vector_any();
+        const uint32_t d_regs = ceil_div(target * elem * num, 32), m_regs = ceil_div(src * idx * num, 32),
+                       c_regs = ceil_div(src * elem * num, 32);
+        if (op.data.size() != d_regs || op.mdata.size() != m_regs || op.cdata.size() != c_regs)
+          fail(ins.line, opcode + " takes " + std::to_string(d_regs) + " data, " + std::to_string(m_regs) + " mdata and " +
+                             std::to_string(c_regs) + " cdata registers");
+        if (op.data.size() + op.mdata.size() + op.cdata.size() > 253) fail(ins.line, opcode + ": more than 253 registers in all");
+        ins.op = std::move(op);
+      }
     } else if (op0 == "movmatrix") {
       bool trans = false, b16 = false, shape = false;
       for (size_t i = 1; i < parts.size(); ++i) {
@@ -4734,8 +5738,15 @@ class Parser {
       if (parts.size() > 3 && parts[3] == "commit_group") {
         ins.op = OpBulkGroup{};
       } else if (parts.size() > 3 && parts[3] == "wait_group") {
-        for (size_t i = 4; i < parts.size(); ++i)
-          if (parts[i] != "read") return unsupported("cp.async.bulk.wait_group modifier '." + parts[i] + "'");
+        // .sync_restrict::proxy::async (PTX ISA 9.5; ptxas 13.5 takes it from sm_90 like the plain wait): "only orders async-proxy global and shared memory accesses
+        // before subsequent async-proxy accesses; not before subsequent generic-proxy accesses". A weaker wait than the plain
+        // one, and every bulk operation here completes when it is issued (OpBulkGroup in the interpreter), so it waits for
+        // the same nothing.
+        if (parts.size() == 5 && parts[4] == "sync_restrict::proxy::async")
+          require_95(ins.line, "cp.async.bulk.wait_group.sync_restrict::proxy::async", 90);
+        else
+          for (size_t i = 4; i < parts.size(); ++i)
+            if (parts[i] != "read") return unsupported("cp.async.bulk.wait_group modifier '." + parts[i] + "'");
         Operand n = parse_operand();
         auto* imm = std::get_if<ImmInt>(&n);
         if (!imm || imm->value < 0)
@@ -5013,6 +6024,19 @@ class Parser {
       if (op.arrive && !op.have_count) return unsupported("bar.arrive needs a thread count");
       ins.op = op;
     } else if (op0 == "ret" || op0 == "exit") {
+      if (op0 == "ret" && !reg_retval_.empty()) {
+        // The function returns its value in a register: it leaves through the return slot, written
+        // under the same guard as the `ret`.
+        Instr st = ins;
+        st.opcode_id = intern_opcode("st");
+        st.text = "st.param " + reg_retval_;
+        OpStSlot sop;
+        sop.slot = cur_fn_->retval_slot_name;
+        sop.ty = reg_retval_ty_;
+        sop.srcs.push_back(RegOperand{intern(reg_retval_)});
+        st.op = std::move(sop);
+        pending_pre_.push_back(std::move(st));
+      }
       ins.op = OpRet{};
     } else {
       return unsupported("instruction not in the implemented PTX subset");
@@ -5041,11 +6065,26 @@ class Parser {
   std::string current_kernel_;
   std::set<std::string> call_slots_;
   std::set<std::string> declared_regs_;  // every .reg name in the current kernel
+  // The element size and count of every declared array, for the element form
+  // `var[imm]` (PTX ISA 5.1.5: the address of element imm). Variables of the
+  // module (.global, .const, module-scope .shared) and of the current function
+  // (.local, .shared) are kept apart because a function's names go away with it.
+  struct ArrayInfo { uint32_t elem_bytes = 0; uint64_t count = 0; bool sized = true; };
+  std::unordered_map<std::string, ArrayInfo> module_arrays_, fn_arrays_;
+  void note_array(const std::string& name, uint32_t elem_bytes, uint64_t count, bool sized) {
+    (cur_fn_ ? fn_arrays_ : module_arrays_)[name] = ArrayInfo{elem_bytes, count, sized};
+  }
   // Registers declared inside a nested { } block that shadow an outer
   // declaration, innermost block last: source name -> the name it is interned
   // under while the block is open.
   std::vector<std::unordered_map<std::string, std::string>> reg_scopes_;
   int shadow_count_ = 0;
+  // Instructions a .reg-parameter call needs around the instruction being parsed (the stores of its
+  // arguments, the load of its result), and the register a .func returns its value in.
+  std::vector<Instr> pending_pre_, pending_post_;
+  std::string reg_retval_;
+  Type reg_retval_ty_{};
+  int reg_call_count_ = 0;
   EntryFn* cur_fn_ = nullptr;           // receives interned register ids
 };
 
@@ -5056,104 +6095,9 @@ Module parse(const std::string& src) {
   // Note: a module with zero kernels is legal (e.g. a translation unit with
   // only host code still registers an empty PTX image).
   Module m = p.parse_module();
-  // Module-scope .shared variables are per-block storage, and a kernel is
-  // given a slot for each one it can reach: named in its own body or in the
-  // body of a device function it calls, directly or through others. That is
-  // what the hardware allocates. Charging every kernel for every one of them
-  // refused real programs: a separately compiled build hoists each device
-  // function's static __shared__ to module scope, and NanoVDB's 37.9 KB of
-  // those plus the device-runtime library's 32.9 KB is more than a T4 holds,
-  // so no kernel could be placed. A kernel that makes an indirect call could
-  // reach any function, so it keeps them all.
-  std::set<std::string> interesting;
-  for (const auto& md : m.module_shared) interesting.insert(md.name);
-  std::unordered_map<std::string, const EntryFn*> funcs_by_name;
-  for (const auto& f : m.funcs) {
-    interesting.insert(f->name);
-    // A prototype and its definition share a name; the definition has the body.
-    auto [it, fresh] = funcs_by_name.emplace(f->name, f.get());
-    if (!fresh && it->second->body.empty()) it->second = f.get();
-  }
-  auto trim = [&](EntryFn& f) {
-    for (auto it = f.words_seen.begin(); it != f.words_seen.end();)
-      it = interesting.count(*it) ? std::next(it) : f.words_seen.erase(it);
-  };
-  for (auto& f : m.funcs) trim(*f);
-  for (auto& e : m.entries) trim(e);
-  auto calls_indirectly = [](const EntryFn& f) {
-    for (const Instr& ins : f.body)
-      if (const auto* c = std::get_if<OpCall>(&ins.op); c && c->indirect) return true;
-    return false;
-  };
-  // The names a kernel can reach, or nothing when it could reach anything.
-  // `called` collects the device functions on the way.
-  auto reachable = [&](const EntryFn& e, std::vector<const EntryFn*>& called)
-      -> std::optional<std::set<std::string>> {
-    if (calls_indirectly(e)) return std::nullopt;
-    std::set<std::string> names = e.words_seen;
-    std::vector<const EntryFn*> todo;
-    std::set<const EntryFn*> done;
-    for (const auto& w : e.words_seen)
-      if (auto it = funcs_by_name.find(w); it != funcs_by_name.end()) todo.push_back(it->second);
-    while (!todo.empty()) {
-      const EntryFn* f = todo.back();
-      todo.pop_back();
-      if (!done.insert(f).second) continue;
-      if (calls_indirectly(*f)) return std::nullopt;
-      called.push_back(f);
-      for (const auto& w : f->words_seen) {
-        names.insert(w);
-        if (auto it = funcs_by_name.find(w); it != funcs_by_name.end()) todo.push_back(it->second);
-      }
-    }
-    return names;
-  };
-  for (auto& fn : m.entries) {
-    std::vector<const EntryFn*> called;
-    const auto reach = reachable(fn, called);
-    // A device function's own .shared (declared inside its body, as a
-    // separately compiled build emits a function's static __shared__) is
-    // resolved in the running kernel's frame, so the kernel needs a slot for
-    // it. It used to have none: the callee's first access was "unknown
-    // symbol". With an indirect call in reach, every function counts.
-    if (!reach) {
-      called.clear();
-      for (const auto& f : m.funcs) called.push_back(f.get());
-    }
-    for (const EntryFn* f : called) {
-      for (const auto& [name, fd] : f->shared) {
-        if (fn.shared.count(name)) continue;
-        SharedDecl d = fd;
-        if (d.dynamic) {
-          fn.uses_dynamic_shared = true;
-          d.offset = fn.static_shared_size;
-        } else {
-          const uint32_t off = (fn.static_shared_size + d.align - 1) / d.align * d.align;
-          d.offset = off;
-          fn.static_shared_size = off + d.size;
-        }
-        fn.shared.emplace(name, d);
-      }
-    }
-    for (const auto& md : m.module_shared) {
-      if (fn.shared.count(md.name)) continue;
-      // Only static .shared costs a kernel anything. A dynamic array
-      // (.extern, no size) is the launch's dynamic allocation under another
-      // name, so every kernel has it, whether or not it names it.
-      if (reach && !reach->count(md.name) && !md.dynamic) continue;
-      SharedDecl d = md;
-      if (d.dynamic) {
-        fn.uses_dynamic_shared = true;
-        d.offset = fn.static_shared_size;
-      } else {
-        uint32_t off = (fn.static_shared_size + d.align - 1) / d.align * d.align;
-        d.offset = off;
-        fn.static_shared_size = off + d.size;
-      }
-      fn.shared.emplace(d.name, d);
-    }
-    place_dynamic_shared(fn);
-  }
+  // Calls, module-scope .shared, call slots and the pre-decoded forms: the
+  // steps every producer of a Module shares (builder.hpp).
+  finalize_module(m);
   return m;
 }
 

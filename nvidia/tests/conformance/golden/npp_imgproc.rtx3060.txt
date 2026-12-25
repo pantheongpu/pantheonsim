@@ -153,24 +153,36 @@ ResizeSqrPixel 32f_C1R 0.50 nn               st=0 n=2120 sum=1.454773e+04 wsum=7
 ResizeSqrPixel 8u_C1R 0.50 linear            st=0 n=2120 sum~2.890300e+04 wsum~1.410103e+06
 ResizeSqrPixel 8u_C3R 0.50 linear            st=0 n=6360 sum~7.909600e+04 wsum~3.890098e+06
 ResizeSqrPixel 32f_C1R 0.50 linear           st=0 n=2120 sum=1.258536e+04 wsum=6.269190e+05
+ResizeSqrPixel 8u_C1R 0.50 cubic             st=0 n=2120 sum=29713 wsum=1417055
+ResizeSqrPixel 8u_C3R 0.50 cubic             st=0 n=6360 sum=78636 wsum=3839573
+ResizeSqrPixel 32f_C1R 0.50 cubic            st=0 n=2120 sum=1.478900e+04 wsum=7.077838e+05
 ResizeSqrPixel 8u_C1R 0.73 nn                st=0 n=2120 sum=41172 wsum=1895061
 ResizeSqrPixel 8u_C3R 0.73 nn                st=0 n=6360 sum=111513 wsum=5542513
 ResizeSqrPixel 32f_C1R 0.73 nn               st=0 n=2120 sum=1.494232e+04 wsum=7.715535e+05
 ResizeSqrPixel 8u_C1R 0.73 linear            st=0 n=2120 sum~4.311800e+04 wsum~1.994820e+06
 ResizeSqrPixel 8u_C3R 0.73 linear            st=0 n=6360 sum~1.113980e+05 wsum~5.489304e+06
 ResizeSqrPixel 32f_C1R 0.73 linear           st=0 n=2120 sum=1.222939e+04 wsum=5.149786e+05
+ResizeSqrPixel 8u_C1R 0.73 cubic             st=0 n=2120 sum=45059 wsum=2084071
+ResizeSqrPixel 8u_C3R 0.73 cubic             st=0 n=6360 sum=111531 wsum=5506237
+ResizeSqrPixel 32f_C1R 0.73 cubic            st=0 n=2120 sum=1.529663e+04 wsum=7.947541e+05
 ResizeSqrPixel 8u_C1R 1.37 nn                st=0 n=2120 sum=117371 wsum=5821377
 ResizeSqrPixel 8u_C3R 1.37 nn                st=0 n=6360 sum=296324 wsum=14474555
 ResizeSqrPixel 32f_C1R 1.37 nn               st=0 n=2120 sum=1.588600e+04 wsum=9.072139e+05
 ResizeSqrPixel 8u_C1R 1.37 linear            st=0 n=2120 sum~1.152830e+05 wsum~5.613129e+06
 ResizeSqrPixel 8u_C3R 1.37 linear            st=0 n=6360 sum~2.955540e+05 wsum~1.453392e+07
 ResizeSqrPixel 32f_C1R 1.37 linear           st=0 n=2120 sum=-3.391497e+03 wsum=-1.597517e+05
+ResizeSqrPixel 8u_C1R 1.37 cubic             st=0 n=2120 sum=114593 wsum=5567701
+ResizeSqrPixel 8u_C3R 1.37 cubic             st=0 n=6360 sum=307994 wsum=15099792
+ResizeSqrPixel 32f_C1R 1.37 cubic            st=0 n=2120 sum=8.984910e+03 wsum=4.386370e+05
 ResizeSqrPixel 8u_C1R 2.00 nn                st=0 n=2120 sum=239121 wsum=11768504
 ResizeSqrPixel 8u_C3R 2.00 nn                st=0 n=6360 sum=578950 wsum=28139260
 ResizeSqrPixel 32f_C1R 2.00 nn               st=0 n=2120 sum=2.171708e+04 wsum=1.128879e+06
 ResizeSqrPixel 8u_C1R 2.00 linear            st=0 n=2120 sum~2.375100e+05 wsum~1.152239e+07
 ResizeSqrPixel 8u_C3R 2.00 linear            st=0 n=6360 sum~5.701140e+05 wsum~2.787168e+07
 ResizeSqrPixel 32f_C1R 2.00 linear           st=0 n=2120 sum=6.098081e+03 wsum=2.053142e+05
+ResizeSqrPixel 8u_C1R 2.00 cubic             st=0 n=2120 sum=223762 wsum=10966280
+ResizeSqrPixel 8u_C3R 2.00 cubic             st=0 n=6360 sum=571052 wsum=27983619
+ResizeSqrPixel 32f_C1R 2.00 cubic            st=0 n=2120 sum=1.933591e+04 wsum=1.121536e+06
 WarpAffine super-sampling                    st=-22
 WarpAffine singular                          st=-56
 WarpAffineBack null source                   st=-8
@@ -287,3 +299,131 @@ CompareC 16s_C1R op 2                        st=0 n=154 sum=402 wsum=8208
 CompareC 16s_C1R op 3                        st=0 n=154 sum=11877 wsum=446043
 CompareC 16s_C1R op 4                        st=0 n=154 sum=11622 wsum=444513
 CopyConstBorder 8u_C1R                       st=0 n=240 sum=22597 wsum=1014395
+ResizeSqrPixel 8u_C1R 0.50 lanczos           st=0 n=2120 sum~2.748200e+04 wsum~1.318458e+06
+ResizeSqrPixel 32f_C1R 0.50 lanczos          st=0 n=2120 sum=1.453467e+04 wsum=7.457308e+05
+ResizeSqrPixel 8u_C1R 0.73 lanczos           st=0 n=2120 sum~4.195200e+04 wsum~1.974151e+06
+ResizeSqrPixel 32f_C1R 0.73 lanczos          st=0 n=2120 sum=1.418497e+04 wsum=7.378786e+05
+ResizeSqrPixel 8u_C1R 2.00 lanczos           st=0 n=2120 sum~2.194070e+05 wsum~1.079473e+07
+ResizeSqrPixel 32f_C1R 2.00 lanczos          st=0 n=2120 sum=-1.050644e+04 wsum=-6.567932e+05
+ResizeSqrPixel 8u_C1R 0.50 super             st=0 n=2120 sum~2.658700e+04 wsum~1.269783e+06
+ResizeSqrPixel 32f_C1R 0.50 super            st=0 n=2120 sum=1.373957e+04 wsum=6.618797e+05
+ResizeSqrPixel 8u_C1R 0.73 super             st=0 n=2120 sum~3.945800e+04 wsum~1.864297e+06
+ResizeSqrPixel 32f_C1R 0.73 super            st=0 n=2120 sum=1.240961e+04 wsum=5.673691e+05
+ResizeSqrPixel super factors 1 0.5           st=-23
+ResizeSqrPixel super factors 0.5 1           st=-23
+ResizeSqrPixel super factors 2 2             st=-23
+FilterGaussBorder 8u_C1R 3x3                 st=0 n=544 sum=64988 wsum=2941362
+FilterGaussBorder 8u_C1R 3x3 offset          st=0 n=464 sum=53642 wsum=2509486
+FilterGaussBorder 8u_C1R 3x3 constants       st=0 n=73984 sum=9425446 wsum=461802837
+FilterGaussBorder 8u_C1R 3x3 impulses on 0   st=0 n=73984 sum=31494 wsum=1536782
+FilterGaussBorder 8u_C1R 3x3 impulses on 255 st=0 n=73984 sum=18832131 wsum=922572670
+FilterGaussBorder 8u_C1R 5x5                 st=0 n=544 sum=62746 wsum=2863455
+FilterGaussBorder 8u_C1R 5x5 offset          st=0 n=464 sum=53369 wsum=2506764
+FilterGaussBorder 8u_C1R 5x5 constants       st=0 n=73984 sum=9432960 wsum=462170919
+FilterGaussBorder 8u_C1R 5x5 impulses on 0   st=0 n=73984 sum=29528 wsum=1442043
+FilterGaussBorder 8u_C1R 5x5 impulses on 255 st=0 n=73984 sum=18830017 wsum=922454241
+FilterGaussBorder 8u_C1R 7x7                 st=0 n=544 sum=64134 wsum=2962607
+FilterGaussBorder 8u_C1R 7x7 offset          st=0 n=464 sum=55913 wsum=2615653
+FilterGaussBorder 8u_C1R 7x7 constants       st=0 n=73984 sum=9430937 wsum=462071937
+FilterGaussBorder 8u_C1R 7x7 impulses on 0   st=0 n=73984 sum=26637 wsum=1304421
+FilterGaussBorder 8u_C1R 7x7 impulses on 255 st=0 n=73984 sum=18765299 wsum=919269152
+FilterGaussBorder 8u_C1R 9x9                 st=0 n=544 sum=59984 wsum=2717431
+FilterGaussBorder 8u_C1R 9x9 offset          st=0 n=464 sum=50612 wsum=2365726
+FilterGaussBorder 8u_C1R 9x9 constants       st=0 n=73984 sum=9371403 wsum=459155481
+FilterGaussBorder 8u_C1R 9x9 impulses on 0   st=0 n=73984 sum=23627 wsum=1155614
+FilterGaussBorder 8u_C1R 9x9 impulses on 255 st=0 n=73984 sum=18768309 wsum=919411073
+FilterGaussBorder 8u_C1R 11x11               st=0 n=544 sum=63166 wsum=2902354
+FilterGaussBorder 8u_C1R 11x11 offset        st=0 n=464 sum=52580 wsum=2451010
+FilterGaussBorder 8u_C1R 11x11 constants     st=0 n=73984 sum=9381807 wsum=459665349
+FilterGaussBorder 8u_C1R 11x11 impulses on 0 st=0 n=73984 sum=19951 wsum=976037
+FilterGaussBorder 8u_C1R 11x11 impulses on 255 st=0 n=73984 sum=18771985 wsum=919591917
+FilterGaussBorder 8u_C1R 13x13               st=0 n=544 sum=65641 wsum=3009515
+FilterGaussBorder 8u_C1R 13x13 offset        st=0 n=464 sum=53494 wsum=2490856
+FilterGaussBorder 8u_C1R 13x13 constants     st=0 n=73984 sum=9429492 wsum=462000953
+FilterGaussBorder 8u_C1R 13x13 impulses on 0 st=0 n=73984 sum=17033 wsum=835974
+FilterGaussBorder 8u_C1R 13x13 impulses on 255 st=0 n=73984 sum=18805792 wsum=921246530
+FilterGaussBorder 8u_C1R 15x15               st=0 n=544 sum=63637 wsum=2911430
+FilterGaussBorder 8u_C1R 15x15 offset        st=0 n=464 sum=52221 wsum=2439546
+FilterGaussBorder 8u_C1R 15x15 constants     st=0 n=73984 sum=9426313 wsum=461845454
+FilterGaussBorder 8u_C1R 15x15 impulses on 0 st=0 n=73984 sum=14158 wsum=696243
+FilterGaussBorder 8u_C1R 15x15 impulses on 255 st=0 n=73984 sum=18794387 wsum=920690376
+FilterGaussBorder border 0 mask 0            st=-9999
+FilterGaussBorder border 0 mask 1            st=-9999
+FilterGaussBorder border 0 mask 100          st=-9999
+FilterGaussBorder border 0 mask 101          st=-9999
+FilterGaussBorder border 0 mask 200          st=-9999
+FilterGaussBorder border 0 mask 201          st=-9999
+FilterGaussBorder border 0 mask 300          st=-9999
+FilterGaussBorder border 0 mask 400          st=-9999
+FilterGaussBorder border 0 mask 800          st=-9999
+FilterGaussBorder border 0 mask 801          st=-9999
+FilterGaussBorder border 1 mask 0            st=-9999
+FilterGaussBorder border 1 mask 1            st=-9999
+FilterGaussBorder border 1 mask 100          st=-9999
+FilterGaussBorder border 1 mask 101          st=-9999
+FilterGaussBorder border 1 mask 200          st=-9999
+FilterGaussBorder border 1 mask 201          st=-9999
+FilterGaussBorder border 1 mask 300          st=-9999
+FilterGaussBorder border 1 mask 400          st=-9999
+FilterGaussBorder border 1 mask 800          st=-9999
+FilterGaussBorder border 1 mask 801          st=-9999
+FilterGaussBorder border 2 mask 0            st=-33
+FilterGaussBorder border 2 mask 1            st=-33
+FilterGaussBorder border 2 mask 100          st=-33
+FilterGaussBorder border 2 mask 101          st=-33
+FilterGaussBorder border 2 mask 200          st=0
+FilterGaussBorder border 2 mask 201          st=0
+FilterGaussBorder border 2 mask 300          st=-33
+FilterGaussBorder border 2 mask 400          st=0
+FilterGaussBorder border 2 mask 800          st=0
+FilterGaussBorder border 2 mask 801          st=-33
+FilterGaussBorder border 3 mask 0            st=-9999
+FilterGaussBorder border 3 mask 1            st=-9999
+FilterGaussBorder border 3 mask 100          st=-9999
+FilterGaussBorder border 3 mask 101          st=-9999
+FilterGaussBorder border 3 mask 200          st=-9999
+FilterGaussBorder border 3 mask 201          st=-9999
+FilterGaussBorder border 3 mask 300          st=-9999
+FilterGaussBorder border 3 mask 400          st=-9999
+FilterGaussBorder border 3 mask 800          st=-9999
+FilterGaussBorder border 3 mask 801          st=-9999
+FilterGaussBorder border 4 mask 0            st=-9999
+FilterGaussBorder border 4 mask 1            st=-9999
+FilterGaussBorder border 4 mask 100          st=-9999
+FilterGaussBorder border 4 mask 101          st=-9999
+FilterGaussBorder border 4 mask 200          st=-9999
+FilterGaussBorder border 4 mask 201          st=-9999
+FilterGaussBorder border 4 mask 300          st=-9999
+FilterGaussBorder border 4 mask 400          st=-9999
+FilterGaussBorder border 4 mask 800          st=-9999
+FilterGaussBorder border 4 mask 801          st=-9999
+FilterGaussBorder null src, bad mask         st=-8
+FilterGaussBorder null dst, empty roi        st=-8
+FilterGaussBorder negative roi, bad border   st=-6
+FilterGaussBorder empty source               st=-6
+FilterGaussBorder negative offset, bad border st=-11
+FilterGaussBorder offset past the source     st=-11
+FilterGaussBorder empty roi, bad mask        st=-33
+FilterGaussBorder empty roi, zero step       st=0
+FilterGaussBorder zero step, bad border      st=-9999
+FilterGaussBorder step below roi width       st=-14
+FilterGaussBorder roi past the source        st=0
+FilterGaussBorder roi past the source        st=0 n=304 sum=21569 wsum=1032356
+FilterBoxBorder offset 6,4                   st=0 n=338 sum=38141 wsum=1711025
+GradientVectorPrewitt offset 6,4 x norm 1    st=0 n=338 sum=-1018 wsum=-38495
+GradientVectorPrewitt offset 6,4 y norm 1    st=0 n=338 sum=3188 wsum=232369
+GradientVectorPrewitt offset 6,4 mag norm 1  st=0 n=338 sum=85575 wsum=3845297
+GradientVectorPrewitt offset 6,4 angle norm 1 st=0 n=338 sum=3.339941e+02 wsum=1.557564e+04
+GradientVectorPrewitt offset 6,4 x norm 2    st=0 n=338 sum=-1018 wsum=-38495
+GradientVectorPrewitt offset 6,4 y norm 2    st=0 n=338 sum=3188 wsum=232369
+GradientVectorPrewitt offset 6,4 mag norm 2  st=0 n=338 sum=67432 wsum=3022147
+GradientVectorPrewitt offset 6,4 angle norm 2 st=0 n=338 sum=3.339941e+02 wsum=1.557564e+04
+FilterBoxBorder offset 20,9                  st=0 n=96 sum=9477 wsum=444861
+GradientVectorPrewitt offset 20,9 x norm 1   st=0 n=96 sum=-286 wsum=9623
+GradientVectorPrewitt offset 20,9 y norm 1   st=0 n=96 sum=1503 wsum=5377
+GradientVectorPrewitt offset 20,9 mag norm 1 st=0 n=96 sum=22775 wsum=1068930
+GradientVectorPrewitt offset 20,9 angle norm 1 st=0 n=96 sum=1.774082e+02 wsum=8.921941e+03
+GradientVectorPrewitt offset 20,9 x norm 2   st=0 n=96 sum=-286 wsum=9623
+GradientVectorPrewitt offset 20,9 y norm 2   st=0 n=96 sum=1503 wsum=5377
+GradientVectorPrewitt offset 20,9 mag norm 2 st=0 n=96 sum=18155 wsum=865169
+GradientVectorPrewitt offset 20,9 angle norm 2 st=0 n=96 sum=1.774082e+02 wsum=8.921941e+03

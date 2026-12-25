@@ -25,6 +25,10 @@
 
 namespace vgpu::sass {
 
+namespace tier {
+struct Program;   // src/sass/tier.hpp: the pre-decoded execution tier of one code section
+}
+
 // Generic-address windows. The same values the PTX interpreter uses, so a
 // pointer means the same thing to either engine.
 inline constexpr uint64_t kSharedWindow = 0x6ffe'0000'0000ull;
@@ -36,6 +40,11 @@ inline constexpr uint64_t kCodeBase = 0x6ffb'0000'0000ull;
 // __grid_constant__ parameter points into (bank 0 holds the window's
 // address for the kernel to add a parameter's offset to).
 inline constexpr uint64_t kParamWindow = 0x6ffd'0000'0000ull;
+// Where the user's __constant__ data (constant bank 3) shows in the global address space. ptxas forms a
+// pointer to a __constant__ variable as bank 0's word at 0x50 plus the variable's offset
+// (`IMAD.WIDE R2, R3, R2, c[0x0][0x50]`, `ULDC.64 UR4, c[0x0][0x50]`) and reads it with an ordinary
+// global load. It is the lowest of the windows, so it is also the bound below which an address is global.
+inline constexpr uint64_t kConstWindow = 0x6ff9'0000'0000ull;
 inline constexpr uint64_t kBuiltinBase = 0x6ffa'0000'0000ull;
 
 // One .text section: a kernel's code, or a device function's.
@@ -49,11 +58,17 @@ struct Code {
   int sm = 0;
   const std::vector<uint8_t>* bytes = nullptr;   // the section's, in the module's cubin
   const Instr& instr(size_t i) const;
+  // The section's execution tier (on unless VGPU_TIER=0, src/sass/tier.hpp), built the first time it is asked for; null for
+  // a section with no code. Defined in exec.cpp.
+  const tier::Program* tier_program() const;
  private:
   struct Decoded {
     std::once_flag once;
     std::atomic<bool> ready{false};   // set once decoding is done: the fast check before call_once
     std::vector<Instr> instrs;
+    std::once_flag tier_once;
+    std::atomic<const tier::Program*> tier{nullptr};
+    std::shared_ptr<tier::Program> tier_owner;
   };
   std::unique_ptr<Decoded> decoded_ = std::make_unique<Decoded>();
 };
@@ -74,8 +89,47 @@ struct Module {
   std::vector<uint64_t> allocations;          // freed on unload
   std::map<uint64_t, std::string> builtins;   // magic address -> vprintf, malloc, ...
   bool device_launches = false;               // it can launch kernels (dynamic parallelism)
+  // Whether a kernel has a loop that polls global memory, so that its resident blocks may wait on one
+  // another and a launch runs them together (vgpu/exec/lockstep.hpp). Found the first time a kernel
+  // launches, from its code and the functions it calls.
+  mutable std::mutex polling_mu;
+  mutable std::map<std::string, unsigned> polling;   // 0, or kPollLoad / kPollAtomic (src/sass/exec.cpp)
+  // VGPU_EXACT_THREADS (docs/exact-threads.md): a kernel whose trial was stopped is run in order for `first` launches before it is
+  // tried again, and waits `second` launches after the next stop (twice as many each time, 4096 at most; a trial that commits puts
+  // it back to 1). Under polling_mu. Which launches are tried moves time only: a launch leaves the same bits tried or not.
+  mutable std::map<std::string, std::pair<uint32_t, uint32_t>> exact_hold;
+  // What a kernel's trials note by word from the start (MemoryManager::SpecPlan): the allocations in which a note by page stopped
+  // an earlier trial of the kernel. Under polling_mu. Which grain a trial notes at moves time only.
+  mutable std::map<std::string, MemoryManager::SpecPlan> exact_plan;
 
-  const Code* code_at(uint64_t addr) const;   // the section holding a code address
+  // What a launch of a kernel finds out about it from the module, the same every time: which constant banks are backed by device
+  // memory, where and how big (a bank is named by 5 bits of an instruction), the kernel's own bank 0 template and where its code
+  // starts. Worked out by the first launch (sass::launch, exec.cpp) and kept, by position in cubin.kernels, in slots load() makes.
+  struct KernelStatics {
+    uint64_t bank_va[32] = {}, bank_size[32] = {};
+    uint32_t bank_bound = 0;                  // bit b: bank b is backed by device memory
+    const CubinSection* bank0_template = nullptr;
+    uint64_t entry = 0;
+  };
+  mutable std::unique_ptr<std::atomic<const KernelStatics*>[]> statics_slots;
+  mutable std::mutex statics_mu;
+  mutable std::vector<std::unique_ptr<const KernelStatics>> statics_owner;
+
+  // The section holding a code address, or null for an address in no section (before the first, past the last, or
+  // in the padding between two). load() places the sections in ascending order, never overlapping, each on a 256-byte
+  // boundary, so a table with an entry for each 256 bytes of the code window says which section (if any) holds a
+  // page, and the lookup is one load and one range check. index_code() builds the table; for a module it cannot (the
+  // sections out of order, overlapping, off a boundary, or spread over more than 64 MB) it builds a sorted list of
+  // the sections' start addresses instead, searched in log n steps, and for one that is not even in order, nothing,
+  // and code_at scans. In every case the answer is the one code_at_linear gives -- the original first-match scan,
+  // kept as the reference the unit test (tests/unit/test_sass_code_at.cpp) compares with.
+  const Code* code_at(uint64_t addr) const;
+  const Code* code_at_linear(uint64_t addr) const;
+  // Builds the lookup structures above. Called by load() once the sections are placed.
+  void index_code();
+  std::vector<uint64_t> code_bases;           // code[i].base, when index_code() found the sections in order
+  std::vector<uint32_t> code_pages;           // per 256 bytes from code_page_base: 1 + the section index, or 0
+  uint64_t code_page_base = 0;                // the first section's base, when code_pages is in use
 };
 
 // Loads a cubin (checked against the device: it must be one the profile's
@@ -104,7 +158,19 @@ std::vector<std::string> reachable(const Module& m, const std::string& kernel);
 // described; empty when it runs all of it. Decodes only: no device needed.
 std::string unsupported(const uint8_t* image, size_t size);
 
+// How many calls of unsupported() were answered "runs in full" from the file of images an earlier call (of this or
+// another process, by this build) had found to run in full, without decoding (src/sass/ok_cache.cpp; for tests).
+uint64_t unsupported_cache_hits();
+
 // Runs one kernel of a loaded module over the grid.
+// VGPU_EXACT_THREADS: how many launches of this process were tried on several threads, and how the trials ended (for tests and
+// reports; the counts change no result).
+struct ExactCounts {
+  uint64_t trials = 0, committed = 0, stopped = 0;
+  uint64_t again = 0;   // trials stopped by a coarse note and run a second time with the allocation noted by word (not in `trials`)
+};
+ExactCounts exact_counts();
+
 exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec::LaunchConfig& cfg,
                          const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
                          const DeviceProfile& profile);

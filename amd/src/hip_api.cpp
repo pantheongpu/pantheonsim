@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <pthread.h>
+#include <system_error>
 #include <thread>
 #include <climits>
 #include <cstddef>
@@ -29,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <dlfcn.h>
+#include <link.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -56,6 +59,11 @@
 
 namespace {
 
+// How many work-groups of `k` the device holds at once (defined with the occupancy arithmetic below);
+// 0 when that cannot be worked out.
+uint64_t resident_groups_of(const vgpu::DeviceProfile& p, const vgpu::amd::Kernel& k, uint32_t threads, size_t lds);
+
+
 using vgpu::amd::CodeObject;
 using vgpu::amd::Kernel;
 
@@ -71,9 +79,28 @@ hipError_t fail(hipError_t code, const std::string& what) {
   return code;
 }
 
+// What a module that could not be put on the device is told as: the host being short of memory (the simulator's guard,
+// VGPU_MEMORY_HOST_RESERVE_MB) is hipErrorOutOfMemory, as ROCm's loader says it, not an invalid image. (A launch whose
+// module load hit the guard once showed as hipErrorInvalidImage and, in a program that does not read launch errors, as a
+// kernel that silently never ran.)
+hipError_t load_failure(const std::exception& e) {
+  const auto* v = dynamic_cast<const vgpu::Error*>(&e);
+  return fail(v && v->code() == vgpu::Err::OutOfMemory ? hipErrorOutOfMemory : hipErrorInvalidImage, e.what());
+}
+
+// The code for a copy or fill that threw: a chunk of host memory the device's bytes needed was not
+// to be had (the simulator's host-memory guard, or a spill file with no room), which is what a full
+// card says; anything else is a bad argument.
+hipError_t memory_error_code(const std::exception& e) {
+  const auto* v = dynamic_cast<const vgpu::Error*>(&e);
+  return v && v->code() == vgpu::Err::OutOfMemory ? hipErrorOutOfMemory : hipErrorInvalidValue;
+}
+
 struct Module {
   CodeObject object;
   int device = 0;         // the device it was loaded for, which its functions launch on
+  // HIPK's code-object bytes must live as long as the module and profiler URI.
+  std::unique_ptr<void, void (*)(void*)> kpack_image{nullptr, nullptr};
   uint64_t globals = 0;   // where the module's own variables were placed
   // Where a linked module's image is (CodeObject::image): its code runs from
   // there, and its variables are in it, so `globals` is the same address.
@@ -82,6 +109,9 @@ struct Module {
   // What a profiler knows it and its kernels by (vgpu/hip_profiler.hpp).
   uint64_t code_object_id = 0;
   std::vector<uint64_t> kernel_ids;   // one per kernel, in the object's order
+  // A module made by hipLinkComplete from several code objects holds none of its own: its
+  // kernels and variables are its members', which are modules in their own right.
+  std::vector<Module*> members;
   // Its code as its launches have decoded it, made once it is placed.
   std::unique_ptr<vgpu::amd::DecodeCache> decoded;
 };
@@ -96,37 +126,93 @@ std::atomic<uint64_t> g_next_code_object{1}, g_next_kernel{1}, g_next_dispatch{1
 
 const vgpu::amd::hipprof::Hooks* profiler() { return g_profiler.load(std::memory_order_acquire); }
 
+// The clock for the start of a call a profiler may time: read only when one is attached (a call nobody times pays no clock read).
+// A profiler that attaches during the call is told it started when the call ended (`started` says it was not read).
+uint64_t profile_clock() { return profiler() ? vgpu::amd::hipprof::now_ns() : 0; }
+uint64_t started_at(uint64_t start) { return start ? start : vgpu::amd::hipprof::now_ns(); }
+
+// Work is being queued on `stream` (a launch, a copy or a fill): a card's runtime makes the null stream's
+// queue, and its staging buffers, with the first of it.
+void note_queue_use(hipStream_t stream) {
+  if (const auto* p = profiler(); p && p->queue_used) p->queue_used(reinterpret_cast<uint64_t>(stream));
+}
+
+// Whether anything watches the HIP calls: 0 nothing (VGPU_TRACE_API unset, no profiler ever attached), 1 something
+// may (a profiler attached, or VGPU_TRACE_API is set), 2 not worked out yet (the first call does). A call made while
+// 0 is a read of this and nothing else -- no argument is looked at -- which is what a program that is not profiled
+// pays for every HIP call.
+std::atomic<int> g_api_watch{2};
+
+// The call's side of watching, out of line: the arguments follow the name in the order of the HIP prototype, and a
+// profiler that asks for them (rocprofiler's records carry them) is handed each one's value and the size of the type
+// it was passed as.
+struct ApiWatch {
+  static bool trace() {
+    static const bool v = [] {
+      const char* t = std::getenv("VGPU_TRACE_API");
+      return t && t[0] == '1';
+    }();
+    return v;
+  }
+  // Settles state 2: watching if VGPU_TRACE_API is set or a profiler is attached by now.
+  [[gnu::noinline]] static bool settle() {
+    int expected = 2;
+    g_api_watch.compare_exchange_strong(expected, (trace() || profiler()) ? 1 : 0);
+    return g_api_watch.load(std::memory_order_relaxed) != 0;
+  }
+};
+
 // One HIP call, from the outermost: a call one HIP function makes through
 // another is part of the first, as it is in ROCm's runtime.
 class ApiCall {
  public:
-  explicit ApiCall(const char* name) {
-    if (depth()++ != 0) return;
-    // VGPU_TRACE_API=1 names each HIP call a program makes, one line to
-    // stderr: what a library does through HIP, when it does not do what it
-    // should, is otherwise invisible.
-    static const bool trace = [] {
-      const char* t = std::getenv("VGPU_TRACE_API");
-      return t && t[0] == '1';
-    }();
-    if (trace) std::fprintf(stderr, "VirtualGPU HIP: %s\n", name);
-    if (const auto* p = profiler(); p && p->api_enter) {
-      hooks_ = p;
-      token_ = p->api_enter(name);
-    }
+  template <class... Args>
+  explicit ApiCall(const char* name, const Args&... args) {
+    const int watch = g_api_watch.load(std::memory_order_relaxed);
+    if (__builtin_expect(watch == 0, 1)) return;
+    if (watch == 2 && !ApiWatch::settle()) return;
+    enter(name, args...);
   }
   ~ApiCall() {
-    --depth();
-    if (hooks_ && hooks_->api_exit) hooks_->api_exit(token_);
+    if (__builtin_expect(!counted_, 1)) return;
+    leave();
   }
   ApiCall(const ApiCall&) = delete;
   ApiCall& operator=(const ApiCall&) = delete;
 
  private:
+  template <class... Args>
+  [[gnu::noinline, gnu::cold]] void enter(const char* name, const Args&... args) {
+    counted_ = true;
+    if (depth()++ != 0) return;
+    // VGPU_TRACE_API=1 names each HIP call a program makes, one line to
+    // stderr: what a library does through HIP, when it does not do what it
+    // should, is otherwise invisible.
+    if (ApiWatch::trace()) std::fprintf(stderr, "VirtualGPU HIP: %s\n", name);
+    if (const auto* p = profiler(); p && p->api_enter) {
+      hooks_ = p;
+      if (p->size >= offsetof(vgpu::amd::hipprof::Hooks, api_enter_args) + sizeof(p->api_enter_args) &&
+          p->api_enter_args) {
+        if constexpr (sizeof...(Args) > 0) {
+          const vgpu::amd::hipprof::ArgRef refs[] = {{&args, static_cast<uint32_t>(sizeof(Args))}...};
+          token_ = p->api_enter_args(name, sizeof...(Args), refs);
+        } else {
+          token_ = p->api_enter_args(name, 0, nullptr);
+        }
+      } else {
+        token_ = p->api_enter(name);
+      }
+    }
+  }
+  [[gnu::noinline, gnu::cold]] void leave() {
+    --depth();
+    if (hooks_ && hooks_->api_exit) hooks_->api_exit(token_);
+  }
   static int& depth() {
     thread_local int d = 0;
     return d;
   }
+  bool counted_ = false;
   const vgpu::amd::hipprof::Hooks* hooks_ = nullptr;
   uint64_t token_ = 0;
 };
@@ -166,6 +252,7 @@ void report_loaded(Module& m, int device, const void* image, size_t image_size) 
     sym.sgprs = k.sgpr_count;
     sym.vgprs = k.vgpr_count;
     sym.agprs = k.agpr_count;
+    sym.wave_size = k.wavefront_size;
     symbols.push_back(sym);
   }
   p->code_object_loaded(o, symbols.data(), symbols.size());
@@ -193,9 +280,50 @@ struct Function {
 // device has memory of its own for the module's variables. The bundle is only
 // read then: a library registers every one it carries as it loads, dozens,
 // some tens of megabytes once inflated, and a program uses few of them.
+
+// Kpack is optional: ordinary HIP programs do not need ROCm installed. The
+// library owns the metadata parser, archive cache and extracted allocation.
+struct Kpack {
+  using Create = int (*)(void**);
+  using Destroy = void (*)(void*);
+  using Discover = int (*)(const void*, char*, size_t, size_t*);
+  using Load = int (*)(void*, const void*, const char*, uint32_t, const char* const*, size_t, void**, size_t*);
+  using Free = void (*)(void*);
+
+  std::unique_ptr<void, int (*)(void*)> lib{nullptr, dlclose};
+  void* cache = nullptr;
+  Destroy destroy = nullptr;
+  Discover discover = nullptr;
+  Load load = nullptr;
+  Free free = nullptr;
+
+  Kpack() {
+    lib.reset(dlopen("librocm_kpack.so.0", RTLD_NOW | RTLD_LOCAL));
+    if (!lib) throw vgpu::Error::make(vgpu::Err::Unsupported, "HIPK device code needs librocm_kpack.so.0: ", dlerror());
+    auto create = reinterpret_cast<Create>(dlsym(lib.get(), "kpack_cache_create"));
+    destroy = reinterpret_cast<Destroy>(dlsym(lib.get(), "kpack_cache_destroy"));
+    discover = reinterpret_cast<Discover>(dlsym(lib.get(), "kpack_discover_binary_path"));
+    load = reinterpret_cast<Load>(dlsym(lib.get(), "kpack_load_code_object"));
+    free = reinterpret_cast<Free>(dlsym(lib.get(), "kpack_free_code_object"));
+    if (!create || !destroy || !discover || !load || !free)
+      throw vgpu::Error::make(vgpu::Err::Unsupported, "librocm_kpack.so.0 lacks the HIPK loader API");
+    const int error = create(&cache);
+    if (error) throw vgpu::Error::make(vgpu::Err::Unsupported, "kpack cache creation failed (", error, ")");
+  }
+  ~Kpack() { if (cache) destroy(cache); }
+};
+
 struct FatBinary {
   const uint8_t* image = nullptr;                   // the bundle, in the program's own memory
+  const void* kpack_metadata = nullptr;             // metadata in the program's own memory
+  const void* kpack_wrapper = nullptr;              // address used to discover its binary
+  uint32_t kpack_index = 0;
   std::map<int, std::unique_ptr<Module>> on_device;
+  // What was registered against this binary, so that unregistering it looks up its own entries and does not walk every
+  // binary's. (PyTorch's libraries register thousands of kernels over hundreds of binaries; at exit each binary walked
+  // them all.) An entry may since have been registered again by another binary: the binary it names is checked.
+  std::vector<const void*> host_functions;
+  std::vector<const void*> host_vars;
 };
 
 struct HostFunction {
@@ -227,10 +355,10 @@ struct Stream {
   unsigned long long id = next_stream_id();
   // hipStreamSetAttribute's values, by attribute, kept as set: none changes
   // how the stream runs here. The synchronization policy starts at Auto.
-  std::map<int, vgpu::amd::abi::LaunchAttributeValue> attrs;
+  std::map<int, vgpu::amd::abi::LaunchAttributeValue> attrs{};
   // How far into each other queue this stream has waited (hipStreamWaitEvent):
   // memory freed there before that point is the stream's to reuse.
-  std::map<const Queue*, uint64_t> waited;
+  std::map<const Queue*, uint64_t> waited{};
 
   static unsigned long long next_stream_id() {
     static std::atomic<unsigned long long> next{1};
@@ -297,8 +425,15 @@ void refresh_pool_access(Pool& p) {
 std::map<void*, int> g_pool_imports;   // imported pool pointer -> the device it was mapped on
 
 struct State {
+  // Each device's properties as fill_properties makes them (a profile does not change once the runtime has it), made at the first
+  // question: hipDeviceGetAttribute is asked a dozen times by a program that sizes its launches, and filling the whole structure is
+  // two string copies and a few hundred stores. Indexed by ordinal; guarded by `mutex` like the rest.
+  std::vector<std::unique_ptr<vgpu::amd::abi::DevicePropR0600>> device_props;
   std::mutex mutex;
+  std::string hardware_gfx;   // the device's own target where HSA_OVERRIDE_GFX_VERSION makes it report another
   std::unique_ptr<vgpu::runtime::Runtime> rt;
+  // Destroyed after fat binaries and their extracted code objects.
+  std::unique_ptr<Kpack> kpack;
   std::vector<std::unique_ptr<Module>> modules;
   std::vector<std::unique_ptr<Function>> functions;
   std::vector<std::unique_ptr<FatBinary>> fat_binaries;
@@ -387,6 +522,16 @@ hipError_t ensure_runtime(State& s) {
     p = vgpu::load_gpu(id);
   } catch (const std::exception& e) {
     return fail(hipErrorInvalidDevice, std::string("no usable GPU profile: ") + e.what());
+  }
+  // HSA_OVERRIDE_GFX_VERSION=10.3.0 makes ROCm's runtime report a gfx103x card (an RX 6700 XT's gfx1031) as
+  // gfx1030, so the code objects built for gfx1030 -- the only RDNA2 kernels PyTorch and the ROCm libraries
+  // ship -- load on it. The two share an instruction set. No other override is honoured: the code of another
+  // family would not run on the card.
+  if (const char* o = std::getenv("HSA_OVERRIDE_GFX_VERSION");
+      o && std::strcmp(o, "10.3.0") == 0 && p.gcn_arch.rfind("gfx103", 0) == 0 && p.gcn_arch != "gfx1030") {
+    s.hardware_gfx = p.gcn_arch;   // KFD, and so a profiler, still name the card's own target
+    p.gcn_arch_full.replace(0, p.gcn_arch.size(), "gfx1030");
+    p.gcn_arch = "gfx1030";
   }
   // The devices a program is shown, as ROCm shows them: ROCR_VISIBLE_DEVICES
   // picks from the machine's, then HIP_VISIBLE_DEVICES (or
@@ -594,10 +739,14 @@ hipError_t order_for(State& s, hipStream_t stream, Order* o) {
   return hipSuccess;
 }
 
+// The most bytes of copy or fill that in_order does on the calling thread when the stream has nothing in it.
+constexpr uint64_t kInlineMemoryBytes = 256 * 1024;
+
 // Runs `work` in `stream`'s order: queued, and returned from at once -- or,
 // for a synchronous call (wait) and under VGPU_SYNC_LAUNCHES, waited for, and
 // its own result returned. Called without s.mutex held.
-hipError_t in_order(hipStream_t stream, Queue::Work work, bool wait = false, std::vector<Queue::Marker> also = {}) {
+hipError_t in_order(hipStream_t stream, Queue::Work work, bool wait = false, std::vector<Queue::Marker> also = {},
+                    uint64_t memory_bytes = ~uint64_t{0}) {
   State& s = state();
   Order o;
   {
@@ -605,25 +754,56 @@ hipError_t in_order(hipStream_t stream, Queue::Work work, bool wait = false, std
     if (const hipError_t e = order_for(s, stream, &o); e != hipSuccess) return e;
   }
   for (Queue::Marker& m : also) o.after.push_back(std::move(m));
+  // A stream's thread starts with its first item. A host that will not start one (EAGAIN at a process or user limit)
+  // is a launch that failed, not an exception out of a C entry point, and the item is not queued.
+  const auto no_thread = [](const std::system_error& e) {
+    return fail(hipErrorOutOfMemory, std::string("the host would not start a thread for the stream: ") + e.what());
+  };
   if (!wait && !synchronous_launches()) {
-    o.queue->submit(std::move(work), std::move(o.after));
+    // A copy or a fill of device or pinned memory that is small, queued on a stream with nothing in it, is done now:
+    // it needs nothing from the program that a later point of the program could give it, it cannot block, and the
+    // stream's thread would be woken (and started) to do in a few microseconds what the hand-off costs more than.
+    // Its failure is the stream's, kept for the next synchronization, as a queued one's is. A kernel, a host
+    // function or a large copy is queued, as before. (A profiler's records carry the id of the thread that did the
+    // work, so with one attached the stream's thread keeps it.)
+    if (memory_bytes <= kInlineMemoryBytes && !profiler()) {
+      hipError_t failed = hipSuccess;
+      if (o.queue->run_inline(work, o.after, &failed)) return hipSuccess;
+    }
+    try {
+      o.queue->submit(std::move(work), std::move(o.after));
+    } catch (const std::system_error& e) {
+      return no_thread(e);
+    }
     return hipSuccess;
   }
-  auto result = std::make_shared<hipError_t>(hipSuccess);
-  const uint64_t seq = o.queue->submit(
-      [result, work = std::move(work)] {
-        *result = work();
-        return hipSuccess;   // told to the caller, not kept for a later synchronization
-      },
-      std::move(o.after));
-  o.queue->wait(seq);
+  // (the caller waits for the item below, so the work and the result can stay in this frame; two references are
+  // too small for the function to allocate for)
+  hipError_t value = hipSuccess;
+  Queue::Work told = [&value, &work] {
+    value = work();
+    return hipSuccess;   // told to the caller, not kept for a later synchronization
+  };
+  // A call that waits for its own work, on a stream with nothing in it, runs the work here: the stream's thread
+  // would only be woken to do it while this one sleeps. (A profiler's copy and fill records carry the id of the
+  // thread that did them, so with one attached the stream's thread keeps them.)
+  hipError_t unused = hipSuccess;
+  if (profiler() || !o.queue->run_inline(told, o.after, &unused)) {
+    uint64_t seq = 0;
+    try {
+      seq = o.queue->submit(std::move(told), std::move(o.after));
+    } catch (const std::system_error& e) {
+      return no_thread(e);
+    }
+    o.queue->wait(seq);
+  }
   // A blocking call also returns a failure the stream's earlier asynchronous
   // work left (HIP's "may also return error codes from previous,
   // asynchronous launches"): a copy back after a kernel that failed says so,
   // rather than handing over whatever the buffer held.
-  if (*result == hipSuccess)
+  if (value == hipSuccess)
     if (const hipError_t e = o.queue->take_error(); e != hipSuccess) return e;
-  return *result;
+  return value;
 }
 
 // Every queue of a device -- its null stream's and each of its streams' --
@@ -666,6 +846,14 @@ PerThreadStreams::~PerThreadStreams() {
 // At a synchronization, the stream-ordered pools give back what they keep
 // beyond their release thresholds (see Pool).
 void release_to_thresholds(State& s);
+// Set when the first pool is made (under s.mutex): until then a synchronization has nothing to give back and does not
+// take the lock to find that out.
+std::atomic<bool> g_pools_made{false};
+void release_pools_at_sync(State& s) {
+  if (!g_pools_made.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::mutex> lock(s.mutex);
+  release_to_thresholds(s);
+}
 
 hipError_t drain_device(int device, bool blocking_only = false) {
   State& s = state();
@@ -741,6 +929,8 @@ struct LaunchJob {
   // kernel's own work-group limit holds (vgpu/amd_exec.hpp): an HSA packet's.
   uint32_t grid_items[3] = {0, 0, 0};
   bool kernel_limits = true;
+  // The scratch a work-item is given where it is more than the kernel's static size (vgpu::amd::Dispatch::private_segment).
+  uint32_t private_segment = 0;
 };
 
 const Stream* find_stream(State& s, hipStream_t stream, Stream* null_stream);
@@ -778,6 +968,8 @@ hipError_t check_launch(State& s, int ordinal, const Kernel& kernel, vgpu::amd::
   return hipSuccess;
 }
 
+size_t stack_size_locked();   // hipLimitStackSize (below); the caller holds s.mutex
+
 hipError_t prepare_launch(State& s, int ordinal, const Module& module, const Kernel& kernel,
                           vgpu::amd::abi::Dim3 grid, vgpu::amd::abi::Dim3 block, uint32_t shared,
                           std::vector<uint8_t> args, hipStream_t stream, bool cooperative, LaunchJob* job) {
@@ -810,6 +1002,11 @@ hipError_t prepare_launch(State& s, int ordinal, const Module& module, const Ker
   job->stream = stream;
   job->cooperative = cooperative;
   job->hostcall = hostcall.get();
+  // A kernel whose stack grows at run time is given the device's stack size per work-item, or its static size where that is
+  // more: ROCm's HIP (CLR, VirtualGPU::submitKernelInternal) sets the packet's private_segment_size to
+  // max(StackSize(), privateMemSize_) when the kernel has a dynamic call stack (#585).
+  if (kernel.uses_dynamic_stack)
+    job->private_segment = static_cast<uint32_t>(std::max<size_t>(stack_size_locked(), kernel.private_segment));
   const auto reach = [&](int to) {
     // By the peer's address window: its physical device's (vgpu/memory.hpp).
     const size_t window = static_cast<size_t>(s.rt->device(to).physical());
@@ -822,6 +1019,69 @@ hipError_t prepare_launch(State& s, int ordinal, const Module& module, const Ker
     if (to != ordinal) reach(to);
   job->profile_id = s.profile_id;
   return hipSuccess;
+}
+
+// VGPU_DISPATCH_STATS=<file> appends one line to the file for each kernel launch that finished, with what the dispatch
+// counted (vgpu::amd::DispatchStats: the numbers the profiler's SQ_* counters are made of, and the interpreter's own
+// instruction total). "1" writes the lines to stderr. It needs no profiler, so tools/bench-amd can count instructions
+// where rocprofv3 does not run. One line, one write, so launches on different streams do not interleave.
+const char* dispatch_stats_target() {
+  static const char* const target = [] {
+    const char* t = std::getenv("VGPU_DISPATCH_STATS");
+    return t && *t && std::strcmp(t, "0") != 0 ? t : nullptr;
+  }();
+  return target;
+}
+
+void note_dispatch_stats(const Kernel& kernel, int ordinal, const vgpu::amd::DispatchStats& st) {
+  const char* const target = dispatch_stats_target();
+  if (!target) return;
+  const vgpu::amd::InstructionCounts& c = st.counts;
+  char line[2048];
+  const auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+  int n = std::snprintf(
+      line, sizeof line,
+      "VGPU_DISPATCH device=%d wave=%d waves=%llu instructions=%llu barriers=%llu valu=%llu mfma=%llu salu=%llu smem=%llu "
+      "vmem=%llu flat=%llu lds=%llu branch=%llu sendmsg=%llu gds=%llu flat_read=%llu flat_write=%llu flat_atomic=%llu "
+      "vmem_rd=%llu vmem_wr=%llu",
+      ordinal, kernel.wave32 ? 32 : 64, u(st.waves), u(st.instructions), u(st.barriers), u(c.valu), u(c.mfma), u(c.salu), u(c.smem),
+      u(c.vmem), u(c.flat), u(c.lds), u(c.branch), u(c.sendmsg), u(c.gds), u(c.flat_read), u(c.flat_write), u(c.flat_atomic),
+      u(c.vmem_rd), u(c.vmem_wr));
+  // After the fields a reader may already split on, in the order of the key=value pairs: the bytes the active lanes asked for, the
+  // vector instructions by operation and type (mix=add_f32:12,fma_f32:30, only the non-zero ones, "-" when none), the matrix work in
+  // 512-operation units by input type, and the kernel's name (last: it is the one field whose value is not a number or a list).
+  const auto append = [&](const char* fmt, auto... args) {
+    if (n < 0 || static_cast<size_t>(n) >= sizeof line) return;
+    const int m = std::snprintf(line + n, sizeof line - static_cast<size_t>(n), fmt, args...);
+    n = m < 0 ? m : n + m;
+  };
+  append(" vmem_bytes_rd=%llu vmem_bytes_wr=%llu lds_bytes_rd=%llu lds_bytes_wr=%llu lds_bank_conflicts=%llu vmem_lines_rd=%llu vmem_lines_wr=%llu",
+         u(c.vmem_bytes_rd), u(c.vmem_bytes_wr), u(c.lds_bytes_rd), u(c.lds_bytes_wr), u(c.lds_bank_conflicts), u(c.vmem_lines_rd),
+         u(c.vmem_lines_wr));
+  append("%s", " mix=");
+  bool any = false;
+  for (int i = 1; i < static_cast<int>(vgpu::amd::gcn::Mix::Count); ++i)
+    if (c.mix[i]) append("%s%s:%llu", any ? "," : "", vgpu::amd::gcn::mix_name(static_cast<vgpu::amd::gcn::Mix>(i)), u(c.mix[i])), any = true;
+  if (!any) append("%s", "-");
+  append("%s", " mops=");
+  any = false;
+  for (int i = 1; i < static_cast<int>(vgpu::amd::gcn::MopsType::Count); ++i)
+    if (c.mops[i]) append("%s%s:%llu", any ? "," : "", vgpu::amd::gcn::mops_name(static_cast<vgpu::amd::gcn::MopsType>(i)), u(c.mops[i])), any = true;
+  if (!any) append("%s", "-");
+  // (A kernel's name has no space or '=' in it for HIP's own kernels, which are mangled names; anything else is made safe to split on.)
+  std::string name = kernel.name;
+  for (char& ch : name) if (ch == ' ' || ch == '=' || ch == '\n' || ch == '\t') ch = '_';
+  append(" kernel=%s\n", name.c_str());
+  if (n >= static_cast<int>(sizeof line)) n = static_cast<int>(sizeof line) - 1, line[n - 1] = '\n';
+  if (n <= 0) return;
+  if (std::strcmp(target, "1") == 0) {
+    (void)!::write(2, line, static_cast<size_t>(n));
+    return;
+  }
+  const int fd = ::open(target, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+  if (fd < 0) return;
+  (void)!::write(fd, line, static_cast<size_t>(n));   // (O_APPEND: the line lands whole)
+  ::close(fd);
 }
 
 // Runs one kernel on one device: the arguments go into device memory as its
@@ -864,9 +1124,9 @@ hipError_t run_launch(const LaunchJob& job) {
     } else {
       const size_t padded = (args.size() + 63) / 64 * 64 + 64;
       kernarg = mem.alloc(padded);
-      std::vector<uint8_t> segment(padded, 0);
-      std::copy(args.begin(), args.end(), segment.begin());
-      mem.write(kernarg, segment.data(), segment.size());
+      // A new allocation reads zero, so only the arguments are written; the padding past them is
+      // the zero it would be written as.
+      if (!args.empty()) mem.write(kernarg, args.data(), args.size());
     }
     if (cooperative && !job.kernarg_at) {
       // What the device library's grid barrier counts on (ockl's mg_info): a
@@ -886,6 +1146,7 @@ hipError_t run_launch(const LaunchJob& job) {
       mem.write(grid_sync, info.data(), info.size());
     }
     vgpu::amd::Dispatch dispatch;
+    vgpu::amd::PcSampler pc_sampler;   // lives as long as the dispatch runs
     dispatch.object = &object;
     dispatch.kernel = &kernel;
     dispatch.kernarg = kernarg;
@@ -897,6 +1158,7 @@ hipError_t run_launch(const LaunchJob& job) {
     dispatch.group_size[2] = block.z;
     for (int i = 0; i < 3; ++i) dispatch.grid_items[i] = job.grid_items[i];
     dispatch.kernel_limits = job.kernel_limits;
+    dispatch.private_segment = job.private_segment;
     dispatch.fill_hidden = !job.kernarg_at;   // a packet's segment is the caller's, hidden arguments and all
     dispatch.wave_size = static_cast<uint32_t>(d.profile().warp_size);
     dispatch.dynamic_lds = shared;   // what the launch adds to the kernel's own LDS
@@ -904,17 +1166,20 @@ hipError_t run_launch(const LaunchJob& job) {
     dispatch.code_base = module.code_base;
     dispatch.decoded = module.decoded.get();
     dispatch.cooperative = cooperative;
+    dispatch.resident_groups = resident_groups_of(d.profile(), kernel, block.x * block.y * block.z, shared);
     dispatch.grid_sync = grid_sync;
     dispatch.peers = job.peers;
     {
       // The device's layout, for the registers that say where a wave runs.
       // HIP's multiprocessors are the units: compute units, or RDNA's
       // workgroup processors.
-      const vgpu::amd::Chip c = vgpu::amd::chip(d.profile().architecture.c_str());
+      const vgpu::amd::Chip c = vgpu::amd::chip(d.profile().architecture.c_str(), d.profile().telemetry.pci_device_id);
       const uint32_t dies = std::max(c.xccs, 1u);
       dispatch.layout = {dies, std::max(c.engines / dies, 1u), std::max(c.arrays, 1u),
                          std::max(static_cast<uint32_t>(d.profile().limits.multiprocessors) / dies, 1u)};
     }
+    dispatch.count_lds_banks = dispatch_stats_target() != nullptr;   // (a profiler's counters do not offer it yet)
+    dispatch.count_lines = dispatch.count_lds_banks;
     if (prof) {
       launch.device = ordinal;
       launch.kernel_id = kernel_id(module, kernel);
@@ -925,11 +1190,16 @@ hipError_t run_launch(const LaunchJob& job) {
         launch.group_size[i] = dispatch.group_size[i];
       }
       launch.group_segment = kernel.group_segment + shared;
-      launch.private_segment = kernel.private_segment;
+      launch.private_segment = std::max(kernel.private_segment, job.private_segment);
       if (prof->launching) token = prof->launching(launch);
+      if (token && prof->sampling && prof->size >= offsetof(vgpu::amd::hipprof::Hooks, sampling) + sizeof(prof->sampling)) {
+        prof->sampling(token, &pc_sampler);
+        if (pc_sampler.interval && pc_sampler.sample) dispatch.sampler = &pc_sampler;
+      }
       start = vgpu::amd::hipprof::now_ns();
     }
     const vgpu::amd::DispatchStats stats = vgpu::amd::execute(dispatch, mem);
+    note_dispatch_stats(kernel, ordinal, stats);
     if (prof && prof->launched) {
       prof->launched(launch, &stats, start, vgpu::amd::hipprof::now_ns(), token);
       prof = nullptr;   // told
@@ -996,14 +1266,24 @@ struct MainThreadExitGuard {
   }
 };
 
+// Counts the forks this process is the child of, for launch_in_order: a thread's answer to "am I the main thread" (two
+// system calls) is asked once per thread and fork, not for every launch.
+std::atomic<uint32_t> g_fork_epoch{0};
+
 hipError_t launch_in_order(LaunchJob job) {
-  static const bool at_exit = (std::atexit(stop_work_at_exit), true);
+  static const bool at_exit = (std::atexit(stop_work_at_exit),
+                               pthread_atfork(nullptr, nullptr, [] { g_fork_epoch.fetch_add(1); }), true);
   (void)at_exit;
-  if (static_cast<pid_t>(syscall(SYS_gettid)) == getpid()) {
-    thread_local MainThreadExitGuard guard;
-    (void)guard;
+  thread_local uint32_t asked = UINT32_MAX;
+  if (const uint32_t epoch = g_fork_epoch.load(std::memory_order_relaxed); asked != epoch) {
+    asked = epoch;
+    if (static_cast<pid_t>(syscall(SYS_gettid)) == getpid()) {
+      thread_local MainThreadExitGuard guard;
+      (void)guard;
+    }
   }
   const hipStream_t stream = job.stream;
+  note_queue_use(stream);
   return in_order(stream, [job = std::move(job)] { return run_launch(job); });
 }
 
@@ -1041,22 +1321,52 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
   }
   vgpu::runtime::Device& d = s.rt->device(ordinal);
   const std::string& gfx = d.profile().gcn_arch;
-  if (!fb.image) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  auto& bundle = s.bundles[{fb.image, d.profile().gcn_arch_full}];
-  try {
-    if (!bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
-  } catch (const std::exception& e) {
-    return fail(hipErrorInvalidImage, e.what());
+  std::string_view code;
+  if (!fb.kpack_metadata) {
+    if (!fb.image) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+    auto& bundle = s.bundles[{fb.image, d.profile().gcn_arch_full}];
+    try {
+      if (!bundle) bundle = vgpu::amd::read_bundle(fb.image, d.profile().gcn_arch_full);
+    } catch (const std::exception& e) {
+      return fail(hipErrorInvalidImage, e.what());
+    }
+    if (!bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
+    const std::string_view* selected = vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
+    if (!selected)
+      return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + vgpu::amd::target_list(*bundle) +
+                                              ", and this device is " + d.profile().gcn_arch_full +
+                                              ". Build it with --offload-arch=" + gfx + ".");
+    code = *selected;
   }
-  if (!bundle) return fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle");
-  const std::string_view* code = vgpu::amd::code_for(*bundle, d.profile().gcn_arch_full);
-  if (!code)
-    return fail(hipErrorNoBinaryForGpu, "the program carries device code for " + vgpu::amd::target_list(*bundle) +
-                                            ", and this device is " + d.profile().gcn_arch_full +
-                                            ". Build it with --offload-arch=" + gfx + ".");
   try {
     auto m = std::make_unique<Module>();
-    m->object = vgpu::amd::load_code_object(std::string(*code), "the program's " + gfx + " code");
+    if (fb.kpack_metadata) {
+      if (!s.kpack) s.kpack = std::make_unique<Kpack>();
+      Kpack& kpack = *s.kpack;
+      char path[PATH_MAX] = {};
+      const int discovered = kpack.discover(fb.kpack_wrapper, path, sizeof path, nullptr);
+      if (discovered)
+        return fail(hipErrorInvalidImage, "cannot discover the HIPK binary's path (kpack error " +
+                                             std::to_string(discovered) + ")");
+      const std::string native = "amdgcn-amd-amdhsa--" + d.profile().gcn_arch_full;
+      const std::string generic = vgpu::amd::generic_target(d.profile().gcn_arch_full);
+      const std::string generic_isa = generic.empty() ? "" : "amdgcn-amd-amdhsa--" + generic;
+      const char* targets[] = {native.c_str(), generic_isa.c_str()};
+      void* bytes = nullptr;
+      size_t size = 0;
+      const int error = kpack.load(kpack.cache, fb.kpack_metadata, path, fb.kpack_index, targets,
+                                   generic.empty() ? 1 : 2, &bytes, &size);
+      m->kpack_image = {bytes, kpack.free};
+      if (error) {
+        const hipError_t result = error == 13 || error == 14 ? hipErrorNoBinaryForGpu :
+                                  error == 7 ? hipErrorOutOfMemory : hipErrorInvalidImage;
+        return fail(result, "cannot load HIPK device code for " + d.profile().gcn_arch_full +
+                            " (kpack error " + std::to_string(error) + ")");
+      }
+      if (!bytes || !size) return fail(hipErrorInvalidImage, "kpack returned an empty code object");
+      code = std::string_view(static_cast<const char*>(bytes), size);
+    }
+    m->object = vgpu::amd::load_code_object(code, "the program's " + gfx + " code");
     m->device = ordinal;
     place(*m, d.memory());
     // Its __managed__ variables' pointers, to the memory each already has.
@@ -1066,11 +1376,11 @@ hipError_t module_on(State& s, FatBinary& fb, int ordinal, Module** out) {
           const uint64_t at = reinterpret_cast<uint64_t>(*v.pointer);
           d.memory().write(m->globals + g->offset, &at, sizeof at);
         }
-    report_loaded(*m, ordinal, code->data(), code->size());
+    report_loaded(*m, ordinal, code.data(), code.size());
     *out = m.get();
     fb.on_device.emplace(ordinal, std::move(m));
   } catch (const std::exception& e) {
-    return fail(hipErrorInvalidImage, e.what());
+    return load_failure(e);
   }
   return hipSuccess;
 }
@@ -1244,6 +1554,7 @@ struct Side {
   int ordinal = -1;   // the device whose memory it is, where it is a device's
 };
 bool vmm_range(uint64_t va, uint64_t* base, uint64_t* size);
+bool ipc_open_range(uint64_t va, uint64_t* base, uint64_t* size);   // memory another process shared, opened here
 hipError_t locate(State& s, const void* p, const Region& r, Side* side) {
   const uint64_t va = reinterpret_cast<uint64_t>(p);
   for (int i = 0; i < s.rt->device_count(); ++i) {
@@ -1267,6 +1578,14 @@ hipError_t locate(State& s, const void* p, const Region& r, Side* side) {
             return fail(hipErrorInvalidValue, "the region runs past the end of the host memory it starts in");
           return hipSuccess;
         }
+      // Not any host memory the runtime knows: memory another process shared and this one opened (hipIpcOpenMemHandle)
+      // is mapped from a file at a device address of its own, and is device memory, filled and copied through the
+      // manager like any other, not a host pointer.
+      if (uint64_t ibase = 0, isize = 0; ipc_open_range(va, &ibase, &isize)) {
+        side->device = true;
+        if (!r.reach(&reach) || reach > isize - (va - ibase))
+          return fail(hipErrorInvalidValue, "the region runs past the end of the shared memory it starts in");
+      }
       return hipSuccess;
     }
     side->device = true;
@@ -1355,6 +1674,14 @@ hipError_t copy_region(void* dst, const Region& dr, const void* src, const Regio
     ordinal = s.current;
     if (const hipError_t e = locate(s, dst, dr, &to); e != hipSuccess) return e;
     if (const hipError_t e = locate(s, src, sr, &from); e != hipSuccess) return e;
+    // An explicit direction names a side that has to be memory the runtime
+    // knows: a host-to-device copy into a stack address, or a device-to-host
+    // copy out of one, is refused, as ROCm's HIP refuses it. (rocBLAS's
+    // bad-device-pointer tests of set/get_vector_async and set/get_matrix_async
+    // pass a host address as the device one and expect the call to fail.)
+    if (((kind == hipMemcpyHostToDevice || kind == hipMemcpyDeviceToDevice) && !to.mem) ||
+        ((kind == hipMemcpyDeviceToHost || kind == hipMemcpyDeviceToDevice) && !from.mem))
+      return fail(hipErrorInvalidValue, "the direction names device memory, but that address is not the runtime's");
     if (sink && sink->mode == RegionSink::kRecord) {
       *sink = RegionSink{RegionSink::kRecord, true, dst, src, dr, sr, kind};
       return hipSuccess;
@@ -1396,17 +1723,21 @@ hipError_t copy_region(void* dst, const Region& dr, const void* src, const Regio
   }
   vgpu::MemoryManager *tm = to.mem, *fm = from.mem;
   auto work = [=] {
-    const uint64_t start = vgpu::amd::hipprof::now_ns();
+    const uint64_t start = profile_clock();
     try {
-      std::vector<uint8_t> buf(to_device && from_device ? w : 0);
+      // (a device-to-device row goes through a buffer; not zeroed first, since all of it is written before it is read)
+      // (a large row between ordinary allocations goes chunk to chunk instead, with no buffer: MemoryManager::copy_to)
+      std::unique_ptr<uint8_t[]> buf;
       for (uint64_t z = 0; z < depth; ++z)
         for (uint64_t y = 0; y < rows; ++y) {
           const uint64_t dva = dst_va + z * dr.slice + y * dr.pitch, sva = src_va + z * sr.slice + y * sr.pitch;
           const void* source = staged ? static_cast<const void*>(staged->data() + (z * rows + y) * w)
                                       : reinterpret_cast<const void*>(sva);
           if (to_device && from_device) {
-            fm->read(sva, buf.data(), w);
-            tm->write(dva, buf.data(), w);
+            if (w > 16384 && fm->copy_to(*tm, dva, sva, w)) continue;
+            if (!buf) buf = std::make_unique_for_overwrite<uint8_t[]>(w);
+            fm->read(sva, buf.get(), w);
+            tm->write(dva, buf.get(), w);
           } else if (to_device) {
             tm->write(dva, source, w);
           } else if (from_device) {
@@ -1416,7 +1747,7 @@ hipError_t copy_region(void* dst, const Region& dr, const void* src, const Regio
           }
         }
     } catch (const std::exception& e) {
-      return fail(hipErrorInvalidValue, e.what());
+      return fail(memory_error_code(e), e.what());
     }
     d->note_transfer(dr.bytes(), 0.0);
     if (const auto* p = profiler(); p && p->copied) {
@@ -1427,7 +1758,7 @@ hipError_t copy_region(void* dst, const Region& dr, const void* src, const Regio
                      : to.device             ? Copy::HostToDevice
                      : from.device           ? Copy::DeviceToHost
                                              : Copy::HostToHost;
-      p->copied(k, ordinal, ordinal, dr.bytes(), dst_va, src_va, start, vgpu::amd::hipprof::now_ns());
+      p->copied(k, ordinal, ordinal, dr.bytes(), dst_va, src_va, started_at(start), vgpu::amd::hipprof::now_ns());
     }
     return hipSuccess;
   };
@@ -1442,7 +1773,8 @@ hipError_t copy_region(void* dst, const Region& dr, const void* src, const Regio
     std::lock_guard<std::mutex> lock(s.mutex);
     for (const std::shared_ptr<Queue>& q : queues_of(s, from.ordinal, true)) after_source.push_back({q, q->tail()});
   }
-  return run_here ? work() : in_order(stream, work, wait, std::move(after_source));
+  if (!run_here) note_queue_use(stream);
+  return run_here ? work() : in_order(stream, work, wait, std::move(after_source), dr.bytes());
 }
 
 // A copy of `bytes`, or of `rows` rows of them `dpitch` and `spitch` apart.
@@ -1494,8 +1826,10 @@ hipError_t fill_region(void* dst, const Region& r, const uint8_t* pattern, uint3
   const std::vector<uint8_t> p(pattern, pattern + pattern_len);
   vgpu::MemoryManager* mem = side.mem;
   const bool on_device = side.device;
+  const int fill_device = side.ordinal;
   const uint64_t base = reinterpret_cast<uint64_t>(dst);
   const auto work = [=] {
+        const uint64_t fill_start = profile_clock();
         try {
           for (uint64_t z = 0; z < r.depth; ++z)
             for (uint64_t y = 0; y < r.rows; ++y) {
@@ -1509,13 +1843,18 @@ hipError_t fill_region(void* dst, const Region& r, const uint8_t* pattern, uint3
               }
             }
         } catch (const std::exception& e) {
-          return fail(hipErrorInvalidValue, e.what());
+          return fail(memory_error_code(e), e.what());
         }
+        // A run of device memory is one fill to a profiler; rows are the runtime's 2D fill, not reported.
+        if (on_device && r.rows == 1 && r.depth == 1)
+          if (const auto* pr = profiler(); pr && pr->filled)
+            pr->filled(fill_device, base, r.width, started_at(fill_start), vgpu::amd::hipprof::now_ns());
         return hipSuccess;
       };
   // A graph's launch runs its fill right here, on its stream's thread.
   if (sink) return work();
-  return in_order(stream, work, !async && !side.device);
+  note_queue_use(stream);
+  return in_order(stream, work, !async && !side.device, {}, r.bytes());
 }
 // `bytes` bytes of a pattern.
 hipError_t fill_in_order(void* dst, const uint8_t* pattern, uint32_t pattern_len, uint64_t bytes, hipStream_t stream,
@@ -1527,7 +1866,7 @@ hipError_t fill_in_order(void* dst, const uint8_t* pattern, uint32_t pattern_len
 extern "C" {
 
 hipError_t hipInit(unsigned int flags) {
-  const ApiCall api("hipInit");
+  const ApiCall api("hipInit", flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (flags) return record(s, hipErrorInvalidValue);   // HIP defines none
@@ -1535,7 +1874,7 @@ hipError_t hipInit(unsigned int flags) {
 }
 
 hipError_t hipGetDeviceCount(int* count) {
-  const ApiCall api("hipGetDeviceCount");
+  const ApiCall api("hipGetDeviceCount", count);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!count) return record(s, hipErrorInvalidValue);
@@ -1548,7 +1887,7 @@ hipError_t hipGetDeviceCount(int* count) {
 }
 
 hipError_t hipSetDevice(int d) {
-  const ApiCall api("hipSetDevice");
+  const ApiCall api("hipSetDevice", d);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -1559,7 +1898,7 @@ hipError_t hipSetDevice(int d) {
 }
 
 hipError_t hipGetDevice(int* d) {
-  const ApiCall api("hipGetDevice");
+  const ApiCall api("hipGetDevice", d);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!d) return record(s, hipErrorInvalidValue);
@@ -1583,8 +1922,7 @@ hipError_t hipDeviceSynchronize(void) {
   // any of it had: where an asynchronous error comes out. The pools then
   // keep no more than their release thresholds.
   const hipError_t e = drain_device(ordinal);
-  std::lock_guard<std::mutex> lock(s.mutex);
-  release_to_thresholds(s);
+  release_pools_at_sync(s);
   return record(s, e);
 }
 
@@ -1609,7 +1947,7 @@ hipError_t hipDeviceReset(void) {
 }
 
 hipError_t hipMalloc(void** ptr, size_t size) {
-  const ApiCall api("hipMalloc");
+  const ApiCall api("hipMalloc", ptr, size);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = unsafe_during_capture(s); e != hipSuccess) return record(s, e);
@@ -1620,14 +1958,14 @@ hipError_t hipMalloc(void** ptr, size_t size) {
     *ptr = nullptr;
     return record(s, hipSuccess);
   }
-  const uint64_t start = vgpu::amd::hipprof::now_ns();
+  const uint64_t start = profile_clock();
   try {
     *ptr = reinterpret_cast<void*>(d->memory().alloc(size));
   } catch (const std::exception& e) {
     return record(s, fail(hipErrorOutOfMemory, e.what()));
   }
   if (const auto* p = profiler(); p && p->allocated)
-    p->allocated(s.current, reinterpret_cast<uint64_t>(*ptr), size, false, start, vgpu::amd::hipprof::now_ns());
+    p->allocated(s.current, reinterpret_cast<uint64_t>(*ptr), size, false, started_at(start), vgpu::amd::hipprof::now_ns());
   return record(s, hipSuccess);
 }
 
@@ -1660,7 +1998,7 @@ hipError_t free_now(void* ptr) {
   int owner = s.current;
   for (int i = 0; i < s.rt->device_count(); ++i)
     if (s.rt->device(i).memory().owns(reinterpret_cast<uint64_t>(ptr))) owner = i;
-  const uint64_t start = vgpu::amd::hipprof::now_ns();
+  const uint64_t start = profile_clock();
   // What was never allocated, or was freed already, is the wrong value, as
   // ROCm's HIP has it.
   try {
@@ -1669,35 +2007,36 @@ hipError_t free_now(void* ptr) {
     return (fail(hipErrorInvalidValue, e.what()));
   }
   if (const auto* p = profiler(); p && p->allocated)
-    p->allocated(owner, reinterpret_cast<uint64_t>(ptr), 0, true, start, vgpu::amd::hipprof::now_ns());
+    p->allocated(owner, reinterpret_cast<uint64_t>(ptr), 0, true, started_at(start), vgpu::amd::hipprof::now_ns());
   return hipSuccess;
 }
 
 // Freed once the device's work is done with it: HIP's hipFree waits for the
 // device, as the work queued before it may still be using the memory.
 hipError_t hipFree(void* ptr) {
-  const ApiCall api("hipFree");
+  const ApiCall api("hipFree", ptr);
   State& s = state();
   if (!ptr) return record(s, hipSuccess);
-  int ordinal = 0;
+  std::vector<std::shared_ptr<Queue>> qs;
   {
     std::lock_guard<std::mutex> lock(s.mutex);
     if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
-    ordinal = s.current;
+    int ordinal = s.current;
     for (int i = 0; i < s.rt->device_count(); ++i)
       if (s.rt->device(i).memory().owns(reinterpret_cast<uint64_t>(ptr))) ordinal = i;
+    qs = queues_of(s, ordinal);   // (what drain_device(ordinal) waits for, without taking the lock a second time)
   }
-  drain_device(ordinal);
+  drain(qs);
   return record(s, free_now(ptr));
 }
 
 hipError_t hipMemcpy(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpy");
+  const ApiCall api("hipMemcpy", dst, src, bytes, kind);
   return record(state(), copy_in_order(dst, src, bytes, kind, nullptr, false));
 }
 
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
-  const ApiCall api("hipMemset");
+  const ApiCall api("hipMemset", dst, value, bytes);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), fill_in_order(dst, &byte, 1, bytes, nullptr, false));
 }
@@ -1724,18 +2063,18 @@ hipError_t hipMemcpyBatchAsync(void** dsts, void** srcs, size_t* sizes, size_t c
   return hipSuccess;
 }
 hipError_t hipMemcpyAsync(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, hipStream_t stream) {
-  const ApiCall api("hipMemcpyAsync");
+  const ApiCall api("hipMemcpyAsync", dst, src, bytes, kind, stream);
   return record(state(), copy_in_order(dst, src, bytes, kind, stream, true));
 }
 
 hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemsetAsync");
+  const ApiCall api("hipMemsetAsync", dst, value, bytes, stream);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), fill_in_order(dst, &byte, 1, bytes, stream, true));
 }
 
 hipError_t hipMemGetInfo(size_t* free, size_t* total) {
-  const ApiCall api("hipMemGetInfo");
+  const ApiCall api("hipMemGetInfo", free, total);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   vgpu::runtime::Device* d = device(s);
@@ -1747,7 +2086,7 @@ hipError_t hipMemGetInfo(size_t* free, size_t* total) {
 }
 
 hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t ordinal) {
-  const ApiCall api("hipDeviceTotalMem");
+  const ApiCall api("hipDeviceTotalMem", bytes, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!bytes) return record(s, hipErrorInvalidValue);
@@ -1758,7 +2097,7 @@ hipError_t hipDeviceTotalMem(size_t* bytes, hipDevice_t ordinal) {
 }
 
 hipError_t hipDeviceGetName(char* name, int len, hipDevice_t ordinal) {
-  const ApiCall api("hipDeviceGetName");
+  const ApiCall api("hipDeviceGetName", name, len, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!name || len <= 0) return record(s, hipErrorInvalidValue);
@@ -1769,7 +2108,7 @@ hipError_t hipDeviceGetName(char* name, int len, hipDevice_t ordinal) {
 }
 
 hipError_t hipDeviceGet(hipDevice_t* device_out, int ordinal) {
-  const ApiCall api("hipDeviceGet");
+  const ApiCall api("hipDeviceGet", device_out, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!device_out) return record(s, hipErrorInvalidValue);
@@ -1779,15 +2118,18 @@ hipError_t hipDeviceGet(hipDevice_t* device_out, int ordinal) {
   return record(s, hipSuccess);
 }
 
-hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
-  const ApiCall api("hipModuleLoadData");
-  State& s = state();
-  std::lock_guard<std::mutex> lock(s.mutex);
-  if (!module || !image) return record(s, hipErrorInvalidValue);
-  if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
+namespace {
+// What hipLinkComplete writes when it links several code objects: the magic, the whole length
+// (u64), a count (u32, then 4 bytes of zero), and each object's length (u64) and bytes. It
+// means nothing to any other runtime; hipModuleLoadData reads it back as one module holding
+// the objects.
+constexpr char kLinkMagic[8] = {'V', 'G', 'P', 'U', 'L', 'N', 'K', '1'};
+bool is_link_container(const uint8_t* b) { return std::memcmp(b, kLinkMagic, 8) == 0; }
+
+// Loads one code object (or a bundle holding one for the device) as a module. Called with
+// the state locked.
+hipError_t load_module(State& s, vgpu::runtime::Device* d, const void* image, Module** out) {
   const uint8_t* bytes = static_cast<const uint8_t*>(image);
-  vgpu::runtime::Device* d = device(s);
-  if (!d) return record(s, hipErrorInvalidDevice);
   // An offload bundle -- what hipcc --genco writes -- carries a code object
   // per target, and the device's is the one loaded.
   std::unique_ptr<vgpu::amd::Bundle> bundle;
@@ -1795,19 +2137,19 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
     try {
       bundle = vgpu::amd::read_bundle(bytes, d->profile().gcn_arch_full);
     } catch (const std::exception& e) {
-      return record(s, fail(hipErrorInvalidImage, e.what()));
+      return fail(hipErrorInvalidImage, e.what());
     }
     const std::string_view* code = bundle ? vgpu::amd::code_for(*bundle, d->profile().gcn_arch_full) : nullptr;
     if (!code)
-      return record(s, fail(hipErrorNoBinaryForGpu, "the bundle carries code for " +
-                                                        (bundle ? vgpu::amd::target_list(*bundle) : "no GPU") +
-                                                        ", and this device is " + d->profile().gcn_arch_full));
+      return fail(hipErrorNoBinaryForGpu, "the bundle carries code for " +
+                                              (bundle ? vgpu::amd::target_list(*bundle) : "no GPU") +
+                                              ", and this device is " + d->profile().gcn_arch_full);
     bytes = reinterpret_cast<const uint8_t*>(code->data());
   }
   // A code object's length is in its own header; the ELF says where its
   // sections end, and the last of them is where the image stops.
   if (std::memcmp(bytes, "\x7F" "ELF", 4) != 0)
-    return record(s, fail(hipErrorInvalidImage, "the image is not an ELF code object or an offload bundle"));
+    return fail(hipErrorInvalidImage, "the image is not an ELF code object or an offload bundle");
   uint64_t shoff = 0;
   std::memcpy(&shoff, bytes + 0x28, 8);
   uint16_t shentsize = 0, shnum = 0;
@@ -1816,7 +2158,7 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
   const uint64_t size = shoff + uint64_t{shentsize} * shnum;
   try {
     auto m = std::make_unique<Module>();
-    m->object = vgpu::amd::load_code_object(std::string(reinterpret_cast<const char*>(bytes), size), "the image");
+    m->object = vgpu::amd::load_code_object(std::string_view(reinterpret_cast<const char*>(bytes), size), "the image");
     // VGPU_DUMP_CODE_OBJECTS=<dir> keeps a copy of every code object a
     // program loads, named for its first kernel: what a library builds at
     // run time (MIOpen's convolutions, rocFFT's plans) is otherwise nowhere
@@ -1833,26 +2175,96 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
     m->device = s.current;
     place(*m, d->memory());
     report_loaded(*m, s.current, image, size);
-    *module = reinterpret_cast<hipModule_t>(m.get());
+    *out = m.get();
     s.modules.push_back(std::move(m));
   } catch (const std::exception& e) {
-    return record(s, fail(hipErrorInvalidImage, e.what()));
+    return load_failure(e);
   }
+  return hipSuccess;
+}
+
+// The code objects a link container holds, as views into it; false if it is cut short.
+bool link_parts(const uint8_t* b, std::vector<std::pair<const uint8_t*, size_t>>* parts) {
+  uint64_t available = 0;
+  uint32_t count = 0;
+  std::memcpy(&available, b + 8, 8);
+  std::memcpy(&count, b + 16, 4);
+  if (available < 24) return false;
+  size_t at = 24;
+  for (uint32_t i = 0; i < count; ++i) {
+    uint64_t n = 0;
+    if (available - at < 8) return false;
+    std::memcpy(&n, b + at, 8);
+    at += 8;
+    if (n > available - at) return false;
+    parts->push_back({b + at, static_cast<size_t>(n)});
+    at += static_cast<size_t>(n);
+  }
+  return true;
+}
+}  // namespace
+
+hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
+  const ApiCall api("hipModuleLoadData", module, image);
+  State& s = state();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (!module || !image) return record(s, hipErrorInvalidValue);
+  if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
+  vgpu::runtime::Device* d = device(s);
+  if (!d) return record(s, hipErrorInvalidDevice);
+  const uint8_t* bytes = static_cast<const uint8_t*>(image);
+  if (is_link_container(bytes)) {
+    // Linked from several: each is a module of its own, and the one handle names them all.
+    // (The container carries its length in the count and sizes, not in a header to read first.)
+    std::vector<std::pair<const uint8_t*, size_t>> parts;
+    if (!link_parts(bytes, &parts) || parts.empty())
+      return record(s, fail(hipErrorInvalidImage, "the linked image is cut short"));
+    auto group = std::make_unique<Module>();
+    group->device = s.current;
+    for (const auto& part : parts) {
+      Module* m = nullptr;
+      if (const hipError_t e = load_module(s, d, part.first, &m); e != hipSuccess) {
+        // Take back what was loaded so far.
+        for (Module* done : group->members) {
+          if (done->globals) {
+            try {
+              d->memory().free(done->globals);
+            } catch (const std::exception&) {
+            }
+          }
+          s.modules.erase(std::remove_if(s.modules.begin(), s.modules.end(),
+                                         [done](const auto& p) { return p.get() == done; }),
+                          s.modules.end());
+        }
+        return record(s, e);
+      }
+      group->members.push_back(m);
+    }
+    *module = reinterpret_cast<hipModule_t>(group.get());
+    s.modules.push_back(std::move(group));
+    return record(s, hipSuccess);
+  }
+  Module* m = nullptr;
+  if (const hipError_t e = load_module(s, d, image, &m); e != hipSuccess) return record(s, e);
+  *module = reinterpret_cast<hipModule_t>(m);
   return record(s, hipSuccess);
 }
 
 hipError_t hipModuleLoad(hipModule_t* module, const char* path) {
-  const ApiCall api("hipModuleLoad");
+  const ApiCall api("hipModuleLoad", module, path);
   if (!module || !path || !*path) return record(state(), hipErrorInvalidValue);
+  // Both refusals are the thread's last error, as every failing call is in ROCm's HIP (HIP_RETURN in clr's
+  // hip_module.cpp; FatBinaryInfo::ExtractFatBinaryUsingCOMGR gives these two codes). OpenMM's kernel cache tries
+  // hipModuleLoad first and reads hipGetLastError after a miss, expecting hipErrorFileNotFound.
   std::ifstream in(path, std::ios::binary);
-  if (!in) return fail(hipErrorFileNotFound, std::string("no code object at ") + path);
+  if (!in) return record(state(), fail(hipErrorFileNotFound, std::string("no code object at ") + path));
   const std::string bytes((std::istreambuf_iterator<char>(in)), {});
-  if (bytes.empty()) return fail(hipErrorInvalidImage, std::string(path) + " is empty");
+  if (bytes.empty()) return record(state(), fail(hipErrorInvalidImage, std::string(path) + " is empty"));
   return hipModuleLoadData(module, bytes.data());
 }
 
 hipError_t hipModuleUnload(hipModule_t module) {
-  const ApiCall api("hipModuleUnload");
+  const ApiCall api("hipModuleUnload", module);
   State& s = state();
   if (!module) return record(s, hipErrorInvalidResourceHandle);
   // Its kernels may still be queued or running: unloading waits for the device.
@@ -1865,32 +2277,52 @@ hipError_t hipModuleUnload(hipModule_t module) {
     drain_device(ordinal);
   }
   std::lock_guard<std::mutex> lock(s.mutex);
-  for (size_t i = 0; i < s.modules.size(); ++i)
-    if (reinterpret_cast<hipModule_t>(s.modules[i].get()) == module) {
-      for (size_t f = s.functions.size(); f-- > 0;)
-        if (s.functions[f]->module == s.modules[i].get()) s.functions.erase(s.functions.begin() + f);
-      if (s.modules[i]->globals) {
-        if (vgpu::runtime::Device* d = device(s)) {
-          try {
-            d->memory().free(s.modules[i]->globals);
-          } catch (const std::exception&) {
-          }
+  const auto release = [&](Module* doomed) {
+    for (size_t f = s.functions.size(); f-- > 0;)
+      if (s.functions[f]->module == doomed) s.functions.erase(s.functions.begin() + f);
+    if (doomed->globals) {
+      if (vgpu::runtime::Device* d = device(s)) {
+        try {
+          d->memory().free(doomed->globals);
+        } catch (const std::exception&) {
         }
       }
-      s.modules.erase(s.modules.begin() + i);
+    }
+    s.modules.erase(std::find_if(s.modules.begin(), s.modules.end(), [doomed](const auto& p) { return p.get() == doomed; }));
+  };
+  for (size_t i = 0; i < s.modules.size(); ++i)
+    if (reinterpret_cast<hipModule_t>(s.modules[i].get()) == module) {
+      // A linked module goes with the code objects it holds.
+      const std::vector<Module*> members = s.modules[i]->members;
+      release(s.modules[i].get());
+      for (Module* m : members) release(m);
       return record(s, hipSuccess);
     }
   return record(s, hipErrorNotFound);
 }
 
 hipError_t hipModuleGetFunction(hipFunction_t* function, hipModule_t module, const char* name) {
-  const ApiCall api("hipModuleGetFunction");
+  const ApiCall api("hipModuleGetFunction", function, module, name);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
-  if (!function || !module || !name) return record(s, hipErrorInvalidValue);
+  // The order and codes of ROCm's HIP: a missing out-pointer or name first, then a null module.
+  if (!function || !name || !*name) return record(s, hipErrorInvalidValue);
+  if (!module) return record(s, hipErrorInvalidResourceHandle);
   Module* m = reinterpret_cast<Module*>(module);
   const Kernel* k = vgpu::amd::find_kernel(m->object, name);
-  if (!k) return record(s, fail(hipErrorNotFound, std::string("the code object has no kernel named ") + name));
+  // A linked module's kernels are its members'.
+  for (Module* member : m->members)
+    if (!k && (k = vgpu::amd::find_kernel(member->object, name))) m = member;
+  if (!k) {
+    // Asking every loaded module for a kernel until one has it is how Tensile (rocBLAS, hipBLASLt) finds its
+    // GEMM kernels: hipErrorNotFound from the modules before the right one is expected, and it clears the error
+    // and asks the next. Said on stderr, each of those probes read as a failure (#636), so the miss is only said
+    // when no module loaded in the process has the kernel, which is a name the program got wrong.
+    const bool elsewhere = std::any_of(s.modules.begin(), s.modules.end(),
+                                       [&](const auto& other) { return vgpu::amd::find_kernel(other->object, name) != nullptr; });
+    const std::string what = std::string("the code object has no kernel named ") + name;
+    return record(s, elsewhere ? hipErrorNotFound : fail(hipErrorNotFound, what));
+  }
   auto f = std::make_unique<Function>();
   f->module = m;
   f->kernel = k;
@@ -1900,13 +2332,15 @@ hipError_t hipModuleGetFunction(hipFunction_t* function, hipModule_t module, con
 }
 
 hipError_t hipModuleGetGlobal(void** dptr, size_t* bytes, hipModule_t module, const char* name) {
-  const ApiCall api("hipModuleGetGlobal");
+  const ApiCall api("hipModuleGetGlobal", dptr, bytes, module, name);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
-  if (!module) return record(s, hipErrorInvalidResourceHandle);
   if (!name || !*name || (!dptr && !bytes)) return record(s, hipErrorInvalidValue);
+  if (!module) return record(s, hipErrorInvalidResourceHandle);
   Module* m = reinterpret_cast<Module*>(module);
   const vgpu::amd::GlobalVar* g = vgpu::amd::find_global(m->object, name);
+  for (Module* member : m->members)
+    if (!g && (g = vgpu::amd::find_global(member->object, name))) m = member;
   if (!g) return record(s, fail(hipErrorNotFound, std::string("the module has no variable named ") + name));
   if (dptr) *dptr = reinterpret_cast<void*>(m->globals + g->offset);
   if (bytes) *bytes = static_cast<size_t>(g->size);
@@ -1924,7 +2358,7 @@ hipError_t module_launch(hipFunction_t f, unsigned int gx, unsigned int gy, unsi
 hipError_t hipModuleLaunchKernel(hipFunction_t f, unsigned int gx, unsigned int gy, unsigned int gz,
                                  unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
                                  hipStream_t stream, void** params, void** extra) {
-  const ApiCall api("hipModuleLaunchKernel");
+  const ApiCall api("hipModuleLaunchKernel", f, gx, gy, gz, bx, by, bz, shared, stream, params, extra);
   return module_launch(f, gx, gy, gz, bx, by, bz, shared, stream, params, extra, nullptr);
 }
 
@@ -1987,6 +2421,13 @@ struct ErrorText {
   const char* name;
   const char* text;
 };
+// A HIP error code as the caller passed it, read without taking it as a hipError_t: a program may pass a value
+// HIP does not define, and loading it as the enum is undefined (the sanitizers say so).
+int raw_code(const hipError_t& e) {
+  int v;
+  std::memcpy(&v, &e, sizeof v);
+  return v;
+}
 const ErrorText* error_text(int e) {
   static const std::map<int, ErrorText> table = [] {
     std::map<int, ErrorText> t;
@@ -1995,10 +2436,11 @@ const ErrorText* error_text(int e) {
 #undef E
     return t;
   }();
-  // ROCm 7.1's own HIP knows neither texture code its header names
-  // (hipErrorInvalidChannelDescriptor, hipErrorInvalidTexture): to it they
-  // are unknown errors.
-  if (e == 911 || e == 912) return nullptr;
+  // ROCm 7.1's own HIP knew neither texture code its header names
+  // (hipErrorInvalidChannelDescriptor, hipErrorInvalidTexture); ROCm 7.2.0's
+  // libamdhip64 answers both (observed 2026-12-08 under AMD's emulator, a
+  // host-side lookup the device does not touch), and this library presents
+  // itself as 7.2.
   const auto it = table.find(e);
   return it == table.end() ? nullptr : &it->second;
 }
@@ -2006,14 +2448,14 @@ const ErrorText* error_text(int e) {
 extern "C" {
 
 const char* hipGetErrorName(hipError_t e) {
-  const ApiCall api("hipGetErrorName");
-  const ErrorText* t = error_text(e);
+  const ApiCall api("hipGetErrorName", raw_code(e));
+  const ErrorText* t = error_text(raw_code(e));
   return t ? t->name : "hipErrorUnknown";
 }
 
 const char* hipGetErrorString(hipError_t e) {
-  const ApiCall api("hipGetErrorString");
-  const ErrorText* t = error_text(e);
+  const ApiCall api("hipGetErrorString", raw_code(e));
+  const ErrorText* t = error_text(raw_code(e));
   return t ? t->text : "unknown error";
 }
 
@@ -2077,18 +2519,18 @@ int hipGetStreamDeviceId(hipStream_t stream) {
 // made with its first work (see "Stream order" above). The null stream is
 // what a program gets by default.
 hipError_t hipStreamCreate(hipStream_t* stream) {
-  const ApiCall api("hipStreamCreate");
+  const ApiCall api("hipStreamCreate", stream);
   return create_stream(stream, 0, 0);
 }
 hipError_t hipStreamCreateWithFlags(hipStream_t* stream, unsigned int flags) {
-  const ApiCall api("hipStreamCreateWithFlags");
+  const ApiCall api("hipStreamCreateWithFlags", stream, flags);
   // Neither flag changes anything here: there is no other work for a stream
   // to be blocking on, and nothing to synchronise against.
   if (flags & ~static_cast<unsigned>(hipStreamNonBlocking)) return hipErrorInvalidValue;
   return create_stream(stream, flags, 0);
 }
 hipError_t hipStreamDestroy(hipStream_t stream) {
-  const ApiCall api("hipStreamDestroy");
+  const ApiCall api("hipStreamDestroy", stream);
   State& s = state();
   std::shared_ptr<Queue> q;
   {
@@ -2113,7 +2555,7 @@ hipError_t hipStreamDestroy(hipStream_t stream) {
 // legacy default stream orders against them, and a program that synchronizes
 // it means everything it launched there.
 hipError_t hipStreamSynchronize(hipStream_t stream) {
-  const ApiCall api("hipStreamSynchronize");
+  const ApiCall api("hipStreamSynchronize", stream);
   State& s = state();
   std::vector<std::shared_ptr<Queue>> qs;
   {
@@ -2133,8 +2575,7 @@ hipError_t hipStreamSynchronize(hipStream_t stream) {
     }
   }
   const hipError_t e = drain(qs);
-  std::lock_guard<std::mutex> lock(s.mutex);
-  release_to_thresholds(s);
+  release_pools_at_sync(s);
   return record(s, e);
 }
 
@@ -2226,7 +2667,7 @@ Event* find_event(hipEvent_t e) {   // the caller holds g_event_mutex
 // another process may open (which must not time), and the fences AMD adds
 // (none, device scope, system scope). None changes how an event works here.
 hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned int flags) {
-  const ApiCall api("hipEventCreateWithFlags");
+  const ApiCall api("hipEventCreateWithFlags", event, flags);
   constexpr unsigned kInterprocess = 0x4, kDisableSystemFence = 0x20000000, kReleaseToDevice = 0x40000000,
                      kReleaseToSystem = 0x80000000;
   constexpr unsigned kKnown = hipEventBlockingSync | hipEventDisableTiming | kInterprocess | kDisableSystemFence |
@@ -2260,12 +2701,12 @@ hipError_t hipEventCreateWithFlags(hipEvent_t* event, unsigned int flags) {
 }
 
 hipError_t hipEventCreate(hipEvent_t* event) {
-  const ApiCall api("hipEventCreate");
+  const ApiCall api("hipEventCreate", event);
   return hipEventCreateWithFlags(event, hipEventDefault);
 }
 
 hipError_t hipEventDestroy(hipEvent_t event) {
-  const ApiCall api("hipEventDestroy");
+  const ApiCall api("hipEventDestroy", event);
   std::lock_guard<std::mutex> lock(g_event_mutex);
   return g_events.erase(event) ? hipSuccess : record(state(), hipErrorInvalidHandle);
 }
@@ -2275,7 +2716,7 @@ hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream);
 // where an event records as a node of its own; outside one both record alike.
 hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream, unsigned int flags) {
   if (flags > 1) {
-    const ApiCall api("hipEventRecordWithFlags");
+    const ApiCall api("hipEventRecordWithFlags", event, stream, flags);
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return record(s, hipErrorInvalidValue);
@@ -2283,7 +2724,7 @@ hipError_t hipEventRecordWithFlags(hipEvent_t event, hipStream_t stream, unsigne
   return hipEventRecord(event, stream);
 }
 hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
-  const ApiCall api("hipEventRecord");
+  const ApiCall api("hipEventRecord", event, stream);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -2303,14 +2744,23 @@ hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream) {
   // An interprocess event's record counts for every process that has it.
   std::shared_ptr<IpcEventState> ipc = e->ipc;
   const uint64_t made = ipc ? ipc->counters[0].fetch_add(1) + 1 : 0;
-  e->seq = o.queue->submit(
-      [stamp, ipc, made] {
-        stamp->when = std::chrono::steady_clock::now();
-        stamp->taken.store(true, std::memory_order_release);
-        if (ipc) ipc->done(made);
-        return hipSuccess;
-      },
-      std::move(o.after));
+  const auto take = [](Stamp& st, IpcEventState* shared, uint64_t n) {
+    st.when = std::chrono::steady_clock::now();
+    st.taken.store(true, std::memory_order_release);
+    if (shared) shared->done(n);
+    return hipSuccess;
+  };
+  // On a stream with nothing in it the record is taken here: the stream's thread would be woken (and started, with
+  // the stream's first item) to read the clock, and the event is complete when the call returns, as a card's is on
+  // an idle stream. (A profiler attached keeps the stream's thread, as for a waited-for call: see in_order.)
+  hipError_t unused = hipSuccess;
+  uint64_t seq = 0;
+  auto now = [&] { return take(*stamp, ipc.get(), made); };
+  if (!profiler() && o.queue->run_inline(now, o.after, &unused, &seq)) {
+    e->seq = seq;
+  } else {
+    e->seq = o.queue->submit([stamp, ipc, made, take] { return take(*stamp, ipc.get(), made); }, std::move(o.after));
+  }
   return record(s, hipSuccess);
 }
 
@@ -2347,7 +2797,7 @@ static std::shared_ptr<IpcEventState> remote_event(hipEvent_t event, uint64_t* m
 }
 
 hipError_t hipEventSynchronize(hipEvent_t event) {
-  const ApiCall api("hipEventSynchronize");
+  const ApiCall api("hipEventSynchronize", event);
   if (in_capture(event)) return record(state(), hipErrorCapturedEvent);
   if (uint64_t made = 0; const auto ipc = remote_event(event, &made)) {
     ipc->wait(made);
@@ -2357,14 +2807,12 @@ hipError_t hipEventSynchronize(hipEvent_t event) {
   bool exists = false;
   if (event_marker(event, &m, nullptr, &exists)) m.queue->wait(m.seq);
   if (!exists) return record(state(), hipErrorInvalidHandle);
-  State& s = state();
-  std::lock_guard<std::mutex> lock(s.mutex);
-  release_to_thresholds(s);
+  release_pools_at_sync(state());
   return hipSuccess;
 }
 
 hipError_t hipEventQuery(hipEvent_t event) {
-  const ApiCall api("hipEventQuery");
+  const ApiCall api("hipEventQuery", event);
   if (in_capture(event)) return record(state(), hipErrorCapturedEvent);
   if (uint64_t made = 0; const auto ipc = remote_event(event, &made))
     return ipc->finished(made) ? hipSuccess : hipErrorNotReady;
@@ -2375,7 +2823,7 @@ hipError_t hipEventQuery(hipEvent_t event) {
 }
 
 hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t end) {
-  const ApiCall api("hipEventElapsedTime");
+  const ApiCall api("hipEventElapsedTime", ms, start, end);
   if (!ms) return record(state(), hipErrorInvalidValue);
   std::lock_guard<std::mutex> lock(g_event_mutex);
   const Event* a = find_event(start);
@@ -2398,15 +2846,22 @@ hipError_t hipEventElapsedTime(float* ms, hipEvent_t start, hipEvent_t end) {
 // Before main: the program's device code. The handle it is given back is what
 // it names the binary by when it registers functions and when it exits.
 void** __hipRegisterFatBinary(const void* data) {
+  const ApiCall api("__hipRegisterFatBinary", data);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   auto fb = std::make_unique<FatBinary>();
   const auto* wrapper = static_cast<const vgpu::amd::abi::FatbinWrapper*>(data);
-  if (!wrapper || wrapper->magic != vgpu::amd::abi::kFatbinMagic || !wrapper->binary ||
-      !vgpu::amd::is_bundle(static_cast<const uint8_t*>(wrapper->binary)))
+  if (wrapper && wrapper->magic == vgpu::amd::abi::kKpackMagic && wrapper->version == 1 && wrapper->binary &&
+      reinterpret_cast<uintptr_t>(wrapper->unused) <= UINT32_MAX) {
+    fb->kpack_metadata = wrapper->binary;
+    fb->kpack_wrapper = wrapper;
+    fb->kpack_index = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(wrapper->unused));
+  } else if (!wrapper || wrapper->magic != vgpu::amd::abi::kFatbinMagic || !wrapper->binary ||
+             !vgpu::amd::is_bundle(static_cast<const uint8_t*>(wrapper->binary))) {
     fail(hipErrorInvalidImage, "the program's device code is not a clang offload bundle this can read");
-  else
+  } else {
     fb->image = static_cast<const uint8_t*>(wrapper->binary);
+  }
   void** handle = reinterpret_cast<void**>(fb.get());
   s.fat_binaries.push_back(std::move(fb));
   return handle;
@@ -2414,28 +2869,35 @@ void** __hipRegisterFatBinary(const void* data) {
 
 // Before main, once per kernel: which host-side function stands for which
 // kernel in which binary.
-void __hipRegisterFunction(void** modules, const void* host_function, char*, const char* device_name, unsigned int,
-                           void*, void*, void*, void*, int*) {
+void __hipRegisterFunction(void** modules, const void* host_function, char* hip_deviceFunction, const char* device_name, unsigned int hip_threadLimit,
+                           void* hip_tid, void* hip_bid, void* hip_blockDim, void* hip_gridDim, int* hip_wSize) {
+  const ApiCall api("__hipRegisterFunction", modules, host_function, hip_deviceFunction, device_name, hip_threadLimit, hip_tid, hip_bid, hip_blockDim, hip_gridDim, hip_wSize);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!modules || !host_function || !device_name) return;
-  s.host_functions[host_function] = HostFunction{reinterpret_cast<FatBinary*>(modules), device_name};
+  auto* fb = reinterpret_cast<FatBinary*>(modules);
+  s.host_functions[host_function] = HostFunction{fb, device_name};
+  fb->host_functions.push_back(host_function);
 }
 
 // Before main, once per __device__ or __constant__ variable: which host
 // variable stands for which of the binary's.
-void __hipRegisterVar(void** modules, void* host_var, char*, const char* device_name, int, size_t size, int, int) {
+void __hipRegisterVar(void** modules, void* host_var, char* hip_hostVar, const char* device_name, int hip_ext, size_t size, int hip_constant, int hip_global) {
+  const ApiCall api("__hipRegisterVar", modules, host_var, hip_hostVar, device_name, hip_ext, size, hip_constant, hip_global);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!modules || !host_var || !device_name) return;
-  s.host_vars[host_var] = HostVar{reinterpret_cast<FatBinary*>(modules), device_name, size};
+  auto* fb = reinterpret_cast<FatBinary*>(modules);
+  s.host_vars[host_var] = HostVar{fb, device_name, size};
+  fb->host_vars.push_back(host_var);
 }
 
 // Before main, once per __managed__ variable: its memory, managed and
 // holding its initial value, which the host's pointer is set to; the
 // modules loaded from the binary point their variable of the same name at it.
 void __hipRegisterManagedVar(void* modules, void** pointer, void* init_value, const char* name, size_t size,
-                             unsigned) {
+                             unsigned hip_align) {
+  const ApiCall api("__hipRegisterManagedVar", modules, pointer, init_value, name, size, hip_align);
   if (!modules || !pointer || !name || !size) return;
   void* p = nullptr;
   if (host_alloc(&p, size, g_managed) != hipSuccess) return;
@@ -2454,25 +2916,36 @@ void __hipRegisterManagedVar(void* modules, void** pointer, void* init_value, co
 
 // At exit: the binary's modules go, and their variables with them.
 void __hipUnregisterFatBinary(void** modules) {
+  const ApiCall api("__hipUnregisterFatBinary", modules);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   FatBinary* fb = reinterpret_cast<FatBinary*>(modules);
-  for (auto it = s.host_functions.begin(); it != s.host_functions.end();)
-    it = it->second.binary == fb ? s.host_functions.erase(it) : std::next(it);
-  for (auto it = s.host_vars.begin(); it != s.host_vars.end();)
-    it = it->second.binary == fb ? s.host_vars.erase(it) : std::next(it);
+  // A handle this was not given by __hipRegisterFatBinary (or was given back already) names nothing.
+  const auto known = std::find_if(s.fat_binaries.begin(), s.fat_binaries.end(), [fb](const auto& b) { return b.get() == fb; });
+  if (known == s.fat_binaries.end()) return;
+  for (const void* key : fb->host_functions) {
+    const auto it = s.host_functions.find(key);
+    if (it != s.host_functions.end() && it->second.binary == fb) s.host_functions.erase(it);
+  }
+  for (const void* key : fb->host_vars) {
+    const auto it = s.host_vars.find(key);
+    if (it != s.host_vars.end() && it->second.binary == fb) s.host_vars.erase(it);
+  }
   s.managed_vars.erase(std::remove_if(s.managed_vars.begin(), s.managed_vars.end(),
                                       [fb](const State::ManagedVar& v) { return v.binary == fb; }),
                        s.managed_vars.end());
   for (size_t i = 0; i < s.fat_binaries.size(); ++i)
     if (s.fat_binaries[i].get() == fb) {
-      for (auto& [ordinal, m] : fb->on_device)
+      for (auto& [ordinal, m] : fb->on_device) {
+        s.functions.erase(std::remove_if(s.functions.begin(), s.functions.end(), [&m](const auto& fn) { return fn->module == m.get(); }),
+                          s.functions.end());
         if (m->globals && s.rt && ordinal < s.rt->device_count()) {
           try {
             s.rt->device(ordinal).memory().free(m->globals);
           } catch (const std::exception&) {
           }
         }
+      }
       s.fat_binaries.erase(s.fat_binaries.begin() + static_cast<std::ptrdiff_t>(i));
       break;
     }
@@ -2480,14 +2953,14 @@ void __hipUnregisterFatBinary(void** modules) {
 
 hipError_t __hipPushCallConfiguration(vgpu::amd::abi::Dim3 grid, vgpu::amd::abi::Dim3 block, size_t shared,
                                       hipStream_t stream) {
-  const ApiCall api("__hipPushCallConfiguration");
+  const ApiCall api("__hipPushCallConfiguration", grid, block, shared, stream);
   call_configurations().push_back({grid, block, shared, stream});
   return hipSuccess;
 }
 
 hipError_t __hipPopCallConfiguration(vgpu::amd::abi::Dim3* grid, vgpu::amd::abi::Dim3* block, size_t* shared,
                                      hipStream_t* stream) {
-  const ApiCall api("__hipPopCallConfiguration");
+  const ApiCall api("__hipPopCallConfiguration", grid, block, shared, stream);
   if (call_configurations().empty()) return hipErrorInvalidConfiguration;
   const CallConfiguration c = call_configurations().back();
   call_configurations().pop_back();
@@ -2507,7 +2980,7 @@ extern "C" {
 
 hipError_t hipLaunchKernel(const void* host_function, vgpu::amd::abi::Dim3 grid, vgpu::amd::abi::Dim3 block,
                            void** args, size_t shared, hipStream_t stream) {
-  const ApiCall api("hipLaunchKernel");
+  const ApiCall api("hipLaunchKernel", host_function, grid, block, args, shared, stream);
   return record(state(), launch_host_function(host_function, grid, block, args, nullptr, shared, stream, false));
 }
 
@@ -2534,9 +3007,10 @@ void hip_version(const vgpu::DeviceProfile& p, int* major, int* minor) {
 // A Radeon device's texture and surface limits, as ROCm's HIP reports them
 // from its image runtime's (hip_images.inc): no cubemaps, gathers or
 // alternate 3D sizes.
-// Whether a device has texture units: the Radeon targets.
+// Whether a device has texture units: the Radeon targets and the MI200
+// family (gfx90a; the MI300 family has none).
 bool has_images(const vgpu::DeviceProfile& p) {
-  return p.gcn_arch.rfind("gfx10", 0) == 0 || p.gcn_arch.rfind("gfx11", 0) == 0 ||
+  return p.gcn_arch == "gfx90a" || p.gcn_arch.rfind("gfx10", 0) == 0 || p.gcn_arch.rfind("gfx11", 0) == 0 ||
          p.gcn_arch.rfind("gfx12", 0) == 0;
 }
 void fill_texture_limits(vgpu::amd::abi::DevicePropR0600* props) {
@@ -2635,6 +3109,17 @@ void fill_properties(const vgpu::DeviceProfile& p, int ordinal, vgpu::amd::abi::
   std::memcpy(props->uuid.bytes, uuid, 16);
 }
 
+// The device's properties, made once (State::device_props). The caller holds s.mutex and has made the runtime and checked the ordinal.
+const vgpu::amd::abi::DevicePropR0600& properties_of(State& s, int ordinal) {
+  if (s.device_props.size() <= static_cast<size_t>(ordinal)) s.device_props.resize(static_cast<size_t>(ordinal) + 1);
+  auto& slot = s.device_props[static_cast<size_t>(ordinal)];
+  if (!slot) {
+    slot = std::make_unique<vgpu::amd::abi::DevicePropR0600>();
+    fill_properties(s.rt->device(ordinal).profile(), ordinal, slot.get(), s.rt->device(ordinal).physical());
+  }
+  return *slot;
+}
+
 // The same properties in the older layout: what hipGetDeviceProperties (and
 // hipGetDevicePropertiesR0000) fills, for a program built to that ABI. Each field is the R0600 one of the same name, so the two cannot
 // disagree; R0000's gcnArch, the number a gfx target was before it had a
@@ -2711,7 +3196,7 @@ extern "C" {
 static_assert(sizeof(hipDeviceProp_t) == sizeof(vgpu::amd::abi::DevicePropR0000),
               "vgpu_hip.h's hipDeviceProp_t is the R0000 layout");
 hipError_t hipGetDevicePropertiesR0000(vgpu::amd::abi::DevicePropR0000* props, int ordinal) {
-  const ApiCall api("hipGetDevicePropertiesR0000");
+  const ApiCall api("hipGetDevicePropertiesR0000", props, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!props) return record(s, hipErrorInvalidValue);
@@ -2726,7 +3211,7 @@ hipError_t hipGetDeviceProperties(hipDeviceProp_t* props, int ordinal) {
 }
 
 hipError_t hipGetDevicePropertiesR0600(vgpu::amd::abi::DevicePropR0600* props, int ordinal) {
-  const ApiCall api("hipGetDevicePropertiesR0600");
+  const ApiCall api("hipGetDevicePropertiesR0600", props, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!props) return record(s, hipErrorInvalidValue);
@@ -2741,14 +3226,13 @@ hipError_t hipGetDevicePropertiesR0600(vgpu::amd::abi::DevicePropR0600* props, i
 // int holds are clamped to the largest int. An attribute that is not a number
 // -- a name, a pointer -- or one not answered here is refused.
 hipError_t hipDeviceGetAttribute(int* value, int attribute, int ordinal) {
-  const ApiCall api("hipDeviceGetAttribute");
+  const ApiCall api("hipDeviceGetAttribute", value, attribute, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!value) return record(s, hipErrorInvalidValue);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
   if (ordinal < 0 || ordinal >= s.rt->device_count()) return record(s, hipErrorInvalidDevice);
-  vgpu::amd::abi::DevicePropR0600 p;
-  fill_properties(s.rt->device(ordinal).profile(), ordinal, &p, s.rt->device(ordinal).physical());
+  const vgpu::amd::abi::DevicePropR0600& p = properties_of(s, ordinal);
   const auto clamp = [](size_t v) { return v > 0x7fffffff ? 0x7fffffff : static_cast<int>(v); };
   using A = vgpu::amd::abi::DeviceAttribute;
   switch (static_cast<A>(attribute)) {
@@ -2859,7 +3343,7 @@ hipError_t hipDeviceGetAttribute(int* value, int attribute, int ordinal) {
     // The real-time clock s_memrealtime and wall_clock64() read, in kHz.
     case A::kWallClockRate: *value = 100000; break;
     case A::kNumberOfXccs:
-      *value = static_cast<int>(vgpu::amd::chip(s.rt->device(ordinal).profile().architecture.c_str()).xccs);
+      *value = static_cast<int>(vgpu::amd::chip(s.rt->device(ordinal).profile().architecture.c_str(), s.rt->device(ordinal).profile().telemetry.pci_device_id).xccs);
       break;
     // A work-item's VGPRs: gfx90a and later add as many accumulation
     // registers again, which a kernel may use as either.
@@ -2886,7 +3370,7 @@ hipError_t hipDeviceGetAttribute(int* value, int attribute, int ordinal) {
 // The flags are kept for hipGetDeviceFlags: the schedule bits, which is all
 // ROCm's HIP keeps (host memory is always mapped, and LDS never resized).
 hipError_t hipSetDeviceFlags(unsigned int flags) {
-  const ApiCall api("hipSetDeviceFlags");
+  const ApiCall api("hipSetDeviceFlags", flags);
   const unsigned int known = 0x7 /* schedule */ | 0x8 /* map host */ | 0x10 /* lmem resize */;
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -2905,14 +3389,19 @@ hipError_t hipSetDeviceFlags(unsigned int flags) {
 // by address, so hipPointerGetAttributes can say which kind an address is.
 // Lock order: State's mutex, then this one.
 hipError_t hipHostMalloc(void** ptr, size_t size, unsigned int flags) {
-  const ApiCall api("hipHostMalloc");
+  const ApiCall api("hipHostMalloc", ptr, size, flags);
   // Coherent and non-coherent at once is a contradiction HIP refuses.
   if ((flags & 0x40000000u) && (flags & 0x80000000u)) return record(state(), hipErrorInvalidValue);
-  return host_alloc(ptr, size, g_host_allocations, flags);
+  const uint64_t start = profile_clock();
+  const hipError_t e = host_alloc(ptr, size, g_host_allocations, flags);
+  // A profiler is told of pinned memory as of an allocation on the host (agent -1).
+  if (const auto* p = profiler(); e == hipSuccess && ptr && *ptr && size && p && p->allocated)
+    p->allocated(-1, reinterpret_cast<uint64_t>(*ptr), size, false, started_at(start), vgpu::amd::hipprof::now_ns());
+  return e;
 }
 
 hipError_t hipHostFree(void* ptr) {
-  const ApiCall api("hipHostFree");
+  const ApiCall api("hipHostFree", ptr);
   State& s = state();
   {
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -2928,9 +3417,15 @@ hipError_t hipHostFree(void* ptr) {
     }
     if (s.rt) drain_device(ordinal);
   }
-  std::lock_guard<std::mutex> lock(s.mutex);
-  if (!ptr) return record(s, hipSuccess);
-  return record(s, host_free(s, ptr, g_host_allocations) ? hipSuccess : hipErrorInvalidValue);
+  const uint64_t start = profile_clock();
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!ptr) return record(s, hipSuccess);
+    if (!host_free(s, ptr, g_host_allocations)) return record(s, hipErrorInvalidValue);
+  }
+  if (const auto* p = profiler(); p && p->allocated)
+    p->allocated(-1, reinterpret_cast<uint64_t>(ptr), 0, true, started_at(start), vgpu::amd::hipprof::now_ns());
+  return record(s, hipSuccess);
 }
 
 // The caller's own memory, made reachable from kernels where it is. Any
@@ -2940,7 +3435,7 @@ hipError_t hipHostFree(void* ptr) {
 // uncached. Memory that cannot be there -- more than the host has -- is the
 // wrong value too.
 hipError_t hipHostRegister(void* ptr, size_t size, unsigned int flags) {
-  const ApiCall api("hipHostRegister");
+  const ApiCall api("hipHostRegister", ptr, size, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = unsafe_during_capture(s); e != hipSuccess) return record(s, e);
@@ -2967,7 +3462,7 @@ hipError_t hipHostRegister(void* ptr, size_t size, unsigned int flags) {
 }
 
 hipError_t hipHostUnregister(void* ptr) {
-  const ApiCall api("hipHostUnregister");
+  const ApiCall api("hipHostUnregister", ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = unsafe_during_capture(s); e != hipSuccess) return record(s, e);
@@ -2983,7 +3478,7 @@ hipError_t hipHostUnregister(void* ptr) {
 // Pinned or registered memory is reached by kernels at its host address, so
 // that is its device pointer, as hipPointerGetAttributes also says.
 hipError_t hipHostGetDevicePointer(void** device_ptr, void* host_ptr, unsigned int flags) {
-  const ApiCall api("hipHostGetDevicePointer");
+  const ApiCall api("hipHostGetDevicePointer", device_ptr, host_ptr, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!device_ptr || !host_ptr || flags) return record(s, hipErrorInvalidValue);
@@ -2999,7 +3494,7 @@ hipError_t hipHostGetDevicePointer(void** device_ptr, void* host_ptr, unsigned i
 // One allocation the host and every device address alike: host memory,
 // mapped for kernels, freed with hipFree.
 hipError_t hipMallocManaged(void** ptr, size_t size, unsigned int flags) {
-  const ApiCall api("hipMallocManaged");
+  const ApiCall api("hipMallocManaged", ptr, size, flags);
   if (flags != 1 /* hipMemAttachGlobal */ && flags != 2 /* hipMemAttachHost */)
     return record(state(), hipErrorInvalidValue);
   if (!size) return record(state(), hipErrorInvalidValue);
@@ -3162,13 +3657,13 @@ hipError_t range_attribute(void* data, size_t size, int attr, const void* ptr, s
 extern "C" {
 
 hipError_t hipMemAdvise(const void* ptr, size_t count, int advice, int device) {
-  const ApiCall api("hipMemAdvise");
+  const ApiCall api("hipMemAdvise", ptr, count, advice, device);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   return record(s, advise(s, ptr, count, advice, device));
 }
 hipError_t hipMemAdvise_v2(const void* ptr, size_t count, int advice, vgpu::amd::abi::MemLocation location) {
-  const ApiCall api("hipMemAdvise_v2");
+  const ApiCall api("hipMemAdvise_v2", ptr, count, advice, location);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || !count) return record(s, hipErrorInvalidValue);
@@ -3177,12 +3672,12 @@ hipError_t hipMemAdvise_v2(const void* ptr, size_t count, int advice, vgpu::amd:
   return record(s, advise(s, ptr, count, advice, device));
 }
 hipError_t hipMemPrefetchAsync(const void* ptr, size_t count, int device, hipStream_t stream) {
-  const ApiCall api("hipMemPrefetchAsync");
+  const ApiCall api("hipMemPrefetchAsync", ptr, count, device, stream);
   return record(state(), prefetch(stream, ptr, count, device));
 }
 hipError_t hipMemPrefetchAsync_v2(const void* ptr, size_t count, vgpu::amd::abi::MemLocation location,
                                   unsigned int flags, hipStream_t stream) {
-  const ApiCall api("hipMemPrefetchAsync_v2");
+  const ApiCall api("hipMemPrefetchAsync_v2", ptr, count, location, flags, stream);
   int device = 0;
   {
     State& s = state();
@@ -3199,11 +3694,11 @@ hipError_t hipMemPrefetchAsync_v2(const void* ptr, size_t count, vgpu::amd::abi:
   return record(state(), prefetch(stream, ptr, count, device));
 }
 hipError_t hipMemRangeGetAttribute(void* data, size_t size, int attr, const void* ptr, size_t count) {
-  const ApiCall api("hipMemRangeGetAttribute");
+  const ApiCall api("hipMemRangeGetAttribute", data, size, attr, ptr, count);
   return record(state(), range_attribute(data, size, attr, ptr, count));
 }
 hipError_t hipMemRangeGetAttributes(void** data, size_t* sizes, int* attrs, size_t n, const void* ptr, size_t count) {
-  const ApiCall api("hipMemRangeGetAttributes");
+  const ApiCall api("hipMemRangeGetAttributes", data, sizes, attrs, n, ptr, count);
   if (!data || !sizes || !attrs || !n) return record(state(), hipErrorInvalidValue);
   for (size_t i = 0; i < n; ++i)
     if (!data[i]) return record(state(), hipErrorInvalidValue);
@@ -3218,7 +3713,7 @@ hipError_t hipMemRangeGetAttributes(void** data, size_t* sizes, int* attrs, size
 // all of it) is attached, with one of the three flags, and a single stream's
 // attachment needs a stream.
 hipError_t hipStreamAttachMemAsync(hipStream_t stream, void* ptr, size_t length, unsigned int flags) {
-  const ApiCall api("hipStreamAttachMemAsync");
+  const ApiCall api("hipStreamAttachMemAsync", stream, ptr, length, flags);
   {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -3236,7 +3731,7 @@ hipError_t hipStreamAttachMemAsync(hipStream_t stream, void* ptr, size_t length,
 // ---- One device reaching another --------------------------------------------
 
 hipError_t hipDeviceCanAccessPeer(int* can, int ordinal, int peer) {
-  const ApiCall api("hipDeviceCanAccessPeer");
+  const ApiCall api("hipDeviceCanAccessPeer", can, ordinal, peer);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!can) return record(s, hipErrorInvalidValue);
@@ -3248,7 +3743,7 @@ hipError_t hipDeviceCanAccessPeer(int* can, int ordinal, int peer) {
 }
 
 hipError_t hipDeviceEnablePeerAccess(int peer, unsigned int flags) {
-  const ApiCall api("hipDeviceEnablePeerAccess");
+  const ApiCall api("hipDeviceEnablePeerAccess", peer, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (flags) return record(s, hipErrorInvalidValue);
@@ -3259,7 +3754,7 @@ hipError_t hipDeviceEnablePeerAccess(int peer, unsigned int flags) {
 }
 
 hipError_t hipDeviceDisablePeerAccess(int peer) {
-  const ApiCall api("hipDeviceDisablePeerAccess");
+  const ApiCall api("hipDeviceDisablePeerAccess", peer);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -3278,7 +3773,7 @@ hipError_t peer_copy(void* dst, int dst_device, const void* src, int src_device,
 extern "C" {
 hipError_t hipMemcpyPeerAsync(void* dst, int dst_device, const void* src, int src_device, size_t bytes,
                               hipStream_t stream) {
-  const ApiCall api("hipMemcpyPeerAsync");
+  const ApiCall api("hipMemcpyPeerAsync", dst, dst_device, src, src_device, bytes, stream);
   return record(state(), peer_copy(dst, dst_device, src, src_device, bytes, stream, true));
 }
 
@@ -3344,6 +3839,15 @@ hipError_t occupancy(const vgpu::DeviceProfile& p, const Kernel& k, int block, s
   return hipSuccess;
 }
 
+uint64_t resident_groups_of(const vgpu::DeviceProfile& p, const Kernel& k, uint32_t threads, size_t lds) {
+  Occupancy o;
+  // (occupancy() reports an architecture it has no figures for as an error of the program's, which this is not.)
+  const bool known = p.gcn_arch.rfind("gfx9", 0) == 0 || p.gcn_arch.rfind("gfx11", 0) == 0 ||
+                     p.gcn_arch.rfind("gfx12", 0) == 0 || p.gcn_arch.rfind("gfx103", 0) == 0;
+  if (!known || !threads || occupancy(p, k, static_cast<int>(threads), lds, false, &o) != hipSuccess || o.blocks_per_cu <= 0) return 0;
+  return uint64_t(o.blocks_per_cu) * p.limits.multiprocessors;
+}
+
 // The kernel a hipcc-built program's host function stands for, on the current
 // device.
 hipError_t kernel_for(State& s, const void* host_function, const Kernel** k) {
@@ -3383,7 +3887,7 @@ hipError_t best_block(const Kernel* k, int* grid, int* block, size_t lds, int li
 extern "C" {
 
 hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(int* blocks, const void* f, int block, size_t lds) {
-  const ApiCall api("hipOccupancyMaxActiveBlocksPerMultiprocessor");
+  const ApiCall api("hipOccupancyMaxActiveBlocksPerMultiprocessor", blocks, f, block, lds);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   const Kernel* k = nullptr;
@@ -3393,7 +3897,7 @@ hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessor(int* blocks, const void*
 
 hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* blocks, const void* f, int block, size_t lds,
                                                                  unsigned int flags) {
-  const ApiCall api("hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags");
+  const ApiCall api("hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags", blocks, f, block, lds, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (flags > 1) return record(s, hipErrorInvalidValue);   // hipOccupancyDefault, or DisableCachingOverride
@@ -3403,7 +3907,7 @@ hipError_t hipOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int* blocks, co
 }
 
 hipError_t hipOccupancyMaxPotentialBlockSize(int* grid, int* block, const void* f, size_t lds, int limit) {
-  const ApiCall api("hipOccupancyMaxPotentialBlockSize");
+  const ApiCall api("hipOccupancyMaxPotentialBlockSize", grid, block, f, lds, limit);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   const Kernel* k = nullptr;
@@ -3412,7 +3916,7 @@ hipError_t hipOccupancyMaxPotentialBlockSize(int* grid, int* block, const void* 
 }
 
 hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(int* blocks, hipFunction_t f, int block, size_t lds) {
-  const ApiCall api("hipModuleOccupancyMaxActiveBlocksPerMultiprocessor");
+  const ApiCall api("hipModuleOccupancyMaxActiveBlocksPerMultiprocessor", blocks, f, block, lds);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!f) return record(s, hipErrorInvalidValue);
@@ -3421,7 +3925,7 @@ hipError_t hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(int* blocks, hipFu
 }
 
 hipError_t hipModuleOccupancyMaxPotentialBlockSize(int* grid, int* block, hipFunction_t f, size_t lds, int limit) {
-  const ApiCall api("hipModuleOccupancyMaxPotentialBlockSize");
+  const ApiCall api("hipModuleOccupancyMaxPotentialBlockSize", grid, block, f, lds, limit);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!f) return record(s, hipErrorInvalidValue);
@@ -3509,7 +4013,7 @@ extern "C" {
 hipError_t hipLaunchCooperativeKernel(const void* host_function, vgpu::amd::abi::Dim3 grid,
                                       vgpu::amd::abi::Dim3 block, void** args, unsigned int shared,
                                       hipStream_t stream) {
-  const ApiCall api("hipLaunchCooperativeKernel");
+  const ApiCall api("hipLaunchCooperativeKernel", host_function, grid, block, args, shared, stream);
   return record(state(), launch_host_function(host_function, grid, block, args, nullptr, shared, stream, true));
 }
 
@@ -3562,7 +4066,7 @@ hipError_t copy_symbol(bool to_symbol, const void* symbol, void* host, size_t by
 extern "C" {
 
 hipError_t hipGetSymbolAddress(void** ptr, const void* symbol) {
-  const ApiCall api("hipGetSymbolAddress");
+  const ApiCall api("hipGetSymbolAddress", ptr, symbol);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr) return record(s, hipErrorInvalidValue);
@@ -3574,7 +4078,7 @@ hipError_t hipGetSymbolAddress(void** ptr, const void* symbol) {
 }
 
 hipError_t hipGetSymbolSize(size_t* bytes, const void* symbol) {
-  const ApiCall api("hipGetSymbolSize");
+  const ApiCall api("hipGetSymbolSize", bytes, symbol);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!bytes) return record(s, hipErrorInvalidValue);
@@ -3584,36 +4088,165 @@ hipError_t hipGetSymbolSize(size_t* bytes, const void* symbol) {
 }
 
 hipError_t hipMemcpyToSymbol(const void* symbol, const void* src, size_t bytes, size_t offset, hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpyToSymbol");
+  const ApiCall api("hipMemcpyToSymbol", symbol, src, bytes, offset, kind);
   return copy_symbol(true, symbol, const_cast<void*>(src), bytes, offset, kind);
 }
 
 hipError_t hipMemcpyFromSymbol(void* dst, const void* symbol, size_t bytes, size_t offset, hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpyFromSymbol");
+  const ApiCall api("hipMemcpyFromSymbol", dst, symbol, bytes, offset, kind);
   return copy_symbol(false, symbol, dst, bytes, offset, kind);
 }
 
 // Every copy here has finished when it returns, as every launch has.
 hipError_t hipMemcpyToSymbolAsync(const void* symbol, const void* src, size_t bytes, size_t offset,
                                   hipMemcpyKind kind, hipStream_t stream) {
-  const ApiCall api("hipMemcpyToSymbolAsync");
+  const ApiCall api("hipMemcpyToSymbolAsync", symbol, src, bytes, offset, kind, stream);
   return copy_symbol(true, symbol, const_cast<void*>(src), bytes, offset, kind, stream, true);
 }
 
 hipError_t hipMemcpyFromSymbolAsync(void* dst, const void* symbol, size_t bytes, size_t offset, hipMemcpyKind kind,
                                     hipStream_t stream) {
-  const ApiCall api("hipMemcpyFromSymbolAsync");
+  const ApiCall api("hipMemcpyFromSymbolAsync", dst, symbol, bytes, offset, kind, stream);
   return copy_symbol(false, symbol, dst, bytes, offset, kind, stream, true);
 }
 
+namespace {
+// What the loaded program says about the ROCm release it was built for.
+struct BuiltFor {
+  bool six = false, seven = false;     // DT_NEEDED names libamdhip64.so.6 / .so.7
+  std::vector<std::string> run_paths;  // DT_RUNPATH / DT_RPATH of every loaded object, the program's first, $ORIGIN expanded
+  size_t program_paths = 0;            // how many of run_paths are the program's own
+  bool program_seen = false;
+};
+
+BuiltFor scan_loaded_objects() {
+  BuiltFor seen;
+  std::string exe_dir;
+  {
+    char buf[PATH_MAX];
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+      buf[n] = 0;
+      exe_dir = buf;
+      exe_dir.resize(exe_dir.find_last_of('/') == std::string::npos ? 0 : exe_dir.find_last_of('/'));
+    }
+  }
+  std::pair<BuiltFor*, const std::string*> args(&seen, &exe_dir);
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* data) {
+        auto* seen = static_cast<std::pair<BuiltFor*, const std::string*>*>(data);
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+          if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+          const auto* dyn = reinterpret_cast<const ElfW(Dyn)*>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+          const char* strings = nullptr;
+          for (const ElfW(Dyn)* e = dyn; e->d_tag != DT_NULL; ++e)
+            if (e->d_tag == DT_STRTAB) {
+              uintptr_t at = e->d_un.d_ptr;
+              if (at < info->dlpi_addr) at += info->dlpi_addr;   // some loaders leave it unrelocated
+              strings = reinterpret_cast<const char*>(at);
+            }
+          if (!strings) continue;
+          // The object's own directory, for its $ORIGIN (the program's is its executable's).
+          std::string origin = seen->second ? *seen->second : std::string();
+          if (info->dlpi_name && *info->dlpi_name) {
+            origin = info->dlpi_name;
+            origin.resize(origin.find_last_of('/') == std::string::npos ? 0 : origin.find_last_of('/'));
+          }
+          for (const ElfW(Dyn)* e = dyn; e->d_tag != DT_NULL; ++e) {
+            if (e->d_tag == DT_NEEDED) {
+              const std::string_view name = strings + e->d_un.d_val;
+              if (name == "libamdhip64.so.6") seen->first->six = true;
+              if (name == "libamdhip64.so.7") seen->first->seven = true;
+            } else if (e->d_tag == DT_RUNPATH || e->d_tag == DT_RPATH) {
+              std::string list = strings + e->d_un.d_val;
+              size_t from = 0;
+              while (from <= list.size()) {
+                size_t to = list.find(':', from);
+                if (to == std::string::npos) to = list.size();
+                std::string dir = list.substr(from, to - from);
+                from = to + 1;
+                for (const char* tag : {"${ORIGIN}", "$ORIGIN"})
+                  if (const size_t at = dir.find(tag); at != std::string::npos) dir.replace(at, std::strlen(tag), origin);
+                if (!dir.empty() && dir.find('$') == std::string::npos) seen->first->run_paths.push_back(dir);
+              }
+            }
+          }
+        }
+        // The first object the loader lists is the program.
+        if (!seen->first->program_seen) {
+          seen->first->program_paths = seen->first->run_paths.size();
+          seen->first->program_seen = true;
+        }
+        return 0;
+      },
+      &args);
+  return seen;
+}
+
+// HIP_VERSION of an install, from the include/hip/hip_version.h next to a library directory (a ROCm tree has its libraries
+// in <root>/lib and the header in <root>/include/hip): MAJOR * 10000000 + MINOR * 100000 + PATCH, or 0.
+int hip_version_of_install(const std::string& lib_dir) {
+  for (const char* rel : {"/../include/hip/hip_version.h", "/include/hip/hip_version.h"}) {
+    std::ifstream in(lib_dir + rel);
+    if (!in) continue;
+    long major = -1, minor = -1, patch = -1;
+    for (std::string line; std::getline(in, line);) {
+      std::istringstream words(line);
+      std::string define, name;
+      long value = 0;
+      if (!(words >> define >> name >> value) || define != "#define") continue;
+      if (name == "HIP_VERSION_MAJOR") major = value;
+      if (name == "HIP_VERSION_MINOR") minor = value;
+      if (name == "HIP_VERSION_PATCH") patch = value;
+    }
+    if (major >= 5 && major < 100 && minor >= 0 && minor < 100 && patch >= 0 && patch < 100000)
+      return static_cast<int>(major * 10000000 + minor * 100000 + patch);
+  }
+  return 0;
+}
+
+// The release of the HIP runtime the program would have loaded without the simulator: the one the dynamic loader finds
+// first. Its libamdhip64 name says 6.4 (so.6) or the newest 7.x the shim models (the whole of AMD's new stream names it
+// .so.7); where a directory the loader would search (the program's run path, then LD_LIBRARY_PATH, then the run paths of
+// the libraries it loads) is a ROCm install, that install's own HIP_VERSION is the answer, so a program built by ROCm 10.2
+// (HIP 7.17.26434) learns 7.17.26434 and one built by 7.14 and run with that install on LD_LIBRARY_PATH learns 7.14.60850.
+// A program the loader would find no ROCm install for (a wheel, ctypes, a binary moved to another machine) gets the default.
+int built_for_hip_version() {
+  const BuiltFor seen = scan_loaded_objects();
+  const bool six_only = seen.six && !seen.seven;
+  std::vector<std::string> dirs(seen.run_paths.begin(), seen.run_paths.begin() + static_cast<long>(seen.program_paths));
+  if (const char* ld = std::getenv("LD_LIBRARY_PATH")) {
+    std::string list = ld;
+    for (size_t from = 0; from <= list.size();) {
+      size_t to = list.find(':', from);
+      if (to == std::string::npos) to = list.size();
+      if (to > from) dirs.push_back(list.substr(from, to - from));
+      from = to + 1;
+    }
+  }
+  dirs.insert(dirs.end(), seen.run_paths.begin() + static_cast<long>(seen.program_paths), seen.run_paths.end());
+  for (const std::string& dir : dirs) {
+    const int v = hip_version_of_install(dir);
+    if (v == 0) continue;
+    if (six_only ? v / 10000000 == 6 : v / 10000000 == 7) return v;
+  }
+  return six_only ? 60443483 : 70253211;
+}
+}  // namespace
+
+// HIP_VERSION of the release the program was built for: 6.4.43483 for one that asks for
+// libamdhip64.so.6, and ROCm 7.2's 7.2.53211 for the rest (HIP_VERSION_MAJOR * 10000000 + MINOR *
+// 100000 + PATCH). RCCL 2.27 refuses to start on a runtime older than 6.4.43484 unless
+// HSA_NO_SCRATCH_RECLAIM=1 is set, and the newer wheels carry it.
 hipError_t hipRuntimeGetVersion(int* version) {
-  const ApiCall api("hipRuntimeGetVersion");
+  const ApiCall api("hipRuntimeGetVersion", version);
   if (!version) return hipErrorInvalidValue;
-  *version = 60443483;   // 6.4.43483, a ROCm 6.4 runtime
+  static const int reported = built_for_hip_version();
+  *version = reported;
   return hipSuccess;
 }
 hipError_t hipDriverGetVersion(int* version) {
-  const ApiCall api("hipDriverGetVersion");
+  const ApiCall api("hipDriverGetVersion", version);
   return hipRuntimeGetVersion(version);
 }
 
@@ -3627,9 +4260,17 @@ int vgpu_hip_profiler_attach(const vgpu::amd::hipprof::Hooks* hooks) {
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   g_profiler.store(hooks, std::memory_order_release);
+  g_api_watch.store(1, std::memory_order_release);   // (ApiWatch)
   if (ensure_runtime(s) != hipSuccess) return -1;
   return s.rt->device_count();
 }
+
+void vgpu_hip_profiler_reserve_ids(uint32_t kernels, uint64_t* code_object, uint64_t* first_kernel) {
+  *code_object = g_next_code_object.fetch_add(1);
+  *first_kernel = g_next_kernel.fetch_add(kernels);
+}
+
+uint64_t vgpu_hip_profiler_next_dispatch_id() { return g_next_dispatch.fetch_add(1); }
 
 int vgpu_hip_profiler_device(int ordinal, vgpu::amd::hipprof::Device* out) {
   State& s = state();
@@ -3639,6 +4280,7 @@ int vgpu_hip_profiler_device(int ordinal, vgpu::amd::hipprof::Device* out) {
   vgpu::amd::hipprof::Device d;
   d.ordinal = ordinal;
   d.gfx = p.gcn_arch.c_str();
+  d.hardware_gfx = s.hardware_gfx.empty() ? d.gfx : s.hardware_gfx.c_str();
   d.model = p.model.c_str();
   d.vendor_id = static_cast<uint16_t>(p.telemetry.pci_vendor_id);
   d.device_id = static_cast<uint16_t>(p.telemetry.pci_device_id);
@@ -3653,6 +4295,11 @@ int vgpu_hip_profiler_device(int ordinal, vgpu::amd::hipprof::Device* out) {
   }
   d.clock_mhz = p.telemetry.sm_clock_max_mhz;
   d.vram_bytes = p.vram_bytes;
+  {
+    const vgpu::amd::Chip c = vgpu::amd::chip(p.architecture.c_str(), p.telemetry.pci_device_id);
+    d.shader_engines = c.engines;
+    d.arrays_per_engine = c.arrays;
+  }
   // The bus and UUID the device reports everywhere else: rocm-smi, sysfs.
   vgpu::telemetry::DeviceSample sample{};
   vgpu::telemetry::describe_device(p, s.rt->device(ordinal).physical(), &sample);
@@ -3694,6 +4341,7 @@ Pool* default_pool(State& s, int ordinal) {
   Pool*& p = s.default_pools[ordinal];
   if (!p) {
     s.pools.push_back(Pool{});
+    g_pools_made.store(true, std::memory_order_release);
     p = &s.pools.back();
     p->device = ordinal;
   }
@@ -3734,6 +4382,11 @@ void release_to_thresholds(State& s) {   // the caller holds s.mutex
 // An allocation from `pool`, on the pool's device, in `stream`'s order: a
 // block the pool keeps where the reuse rules allow, or new memory as far as
 // the pool's maximum. The caller holds the lock.
+// A block taken from a memory pool or given back, as a profiler is told.
+void report_pool_block(int device, uint64_t address, uint64_t bytes, bool freed) {
+  if (const auto* p = profiler(); p && p->pool_block) p->pool_block(device, address, bytes, freed);
+}
+
 hipError_t pool_alloc(State& s, Pool* pool, void** ptr, size_t size, hipStream_t stream) {
   if (!ptr) return hipErrorInvalidValue;
   if (!size) {
@@ -3755,6 +4408,7 @@ hipError_t pool_alloc(State& s, Pool* pool, void** ptr, size_t size, hipStream_t
     *ptr = reinterpret_cast<void*>(k.va);
     pool->kept.erase(pool->kept.begin() + static_cast<std::ptrdiff_t>(i));
     s.pool_allocations[reinterpret_cast<uint64_t>(*ptr)] = {pool, size};
+    report_pool_block(pool->device, k.va, size, false);
     pool->used += size;
     pool->used_high = std::max(pool->used_high, pool->used);
     return hipSuccess;
@@ -3770,6 +4424,7 @@ hipError_t pool_alloc(State& s, Pool* pool, void** ptr, size_t size, hipStream_t
     return fail(hipErrorOutOfMemory, e.what());
   }
   s.pool_allocations[reinterpret_cast<uint64_t>(*ptr)] = {pool, size};
+  report_pool_block(pool->device, reinterpret_cast<uint64_t>(*ptr), size, false);
   pool->used += size;
   pool->used_high = std::max(pool->used_high, pool->used);
   pool->reserved_high = std::max(pool->reserved_high, pool->reserved());
@@ -3781,7 +4436,7 @@ hipError_t pool_alloc(State& s, Pool* pool, void** ptr, size_t size, hipStream_t
 extern "C" {
 
 hipError_t hipMallocFromPoolAsync(void** ptr, size_t size, void* pool, hipStream_t stream) {
-  const ApiCall api("hipMallocFromPoolAsync");
+  const ApiCall api("hipMallocFromPoolAsync", ptr, size, pool, stream);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -3793,7 +4448,7 @@ hipError_t hipMallocFromPoolAsync(void** ptr, size_t size, void* pool, hipStream
   return record(s, pool_alloc(s, p, ptr, size, stream));
 }
 hipError_t hipMallocAsync(void** ptr, size_t size, hipStream_t stream) {
-  const ApiCall api("hipMallocAsync");
+  const ApiCall api("hipMallocAsync", ptr, size, stream);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!device(s)) return record(s, hipErrorInvalidDevice);
@@ -3805,7 +4460,7 @@ hipError_t hipMallocAsync(void** ptr, size_t size, hipStream_t stream) {
 // Memory from a pool goes back to the pool now, marked with where in the
 // stream its free falls (see Pool).
 hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
-  const ApiCall api("hipFreeAsync");
+  const ApiCall api("hipFreeAsync", ptr, stream);
   if (!ptr) return record(state(), hipErrorInvalidValue);
   {
     State& s = state();
@@ -3824,6 +4479,7 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
       const uint64_t size = pa->second.second;
       const uint64_t seq = o.queue->submit([] { return hipSuccess; }, std::move(o.after));
       p->kept.push_back({pa->first, size, o.queue, seq});
+      report_pool_block(p->device, pa->first, size, true);
       p->used -= size;
       s.pool_allocations.erase(pa);
       return record(s, hipSuccess);
@@ -3847,7 +4503,7 @@ hipError_t hipFreeAsync(void* ptr, hipStream_t stream) {
 }
 
 hipError_t hipDeviceGetDefaultMemPool(void** pool, int ordinal) {
-  const ApiCall api("hipDeviceGetDefaultMemPool");
+  const ApiCall api("hipDeviceGetDefaultMemPool", pool, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!pool) return record(s, hipErrorInvalidValue);
@@ -3859,7 +4515,7 @@ hipError_t hipDeviceGetDefaultMemPool(void** pool, int ordinal) {
 // What a pool keeps goes back to the device until it keeps `keep` bytes or
 // fewer -- all but what a stream still has ahead of it.
 hipError_t hipMemPoolTrimTo(void* pool, size_t keep) {
-  const ApiCall api("hipMemPoolTrimTo");
+  const ApiCall api("hipMemPoolTrimTo", pool, keep);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -3868,7 +4524,7 @@ hipError_t hipMemPoolTrimTo(void* pool, size_t keep) {
   return record(s, hipSuccess);
 }
 hipError_t hipMemPoolCreate(void** pool, const vgpu::amd::abi::MemPoolProps* props) {
-  const ApiCall api("hipMemPoolCreate");
+  const ApiCall api("hipMemPoolCreate", pool, props);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!pool || !props) return record(s, hipErrorInvalidValue);
@@ -3878,6 +4534,7 @@ hipError_t hipMemPoolCreate(void** pool, const vgpu::amd::abi::MemPoolProps* pro
       props->location.id >= s.rt->device_count())
     return record(s, hipErrorInvalidValue);
   s.pools.push_back(Pool{});
+  g_pools_made.store(true, std::memory_order_release);
   s.pools.back().device = props->location.id;
   s.pools.back().max_size = props->maxSize;
   s.pools.back().handle_types = props->handleTypes;
@@ -3886,7 +4543,7 @@ hipError_t hipMemPoolCreate(void** pool, const vgpu::amd::abi::MemPoolProps* pro
 }
 // A device's default pool is not the program's to destroy.
 hipError_t hipMemPoolDestroy(void* pool) {
-  const ApiCall api("hipMemPoolDestroy");
+  const ApiCall api("hipMemPoolDestroy", pool);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -3906,7 +4563,7 @@ hipError_t hipMemPoolDestroy(void* pool) {
 // release threshold and the two high-water marks may be set, and the marks
 // only back to zero, where they start again from what is in use.
 hipError_t hipMemPoolGetAttribute(void* pool, int attr, void* value) {
-  const ApiCall api("hipMemPoolGetAttribute");
+  const ApiCall api("hipMemPoolGetAttribute", pool, attr, value);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -3926,7 +4583,7 @@ hipError_t hipMemPoolGetAttribute(void* pool, int attr, void* value) {
   return record(s, hipSuccess);
 }
 hipError_t hipMemPoolSetAttribute(void* pool, int attr, void* value) {
-  const ApiCall api("hipMemPoolSetAttribute");
+  const ApiCall api("hipMemPoolSetAttribute", pool, attr, value);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -3953,7 +4610,7 @@ hipError_t hipMemPoolSetAttribute(void* pool, int attr, void* value) {
 // Every device reaches every pool's memory already; what each was granted is
 // kept for hipMemPoolGetAccess. A pool's own device cannot lose its access.
 hipError_t hipMemPoolSetAccess(void* pool, const vgpu::amd::abi::MemAccessDesc* desc, size_t count) {
-  const ApiCall api("hipMemPoolSetAccess");
+  const ApiCall api("hipMemPoolSetAccess", pool, desc, count);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -3979,12 +4636,12 @@ hipError_t hipMemPoolSetAccess(void* pool, const vgpu::amd::abi::MemAccessDesc* 
 // A copy of height rows, each width bytes, from one pitched buffer to another.
 hipError_t hipMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
                        hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpy2D");
+  const ApiCall api("hipMemcpy2D", dst, dpitch, src, spitch, width, height, kind);
   return record(state(), copy_in_order(dst, src, width, kind, nullptr, false, height, dpitch, spitch));
 }
 hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
                             hipMemcpyKind kind, hipStream_t stream) {
-  const ApiCall api("hipMemcpy2DAsync");
+  const ApiCall api("hipMemcpy2DAsync", dst, dpitch, src, spitch, width, height, kind, stream);
   return record(state(), copy_in_order(dst, src, width, kind, stream, true, height, dpitch, spitch));
 }
 
@@ -3993,7 +4650,7 @@ hipError_t hipMemcpy2DAsync(void* dst, size_t dpitch, const void* src, size_t sp
 // as in HIP since 6.0 and CUDA since 11, is an answer rather than an error.
 // The host kinds are asked first: they are mapped into every device too.
 hipError_t hipPointerGetAttributes(vgpu::amd::abi::PointerAttribute* out, const void* ptr) {
-  const ApiCall api("hipPointerGetAttributes");
+  const ApiCall api("hipPointerGetAttributes", out, ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!out || !ptr) return record(s, hipErrorInvalidValue);
@@ -4033,7 +4690,7 @@ hipError_t hipPointerGetAttributes(vgpu::amd::abi::PointerAttribute* out, const 
 // Nothing is ever left for a stream to do.
 // Whether the stream has work still to finish: hipErrorNotReady while it has.
 hipError_t hipStreamQuery(hipStream_t stream) {
-  const ApiCall api("hipStreamQuery");
+  const ApiCall api("hipStreamQuery", stream);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -4071,8 +4728,8 @@ void* own_function(const char* symbol) {
 // HIP's forms: 600, or the driver's 60000000) means the functions HIP 6
 // renamed to take its struct layouts -- hipGetDeviceProperties is
 // hipGetDevicePropertiesR0600 to it, as HIP's headers make it.
-hipError_t hipGetProcAddress(const char* symbol, void** pfn, int hip_version, uint64_t, int* status) {
-  const ApiCall api("hipGetProcAddress");
+hipError_t hipGetProcAddress(const char* symbol, void** pfn, int hip_version, uint64_t hip_flags, int* status) {
+  const ApiCall api("hipGetProcAddress", symbol, pfn, hip_version, hip_flags, status);
   if (!symbol || !pfn) return record(state(), hipErrorInvalidValue);
   *pfn = nullptr;
   if (hip_version >= 600) *pfn = own_function((std::string(symbol) + "R0600").c_str());
@@ -4082,7 +4739,7 @@ hipError_t hipGetProcAddress(const char* symbol, void** pfn, int hip_version, ui
 }
 
 hipError_t hipGetDriverEntryPoint(const char* symbol, void** pfn, unsigned long long flags, int* status) {
-  const ApiCall api("hipGetDriverEntryPoint");
+  const ApiCall api("hipGetDriverEntryPoint", symbol, pfn, flags, status);
   // hipEnableDefault, hipEnableLegacyStream and hipEnablePerThreadDefaultStream
   // are the flags there are.
   if (!symbol || !*symbol || !pfn || flags > 2) return record(state(), hipErrorInvalidValue);
@@ -4095,7 +4752,7 @@ hipError_t hipGetDriverEntryPoint(const char* symbol, void** pfn, unsigned long 
 // reads for every kernel it compiles: its register and scratch use, and the
 // work-group size its metadata allows.
 hipError_t hipFuncGetAttribute(int* value, int attribute, hipFunction_t f) {
-  const ApiCall api("hipFuncGetAttribute");
+  const ApiCall api("hipFuncGetAttribute", value, attribute, f);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!value) return record(s, hipErrorInvalidValue);
@@ -4130,7 +4787,7 @@ hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned int gx, un
 // (HIP_LAUNCH_CONFIG): of those, a cooperative launch is what changes how it
 // runs.
 hipError_t hipDrvLaunchKernelEx(const void* config, hipFunction_t f, void** params, void** extra) {
-  const ApiCall api("hipDrvLaunchKernelEx");
+  const ApiCall api("hipDrvLaunchKernelEx", config, f, params, extra);
   if (!config) return record(state(), hipErrorInvalidValue);
   if (!f) return record(state(), hipErrorInvalidResourceHandle);
   const auto* c = static_cast<const unsigned char*>(config);
@@ -4168,8 +4825,8 @@ hipError_t hipExtGetLastError(void) {
 // as MIOpen's kernels on gfx950 ask for.
 hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t lx, uint32_t ly,
                                     uint32_t lz, size_t shared, hipStream_t stream, void** params, void** extra,
-                                    hipEvent_t start, hipEvent_t stop, uint32_t) {
-  const ApiCall api("hipExtModuleLaunchKernel");
+                                    hipEvent_t start, hipEvent_t stop, uint32_t hip_flags) {
+  const ApiCall api("hipExtModuleLaunchKernel", f, gx, gy, gz, lx, ly, lz, shared, stream, params, extra, start, stop, hip_flags);
   if (!lx || !ly || !lz || !gx || !gy || !gz) return record(state(), hipErrorInvalidConfiguration);
   // A work-group wider than the whole grid is cut to the grid, as ROCm's
   // HIP does -- after the block is checked against the device's limits.
@@ -4197,7 +4854,7 @@ hipError_t hipExtModuleLaunchKernel(hipFunction_t f, uint32_t gx, uint32_t gy, u
 hipError_t hipHccModuleLaunchKernel(hipFunction_t f, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t lx, uint32_t ly,
                                     uint32_t lz, size_t shared, hipStream_t stream, void** params, void** extra,
                                     hipEvent_t start, hipEvent_t stop) {
-  const ApiCall api("hipHccModuleLaunchKernel");
+  const ApiCall api("hipHccModuleLaunchKernel", f, gx, gy, gz, lx, ly, lz, shared, stream, params, extra, start, stop);
   return hipExtModuleLaunchKernel(f, gx, gy, gz, lx, ly, lz, shared, stream, params, extra, start, stop, 0);
 }
 
@@ -4214,7 +4871,7 @@ hipError_t hipHccModuleLaunchKernel(hipFunction_t f, uint32_t gx, uint32_t gy, u
 namespace {
 
 // A call this does not implement, and why, said once.
-hipError_t refused(const char* name, const char* why) {
+[[maybe_unused]] hipError_t refused(const char* name, const char* why) {
   return record(state(), fail(hipErrorNotSupported, std::string(name) + " is not supported: " + why));
 }
 
@@ -4283,6 +4940,20 @@ static_assert(sizeof(IpcPayload) <= sizeof(vgpu::amd::abi::IpcMemHandle), "an IP
 constexpr uint32_t kIpcMagic = 0x48495043;   // "HIPC"
 std::string ipc_path(const char* id) { return vgpu::telemetry::default_path() + "/ipc-hip-" + id; }
 std::map<void*, int> g_ipc_open;   // pointer -> the device it was mapped on
+// The id of the file each shared allocation lives in, by its device pointer: asking for the handle of an
+// allocation that is shared already (vLLM's custom all-reduce asks for each captured buffer's handle more than
+// once) gives a handle to that file, and not to a new path that no file is at.
+std::map<uint64_t, std::string> g_ipc_ids;
+std::map<uint64_t, uint64_t> g_ipc_open_size;   // the pointers of g_ipc_open: how many bytes each maps
+bool ipc_open_range(uint64_t va, uint64_t* base, uint64_t* size) {
+  auto it = g_ipc_open_size.upper_bound(va);
+  if (it == g_ipc_open_size.begin()) return false;
+  --it;
+  if (va - it->first >= it->second) return false;
+  *base = it->first;
+  *size = it->second;
+  return true;
+}
 // This process's exports, numbered: HIP's and HSA's handles share the count.
 uint32_t next_ipc_serial() {
   static std::atomic<uint32_t> counter{0};
@@ -4322,7 +4993,7 @@ bool valid_device(State& s, int d) { return ensure_runtime(s) == hipSuccess && d
 extern "C" {
 
 hipError_t hipCtxGetCurrent(void** ctx) {
-  const ApiCall api("hipCtxGetCurrent");
+  const ApiCall api("hipCtxGetCurrent", ctx);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ctx) return record(s, hipErrorInvalidValue);
@@ -4332,7 +5003,7 @@ hipError_t hipCtxGetCurrent(void** ctx) {
 // Replaces the context on top (a null one pops it), and makes its device
 // current, as hipSetDevice does.
 hipError_t hipCtxSetCurrent(void* ctx) {
-  const ApiCall api("hipCtxSetCurrent");
+  const ApiCall api("hipCtxSetCurrent", ctx);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ctx) {
@@ -4349,7 +5020,7 @@ hipError_t hipCtxSetCurrent(void* ctx) {
 // A new context is the device's primary one, pushed; its flags become the
 // device's, all of them (hipGetDeviceFlags gives them back there).
 hipError_t hipCtxCreate(void** ctx, unsigned int flags, int ordinal) {
-  const ApiCall api("hipCtxCreate");
+  const ApiCall api("hipCtxCreate", ctx, flags, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ctx) return record(s, hipErrorInvalidValue);
@@ -4362,7 +5033,7 @@ hipError_t hipCtxCreate(void** ctx, unsigned int flags, int ordinal) {
 // The primary context lives on; destroying one takes it off this thread's
 // stack if it is on top.
 hipError_t hipCtxDestroy(void* ctx) {
-  const ApiCall api("hipCtxDestroy");
+  const ApiCall api("hipCtxDestroy", ctx);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ctx) return record(s, hipErrorInvalidValue);
@@ -4372,7 +5043,7 @@ hipError_t hipCtxDestroy(void* ctx) {
   return record(s, hipSuccess);
 }
 hipError_t hipCtxPushCurrent(void* ctx) {
-  const ApiCall api("hipCtxPushCurrent");
+  const ApiCall api("hipCtxPushCurrent", ctx);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   const int d = context_device(s, ctx);
@@ -4382,7 +5053,7 @@ hipError_t hipCtxPushCurrent(void* ctx) {
   return record(s, hipSuccess);
 }
 hipError_t hipCtxPopCurrent(void** ctx) {
-  const ApiCall api("hipCtxPopCurrent");
+  const ApiCall api("hipCtxPopCurrent", ctx);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (t_contexts.empty()) return record(s, hipErrorInvalidContext);
@@ -4392,76 +5063,76 @@ hipError_t hipCtxPopCurrent(void** ctx) {
   return record(s, hipSuccess);
 }
 hipError_t hipCtxGetDevice(int* ordinal) {
-  const ApiCall api("hipCtxGetDevice");
+  const ApiCall api("hipCtxGetDevice", ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ordinal) return record(s, hipErrorInvalidValue);
   *ordinal = s.current;
   return record(s, hipSuccess);
 }
-hipError_t hipCtxGetApiVersion(void*, unsigned int*) {
-  const ApiCall api("hipCtxGetApiVersion");
+hipError_t hipCtxGetApiVersion(void* hip_ctx, unsigned int* hip_apiVersion) {
+  const ApiCall api("hipCtxGetApiVersion", hip_ctx, hip_apiVersion);
   return record(state(), hipErrorNotSupported);
 }
-hipError_t hipCtxGetCacheConfig(int*) {
-  const ApiCall api("hipCtxGetCacheConfig");
+hipError_t hipCtxGetCacheConfig(int* hip_cacheConfig) {
+  const ApiCall api("hipCtxGetCacheConfig", hip_cacheConfig);
   return record(state(), hipErrorNotSupported);
 }
 hipError_t hipCtxSetCacheConfig(int config) {
-  const ApiCall api("hipCtxSetCacheConfig");
+  const ApiCall api("hipCtxSetCacheConfig", config);
   return record(state(), config < 0 || config > 3 ? hipErrorInvalidValue : hipErrorNotSupported);
 }
 // LDS banks are four bytes wide, and that is all there is to say or set.
 hipError_t hipCtxGetSharedMemConfig(int* config) {
-  const ApiCall api("hipCtxGetSharedMemConfig");
+  const ApiCall api("hipCtxGetSharedMemConfig", config);
   if (!config) return record(state(), hipErrorInvalidValue);
   *config = 1;   // hipSharedMemBankSizeFourByte
   return record(state(), hipSuccess);
 }
-hipError_t hipCtxSetSharedMemConfig(int) {
-  const ApiCall api("hipCtxSetSharedMemConfig");
+hipError_t hipCtxSetSharedMemConfig(int hip_config) {
+  const ApiCall api("hipCtxSetSharedMemConfig", hip_config);
   return record(state(), hipErrorNotSupported);
 }
 hipError_t hipCtxSynchronize(void) {
   const ApiCall api("hipCtxSynchronize");
   return record(state(), hipErrorNotSupported);
 }
-hipError_t hipCtxGetFlags(unsigned int*) {
-  const ApiCall api("hipCtxGetFlags");
+hipError_t hipCtxGetFlags(unsigned int* hip_flags) {
+  const ApiCall api("hipCtxGetFlags", hip_flags);
   return record(state(), hipErrorNotSupported);
 }
 // Every device already reaches every other here (hipDeviceEnablePeerAccess
 // is what a program uses); these change nothing and succeed.
-hipError_t hipCtxEnablePeerAccess(void*, unsigned int) {
-  const ApiCall api("hipCtxEnablePeerAccess");
+hipError_t hipCtxEnablePeerAccess(void* hip_peerCtx, unsigned int hip_flags) {
+  const ApiCall api("hipCtxEnablePeerAccess", hip_peerCtx, hip_flags);
   return record(state(), hipSuccess);
 }
-hipError_t hipCtxDisablePeerAccess(void*) {
-  const ApiCall api("hipCtxDisablePeerAccess");
+hipError_t hipCtxDisablePeerAccess(void* hip_peerCtx) {
+  const ApiCall api("hipCtxDisablePeerAccess", hip_peerCtx);
   return record(state(), hipSuccess);
 }
 // The primary context is always active: releasing and resetting it change
 // nothing, and its flags cannot be changed while it is in use.
 hipError_t hipDevicePrimaryCtxRelease(int ordinal) {
-  const ApiCall api("hipDevicePrimaryCtxRelease");
+  const ApiCall api("hipDevicePrimaryCtxRelease", ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   return record(s, valid_device(s, ordinal) ? hipSuccess : hipErrorInvalidDevice);
 }
 hipError_t hipDevicePrimaryCtxReset(int ordinal) {
-  const ApiCall api("hipDevicePrimaryCtxReset");
+  const ApiCall api("hipDevicePrimaryCtxReset", ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   return record(s, valid_device(s, ordinal) ? hipSuccess : hipErrorInvalidDevice);
 }
-hipError_t hipDevicePrimaryCtxSetFlags(int ordinal, unsigned int) {
-  const ApiCall api("hipDevicePrimaryCtxSetFlags");
+hipError_t hipDevicePrimaryCtxSetFlags(int ordinal, unsigned int hip_flags) {
+  const ApiCall api("hipDevicePrimaryCtxSetFlags", ordinal, hip_flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   return record(s, valid_device(s, ordinal) ? hipErrorContextAlreadyInUse : hipErrorInvalidDevice);
 }
 hipError_t hipDevicePrimaryCtxRetain(void** ctx, int ordinal) {
-  const ApiCall api("hipDevicePrimaryCtxRetain");
+  const ApiCall api("hipDevicePrimaryCtxRetain", ctx, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ctx) return record(s, hipErrorInvalidValue);
@@ -4471,7 +5142,7 @@ hipError_t hipDevicePrimaryCtxRetain(void** ctx, int ordinal) {
   return record(s, hipSuccess);
 }
 hipError_t hipDevicePrimaryCtxGetState(int ordinal, unsigned int* flags, int* active) {
-  const ApiCall api("hipDevicePrimaryCtxGetState");
+  const ApiCall api("hipDevicePrimaryCtxGetState", ordinal, flags, active);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!flags || !active) return record(s, hipErrorInvalidValue);
@@ -4484,14 +5155,13 @@ hipError_t hipDevicePrimaryCtxGetState(int ordinal, unsigned int* flags, int* ac
 
 // "domain:bus:device.function", as the properties give them.
 hipError_t hipDeviceGetPCIBusId(char* bus_id, int len, int ordinal) {
-  const ApiCall api("hipDeviceGetPCIBusId");
+  const ApiCall api("hipDeviceGetPCIBusId", bus_id, len, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!bus_id || len <= 0) return record(s, hipErrorInvalidValue);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
   if (ordinal < 0 || ordinal >= s.rt->device_count()) return record(s, hipErrorInvalidDevice);
-  vgpu::amd::abi::DevicePropR0600 p;
-  fill_properties(s.rt->device(ordinal).profile(), ordinal, &p, s.rt->device(ordinal).physical());
+  const vgpu::amd::abi::DevicePropR0600& p = properties_of(s, ordinal);
   // As snprintf fills it: a buffer too short for the whole string gets what
   // fits, and the call fails.
   const int n = std::snprintf(bus_id, static_cast<size_t>(len), "%04x:%02x:%02x.0", p.pciDomainID, p.pciBusID,
@@ -4499,7 +5169,7 @@ hipError_t hipDeviceGetPCIBusId(char* bus_id, int len, int ordinal) {
   return record(s, n >= len ? hipErrorInvalidValue : hipSuccess);
 }
 hipError_t hipDeviceGetByPCIBusId(int* ordinal, const char* bus_id) {
-  const ApiCall api("hipDeviceGetByPCIBusId");
+  const ApiCall api("hipDeviceGetByPCIBusId", ordinal, bus_id);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ordinal || !bus_id) return record(s, hipErrorInvalidValue);
@@ -4507,8 +5177,7 @@ hipError_t hipDeviceGetByPCIBusId(int* ordinal, const char* bus_id) {
   unsigned domain = 0, bus = 0, dev = 0;
   if (std::sscanf(bus_id, "%x:%x:%x", &domain, &bus, &dev) != 3) return record(s, hipErrorInvalidValue);
   for (int i = 0; i < s.rt->device_count(); ++i) {
-    vgpu::amd::abi::DevicePropR0600 p;
-    fill_properties(s.rt->device(i).profile(), i, &p, s.rt->device(i).physical());
+    const vgpu::amd::abi::DevicePropR0600& p = properties_of(s, i);
     if (unsigned(p.pciDomainID) == domain && unsigned(p.pciBusID) == bus && unsigned(p.pciDeviceID) == dev) {
       *ordinal = i;
       return record(s, hipSuccess);
@@ -4520,7 +5189,7 @@ hipError_t hipDeviceGetByPCIBusId(int* ordinal, const char* bus_id) {
 // HIP's three stream priorities: high (-1), normal (0) and low (1), a lower
 // number the higher priority.
 hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) {
-  const ApiCall api("hipDeviceGetStreamPriorityRange");
+  const ApiCall api("hipDeviceGetStreamPriorityRange", least, greatest);
   if (least) *least = 1;
   if (greatest) *greatest = -1;
   return record(state(), hipSuccess);
@@ -4528,14 +5197,14 @@ hipError_t hipDeviceGetStreamPriorityRange(int* least, int* greatest) {
 
 // There is no cache to configure; the setting is accepted, as HIP accepts it
 // on a device without one.
-hipError_t hipDeviceSetCacheConfig(int) {
-  const ApiCall api("hipDeviceSetCacheConfig");
+hipError_t hipDeviceSetCacheConfig(int hip_cacheConfig) {
+  const ApiCall api("hipDeviceSetCacheConfig", hip_cacheConfig);
   return record(state(), hipSuccess);
 }
 // The same, for one kernel: a preference between L1 and LDS the simulator's
 // kernels do not have to choose between.
 hipError_t hipFuncSetCacheConfig(const void* function, int config) {
-  const ApiCall api("hipFuncSetCacheConfig");
+  const ApiCall api("hipFuncSetCacheConfig", function, config);
   if (!function || config < 0 || config > 3) return record(state(), hipErrorInvalidValue);
   return record(state(), hipSuccess);
 }
@@ -4549,6 +5218,15 @@ hipError_t hipFuncSetCacheConfig(const void* function, int config) {
 // one it does not handle is unsupported.
 namespace {
 size_t g_limits[3] = {1024, 64 << 20, 8 << 20};   // stack, printf FIFO, heap
+// The most a work-item's stack may be (CLR's GetMaxStackSize): what the scratch wave offset's bits (15 on gfx8 to gfx11, 18 from
+// gfx12) address in 256-byte units, over the lanes of a wave (64 on gfx8 and gfx9, 32 on the others), less the 64 bytes the
+// compiler keeps for itself.
+size_t max_stack_size(const std::string& arch) {
+  if (arch.rfind("gfx9", 0) == 0 || arch.rfind("gfx8", 0) == 0) return ((1u << 15) - 1) * 256 / 64 - 64;
+  if (arch.rfind("gfx11", 0) == 0 || arch.rfind("gfx10", 0) == 0) return ((1u << 15) - 1) * 256 / 32 - 64;
+  return ((1u << 18) - 1) * 256 / 32 - 64;
+}
+extern "C++" size_t stack_size_locked() { return g_limits[0]; }   // (prepare_launch's, which is not in the extern "C" part)
 constexpr int kLimitScratchMin = 0x1000, kLimitScratchMax = 0x1001, kLimitScratchCurrent = 0x1002,
               kLimitRange = 0x1003;
 constexpr size_t kScratchMax = vgpu::amd::shared::kScratchLimitMax;
@@ -4569,11 +5247,17 @@ bool has_scratch_limits(State& s) {   // the caller holds s.mutex
 }
 }  // namespace
 hipError_t hipDeviceSetLimit(int limit, size_t value) {
-  const ApiCall api("hipDeviceSetLimit");
+  const ApiCall api("hipDeviceSetLimit", limit, value);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (limit >= kLimitRange) return record(s, hipErrorInvalidValue);
-  if (limit == 0 || limit == 2) {   // hipLimitStackSize, hipLimitMallocHeapSize
+  if (limit == 0) {   // hipLimitStackSize: as CLR's Device::UpdateStackSize, at most max_stack_size and kept a multiple of 16
+    const vgpu::runtime::Device* d = device(s);
+    if (d && value > max_stack_size(d->profile().gcn_arch)) return record(s, hipErrorInvalidValue);
+    g_limits[0] = (value + 15) / 16 * 16;
+    return record(s, hipSuccess);
+  }
+  if (limit == 2) {   // hipLimitMallocHeapSize
     g_limits[limit] = value;
     return record(s, hipSuccess);
   }
@@ -4582,7 +5266,7 @@ hipError_t hipDeviceSetLimit(int limit, size_t value) {
   return record(s, hipErrorUnsupportedLimit);
 }
 hipError_t hipDeviceGetLimit(size_t* value, int limit) {
-  const ApiCall api("hipDeviceGetLimit");
+  const ApiCall api("hipDeviceGetLimit", value, limit);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!value || limit >= kLimitRange) return record(s, hipErrorInvalidValue);
@@ -4602,16 +5286,16 @@ hipError_t hipDeviceGetLimit(size_t* value, int limit) {
 // The driver API's forms: a value HIP does not define is refused rather than
 // named "unknown".
 hipError_t hipDrvGetErrorString(hipError_t error, const char** text) {
-  const ApiCall api("hipDrvGetErrorString");
+  const ApiCall api("hipDrvGetErrorString", raw_code(error), text);
   // hipErrorTbd has a name and, for the driver, no text.
-  if (!text || !error_text(error) || static_cast<int>(error) == 1054) return record(state(), hipErrorInvalidValue);
-  *text = error_text(error)->text;
+  if (!text || !error_text(raw_code(error)) || raw_code(error) == 1054) return record(state(), hipErrorInvalidValue);
+  *text = error_text(raw_code(error))->text;
   return hipSuccess;
 }
 hipError_t hipDrvGetErrorName(hipError_t error, const char** name) {
-  const ApiCall api("hipDrvGetErrorName");
-  if (!name || !error_text(error)) return record(state(), hipErrorInvalidValue);
-  *name = error_text(error)->name;
+  const ApiCall api("hipDrvGetErrorName", raw_code(error), name);
+  if (!name || !error_text(raw_code(error))) return record(state(), hipErrorInvalidValue);
+  *name = error_text(raw_code(error))->name;
   return hipSuccess;
 }
 
@@ -4620,7 +5304,7 @@ hipError_t hipDrvGetErrorName(hipError_t error, const char** name) {
 // What the code object says of a kernel: its LDS, its scratch, its registers,
 // and the largest work-group it was built for.
 hipError_t hipFuncGetAttributes(vgpu::amd::abi::FuncAttributes* attr, const void* host_function) {
-  const ApiCall api("hipFuncGetAttributes");
+  const ApiCall api("hipFuncGetAttributes", attr, host_function);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!attr) return record(s, hipErrorInvalidValue);
@@ -4641,7 +5325,7 @@ hipError_t hipFuncGetAttributes(vgpu::amd::abi::FuncAttributes* attr, const void
 // (9): accepted within what the device has, since every launch here gets
 // the LDS it asks for.
 hipError_t hipFuncSetAttribute(const void* host_function, int attr, int value) {
-  const ApiCall api("hipFuncSetAttribute");
+  const ApiCall api("hipFuncSetAttribute", host_function, attr, value);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!device(s)) return record(s, hipErrorInvalidDevice);
@@ -4668,8 +5352,8 @@ const char* hipKernelNameRefByPtr(const void* host_function, hipStream_t) {
 
 // hipLaunchKernel with an event recorded either side of it.
 hipError_t hipExtLaunchKernel(const void* host_function, vgpu::amd::abi::Dim3 grid, vgpu::amd::abi::Dim3 block,
-                              void** args, size_t shared, hipStream_t stream, hipEvent_t start, hipEvent_t stop, int) {
-  const ApiCall api("hipExtLaunchKernel");
+                              void** args, size_t shared, hipStream_t stream, hipEvent_t start, hipEvent_t stop, int hip_flags) {
+  const ApiCall api("hipExtLaunchKernel", host_function, grid, block, args, shared, stream, start, stop, hip_flags);
   // Events that are not there are the wrong value here, before anything runs.
   {
     std::lock_guard<std::mutex> lock(g_event_mutex);
@@ -4686,7 +5370,7 @@ hipError_t hipExtLaunchKernel(const void* host_function, vgpu::amd::abi::Dim3 gr
 hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned int gx, unsigned int gy, unsigned int gz,
                                             unsigned int bx, unsigned int by, unsigned int bz, unsigned int shared,
                                             hipStream_t stream, void** params) {
-  const ApiCall api("hipModuleLaunchCooperativeKernel");
+  const ApiCall api("hipModuleLaunchCooperativeKernel", f, gx, gy, gz, bx, by, bz, shared, stream, params);
   State& s = state();
   std::unique_lock<std::mutex> lock(s.mutex);
   if (!device(s)) return record(s, hipErrorInvalidDevice);
@@ -4728,8 +5412,8 @@ hipError_t hipModuleLaunchCooperativeKernel(hipFunction_t f, unsigned int gx, un
 }
 
 // The options a module is loaded with tune a JIT; there is none here.
-hipError_t hipModuleLoadDataEx(hipModule_t* module, const void* image, unsigned int, void*, void**) {
-  const ApiCall api("hipModuleLoadDataEx");
+hipError_t hipModuleLoadDataEx(hipModule_t* module, const void* image, unsigned int hip_numOptions, void* hip_options, void** hip_optionValues) {
+  const ApiCall api("hipModuleLoadDataEx", module, image, hip_numOptions, hip_options, hip_optionValues);
   return hipModuleLoadData(module, image);
 }
 
@@ -4739,7 +5423,7 @@ hipError_t hipModuleLoadDataEx(hipModule_t* module, const void* image, unsigned 
 // before it is done. In a capture it would become a graph node, which this
 // refuses.
 hipError_t hipLaunchHostFunc(hipStream_t stream, void (*fn)(void*), void* data) {
-  const ApiCall api("hipLaunchHostFunc");
+  const ApiCall api("hipLaunchHostFunc", stream, fn, data);
   {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -4760,7 +5444,7 @@ hipError_t hipLaunchHostFunc(hipStream_t stream, void (*fn)(void*), void* data) 
 // the callback sees without taking it from the next synchronization.
 typedef void (*hipStreamCallback_t)(hipStream_t stream, hipError_t status, void* data);
 hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback, void* data, unsigned int flags) {
-  const ApiCall api("hipStreamAddCallback");
+  const ApiCall api("hipStreamAddCallback", stream, callback, data, flags);
   std::shared_ptr<Queue> queue;
   {
     State& s = state();
@@ -4788,14 +5472,14 @@ hipError_t hipStreamAddCallback(hipStream_t stream, hipStreamCallback_t callback
 // ---- Streams -------------------------------------------------------------------
 
 hipError_t hipStreamCreateWithPriority(hipStream_t* stream, unsigned int flags, int priority) {
-  const ApiCall api("hipStreamCreateWithPriority");
+  const ApiCall api("hipStreamCreateWithPriority", stream, flags, priority);
   if (flags & ~static_cast<unsigned>(hipStreamNonBlocking)) return hipErrorInvalidValue;
   return create_stream(stream, flags, std::clamp(priority, -1, 1));
 }
 // A stream kept to some of the device's compute units. Every launch runs to
 // completion either way; the mask is kept and read back.
 hipError_t hipExtStreamCreateWithCUMask(hipStream_t* stream, uint32_t words, const uint32_t* mask) {
-  const ApiCall api("hipExtStreamCreateWithCUMask");
+  const ApiCall api("hipExtStreamCreateWithCUMask", stream, words, mask);
   if (!words || !mask) return hipErrorInvalidValue;
   // A mask with no compute unit in it is no mask: the stream gets them all,
   // as ROCm gives it the default.
@@ -4804,7 +5488,7 @@ hipError_t hipExtStreamCreateWithCUMask(hipStream_t* stream, uint32_t words, con
   return create_stream(stream, 0, 0, std::move(cus));
 }
 hipError_t hipExtStreamGetCUMask(hipStream_t stream, uint32_t words, uint32_t* mask) {
-  const ApiCall api("hipExtStreamGetCUMask");
+  const ApiCall api("hipExtStreamGetCUMask", stream, words, mask);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!mask || !words) return record(s, hipErrorInvalidValue);
@@ -4824,7 +5508,7 @@ hipError_t hipExtStreamGetCUMask(hipStream_t stream, uint32_t words, uint32_t* m
   return record(s, hipSuccess);
 }
 hipError_t hipStreamGetPriority(hipStream_t stream, int* priority) {
-  const ApiCall api("hipStreamGetPriority");
+  const ApiCall api("hipStreamGetPriority", stream, priority);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Stream null_stream;
@@ -4837,7 +5521,7 @@ hipError_t hipStreamGetPriority(hipStream_t stream, int* priority) {
 // ROCm's HIP refuses the null handle here (a per-thread program's _spt form
 // takes it as its own stream, and answers).
 hipError_t hipStreamGetFlags(hipStream_t stream, unsigned int* flags) {
-  const ApiCall api("hipStreamGetFlags");
+  const ApiCall api("hipStreamGetFlags", stream, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!stream) return record(s, hipErrorInvalidValue);
@@ -4849,7 +5533,7 @@ hipError_t hipStreamGetFlags(hipStream_t stream, unsigned int* flags) {
   return record(s, hipSuccess);
 }
 hipError_t hipStreamGetDevice(hipStream_t stream, hipDevice_t* ordinal) {
-  const ApiCall api("hipStreamGetDevice");
+  const ApiCall api("hipStreamGetDevice", stream, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Stream null_stream;
@@ -4863,7 +5547,7 @@ hipError_t hipStreamGetDevice(hipStream_t stream, hipDevice_t* ordinal) {
 // The stream's later work waits for what the event marks. An event never
 // recorded marks nothing, and the stream does not wait.
 hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int flags) {
-  const ApiCall api("hipStreamWaitEvent");
+  const ApiCall api("hipStreamWaitEvent", stream, event, flags);
   // hipEventWaitDefault (0) and hipEventWaitExternal (1) are the flags there are.
   if (flags > 1) return record(state(), hipErrorInvalidValue);
   {
@@ -4919,7 +5603,7 @@ extern "C" {
 // A 32-bit value written to memory in stream order (see "Waiting on and
 // writing memory in stream order").
 hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, unsigned int flags) {
-  const ApiCall api("hipStreamWriteValue32");
+  const ApiCall api("hipStreamWriteValue32", stream, ptr, value, flags);
   return record(state(), write_value(stream, ptr, value, 4, flags));
 }
 
@@ -4932,7 +5616,7 @@ hipError_t hipStreamWriteValue32(hipStream_t stream, void* ptr, uint32_t value, 
 // every device reaches, mapped as hipHostMallocMapped memory is, since the
 // host reads the signal directly; it is freed with hipFree.
 hipError_t hipExtMallocWithFlags(void** ptr, size_t size, unsigned int flags) {
-  const ApiCall api("hipExtMallocWithFlags");
+  const ApiCall api("hipExtMallocWithFlags", ptr, size, flags);
   if (!ptr || flags > 4) return record(state(), hipErrorInvalidValue);
   // Signal memory is one 64-bit signal, and nothing else.
   if (flags == 2 && size != 8) return record(state(), hipErrorInvalidValue);
@@ -4945,12 +5629,12 @@ hipError_t hipExtMallocWithFlags(void** ptr, size_t size, unsigned int flags) {
 }
 // A copy in the stream's order that the caller waits for.
 hipError_t hipMemcpyWithStream(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, hipStream_t stream) {
-  const ApiCall api("hipMemcpyWithStream");
+  const ApiCall api("hipMemcpyWithStream", dst, src, bytes, kind, stream);
   return record(state(), copy_in_order(dst, src, bytes, kind, stream, false));
 }
 // count 32-bit words of value.
 hipError_t hipMemsetD32Async(void* dst, int value, size_t count, hipStream_t stream) {
-  const ApiCall api("hipMemsetD32Async");
+  const ApiCall api("hipMemsetD32Async", dst, value, count, stream);
   if (dst && reinterpret_cast<uint64_t>(dst) % 4) return record(state(), hipErrorInvalidValue);
   uint8_t pattern[4];
   std::memcpy(pattern, &value, 4);
@@ -4959,7 +5643,7 @@ hipError_t hipMemsetD32Async(void* dst, int value, size_t count, hipStream_t str
 
 // The allocation an address falls in: its start and its size.
 hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
-  const ApiCall api("hipMemGetAddressRange");
+  const ApiCall api("hipMemGetAddressRange", base, size, ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr) return record(s, hipErrorNotFound);   // no allocation holds nothing, as ROCm's HIP has it
@@ -4983,7 +5667,7 @@ hipError_t hipMemGetAddressRange(void** base, size_t* size, void* ptr) {
   return record(s, hipSuccess);
 }
 hipError_t hipMemPtrGetInfo(void* ptr, size_t* size) {
-  const ApiCall api("hipMemPtrGetInfo");
+  const ApiCall api("hipMemPtrGetInfo", ptr, size);
   if (!size) return record(state(), hipErrorInvalidValue);
   // What a zero-byte hipMalloc gives back holds nothing.
   if (!ptr) {
@@ -5004,7 +5688,7 @@ bool is_array_handle(const void* p);   // hip_images.inc
 }  // namespace
 extern "C" {
 hipError_t hipPointerGetAttribute(void* data, int attribute, void* ptr) {
-  const ApiCall api("hipPointerGetAttribute");
+  const ApiCall api("hipPointerGetAttribute", data, attribute, ptr);
   if (!data || !ptr) return record(state(), hipErrorInvalidValue);
   // An array's handle, which no allocation holds, is an array: ROCm's HIP
   // looks the address up among its arrays for the memory type.
@@ -5069,7 +5753,7 @@ bool vmm_prop_ok(const vgpu::amd::abi::MemAllocationProp* prop) {
 
 hipError_t hipMemGetAllocationGranularity(size_t* granularity, const vgpu::amd::abi::MemAllocationProp* prop,
                                           int option) {
-  const ApiCall api("hipMemGetAllocationGranularity");
+  const ApiCall api("hipMemGetAllocationGranularity", granularity, prop, option);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!granularity || !vmm_prop_ok(prop) || (option != 0 && option != 1)) return record(s, hipErrorInvalidValue);
@@ -5079,8 +5763,8 @@ hipError_t hipMemGetAllocationGranularity(size_t* granularity, const vgpu::amd::
   *granularity = option == 0 ? kVmmPage : kVmmRecommended;
   return record(s, hipSuccess);
 }
-hipError_t hipMemAddressReserve(void** ptr, size_t size, size_t alignment, void*, unsigned long long) {
-  const ApiCall api("hipMemAddressReserve");
+hipError_t hipMemAddressReserve(void** ptr, size_t size, size_t alignment, void* hip_addr, unsigned long long hip_flags) {
+  const ApiCall api("hipMemAddressReserve", ptr, size, alignment, hip_addr, hip_flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || !size || size % kVmmPage || (alignment & (alignment - 1))) return record(s, hipErrorInvalidValue);
@@ -5095,7 +5779,7 @@ hipError_t hipMemAddressReserve(void** ptr, size_t size, size_t alignment, void*
   return record(s, hipSuccess);
 }
 hipError_t hipMemAddressFree(void* ptr, size_t size) {
-  const ApiCall api("hipMemAddressFree");
+  const ApiCall api("hipMemAddressFree", ptr, size);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || !size || size % kVmmPage || !s.rt) return record(s, hipErrorInvalidValue);
@@ -5196,7 +5880,7 @@ extern "C" {
 // from the start. A device's memory is counted against it.
 hipError_t hipMemCreate(void** handle, size_t size, const vgpu::amd::abi::MemAllocationProp* prop,
                         unsigned long long flags) {
-  const ApiCall api("hipMemCreate");
+  const ApiCall api("hipMemCreate", handle, size, prop, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   constexpr int kLocationDevice = 1, kLocationHost = 2;
@@ -5232,7 +5916,7 @@ hipError_t hipMemCreate(void** handle, size_t size, const vgpu::amd::abi::MemAll
 // The memory goes when its last reference and its last mapping have, in
 // either order.
 hipError_t hipMemRelease(void* handle) {
-  const ApiCall api("hipMemRelease");
+  const ApiCall api("hipMemRelease", handle);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   auto* v = static_cast<VmmAllocation*>(handle);
@@ -5245,7 +5929,7 @@ hipError_t hipMemRelease(void* handle) {
 // Into address space some reservation set aside, on any device, where
 // nothing is mapped yet: `size` bytes of the memory from `offset`.
 hipError_t hipMemMap(void* ptr, size_t size, size_t offset, void* handle, unsigned long long flags) {
-  const ApiCall api("hipMemMap");
+  const ApiCall api("hipMemMap", ptr, size, offset, handle, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   auto* v = static_cast<VmmAllocation*>(handle);
@@ -5266,7 +5950,7 @@ hipError_t hipMemMap(void* ptr, size_t size, size_t offset, void* handle, unsign
 }
 // Every mapping inside the range goes; the range has to hold one.
 hipError_t hipMemUnmap(void* ptr, size_t size) {
-  const ApiCall api("hipMemUnmap");
+  const ApiCall api("hipMemUnmap", ptr, size);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || !size || size % kVmmPage || !s.rt) return record(s, hipErrorInvalidValue);
@@ -5298,7 +5982,7 @@ hipError_t hipMemUnmap(void* ptr, size_t size) {
 // The allocation mapped at an address, with a reference of its own that
 // hipMemRelease gives back, as RCCL takes it for memory it is handed.
 hipError_t hipMemRetainAllocationHandle(void** handle, void* addr) {
-  const ApiCall api("hipMemRetainAllocationHandle");
+  const ApiCall api("hipMemRetainAllocationHandle", handle, addr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!handle || !addr) return record(s, hipErrorInvalidValue);
@@ -5310,7 +5994,7 @@ hipError_t hipMemRetainAllocationHandle(void** handle, void* addr) {
 }
 // What an allocation was made as.
 hipError_t hipMemGetAllocationPropertiesFromHandle(vgpu::amd::abi::MemAllocationProp* prop, void* handle) {
-  const ApiCall api("hipMemGetAllocationPropertiesFromHandle");
+  const ApiCall api("hipMemGetAllocationPropertiesFromHandle", prop, handle);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   auto* v = static_cast<VmmAllocation*>(handle);
@@ -5326,7 +6010,7 @@ hipError_t hipMemGetAllocationPropertiesFromHandle(vgpu::amd::abi::MemAllocation
 // for a device. Every device reaches the memory here; one granted access to
 // another's also has its kernels reach that device's address space.
 hipError_t hipMemSetAccess(void* ptr, size_t size, const vgpu::amd::abi::MemAccessDesc* desc, size_t count) {
-  const ApiCall api("hipMemSetAccess");
+  const ApiCall api("hipMemSetAccess", ptr, size, desc, count);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || !size || size % kVmmPage || !desc || !count || !s.rt) return record(s, hipErrorInvalidValue);
@@ -5377,7 +6061,7 @@ hipError_t hipMemSetAccess(void* ptr, size_t size, const vgpu::amd::abi::MemAcce
 // out as a file descriptor of its file, which another process -- or this
 // one -- imports as memory of its own that maps the same bytes.
 hipError_t hipMemExportToShareableHandle(void* out, void* handle, int type, unsigned long long flags) {
-  const ApiCall api("hipMemExportToShareableHandle");
+  const ApiCall api("hipMemExportToShareableHandle", out, handle, type, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   auto* v = static_cast<VmmAllocation*>(handle);
@@ -5390,7 +6074,7 @@ hipError_t hipMemExportToShareableHandle(void* out, void* handle, int type, unsi
   return record(s, hipSuccess);
 }
 hipError_t hipMemImportFromShareableHandle(void** handle, void* os_handle, int type) {
-  const ApiCall api("hipMemImportFromShareableHandle");
+  const ApiCall api("hipMemImportFromShareableHandle", handle, os_handle, type);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!handle || !os_handle || type != 1) return record(s, hipErrorInvalidValue);
@@ -5424,7 +6108,7 @@ void settle_before_sharing(const void* ptr) {
 extern "C" {
 
 hipError_t hipIpcGetMemHandle(vgpu::amd::abi::IpcMemHandle* handle, void* ptr) {
-  const ApiCall api("hipIpcGetMemHandle");
+  const ApiCall api("hipIpcGetMemHandle", handle, ptr);
   settle_before_sharing(ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -5437,9 +6121,18 @@ hipError_t hipIpcGetMemHandle(vgpu::amd::abi::IpcMemHandle* handle, void* ptr) {
   p.version = 1;
   p.device = static_cast<uint32_t>(d);
   p.pid = static_cast<uint32_t>(::getpid());
-  std::snprintf(p.id, sizeof p.id, "%x-%x", p.pid, next_ipc_serial());
+  const uint64_t base = reinterpret_cast<uint64_t>(ptr);
+  // An allocation already shared is shared as the file it already is. (A freed one's file is gone with it, and its
+  // address may come back as another allocation: that one is shared afresh.)
+  const auto known = g_ipc_ids.find(base);
+  if (known != g_ipc_ids.end() && s.rt->device(d).memory().is_shared(base)) {
+    std::snprintf(p.id, sizeof p.id, "%s", known->second.c_str());
+  } else {
+    std::snprintf(p.id, sizeof p.id, "%x-%x", p.pid, next_ipc_serial());
+    g_ipc_ids[base] = p.id;
+  }
   try {
-    p.size = s.rt->device(d).memory().share(reinterpret_cast<uint64_t>(ptr), ipc_path(p.id));
+    p.size = s.rt->device(d).memory().share(base, ipc_path(p.id));
   } catch (const std::exception& e) {
     return record(s, fail(hipErrorInvalidValue, e.what()));
   }
@@ -5448,7 +6141,7 @@ hipError_t hipIpcGetMemHandle(vgpu::amd::abi::IpcMemHandle* handle, void* ptr) {
   return record(s, hipSuccess);
 }
 hipError_t hipIpcOpenMemHandle(void** ptr, vgpu::amd::abi::IpcMemHandle handle, unsigned int flags) {
-  const ApiCall api("hipIpcOpenMemHandle");
+  const ApiCall api("hipIpcOpenMemHandle", ptr, handle, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ptr || flags > 1) return record(s, hipErrorInvalidValue);
@@ -5467,6 +6160,7 @@ hipError_t hipIpcOpenMemHandle(void** ptr, vgpu::amd::abi::IpcMemHandle handle, 
     return record(s, fail(hipErrorInvalidValue, e.what()));
   }
   g_ipc_open[*ptr] = d;
+  g_ipc_open_size[reinterpret_cast<uint64_t>(*ptr)] = p.size;
   // hipIpcMemLazyEnablePeerAccess, which RCCL passes, and which is what an
   // opened handle behaves as on a card anyway: the memory is mapped where
   // the exporter's device is numbered here, and this process's other devices
@@ -5476,12 +6170,13 @@ hipError_t hipIpcOpenMemHandle(void** ptr, vgpu::amd::abi::IpcMemHandle handle, 
   return record(s, hipSuccess);
 }
 hipError_t hipIpcCloseMemHandle(void* ptr) {
-  const ApiCall api("hipIpcCloseMemHandle");
+  const ApiCall api("hipIpcCloseMemHandle", ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   const auto it = g_ipc_open.find(ptr);
   if (it == g_ipc_open.end()) return record(s, hipErrorInvalidValue);
   s.rt->device(it->second).memory().abandon(reinterpret_cast<uint64_t>(ptr));
+  g_ipc_open_size.erase(reinterpret_cast<uint64_t>(ptr));
   g_ipc_open.erase(it);
   return record(s, hipSuccess);
 }
@@ -5495,7 +6190,7 @@ hipError_t hipIpcCloseMemHandle(void* ptr) {
 // importing process maps that file.
 
 hipError_t hipMemPoolExportToShareableHandle(void* handle, void* pool, int type, unsigned long long flags) {
-  const ApiCall api("hipMemPoolExportToShareableHandle");
+  const ApiCall api("hipMemPoolExportToShareableHandle", handle, pool, type, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -5522,7 +6217,7 @@ hipError_t hipMemPoolExportToShareableHandle(void* handle, void* pool, int type,
   return record(s, hipSuccess);
 }
 hipError_t hipMemPoolImportFromShareableHandle(void** pool, void* handle, int type, unsigned long long flags) {
-  const ApiCall api("hipMemPoolImportFromShareableHandle");
+  const ApiCall api("hipMemPoolImportFromShareableHandle", pool, handle, type, flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!pool || !handle || type != 1 || flags) return record(s, hipErrorInvalidValue);
@@ -5535,6 +6230,7 @@ hipError_t hipMemPoolImportFromShareableHandle(void** pool, void* handle, int ty
   const int mine = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (mine < 0) return record(s, fail(hipErrorOutOfMemory, std::string("dup: ") + std::strerror(errno)));
   s.pools.push_back(Pool{});
+  g_pools_made.store(true, std::memory_order_release);
   Pool& p = s.pools.back();
   p.device = share.device >= 0 && share.device < s.rt->device_count() ? share.device : s.current;
   p.handle_types = 1;
@@ -5545,7 +6241,7 @@ hipError_t hipMemPoolImportFromShareableHandle(void** pool, void* handle, int ty
   return record(s, hipSuccess);
 }
 hipError_t hipMemPoolExportPointer(void* data, void* ptr) {
-  const ApiCall api("hipMemPoolExportPointer");
+  const ApiCall api("hipMemPoolExportPointer", data, ptr);
   settle_before_sharing(ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -5578,7 +6274,7 @@ hipError_t hipMemPoolExportPointer(void* data, void* ptr) {
   return record(s, hipSuccess);
 }
 hipError_t hipMemPoolImportPointer(void** ptr, void* pool, void* data) {
-  const ApiCall api("hipMemPoolImportPointer");
+  const ApiCall api("hipMemPoolImportPointer", ptr, pool, data);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* pl = find_pool(s, pool);
@@ -5608,7 +6304,7 @@ struct IpcEventPayload {
 static_assert(sizeof(IpcEventPayload) <= sizeof(vgpu::amd::abi::IpcMemHandle), "an event's handle fits HIP's");
 constexpr uint32_t kIpcEventMagic = 0x48455643;   // "HEVC"
 hipError_t hipIpcGetEventHandle(void* handle, hipEvent_t event) {
-  const ApiCall api("hipIpcGetEventHandle");
+  const ApiCall api("hipIpcGetEventHandle", handle, event);
   std::lock_guard<std::mutex> lock(g_event_mutex);
   const Event* e = find_event(event);
   if (!handle || !e) return record(state(), hipErrorInvalidValue);
@@ -5625,7 +6321,7 @@ hipError_t hipIpcGetEventHandle(void* handle, hipEvent_t event) {
   return hipSuccess;
 }
 hipError_t hipIpcOpenEventHandle(hipEvent_t* event, vgpu::amd::abi::IpcMemHandle handle) {
-  const ApiCall api("hipIpcOpenEventHandle");
+  const ApiCall api("hipIpcOpenEventHandle", event, handle);
   State& s = state();
   if (!event) return record(s, hipErrorInvalidValue);
   IpcEventPayload p{};
@@ -5666,7 +6362,7 @@ hipError_t hipIpcOpenEventHandle(hipEvent_t* event, vgpu::amd::abi::IpcMemHandle
 
 // The flags hipSetDeviceFlags or hipCtxCreate left for the current device.
 hipError_t hipGetDeviceFlags(unsigned int* flags) {
-  const ApiCall api("hipGetDeviceFlags");
+  const ApiCall api("hipGetDeviceFlags", flags);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!flags) return record(s, hipErrorInvalidValue);
@@ -5677,7 +6373,7 @@ hipError_t hipGetDeviceFlags(unsigned int* flags) {
 
 // The properties' UUID: the sixteen characters of the HSA agent's.
 hipError_t hipDeviceGetUuid(vgpu::amd::abi::Uuid* uuid, int ordinal) {
-  const ApiCall api("hipDeviceGetUuid");
+  const ApiCall api("hipDeviceGetUuid", uuid, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!uuid) return record(s, hipErrorInvalidValue);
@@ -5691,7 +6387,7 @@ hipError_t hipDeviceGetUuid(vgpu::amd::abi::Uuid* uuid, int ordinal) {
 // The device that best matches the properties: the devices of a rack here
 // are identical, so the first.
 hipError_t hipChooseDeviceR0600(int* ordinal, const vgpu::amd::abi::DevicePropR0600* props) {
-  const ApiCall api("hipChooseDeviceR0600");
+  const ApiCall api("hipChooseDeviceR0600", ordinal, props);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ordinal || !props) return record(s, hipErrorInvalidValue);
@@ -5700,7 +6396,7 @@ hipError_t hipChooseDeviceR0600(int* ordinal, const vgpu::amd::abi::DevicePropR0
   return record(s, hipSuccess);
 }
 hipError_t hipChooseDeviceR0000(int* ordinal, const vgpu::amd::abi::DevicePropR0000* props) {
-  const ApiCall api("hipChooseDeviceR0000");
+  const ApiCall api("hipChooseDeviceR0000", ordinal, props);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!ordinal || !props) return record(s, hipErrorInvalidValue);
@@ -5714,7 +6410,7 @@ hipError_t hipChooseDevice(int* ordinal, const vgpu::amd::abi::DevicePropR0600* 
 
 // The device's gfx version, as the properties' major and minor give it.
 hipError_t hipDeviceComputeCapability(int* major, int* minor, int ordinal) {
-  const ApiCall api("hipDeviceComputeCapability");
+  const ApiCall api("hipDeviceComputeCapability", major, minor, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!major || !minor) return record(s, hipErrorInvalidValue);
@@ -5729,23 +6425,23 @@ hipError_t hipDeviceComputeCapability(int* major, int* minor, int ordinal) {
 // Caches and LDS banks as a program may ask about them: no preference, and
 // four-byte banks, whatever it set (hipDeviceSetCacheConfig accepts any).
 hipError_t hipDeviceGetCacheConfig(int* config) {
-  const ApiCall api("hipDeviceGetCacheConfig");
+  const ApiCall api("hipDeviceGetCacheConfig", config);
   if (!config) return record(state(), hipErrorInvalidValue);
   *config = 0;   // hipFuncCachePreferNone
   return record(state(), hipSuccess);
 }
 hipError_t hipDeviceGetSharedMemConfig(int* config) {
-  const ApiCall api("hipDeviceGetSharedMemConfig");
+  const ApiCall api("hipDeviceGetSharedMemConfig", config);
   if (!config) return record(state(), hipErrorInvalidValue);
   *config = 1;   // hipSharedMemBankSizeFourByte
   return record(state(), hipSuccess);
 }
 hipError_t hipDeviceSetSharedMemConfig(int config) {
-  const ApiCall api("hipDeviceSetSharedMemConfig");
+  const ApiCall api("hipDeviceSetSharedMemConfig", config);
   return record(state(), config < 0 || config > 2 ? hipErrorInvalidValue : hipSuccess);
 }
 hipError_t hipFuncSetSharedMemConfig(const void* function, int config) {
-  const ApiCall api("hipFuncSetSharedMemConfig");
+  const ApiCall api("hipFuncSetSharedMemConfig", function, config);
   if (!function) return record(state(), hipErrorInvalidDeviceFunction);
   return record(state(), config < 0 || config > 2 ? hipErrorInvalidValue : hipSuccess);
 }
@@ -5754,7 +6450,7 @@ hipError_t hipFuncSetSharedMemConfig(const void* function, int config) {
 // rsmi_topo_get_link_type does (rocm_smi.cpp): Instinct GPUs one Infinity
 // Fabric (XGMI, 4) hop apart, Radeon GPUs two PCIe (2) hops, through the host.
 hipError_t hipExtGetLinkTypeAndHopCount(int a, int b, uint32_t* link_type, uint32_t* hops) {
-  const ApiCall api("hipExtGetLinkTypeAndHopCount");
+  const ApiCall api("hipExtGetLinkTypeAndHopCount", a, b, link_type, hops);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!link_type || !hops || a == b || a < 0 || b < 0) return record(s, hipErrorInvalidValue);
@@ -5769,7 +6465,7 @@ hipError_t hipExtGetLinkTypeAndHopCount(int a, int b, uint32_t* link_type, uint3
 // What one device may do with another's memory: reach it and use atomics on
 // it, at the one rank there is; arrays there are none of on MI300.
 hipError_t hipDeviceGetP2PAttribute(int* value, int attr, int src, int dst) {
-  const ApiCall api("hipDeviceGetP2PAttribute");
+  const ApiCall api("hipDeviceGetP2PAttribute", value, attr, src, dst);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!value || attr < 0 || attr > 3) return record(s, hipErrorInvalidValue);
@@ -5784,7 +6480,7 @@ hipError_t hipDeviceGetP2PAttribute(int* value, int attr, int src, int dst) {
 // A stream's number: its own (see Stream::id), and 0 for the legacy default
 // stream the null handle and hipStreamLegacy both name.
 hipError_t hipStreamGetId(hipStream_t stream, unsigned long long* id) {
-  const ApiCall api("hipStreamGetId");
+  const ApiCall api("hipStreamGetId", stream, id);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!id) return record(s, hipErrorInvalidValue);
@@ -5837,11 +6533,11 @@ hipError_t stream_attribute(hipStream_t stream, int attr, vgpu::amd::abi::Launch
 }
 }  // namespace
 hipError_t hipStreamGetAttribute(hipStream_t stream, int attr, vgpu::amd::abi::LaunchAttributeValue* value) {
-  const ApiCall api("hipStreamGetAttribute");
+  const ApiCall api("hipStreamGetAttribute", stream, attr, value);
   return record(state(), value ? stream_attribute(stream, attr, value, nullptr) : hipErrorInvalidValue);
 }
 hipError_t hipStreamSetAttribute(hipStream_t stream, int attr, const vgpu::amd::abi::LaunchAttributeValue* value) {
-  const ApiCall api("hipStreamSetAttribute");
+  const ApiCall api("hipStreamSetAttribute", stream, attr, value);
   if (!value) {
     // The stream is still checked first, as ROCm's HIP checks it.
     vgpu::amd::abi::LaunchAttributeValue v{};
@@ -5854,25 +6550,25 @@ hipError_t hipStreamSetAttribute(hipStream_t stream, int attr, const vgpu::amd::
 // Pinned host memory by its older names. hipHostAlloc takes the flags
 // hipHostMalloc does, less the coherence and NUMA ones, which it refuses.
 hipError_t hipHostAlloc(void** ptr, size_t size, unsigned int flags) {
-  const ApiCall api("hipHostAlloc");
+  const ApiCall api("hipHostAlloc", ptr, size, flags);
   constexpr unsigned kAllowed = 0x1 /* Portable */ | 0x2 /* Mapped */ | 0x4 /* WriteCombined */ |
                                 0x10000000 /* Uncached */;
   if (!ptr || (flags & ~kAllowed)) return record(state(), hipErrorInvalidValue);
   return host_alloc(ptr, size, g_host_allocations, flags);
 }
 hipError_t hipMallocHost(void** ptr, size_t size) {
-  const ApiCall api("hipMallocHost");
+  const ApiCall api("hipMallocHost", ptr, size);
   return host_alloc(ptr, size, g_host_allocations);
 }
 hipError_t hipMemAllocHost(void** ptr, size_t size) {
-  const ApiCall api("hipMemAllocHost");
+  const ApiCall api("hipMemAllocHost", ptr, size);
   return host_alloc(ptr, size, g_host_allocations);
 }
 hipError_t hipFreeHost(void* ptr) { return hipHostFree(ptr); }
 // The flags pinned memory was made with, as they were given: found by any
 // address in it (on AMD a device pointer to it is the same address).
 hipError_t hipHostGetFlags(unsigned int* flags, void* ptr) {
-  const ApiCall api("hipHostGetFlags");
+  const ApiCall api("hipHostGetFlags", flags, ptr);
   if (!flags || !ptr) return record(state(), hipErrorInvalidValue);
   std::lock_guard<std::mutex> host_lock(g_host_mutex);
   const auto it = find_range(g_host_allocations, reinterpret_cast<uint64_t>(ptr));
@@ -5885,7 +6581,7 @@ hipError_t hipHostGetFlags(unsigned int* flags, void* ptr) {
 // the thread already chose one with hipSetDevice. Only the first `len`
 // entries are read.
 hipError_t hipSetValidDevices(int* devices, int len) {
-  const ApiCall api("hipSetValidDevices");
+  const ApiCall api("hipSetValidDevices", devices, len);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
@@ -5956,7 +6652,7 @@ hipError_t write_value(hipStream_t stream, void* ptr, uint64_t value, unsigned b
     try {
       mem->write(reinterpret_cast<uint64_t>(ptr), &value, bytes);
     } catch (const std::exception& e) {
-      return fail(hipErrorInvalidValue, e.what());
+      return fail(memory_error_code(e), e.what());
     }
     return hipSuccess;
   });
@@ -6001,15 +6697,15 @@ hipError_t wait_value(hipStream_t stream, void* ptr, uint64_t value, uint64_t ma
 extern "C" {
 
 hipError_t hipStreamWriteValue64(hipStream_t stream, void* ptr, uint64_t value, unsigned int flags) {
-  const ApiCall api("hipStreamWriteValue64");
+  const ApiCall api("hipStreamWriteValue64", stream, ptr, value, flags);
   return record(state(), write_value(stream, ptr, value, 8, flags));
 }
 hipError_t hipStreamWaitValue32(hipStream_t stream, void* ptr, uint32_t value, unsigned int flags, uint32_t mask) {
-  const ApiCall api("hipStreamWaitValue32");
+  const ApiCall api("hipStreamWaitValue32", stream, ptr, value, flags, mask);
   return record(state(), wait_value(stream, ptr, value, mask, 4, flags));
 }
 hipError_t hipStreamWaitValue64(hipStream_t stream, void* ptr, uint64_t value, unsigned int flags, uint64_t mask) {
-  const ApiCall api("hipStreamWaitValue64");
+  const ApiCall api("hipStreamWaitValue64", stream, ptr, value, flags, mask);
   return record(state(), wait_value(stream, ptr, value, mask, 8, flags));
 }
 
@@ -6028,7 +6724,7 @@ struct StreamMemOp {
 };
 static_assert(sizeof(StreamMemOp) <= 48, "hipStreamBatchMemOpParams is six words");
 hipError_t hipStreamBatchMemOp(hipStream_t stream, unsigned int count, void* params, unsigned int flags) {
-  const ApiCall api("hipStreamBatchMemOp");
+  const ApiCall api("hipStreamBatchMemOp", stream, count, params, flags);
   {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -6058,7 +6754,7 @@ hipError_t hipStreamBatchMemOp(hipStream_t stream, unsigned int count, void* par
 // A module function for a kernel of the program's own, on the current
 // device: what hipModuleLaunchKernel takes, one per kernel and device.
 hipError_t hipGetFuncBySymbol(hipFunction_t* function, const void* symbol) {
-  const ApiCall api("hipGetFuncBySymbol");
+  const ApiCall api("hipGetFuncBySymbol", function, symbol);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!function || !symbol) return record(s, hipErrorInvalidValue);
@@ -6083,10 +6779,13 @@ hipError_t hipGetFuncBySymbol(hipFunction_t* function, const void* symbol) {
 }
 // The kernels a module has for its device.
 hipError_t hipModuleGetFunctionCount(unsigned int* count, hipModule_t module) {
-  const ApiCall api("hipModuleGetFunctionCount");
+  const ApiCall api("hipModuleGetFunctionCount", count, module);
   if (!module) return record(state(), hipErrorInvalidHandle);
   if (!count) return record(state(), hipErrorInvalidValue);
-  *count = static_cast<unsigned>(reinterpret_cast<const Module*>(module)->object.kernels.size());
+  const Module* m = reinterpret_cast<const Module*>(module);
+  size_t n = m->object.kernels.size();
+  for (const Module* member : m->members) n += member->object.kernels.size();
+  *count = static_cast<unsigned>(n);
   return record(state(), hipSuccess);
 }
 
@@ -6094,7 +6793,7 @@ hipError_t hipModuleGetFunctionCount(unsigned int* count, hipModule_t module) {
 // cooperative one makes it a cooperative launch; the others (access policy,
 // synchronization, priority) change nothing here.
 hipError_t hipLaunchKernelExC(const vgpu::amd::abi::LaunchConfig* config, const void* function, void** args) {
-  const ApiCall api("hipLaunchKernelExC");
+  const ApiCall api("hipLaunchKernelExC", config, function, args);
   if (!function) return record(state(), hipErrorInvalidDeviceFunction);
   if (!config || (config->num_attrs && !config->attrs)) return record(state(), hipErrorInvalidValue);
   bool cooperative = false;
@@ -6113,20 +6812,20 @@ namespace {
 thread_local std::vector<uint8_t> t_setup_args;
 }
 hipError_t hipConfigureCall(vgpu::amd::abi::Dim3 grid, vgpu::amd::abi::Dim3 block, size_t shared, hipStream_t stream) {
-  const ApiCall api("hipConfigureCall");
+  const ApiCall api("hipConfigureCall", grid, block, shared, stream);
   call_configurations().push_back({grid, block, shared, stream});
   t_setup_args.clear();
   return hipSuccess;
 }
 hipError_t hipSetupArgument(const void* arg, size_t size, size_t offset) {
-  const ApiCall api("hipSetupArgument");
+  const ApiCall api("hipSetupArgument", arg, size, offset);
   if (!arg && size) return record(state(), hipErrorInvalidValue);
   if (t_setup_args.size() < offset + size) t_setup_args.resize(offset + size);
   if (size) std::memcpy(t_setup_args.data() + offset, arg, size);
   return hipSuccess;
 }
 hipError_t hipLaunchByPtr(const void* function) {
-  const ApiCall api("hipLaunchByPtr");
+  const ApiCall api("hipLaunchByPtr", function);
   if (call_configurations().empty()) return record(state(), hipErrorInvalidConfiguration);
   const CallConfiguration c = call_configurations().back();
   call_configurations().pop_back();
@@ -6175,11 +6874,11 @@ hipError_t launch_on_devices(const vgpu::amd::abi::LaunchParams* list, int n, un
 }
 }  // namespace
 hipError_t hipExtLaunchMultiKernelMultiDevice(vgpu::amd::abi::LaunchParams* list, int n, unsigned int flags) {
-  const ApiCall api("hipExtLaunchMultiKernelMultiDevice");
+  const ApiCall api("hipExtLaunchMultiKernelMultiDevice", list, n, flags);
   return record(state(), launch_on_devices(list, n, flags, false));
 }
 hipError_t hipLaunchCooperativeKernelMultiDevice(vgpu::amd::abi::LaunchParams* list, int n, unsigned int flags) {
-  const ApiCall api("hipLaunchCooperativeKernelMultiDevice");
+  const ApiCall api("hipLaunchCooperativeKernelMultiDevice", list, n, flags);
   return record(state(), launch_on_devices(list, n, flags, true));
 }
 // The same with module functions, which must all be the same kernel with the
@@ -6187,7 +6886,7 @@ hipError_t hipLaunchCooperativeKernelMultiDevice(vgpu::amd::abi::LaunchParams* l
 // on a stream of that device.
 hipError_t hipModuleLaunchCooperativeKernelMultiDevice(vgpu::amd::abi::FunctionLaunchParams* list, unsigned int n,
                                                        unsigned int flags) {
-  const ApiCall api("hipModuleLaunchCooperativeKernelMultiDevice");
+  const ApiCall api("hipModuleLaunchCooperativeKernelMultiDevice", list, n, flags);
   State& s = state();
   std::vector<int> devices;
   {
@@ -6245,7 +6944,7 @@ hipError_t hipModuleOccupancyMaxPotentialBlockSizeWithFlags(int* grid, int* bloc
 // Only HIP_POINTER_ATTRIBUTE_SYNC_MEMOPS can be set: it makes every copy
 // between device allocations with it synchronous (see copy_in_order).
 hipError_t hipPointerSetAttribute(const void* value, int attribute, void* ptr) {
-  const ApiCall api("hipPointerSetAttribute");
+  const ApiCall api("hipPointerSetAttribute", value, attribute, ptr);
   using K = vgpu::amd::abi::PointerAttributeKind;
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -6263,7 +6962,7 @@ hipError_t hipPointerSetAttribute(const void* value, int attribute, void* ptr) {
   return record(s, hipSuccess);
 }
 hipError_t hipDrvPointerGetAttributes(unsigned int count, int* attributes, void** data, void* ptr) {
-  const ApiCall api("hipDrvPointerGetAttributes");
+  const ApiCall api("hipDrvPointerGetAttributes", count, attributes, data, ptr);
   if (!count || !attributes || !data || !ptr) return record(state(), hipErrorInvalidValue);
   for (unsigned i = 0; i < count; ++i) {
     const hipError_t e = hipPointerGetAttribute(data[i], attributes[i], ptr);
@@ -6287,27 +6986,27 @@ hipError_t hipDrvPointerGetAttributes(unsigned int count, int* attributes, void*
 // from an array is refused as not supported, once its arguments are checked.
 
 hipError_t hipMemcpyHtoD(void* dst, const void* src, size_t bytes) {
-  const ApiCall api("hipMemcpyHtoD");
+  const ApiCall api("hipMemcpyHtoD", dst, src, bytes);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyHostToDevice, nullptr, false));
 }
 hipError_t hipMemcpyDtoH(void* dst, const void* src, size_t bytes) {
-  const ApiCall api("hipMemcpyDtoH");
+  const ApiCall api("hipMemcpyDtoH", dst, src, bytes);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyDeviceToHost, nullptr, false));
 }
 hipError_t hipMemcpyDtoD(void* dst, const void* src, size_t bytes) {
-  const ApiCall api("hipMemcpyDtoD");
+  const ApiCall api("hipMemcpyDtoD", dst, src, bytes);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyDeviceToDevice, nullptr, false));
 }
 hipError_t hipMemcpyHtoDAsync(void* dst, const void* src, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemcpyHtoDAsync");
+  const ApiCall api("hipMemcpyHtoDAsync", dst, src, bytes, stream);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyHostToDevice, stream, true));
 }
 hipError_t hipMemcpyDtoHAsync(void* dst, const void* src, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemcpyDtoHAsync");
+  const ApiCall api("hipMemcpyDtoHAsync", dst, src, bytes, stream);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyDeviceToHost, stream, true));
 }
 hipError_t hipMemcpyDtoDAsync(void* dst, const void* src, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemcpyDtoDAsync");
+  const ApiCall api("hipMemcpyDtoDAsync", dst, src, bytes, stream);
   return record(state(), copy_in_order(dst, src, bytes, hipMemcpyDeviceToDevice, stream, true));
 }
 
@@ -6558,43 +7257,43 @@ hipError_t set_d2d(void* dst, size_t pitch, const void* pattern, uint32_t size, 
 extern "C" {
 
 hipError_t hipMemcpyPeer(void* dst, int dst_device, const void* src, int src_device, size_t bytes) {
-  const ApiCall api("hipMemcpyPeer");
+  const ApiCall api("hipMemcpyPeer", dst, dst_device, src, src_device, bytes);
   return record(state(), peer_copy(dst, dst_device, src, src_device, bytes, nullptr, false));
 }
 hipError_t hipMemcpyParam2D(const vgpu::amd::abi::Memcpy2D* p) {
-  const ApiCall api("hipMemcpyParam2D");
+  const ApiCall api("hipMemcpyParam2D", p);
   return record(state(), param_2d(p, nullptr, false));
 }
 hipError_t hipMemcpyParam2DAsync(const vgpu::amd::abi::Memcpy2D* p, hipStream_t stream) {
-  const ApiCall api("hipMemcpyParam2DAsync");
+  const ApiCall api("hipMemcpyParam2DAsync", p, stream);
   return record(state(), param_2d(p, stream, true));
 }
 hipError_t hipDrvMemcpy2DUnaligned(const vgpu::amd::abi::Memcpy2D* p) {
-  const ApiCall api("hipDrvMemcpy2DUnaligned");
+  const ApiCall api("hipDrvMemcpy2DUnaligned", p);
   return record(state(), param_2d(p, nullptr, false));
 }
 hipError_t hipMemcpy3D(const vgpu::amd::abi::Memcpy3DParms* p) {
-  const ApiCall api("hipMemcpy3D");
+  const ApiCall api("hipMemcpy3D", p);
   return record(state(), copy_3d(p, nullptr, false));
 }
 hipError_t hipMemcpy3DAsync(const vgpu::amd::abi::Memcpy3DParms* p, hipStream_t stream) {
-  const ApiCall api("hipMemcpy3DAsync");
+  const ApiCall api("hipMemcpy3DAsync", p, stream);
   return record(state(), copy_3d(p, stream, true));
 }
 hipError_t hipDrvMemcpy3D(const vgpu::amd::abi::Memcpy3D* p) {
-  const ApiCall api("hipDrvMemcpy3D");
+  const ApiCall api("hipDrvMemcpy3D", p);
   return record(state(), drv_3d(p, nullptr, false));
 }
 hipError_t hipDrvMemcpy3DAsync(const vgpu::amd::abi::Memcpy3D* p, hipStream_t stream) {
-  const ApiCall api("hipDrvMemcpy3DAsync");
+  const ApiCall api("hipDrvMemcpy3DAsync", p, stream);
   return record(state(), drv_3d(p, stream, true));
 }
 hipError_t hipMemcpy3DPeer(vgpu::amd::abi::Memcpy3DPeerParms* p) {
-  const ApiCall api("hipMemcpy3DPeer");
+  const ApiCall api("hipMemcpy3DPeer", p);
   return record(state(), peer_3d(p, nullptr, false));
 }
 hipError_t hipMemcpy3DPeerAsync(vgpu::amd::abi::Memcpy3DPeerParms* p, hipStream_t stream) {
-  const ApiCall api("hipMemcpy3DPeerAsync");
+  const ApiCall api("hipMemcpy3DPeerAsync", p, stream);
   return record(state(), peer_3d(p, stream, true));
 }
 // Several 3D copies, in order on the stream, each as hipMemcpy3D would make
@@ -6605,7 +7304,7 @@ hipError_t hipMemcpy3DPeerAsync(vgpu::amd::abi::Memcpy3DPeerParms* p, hipStream_
 // named, and none after it is made.
 hipError_t hipMemcpy3DBatchAsync(size_t count, vgpu::amd::abi::Memcpy3DBatchOp* ops, size_t* fail_idx,
                                  unsigned long long flags, hipStream_t stream) {
-  const ApiCall api("hipMemcpy3DBatchAsync");
+  const ApiCall api("hipMemcpy3DBatchAsync", count, ops, fail_idx, flags, stream);
   if (!count || !ops || flags) return record(state(), hipErrorInvalidValue);
   if (fail_idx) *fail_idx = SIZE_MAX;
   for (size_t i = 0; i < count; ++i) {
@@ -6644,15 +7343,15 @@ hipError_t hipMemcpy3DBatchAsync(size_t count, vgpu::amd::abi::Memcpy3DBatchOp* 
 }
 
 hipError_t hipMallocPitch(void** ptr, size_t* pitch, size_t width, size_t height) {
-  const ApiCall api("hipMallocPitch");
+  const ApiCall api("hipMallocPitch", ptr, pitch, width, height);
   return record(state(), pitched_alloc(ptr, pitch, width, height, 1));
 }
-hipError_t hipMemAllocPitch(void** ptr, size_t* pitch, size_t width, size_t height, unsigned int) {
-  const ApiCall api("hipMemAllocPitch");
+hipError_t hipMemAllocPitch(void** ptr, size_t* pitch, size_t width, size_t height, unsigned int hip_elementSizeBytes) {
+  const ApiCall api("hipMemAllocPitch", ptr, pitch, width, height, hip_elementSizeBytes);
   return record(state(), pitched_alloc(ptr, pitch, width, height, 1));
 }
 hipError_t hipMalloc3D(vgpu::amd::abi::PitchedPtr* p, vgpu::amd::abi::Extent e) {
-  const ApiCall api("hipMalloc3D");
+  const ApiCall api("hipMalloc3D", p, e);
   if (!p) return record(state(), hipErrorInvalidValue);
   void* ptr = nullptr;
   size_t pitch = 0;
@@ -6664,75 +7363,75 @@ hipError_t hipMalloc3D(vgpu::amd::abi::PitchedPtr* p, vgpu::amd::abi::Extent e) 
 
 // The memsets by element width: bytes, 16-bit and 32-bit words.
 hipError_t hipMemsetD8(void* dst, unsigned char value, size_t count) {
-  const ApiCall api("hipMemsetD8");
+  const ApiCall api("hipMemsetD8", dst, value, count);
   return record(state(), fill_in_order(dst, &value, 1, count, nullptr, false));
 }
 hipError_t hipMemsetD8Async(void* dst, unsigned char value, size_t count, hipStream_t stream) {
-  const ApiCall api("hipMemsetD8Async");
+  const ApiCall api("hipMemsetD8Async", dst, value, count, stream);
   return record(state(), fill_in_order(dst, &value, 1, count, stream, true));
 }
 hipError_t hipMemsetD16(void* dst, unsigned short value, size_t count) {
-  const ApiCall api("hipMemsetD16");
+  const ApiCall api("hipMemsetD16", dst, value, count);
   return record(state(), fill_in_order(dst, reinterpret_cast<const uint8_t*>(&value), 2, count * 2, nullptr, false));
 }
 hipError_t hipMemsetD16Async(void* dst, unsigned short value, size_t count, hipStream_t stream) {
-  const ApiCall api("hipMemsetD16Async");
+  const ApiCall api("hipMemsetD16Async", dst, value, count, stream);
   return record(state(), fill_in_order(dst, reinterpret_cast<const uint8_t*>(&value), 2, count * 2, stream, true));
 }
 hipError_t hipMemsetD32(void* dst, int value, size_t count) {
-  const ApiCall api("hipMemsetD32");
+  const ApiCall api("hipMemsetD32", dst, value, count);
   return record(state(), fill_in_order(dst, reinterpret_cast<const uint8_t*>(&value), 4, count * 4, nullptr, false));
 }
 hipError_t hipMemset2D(void* dst, size_t pitch, int value, size_t width, size_t height) {
-  const ApiCall api("hipMemset2D");
+  const ApiCall api("hipMemset2D", dst, pitch, value, width, height);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), set_2d(dst, pitch, &byte, 1, width, height, nullptr, false));
 }
 hipError_t hipMemset2DAsync(void* dst, size_t pitch, int value, size_t width, size_t height, hipStream_t stream) {
-  const ApiCall api("hipMemset2DAsync");
+  const ApiCall api("hipMemset2DAsync", dst, pitch, value, width, height, stream);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), set_2d(dst, pitch, &byte, 1, width, height, stream, true));
 }
 hipError_t hipMemset3D(vgpu::amd::abi::PitchedPtr p, int value, vgpu::amd::abi::Extent e) {
-  const ApiCall api("hipMemset3D");
+  const ApiCall api("hipMemset3D", p, value, e);
   return record(state(), set_3d(p, value, e, nullptr, false));
 }
 hipError_t hipMemset3DAsync(vgpu::amd::abi::PitchedPtr p, int value, vgpu::amd::abi::Extent e, hipStream_t stream) {
-  const ApiCall api("hipMemset3DAsync");
+  const ApiCall api("hipMemset3DAsync", p, value, e, stream);
   return record(state(), set_3d(p, value, e, stream, true));
 }
 hipError_t hipMemsetD2D8(void* dst, size_t pitch, unsigned char value, size_t width, size_t height) {
-  const ApiCall api("hipMemsetD2D8");
+  const ApiCall api("hipMemsetD2D8", dst, pitch, value, width, height);
   return record(state(), set_d2d(dst, pitch, &value, 1, width, height, nullptr, false));
 }
 hipError_t hipMemsetD2D8Async(void* dst, size_t pitch, unsigned char value, size_t width, size_t height,
                               hipStream_t stream) {
-  const ApiCall api("hipMemsetD2D8Async");
+  const ApiCall api("hipMemsetD2D8Async", dst, pitch, value, width, height, stream);
   return record(state(), set_d2d(dst, pitch, &value, 1, width, height, stream, true));
 }
 hipError_t hipMemsetD2D16(void* dst, size_t pitch, unsigned short value, size_t width, size_t height) {
-  const ApiCall api("hipMemsetD2D16");
+  const ApiCall api("hipMemsetD2D16", dst, pitch, value, width, height);
   return record(state(), set_d2d(dst, pitch, &value, 2, width, height, nullptr, false));
 }
 hipError_t hipMemsetD2D16Async(void* dst, size_t pitch, unsigned short value, size_t width, size_t height,
                                hipStream_t stream) {
-  const ApiCall api("hipMemsetD2D16Async");
+  const ApiCall api("hipMemsetD2D16Async", dst, pitch, value, width, height, stream);
   return record(state(), set_d2d(dst, pitch, &value, 2, width, height, stream, true));
 }
 hipError_t hipMemsetD2D32(void* dst, size_t pitch, unsigned int value, size_t width, size_t height) {
-  const ApiCall api("hipMemsetD2D32");
+  const ApiCall api("hipMemsetD2D32", dst, pitch, value, width, height);
   return record(state(), set_d2d(dst, pitch, &value, 4, width, height, nullptr, false));
 }
 hipError_t hipMemsetD2D32Async(void* dst, size_t pitch, unsigned int value, size_t width, size_t height,
                                hipStream_t stream) {
-  const ApiCall api("hipMemsetD2D32Async");
+  const ApiCall api("hipMemsetD2D32Async", dst, pitch, value, width, height, stream);
   return record(state(), set_d2d(dst, pitch, &value, 4, width, height, stream, true));
 }
 
 // Copies of bytes to and from an array's first row (the driver API's):
 // none on a device without image units, where no array exists.
 hipError_t hipMemcpyAtoA(void* dst, size_t dst_offset, void* src, size_t src_offset, size_t bytes) {
-  const ApiCall api("hipMemcpyAtoA");
+  const ApiCall api("hipMemcpyAtoA", dst, dst_offset, src, src_offset, bytes);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   vgpu::amd::abi::Memcpy2D d{};
   d.srcXInBytes = src_offset, d.srcMemoryType = vgpu::amd::abi::kMemTypeArray, d.srcArray = src;
@@ -6741,32 +7440,32 @@ hipError_t hipMemcpyAtoA(void* dst, size_t dst_offset, void* src, size_t src_off
   return record(state(), param_2d(&d, nullptr, false));
 }
 hipError_t hipMemcpyAtoD(void* dst, void* src, size_t src_offset, size_t bytes) {
-  const ApiCall api("hipMemcpyAtoD");
+  const ApiCall api("hipMemcpyAtoD", dst, src, src_offset, bytes);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), from_array(dst, 0, src, src_offset, 0, bytes, 1, hipMemcpyDeviceToDevice, nullptr, false));
 }
 hipError_t hipMemcpyAtoH(void* dst, void* src, size_t src_offset, size_t bytes) {
-  const ApiCall api("hipMemcpyAtoH");
+  const ApiCall api("hipMemcpyAtoH", dst, src, src_offset, bytes);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), from_array(dst, 0, src, src_offset, 0, bytes, 1, hipMemcpyDeviceToHost, nullptr, false));
 }
 hipError_t hipMemcpyAtoHAsync(void* dst, void* src, size_t src_offset, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemcpyAtoHAsync");
+  const ApiCall api("hipMemcpyAtoHAsync", dst, src, src_offset, bytes, stream);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), from_array(dst, 0, src, src_offset, 0, bytes, 1, hipMemcpyDeviceToHost, stream, true));
 }
 hipError_t hipMemcpyDtoA(void* dst, size_t dst_offset, void* src, size_t bytes) {
-  const ApiCall api("hipMemcpyDtoA");
+  const ApiCall api("hipMemcpyDtoA", dst, dst_offset, src, bytes);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), to_array(dst, dst_offset, 0, src, 0, bytes, 1, hipMemcpyDeviceToDevice, nullptr, false));
 }
 hipError_t hipMemcpyHtoA(void* dst, size_t dst_offset, const void* src, size_t bytes) {
-  const ApiCall api("hipMemcpyHtoA");
+  const ApiCall api("hipMemcpyHtoA", dst, dst_offset, src, bytes);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), to_array(dst, dst_offset, 0, src, 0, bytes, 1, hipMemcpyHostToDevice, nullptr, false));
 }
 hipError_t hipMemcpyHtoAAsync(void* dst, size_t dst_offset, const void* src, size_t bytes, hipStream_t stream) {
-  const ApiCall api("hipMemcpyHtoAAsync");
+  const ApiCall api("hipMemcpyHtoAAsync", dst, dst_offset, src, bytes, stream);
   if (!images_here()) return record(state(), dst && src ? hipErrorNotSupported : hipErrorInvalidValue);
   return record(state(), to_array(dst, dst_offset, 0, src, 0, bytes, 1, hipMemcpyHostToDevice, stream, true));
 }
@@ -6774,14 +7473,14 @@ hipError_t hipMemcpyHtoAAsync(void* dst, size_t dst_offset, const void* src, siz
 // The per-thread default stream's forms of the 3D copy and the 2D and 3D
 // memsets (see "The per-thread default stream's forms").
 hipError_t hipMemcpy3D_spt(const vgpu::amd::abi::Memcpy3DParms* p) {
-  const ApiCall api("hipMemcpy3D_spt");
+  const ApiCall api("hipMemcpy3D_spt", p);
   return record(state(), copy_3d(p, spt(nullptr), false));
 }
 hipError_t hipMemcpy3DAsync_spt(const vgpu::amd::abi::Memcpy3DParms* p, hipStream_t stream) {
   return hipMemcpy3DAsync(p, spt(stream));
 }
 hipError_t hipMemset2D_spt(void* dst, size_t pitch, int value, size_t width, size_t height) {
-  const ApiCall api("hipMemset2D_spt");
+  const ApiCall api("hipMemset2D_spt", dst, pitch, value, width, height);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), set_2d(dst, pitch, &byte, 1, width, height, spt(nullptr), false));
 }
@@ -6789,7 +7488,7 @@ hipError_t hipMemset2DAsync_spt(void* dst, size_t pitch, int value, size_t width
   return hipMemset2DAsync(dst, pitch, value, width, height, spt(stream));
 }
 hipError_t hipMemset3D_spt(vgpu::amd::abi::PitchedPtr p, int value, vgpu::amd::abi::Extent e) {
-  const ApiCall api("hipMemset3D_spt");
+  const ApiCall api("hipMemset3D_spt", p, value, e);
   return record(state(), set_3d(p, value, e, spt(nullptr), false));
 }
 hipError_t hipMemset3DAsync_spt(vgpu::amd::abi::PitchedPtr p, int value, vgpu::amd::abi::Extent e,
@@ -6804,7 +7503,7 @@ hipError_t hipMemset3DAsync_spt(vgpu::amd::abi::PitchedPtr p, int value, vgpu::a
 // again once the one set is destroyed. Wrong arguments are the wrong value
 // here, the device included.
 hipError_t hipDeviceGetMemPool(void** pool, int ordinal) {
-  const ApiCall api("hipDeviceGetMemPool");
+  const ApiCall api("hipDeviceGetMemPool", pool, ordinal);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!pool || !valid_device(s, ordinal)) return record(s, hipErrorInvalidValue);
@@ -6812,7 +7511,7 @@ hipError_t hipDeviceGetMemPool(void** pool, int ordinal) {
   return record(s, hipSuccess);
 }
 hipError_t hipDeviceSetMemPool(int ordinal, void* pool) {
-  const ApiCall api("hipDeviceSetMemPool");
+  const ApiCall api("hipDeviceSetMemPool", ordinal, pool);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!pool || !valid_device(s, ordinal)) return record(s, hipErrorInvalidValue);
@@ -6824,7 +7523,7 @@ hipError_t hipDeviceSetMemPool(int ordinal, void* pool) {
 // A pool's own device reads and writes it always; another device as it was
 // last granted (none until it is).
 hipError_t hipMemPoolGetAccess(int* flags, void* pool, vgpu::amd::abi::MemLocation* location) {
-  const ApiCall api("hipMemPoolGetAccess");
+  const ApiCall api("hipMemPoolGetAccess", flags, pool, location);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   Pool* p = find_pool(s, pool);
@@ -6839,7 +7538,7 @@ hipError_t hipMemPoolGetAccess(int* flags, void* pool, vgpu::amd::abi::MemLocati
 
 // Virtual memory's access, by device, as it was granted: none until then.
 hipError_t hipMemGetAccess(unsigned long long* flags, const vgpu::amd::abi::MemLocation* location, void* ptr) {
-  const ApiCall api("hipMemGetAccess");
+  const ApiCall api("hipMemGetAccess", flags, location, ptr);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
   if (!flags || !location || !ptr || location->type != 1 || !valid_device(s, location->id))
@@ -6873,9 +7572,9 @@ bool unloadable(void* library) {
 }  // namespace
 extern "C" {
 
-hipError_t hipLibraryLoadData(void** library, const void* code, void*, void*, unsigned int, void*, void*,
-                              unsigned int) {
-  const ApiCall api("hipLibraryLoadData");
+hipError_t hipLibraryLoadData(void** library, const void* code, void* hip_jitOptions, void* hip_jitOptionsValues, unsigned int hip_numJitOptions, void* hip_libraryOptions, void* hip_libraryOptionValues,
+                              unsigned int hip_numLibraryOptions) {
+  const ApiCall api("hipLibraryLoadData", library, code, hip_jitOptions, hip_jitOptionsValues, hip_numJitOptions, hip_libraryOptions, hip_libraryOptionValues, hip_numLibraryOptions);
   if (!library || !code) return record(state(), hipErrorInvalidValue);
   const hipError_t e = hipModuleLoadData(reinterpret_cast<hipModule_t*>(library), code);
   if (e != hipErrorInvalidImage && e != hipErrorNoBinaryForGpu) return e;
@@ -6888,15 +7587,15 @@ hipError_t hipLibraryLoadData(void** library, const void* code, void*, void*, un
   (void)hipGetLastError();   // the refusal comes later, from hipLibraryGetKernel
   return record(state(), hipSuccess);
 }
-hipError_t hipLibraryLoadFromFile(void** library, const char* path, void*, void*, unsigned int, void*, void*,
-                                  unsigned int) {
-  const ApiCall api("hipLibraryLoadFromFile");
+hipError_t hipLibraryLoadFromFile(void** library, const char* path, void* hip_jitOptions, void* hip_jitOptionsValues, unsigned int hip_numJitOptions, void* hip_libraryOptions, void* hip_libraryOptionValues,
+                                  unsigned int hip_numLibraryOptions) {
+  const ApiCall api("hipLibraryLoadFromFile", library, path, hip_jitOptions, hip_jitOptionsValues, hip_numJitOptions, hip_libraryOptions, hip_libraryOptionValues, hip_numLibraryOptions);
   if (!library || !path) return record(state(), hipErrorInvalidValue);
   const hipError_t e = hipModuleLoad(reinterpret_cast<hipModule_t*>(library), path);
   return e == hipErrorFileNotFound ? record(state(), hipErrorInvalidValue) : e;
 }
 hipError_t hipLibraryUnload(void* library) {
-  const ApiCall api("hipLibraryUnload");
+  const ApiCall api("hipLibraryUnload", library);
   if (!library) return record(state(), hipErrorInvalidValue);
   {
     std::lock_guard<std::mutex> lock(g_unloadable_mutex);
@@ -6905,13 +7604,13 @@ hipError_t hipLibraryUnload(void* library) {
   return hipModuleUnload(static_cast<hipModule_t>(library));
 }
 hipError_t hipLibraryGetKernel(void** kernel, void* library, const char* name) {
-  const ApiCall api("hipLibraryGetKernel");
+  const ApiCall api("hipLibraryGetKernel", kernel, library, name);
   if (!kernel || !library || !name) return record(state(), hipErrorInvalidValue);
   if (unloadable(library)) return record(state(), fail(hipErrorInvalidImage, "the library's image is not a code object"));
   return hipModuleGetFunction(reinterpret_cast<hipFunction_t*>(kernel), static_cast<hipModule_t>(library), name);
 }
 hipError_t hipLibraryGetKernelCount(unsigned int* count, void* library) {
-  const ApiCall api("hipLibraryGetKernelCount");
+  const ApiCall api("hipLibraryGetKernelCount", count, library);
   if (library && unloadable(library)) return record(state(), hipErrorInvalidImage);
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -6927,8 +7626,9 @@ hipError_t hipLibraryGetKernelCount(unsigned int* count, void* library) {
 // ---- Linking at run time -------------------------------------------------------------
 //
 // ROCm's HIP links LLVM bitcode with AMD's compiler library (comgr), which
-// is not here. A code object handed in as it is -- an AMDGPU ELF, or a
-// bundle holding one -- is what the link gives back.
+// is not here, and bitcode is refused. A code object handed in as it is -- an AMDGPU ELF, or a
+// bundle holding one -- is what a link of one input gives back; several are what
+// hipModuleLoadData loads as one module (see kLinkMagic).
 }  // extern "C"
 namespace {
 struct LinkState {
@@ -6950,8 +7650,8 @@ hipError_t link_add(LinkState* st, int type, const void* data, size_t size) {
 }
 }  // namespace
 extern "C" {
-hipError_t hipLinkCreate(unsigned int, void*, void**, void** state_out) {
-  const ApiCall api("hipLinkCreate");
+hipError_t hipLinkCreate(unsigned int hip_numOptions, void* hip_options, void** hip_optionValues, void** state_out) {
+  const ApiCall api("hipLinkCreate", hip_numOptions, hip_options, hip_optionValues, state_out);
   if (!state_out) return record(state(), hipErrorInvalidValue);
   auto* st = new LinkState;
   std::lock_guard<std::mutex> lock(g_link_mutex);
@@ -6959,12 +7659,12 @@ hipError_t hipLinkCreate(unsigned int, void*, void**, void** state_out) {
   *state_out = st;
   return hipSuccess;
 }
-hipError_t hipLinkAddData(void* link, int type, void* data, size_t size, const char*, unsigned int, void*, void**) {
-  const ApiCall api("hipLinkAddData");
+hipError_t hipLinkAddData(void* link, int type, void* data, size_t size, const char* hip_name, unsigned int hip_numOptions, void* hip_options, void** hip_optionValues) {
+  const ApiCall api("hipLinkAddData", link, type, data, size, hip_name, hip_numOptions, hip_options, hip_optionValues);
   return record(state(), link_add(static_cast<LinkState*>(link), type, data, size));
 }
-hipError_t hipLinkAddFile(void* link, int type, const char* path, unsigned int, void*, void**) {
-  const ApiCall api("hipLinkAddFile");
+hipError_t hipLinkAddFile(void* link, int type, const char* path, unsigned int hip_numOptions, void* hip_options, void** hip_optionValues) {
+  const ApiCall api("hipLinkAddFile", link, type, path, hip_numOptions, hip_options, hip_optionValues);
   if (!path) return record(state(), hipErrorInvalidValue);
   std::ifstream f(path, std::ios::binary);
   if (!f) return record(state(), hipErrorInvalidValue);
@@ -6972,21 +7672,88 @@ hipError_t hipLinkAddFile(void* link, int type, const char* path, unsigned int, 
   return record(state(), link_add(static_cast<LinkState*>(link), type, bytes.data(), bytes.size()));
 }
 hipError_t hipLinkComplete(void* link, void** binary, size_t* size) {
-  const ApiCall api("hipLinkComplete");
+  const ApiCall api("hipLinkComplete", link, binary, size);
   auto* st = static_cast<LinkState*>(link);
   std::lock_guard<std::mutex> lock(g_link_mutex);
   if (!g_links.count(st) || !binary || !size) return record(state(), hipErrorInvalidValue);
   if (st->bitcode)
     return record(state(), fail(hipErrorNotSupported, "linking LLVM bitcode needs AMD's compiler library (comgr)"));
-  if (st->inputs.size() > 1)
-    return record(state(), fail(hipErrorNotSupported, "linking more than one code object into one is not modelled"));
+  // Every input must be a code object (or a bundle of them), not a PTX text or anything else.
+  for (size_t i = 0; i < st->inputs.size(); ++i) {
+    const auto& in = st->inputs[i];
+    if (in.size() < 24 || (std::memcmp(in.data(), "\x7F" "ELF", 4) != 0 && !vgpu::amd::is_bundle(in.data())))
+      return record(state(), fail(hipErrorInvalidImage, "link input " + std::to_string(i) +
+                                                           " is not an AMDGPU code object or an offload bundle"));
+  }
+  if (st->inputs.size() > 1) {
+    // Several code objects are one module: each is placed as it is, and a name in two of them
+    // is a name defined twice. Kernels are looked for in the order the objects were added.
+    // (A link of relocatable objects that call into one another would need a real linker,
+    // and is not modelled: each object here is a linked code object, whose calls it holds.)
+    State& s = state();
+    std::string arch;
+    {
+      std::lock_guard<std::mutex> lock2(s.mutex);
+      if (const hipError_t e = ensure_runtime(s); e != hipSuccess) return record(s, e);
+      if (vgpu::runtime::Device* d = device(s)) arch = d->profile().gcn_arch_full;
+    }
+    std::map<std::string, size_t> defined;
+    for (size_t i = 0; i < st->inputs.size(); ++i) {
+      std::unique_ptr<vgpu::amd::Bundle> bundle;
+      const uint8_t* bytes = st->inputs[i].data();
+      size_t size = st->inputs[i].size();
+      try {
+        if (vgpu::amd::is_bundle(bytes)) {
+          bundle = vgpu::amd::read_bundle(bytes, arch);
+          const std::string_view* code = bundle ? vgpu::amd::code_for(*bundle, arch) : nullptr;
+          if (!code)
+            return record(state(), fail(hipErrorNoBinaryForGpu, "link input " + std::to_string(i) + " carries no code for " + arch));
+          bytes = reinterpret_cast<const uint8_t*>(code->data());
+          size = code->size();
+        }
+        const vgpu::amd::CodeObject o = vgpu::amd::load_code_object(std::string_view(reinterpret_cast<const char*>(bytes), size), "link input");
+        if (o.isa != arch.substr(0, o.isa.size()) && !arch.empty())
+          return record(state(), fail(hipErrorInvalidImage, "link input " + std::to_string(i) + " is built for " + o.isa +
+                                                               ", and this device is " + arch));
+        for (const vgpu::amd::Kernel& k : o.kernels) {
+          const auto [it, fresh] = defined.emplace(k.name, i);
+          if (!fresh)
+            return record(state(), fail(hipErrorInvalidValue, "link: multiple definition of kernel " + k.name +
+                                                                 " (inputs " + std::to_string(it->second) + " and " +
+                                                                 std::to_string(i) + ")"));
+        }
+      } catch (const std::exception& e) {
+        return record(state(), fail(hipErrorInvalidImage, std::string("link input ") + std::to_string(i) + ": " + e.what()));
+      }
+    }
+    st->output.assign(kLinkMagic, kLinkMagic + 8);
+    const uint64_t zero = 0;
+    const auto put = [&](const void* p, size_t n) {
+      const auto* b = static_cast<const uint8_t*>(p);
+      st->output.insert(st->output.end(), b, b + n);
+    };
+    put(&zero, 8);   // the whole length, below
+    const uint32_t count = static_cast<uint32_t>(st->inputs.size());
+    put(&count, 4);
+    put(&zero, 4);
+    for (const auto& in : st->inputs) {
+      const uint64_t n = in.size();
+      put(&n, 8);
+      put(in.data(), in.size());
+    }
+    const uint64_t total = st->output.size();
+    std::memcpy(st->output.data() + 8, &total, 8);
+    *binary = st->output.data();
+    *size = st->output.size();
+    return hipSuccess;
+  }
   st->output = st->inputs.empty() ? std::vector<uint8_t>{} : st->inputs.front();
   *binary = st->output.empty() ? nullptr : st->output.data();
   *size = st->output.size();
   return hipSuccess;
 }
 hipError_t hipLinkDestroy(void* link) {
-  const ApiCall api("hipLinkDestroy");
+  const ApiCall api("hipLinkDestroy", link);
   auto* st = static_cast<LinkState*>(link);
   std::lock_guard<std::mutex> lock(g_link_mutex);
   if (!g_links.erase(st)) return record(state(), hipErrorInvalidValue);
@@ -6996,7 +7763,7 @@ hipError_t hipLinkDestroy(void* link) {
 
 // A fat binary is loaded as any module is: the bundle's code for the device.
 hipError_t hipModuleLoadFatBinary(hipModule_t* module, const void* fatbin) {
-  const ApiCall api("hipModuleLoadFatBinary");
+  const ApiCall api("hipModuleLoadFatBinary", module, fatbin);
   if (!module || !fatbin) return record(state(), hipErrorInvalidValue);
   return hipModuleLoadData(module, fatbin);
 }
@@ -7006,34 +7773,34 @@ hipError_t hipModuleLoadFatBinary(hipModule_t* module, const void* fatbin) {
 // There is no OpenGL context for a device to share with: no device is an
 // OpenGL one, and what would register or map a buffer or an image is
 // refused as ROCm's HIP refuses it there.
-hipError_t hipGLGetDevices(unsigned int* count, int*, unsigned int, int) {
-  const ApiCall api("hipGLGetDevices");
+hipError_t hipGLGetDevices(unsigned int* count, int* hip_pHipDevices, unsigned int hip_hipDeviceCount, int hip_deviceList) {
+  const ApiCall api("hipGLGetDevices", count, hip_pHipDevices, hip_hipDeviceCount, hip_deviceList);
   if (!count) return record(state(), hipErrorInvalidValue);
   *count = 0;
   return record(state(), hipErrorNoDevice);
 }
-hipError_t hipGraphicsGLRegisterBuffer(void**, unsigned int, unsigned int) {
-  const ApiCall api("hipGraphicsGLRegisterBuffer");
+hipError_t hipGraphicsGLRegisterBuffer(void** hip_resource, unsigned int hip_buffer, unsigned int hip_flags) {
+  const ApiCall api("hipGraphicsGLRegisterBuffer", hip_resource, hip_buffer, hip_flags);
   return record(state(), hipErrorInvalidValue);
 }
-hipError_t hipGraphicsGLRegisterImage(void**, unsigned int, unsigned int, unsigned int) {
-  const ApiCall api("hipGraphicsGLRegisterImage");
+hipError_t hipGraphicsGLRegisterImage(void** hip_resource, unsigned int hip_image, unsigned int hip_target, unsigned int hip_flags) {
+  const ApiCall api("hipGraphicsGLRegisterImage", hip_resource, hip_image, hip_target, hip_flags);
   return record(state(), hipErrorInvalidValue);
 }
-hipError_t hipGraphicsMapResources(int, void**, hipStream_t) {
-  const ApiCall api("hipGraphicsMapResources");
+hipError_t hipGraphicsMapResources(int hip_count, void** hip_resources, hipStream_t hip_stream) {
+  const ApiCall api("hipGraphicsMapResources", hip_count, hip_resources, hip_stream);
   return record(state(), hipErrorUnknown);
 }
-hipError_t hipGraphicsResourceGetMappedPointer(void**, size_t*, void*) {
-  const ApiCall api("hipGraphicsResourceGetMappedPointer");
+hipError_t hipGraphicsResourceGetMappedPointer(void** hip_devPtr, size_t* hip_size, void* hip_resource) {
+  const ApiCall api("hipGraphicsResourceGetMappedPointer", hip_devPtr, hip_size, hip_resource);
   return record(state(), hipErrorUnknown);
 }
-hipError_t hipGraphicsUnmapResources(int, void**, hipStream_t) {
-  const ApiCall api("hipGraphicsUnmapResources");
+hipError_t hipGraphicsUnmapResources(int hip_count, void** hip_resources, hipStream_t hip_stream) {
+  const ApiCall api("hipGraphicsUnmapResources", hip_count, hip_resources, hip_stream);
   return record(state(), hipErrorInvalidHandle);
 }
-hipError_t hipGraphicsUnregisterResource(void*) {
-  const ApiCall api("hipGraphicsUnregisterResource");
+hipError_t hipGraphicsUnregisterResource(void* hip_resource) {
+  const ApiCall api("hipGraphicsUnregisterResource", hip_resource);
   return record(state(), hipErrorInvalidValue);
 }
 
@@ -7044,7 +7811,7 @@ hipError_t hipGraphicsUnregisterResource(void*) {
 // an IPC handle's does, keeping its address); shared virtual memory is one
 // already. Either imports as memory of its own (hipMemImportFromShareableHandle).
 hipError_t hipMemGetHandleForAddressRange(void* handle, void* ptr, size_t size, int type, unsigned long long flags) {
-  const ApiCall api("hipMemGetHandleForAddressRange");
+  const ApiCall api("hipMemGetHandleForAddressRange", handle, ptr, size, type, flags);
   settle_before_sharing(ptr);   // a device allocation may move into a file
   State& s = state();
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -7168,7 +7935,7 @@ extern "C" {
 // gets wrong about its arguments is still refused as ROCm's HIP refuses it,
 // before that.
 hipError_t hipImportExternalMemory(void** out, const void* desc) {
-  const ApiCall api("hipImportExternalMemory");
+  const ApiCall api("hipImportExternalMemory", out, desc);
   if (!out || !desc) return record(state(), hipErrorInvalidValue);
   const int type = *static_cast<const int*>(desc);
   const auto size = *reinterpret_cast<const unsigned long long*>(static_cast<const uint8_t*>(desc) + 24);
@@ -7177,33 +7944,33 @@ hipError_t hipImportExternalMemory(void** out, const void* desc) {
   return record(state(), hipErrorNotSupported);
 }
 hipError_t hipExternalMemoryGetMappedBuffer(void** ptr, void* mem, const void* desc) {
-  const ApiCall api("hipExternalMemoryGetMappedBuffer");
+  const ApiCall api("hipExternalMemoryGetMappedBuffer", ptr, mem, desc);
   (void)ptr, (void)mem, (void)desc;
   return record(state(), hipErrorInvalidValue);   // there is no external memory to map
 }
-hipError_t hipDestroyExternalMemory(void*) {
-  const ApiCall api("hipDestroyExternalMemory");
+hipError_t hipDestroyExternalMemory(void* hip_extMem) {
+  const ApiCall api("hipDestroyExternalMemory", hip_extMem);
   return record(state(), hipErrorInvalidValue);
 }
 hipError_t hipImportExternalSemaphore(void** out, const void* desc) {
-  const ApiCall api("hipImportExternalSemaphore");
+  const ApiCall api("hipImportExternalSemaphore", out, desc);
   if (!out || !desc) return record(state(), hipErrorInvalidValue);
   const int type = *static_cast<const int*>(desc);
   if (type < 1 || type > 10) return record(state(), hipErrorInvalidValue);
   return record(state(), hipErrorNotSupported);
 }
-hipError_t hipSignalExternalSemaphoresAsync(const void* sems, const void* params, unsigned int, hipStream_t) {
-  const ApiCall api("hipSignalExternalSemaphoresAsync");
+hipError_t hipSignalExternalSemaphoresAsync(const void* sems, const void* params, unsigned int hip_numExtSems, hipStream_t hip_stream) {
+  const ApiCall api("hipSignalExternalSemaphoresAsync", sems, params, hip_numExtSems, hip_stream);
   (void)sems, (void)params;   // no semaphore can have been imported: any array is the wrong value
   return record(state(), hipErrorInvalidValue);
 }
-hipError_t hipWaitExternalSemaphoresAsync(const void* sems, const void* params, unsigned int, hipStream_t) {
-  const ApiCall api("hipWaitExternalSemaphoresAsync");
+hipError_t hipWaitExternalSemaphoresAsync(const void* sems, const void* params, unsigned int hip_numExtSems, hipStream_t hip_stream) {
+  const ApiCall api("hipWaitExternalSemaphoresAsync", sems, params, hip_numExtSems, hip_stream);
   (void)sems, (void)params;   // no semaphore can have been imported: any array is the wrong value
   return record(state(), hipErrorInvalidValue);
 }
-hipError_t hipDestroyExternalSemaphore(void*) {
-  const ApiCall api("hipDestroyExternalSemaphore");
+hipError_t hipDestroyExternalSemaphore(void* hip_extSem) {
+  const ApiCall api("hipDestroyExternalSemaphore", hip_extSem);
   return record(state(), hipErrorInvalidValue);
 }
 
@@ -7214,7 +7981,7 @@ hipError_t hipDestroyExternalSemaphore(void*) {
 // naming the calling thread's own default stream (see "Stream order") rather
 // than the legacy one. A synchronous call is synchronous on that stream.
 hipError_t hipMemcpy_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpy_spt");
+  const ApiCall api("hipMemcpy_spt", dst, src, bytes, kind);
   return record(state(), copy_in_order(dst, src, bytes, kind, spt(nullptr), false));
 }
 hipError_t hipMemcpyAsync_spt(void* dst, const void* src, size_t bytes, hipMemcpyKind kind, hipStream_t stream) {
@@ -7222,7 +7989,7 @@ hipError_t hipMemcpyAsync_spt(void* dst, const void* src, size_t bytes, hipMemcp
 }
 hipError_t hipMemcpy2D_spt(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
                            hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpy2D_spt");
+  const ApiCall api("hipMemcpy2D_spt", dst, dpitch, src, spitch, width, height, kind);
   return record(state(), copy_in_order(dst, src, width, kind, spt(nullptr), false, height, dpitch, spitch));
 }
 hipError_t hipMemcpy2DAsync_spt(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width,
@@ -7231,11 +7998,11 @@ hipError_t hipMemcpy2DAsync_spt(void* dst, size_t dpitch, const void* src, size_
 }
 hipError_t hipMemcpyToSymbol_spt(const void* symbol, const void* src, size_t bytes, size_t offset,
                                  hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpyToSymbol_spt");
+  const ApiCall api("hipMemcpyToSymbol_spt", symbol, src, bytes, offset, kind);
   return copy_symbol(true, symbol, const_cast<void*>(src), bytes, offset, kind, spt(nullptr), false);
 }
 hipError_t hipMemcpyFromSymbol_spt(void* dst, const void* symbol, size_t bytes, size_t offset, hipMemcpyKind kind) {
-  const ApiCall api("hipMemcpyFromSymbol_spt");
+  const ApiCall api("hipMemcpyFromSymbol_spt", dst, symbol, bytes, offset, kind);
   return copy_symbol(false, symbol, dst, bytes, offset, kind, spt(nullptr), false);
 }
 hipError_t hipMemcpyToSymbolAsync_spt(const void* symbol, const void* src, size_t bytes, size_t offset,
@@ -7247,7 +8014,7 @@ hipError_t hipMemcpyFromSymbolAsync_spt(void* dst, const void* symbol, size_t by
   return hipMemcpyFromSymbolAsync(dst, symbol, bytes, offset, kind, spt(stream));
 }
 hipError_t hipMemset_spt(void* dst, int value, size_t bytes) {
-  const ApiCall api("hipMemset_spt");
+  const ApiCall api("hipMemset_spt", dst, value, bytes);
   const uint8_t byte = static_cast<uint8_t>(value);
   return record(state(), fill_in_order(dst, &byte, 1, bytes, spt(nullptr), false));
 }
@@ -7336,7 +8103,7 @@ const Loaded* load(int ordinal, const void* bytes, size_t size, std::string* why
   }
   try {
     auto m = std::make_unique<Loaded>();
-    m->object = load_code_object(std::string(static_cast<const char*>(bytes), size), "the code object");
+    m->object = load_code_object(std::string_view(static_cast<const char*>(bytes), size), "the code object");
     m->host_image = m->object.image;   // place() gives up the object's own copy
     vgpu::runtime::Device& d = s.rt->device(ordinal);
     place(*m, d.memory());
@@ -7371,7 +8138,7 @@ const std::vector<uint8_t>& host_image(const Loaded* m) { return m->host_image; 
 uint64_t code_base(const Loaded* m) { return m->code_base; }
 
 bool run(int ordinal, const Loaded* m, const Kernel& k, const uint32_t grid[3], const uint32_t group_size[3],
-         uint32_t dynamic_lds, uint64_t kernarg, bool cooperative, std::string* why) {
+         uint32_t dynamic_lds, uint64_t kernarg, bool cooperative, std::string* why, uint32_t private_segment) {
   State& s = state();
   uint32_t groups[3];
   for (int i = 0; i < 3; ++i) groups[i] = group_size[i] ? (grid[i] + group_size[i] - 1) / group_size[i] : 0;
@@ -7389,6 +8156,7 @@ bool run(int ordinal, const Loaded* m, const Kernel& k, const uint32_t grid[3], 
   job.kernarg_at = kernarg;
   for (int i = 0; i < 3; ++i) job.grid_items[i] = grid[i] % group_size[i] ? grid[i] : 0;
   job.kernel_limits = false;   // a packet goes to the hardware as it is
+  job.private_segment = private_segment;   // (and its private_segment_size is what the packet processor reserves)
   const hipError_t e = run_launch(job);
   if (e != hipSuccess && why) *why = "the kernel " + k.name + " failed";
   return e == hipSuccess;
@@ -7441,6 +8209,7 @@ void* ipc_attach(uint32_t pid, uint32_t serial, uint64_t size, int device, std::
     return *why = e.what(), nullptr;
   }
   g_ipc_open[p] = d;
+  g_ipc_open_size[reinterpret_cast<uint64_t>(p)] = size;
   s.ipc_mapped.insert(d);
   return p;
 }
@@ -7450,6 +8219,7 @@ bool ipc_detach(void* ptr) {
   const auto it = g_ipc_open.find(ptr);
   if (it == g_ipc_open.end()) return false;
   s.rt->device(it->second).memory().abandon(reinterpret_cast<uint64_t>(ptr));
+  g_ipc_open_size.erase(reinterpret_cast<uint64_t>(ptr));
   g_ipc_open.erase(it);
   return true;
 }
@@ -7547,4 +8317,75 @@ hipError_t vgpu_own_hipMemExportToShareableHandle(void* out, void* handle, int t
 hipError_t vgpu_own_hipMemImportFromShareableHandle(void** handle, void* os_handle, int type) __attribute__((alias("hipMemImportFromShareableHandle"), visibility("hidden")));
 hipError_t vgpu_own_hipMemRetainAllocationHandle(void** handle, void* addr) __attribute__((alias("hipMemRetainAllocationHandle"), visibility("hidden")));
 hipError_t vgpu_own_hipMemGetAllocationPropertiesFromHandle(vgpu::amd::abi::MemAllocationProp* prop, void* handle) __attribute__((alias("hipMemGetAllocationPropertiesFromHandle"), visibility("hidden")));
+}
+
+// ---- Calls of ROCm releases newer than the ones this models ----------------
+//
+// ROCm 7.2.1 and later, the new stream (7.14, TheRock) and ROCm 10 add HIP
+// calls: green contexts and device resources (hip_7.14), kernel and library
+// handles, memory-pool getters, batched prefetch and discard, cluster
+// occupancy. A program that binds one fails to load without the name, and
+// one that only links against the new header's library without calling it
+// fails without the version node (amd/src/libamdhip64.map declares both).
+// None of these is modelled: each answers hipErrorNotSupported, and a call
+// takes no arguments here because the x86-64 ABI lets a callee ignore them.
+// docs/rocm-newer-releases.md lists them, and the symbol test
+// (amd/tests/e2e/run_hip_new_symbols.sh) keeps the list and the library the
+// same.
+extern "C" {
+#define VGPU_HIP_NOT_YET(name) \
+  hipError_t name() { return refused(#name, "ROCm releases newer than 7.2.0 added it, and it is not modelled"); }
+VGPU_HIP_NOT_YET(hipDevResourceGenerateDesc)
+VGPU_HIP_NOT_YET(hipDevSmResourceSplit)
+VGPU_HIP_NOT_YET(hipDevSmResourceSplitByCount)
+VGPU_HIP_NOT_YET(hipDeviceFlushGPUDirectRDMAWrites)
+VGPU_HIP_NOT_YET(hipDeviceGetDevResource)
+VGPU_HIP_NOT_YET(hipDeviceGetExecutionCtx)
+VGPU_HIP_NOT_YET(hipDeviceGetLuid)
+VGPU_HIP_NOT_YET(hipDrvMemDiscardAndPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipDrvMemDiscardBatchAsync)
+VGPU_HIP_NOT_YET(hipExecutionCtxDestroy)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetDevResource)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetDevice)
+VGPU_HIP_NOT_YET(hipExecutionCtxGetId)
+VGPU_HIP_NOT_YET(hipExecutionCtxRecordEvent)
+VGPU_HIP_NOT_YET(hipExecutionCtxStreamCreate)
+VGPU_HIP_NOT_YET(hipExecutionCtxSynchronize)
+VGPU_HIP_NOT_YET(hipExecutionCtxWaitEvent)
+VGPU_HIP_NOT_YET(hipExtDisableLogging)
+VGPU_HIP_NOT_YET(hipExtEnableLogging)
+VGPU_HIP_NOT_YET(hipExtSetLoggingParams)
+VGPU_HIP_NOT_YET(hipExternalMemoryGetMappedMipmappedArray)
+VGPU_HIP_NOT_YET(hipGetProcAddress_spt)
+VGPU_HIP_NOT_YET(hipGreenCtxCreate)
+VGPU_HIP_NOT_YET(hipInitDevice)
+VGPU_HIP_NOT_YET(hipKernelGetAttribute)
+VGPU_HIP_NOT_YET(hipKernelGetFunction)
+VGPU_HIP_NOT_YET(hipKernelGetLibrary)
+VGPU_HIP_NOT_YET(hipKernelGetName)
+VGPU_HIP_NOT_YET(hipKernelGetParamInfo)
+VGPU_HIP_NOT_YET(hipKernelSetAttribute)
+VGPU_HIP_NOT_YET(hipKernelSetAttributeForDevice)
+VGPU_HIP_NOT_YET(hipLibraryEnumerateKernels)
+VGPU_HIP_NOT_YET(hipLibraryGetGlobal)
+VGPU_HIP_NOT_YET(hipLibraryGetManaged)
+VGPU_HIP_NOT_YET(hipLibraryGetModule)
+VGPU_HIP_NOT_YET(hipMemDiscardAndPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipMemDiscardBatchAsync)
+VGPU_HIP_NOT_YET(hipMemGetDefaultMemPool)
+VGPU_HIP_NOT_YET(hipMemGetMemPool)
+VGPU_HIP_NOT_YET(hipMemPrefetchBatchAsync)
+VGPU_HIP_NOT_YET(hipMemSetMemPool)
+VGPU_HIP_NOT_YET(hipMipmappedArrayGetMemoryRequirements)
+VGPU_HIP_NOT_YET(hipModuleEnumerateFunctions)
+VGPU_HIP_NOT_YET(hipOccupancyAvailableDynamicSMemPerBlock)
+VGPU_HIP_NOT_YET(hipOccupancyMaxActiveClusters)
+VGPU_HIP_NOT_YET(hipOccupancyMaxPotentialClusterSize)
+VGPU_HIP_NOT_YET(hipProfilerDisableExt)
+VGPU_HIP_NOT_YET(hipProfilerEnableExt)
+VGPU_HIP_NOT_YET(hipProfilerGetRecordsExt)
+VGPU_HIP_NOT_YET(hipProfilerRegisterChunkCallbackExt)
+VGPU_HIP_NOT_YET(hipStreamCopyAttributes)
+VGPU_HIP_NOT_YET(hipStreamGetDevResource)
+#undef VGPU_HIP_NOT_YET
 }

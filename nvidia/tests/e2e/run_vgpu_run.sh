@@ -45,6 +45,8 @@ check "--print-env shows what would be set" "VGPU_RACE=1" -- \
 # RPATH to NVIDIA's -- gets every CUDA library the shim carries preloaded.
 pre_env="$("$vgpu" run --gpu nvidia/a10 --preload --print-env /bin/true 2>&1)"
 check "--preload of a program naming no CUDA library preloads the driver" "/libcuda.so.1" -- echo "$pre_env"
+# The help names the tag that needs --preload: only the older DT_RPATH outranks LD_LIBRARY_PATH, not DT_RUNPATH.
+check "--help says --preload is for a DT_RPATH" "carries a DT_RPATH" -- "$vgpu" run --help
 check "... and the runtime" "/libcudart.so." -- echo "$pre_env"
 if [[ -e "$build/shim/libcudnn.so.9" ]]; then
   check "... and cuDNN" "/libcudnn.so.9" -- echo "$pre_env"
@@ -147,6 +149,14 @@ CU
       echo "FAIL DT_RPATH not caught: $out"
       fails=$((fails + 1))
     fi
+    # --print-env, which runs nothing, gives the same advice and names the same tag.
+    out="$("$vgpu" run --gpu nvidia/a10 --print-env "$work/rpath" 2>&1)"
+    if [[ "$out" == *"the program has a DT_RPATH; --preload may be required"* ]]; then
+      echo "PASS --print-env advises --preload for a DT_RPATH"
+    else
+      echo "FAIL --print-env gave no DT_RPATH advice: $out"
+      fails=$((fails + 1))
+    fi
     # And --preload gets past it, which is the advice the warning gives.
     #
     # Not under a sanitizer: LD_PRELOAD entries load before the program's own
@@ -179,6 +189,16 @@ if [[ -x "$ptxas" ]]; then
     env TRITON_PTXAS_PATH=/opt/mine/ptxas "$vgpu" run --quiet --gpu nvidia/a10 /bin/sh -c 'echo TRITON_PTXAS_PATH=$TRITON_PTXAS_PATH'
   check "vgpu-ptxas reports a toolkit release, which Triton parses" "release 12.8" -- \
     env VGPU_PTXAS_VERSION=12.8 "$ptxas" --version
+  # A toolkit newer than the PTX the front end reads is reported at the cap, so
+  # Triton emits PTX .version 9.5 rather than one cuModuleLoadData refuses.
+  mkdir -p "$work/newcuda" "$work/oldcuda"
+  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 13.6, V13.6.20"\n' > "$work/newcuda/ptxas"
+  printf '#!/bin/sh\necho "ptxas: NVIDIA (R) Ptx optimizing assembler"\necho "Cuda compilation tools, release 12.8, V12.8.93"\n' > "$work/oldcuda/ptxas"
+  chmod +x "$work/newcuda/ptxas" "$work/oldcuda/ptxas"
+  check "a toolkit past the PTX the front end reads is reported at the cap" "release 13.5, V13.5" -- \
+    env PATH="$work/newcuda:$PATH" "$ptxas" --version
+  check "an older toolkit is reported as it is" "release 12.8, V12.8.93" -- \
+    env PATH="$work/oldcuda:$PATH" "$ptxas" --version
   printf '.version 8.0\n.target sm_80\n' > "$work/k.ptx"
   if "$ptxas" -lineinfo -v --opt-level 3 --gpu-name=sm_120a "$work/k.ptx" -o "$work/k.cubin" &&
      cmp -s <(cat "$work/k.ptx"; printf '\0') "$work/k.cubin"; then

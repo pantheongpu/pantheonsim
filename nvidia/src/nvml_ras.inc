@@ -17,7 +17,7 @@ vgpu::ras::State read_ras(const vgpu::telemetry::DeviceSample& d) {
   }
 }
 
-unsigned long long now_us() {
+unsigned long long ras_now_us() {
   return static_cast<unsigned long long>(
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 }
@@ -57,7 +57,7 @@ std::vector<RetiredPage> retired_pages(const vgpu::telemetry::DeviceSample& d) {
   for (int cause = 0; cause < 2; ++cause)
     while (have[cause] < want[cause] && out.size() < 4096) {
       const unsigned long long k = out.size() + 1;
-      out.push_back({((h + k * 0x9e3779b97f4a7c15ull) % pages) * 4096, now_us(), cause});
+      out.push_back({((h + k * 0x9e3779b97f4a7c15ull) % pages) * 4096, ras_now_us(), cause});
       ++have[cause];
       grew = true;
     }
@@ -101,42 +101,10 @@ nvmlReturn_t retired_pages_common(nvmlDevice_t device, nvmlPageRetirementCause_t
 
 }  // namespace
 
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetRetiredPages(nvmlDevice_t device, nvmlPageRetirementCause_t cause,
-                                                   unsigned int* pageCount, unsigned long long* addresses) {
-  return retired_pages_common(device, cause, pageCount, addresses, nullptr);
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetRetiredPages_v2(nvmlDevice_t device, nvmlPageRetirementCause_t cause,
-                                                      unsigned int* pageCount, unsigned long long* addresses,
-                                                      unsigned long long* timestamps) {
-  return retired_pages_common(device, cause, pageCount, addresses, timestamps);
-}
-// Pending until the next driver load completes the retirement (vgpu/ras.hpp).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetRetiredPagesPendingStatus(nvmlDevice_t device, nvmlEnableState_t* isPending) {
-  NVML_DEV(device);
-  NVML_ARG(isPending);
-  if (d->memory_retirement != 1) return NVML_ERROR_NOT_SUPPORTED;
-  *isPending = read_ras(*d).lifetime.retired_pending ? NVML_FEATURE_ENABLED : NVML_FEATURE_DISABLED;
-  return NVML_SUCCESS;
-}
-
 /* ---- row remapping (HBM cards) ---- */
 
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetRemappedRows(nvmlDevice_t device, unsigned int* corrRows,
-                                                   unsigned int* uncRows, unsigned int* isPending,
-                                                   unsigned int* failureOccurred) {
-  NVML_DEV(device);
-  if (!corrRows || !uncRows || !isPending || !failureOccurred) return NVML_ERROR_INVALID_ARGUMENT;
-  if (d->memory_retirement != 2) return NVML_ERROR_NOT_SUPPORTED;   // the card (GDDR, no ECC): NOT_SUPPORTED
-  const vgpu::ras::Counters c = read_ras(*d).lifetime;
-  *corrRows = static_cast<unsigned>(c.rows_correctable);
-  *uncRows = static_cast<unsigned>(c.rows_uncorrectable);
-  *isPending = c.rows_pending ? 1 : 0;
-  *failureOccurred = c.rows_failure ? 1 : 0;
-  return NVML_SUCCESS;
-}
 // How many banks have each degree of remapping headroom. A part's bank count is
 // not in any datasheet this project uses, so there is no histogram to give.
-VGPU_NVML_NS_DEV(nvmlDeviceGetRowRemapperHistogram, device, (nvmlDevice_t device, nvmlRowRemapperHistogramValues_t*))
 #if defined(VGPU_NVML_13_0)
 // TPC and channel repair: the card (Ampere) answers nothing pending, and nothing
 // here ever needs repair. Turing has no such repair.
@@ -165,32 +133,6 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetUnrepairableMemoryFlag_v1(nvmlDevice_t dev
 
 /* ---- ECC ---- */
 
-// The mode a card ships in (the profile's: on for a card with ECC); only a card
-// with ECC has one.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDefaultEccMode(nvmlDevice_t device, nvmlEnableState_t* defaultMode) {
-  NVML_DEV(device);
-  NVML_ARG(defaultMode);
-  if (!d->ecc_enabled) return NVML_ERROR_NOT_SUPPORTED;
-  *defaultMode = NVML_FEATURE_ENABLED;
-  return NVML_SUCCESS;
-}
-// The deprecated by-location counts: L1, L2, device memory, register file.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDetailedEccErrors(nvmlDevice_t device, nvmlMemoryErrorType_t errorType,
-                                                        nvmlEccCounterType_t counterType,
-                                                        nvmlEccErrorCounts_t* eccCounts) {
-  NVML_DEV(device);
-  const int et = static_cast<int>(errorType), ct = static_cast<int>(counterType);
-  if (!eccCounts || et < 0 || et > 1 || ct < 0 || ct > 1) return NVML_ERROR_INVALID_ARGUMENT;
-  if (!d->ecc_enabled) return NVML_ERROR_NOT_SUPPORTED;
-  const vgpu::ras::State st = read_ras(*d);
-  const vgpu::ras::Counters& c = ct == 1 ? st.lifetime : st.since_load;
-  using L = vgpu::ras::Location;
-  eccCounts->l1Cache = c.ecc[et][static_cast<int>(L::L1Cache)];
-  eccCounts->l2Cache = c.ecc[et][static_cast<int>(L::L2Cache)];
-  eccCounts->deviceMemory = c.ecc[et][static_cast<int>(L::DeviceMemory)];
-  eccCounts->registerFile = c.ecc[et][static_cast<int>(L::RegisterFile)];
-  return NVML_SUCCESS;
-}
 #if defined(VGPU_NVML_12_4)
 // SRAM ECC error status (Ampere and newer): the counts of the on-chip memories,
 // aggregate and since the driver loaded. The card answers all zeros, a GeForce
@@ -366,7 +308,7 @@ std::vector<AcctRecord> acct_sync(const vgpu::telemetry::DeviceSample& d, int cl
         if (d.procs[i].pid == r.pid) alive = true;
       if (r.running && !alive) r.running = false;   // finished: its last sighting stands as its end
     }
-    const unsigned long long now = now_us();
+    const unsigned long long now = ras_now_us();
     for (unsigned i = 0; i < d.proc_count; ++i) {
       AcctRecord* mine = nullptr;
       for (AcctRecord& r : recs)
@@ -405,57 +347,6 @@ std::vector<AcctRecord> acct_sync(const vgpu::telemetry::DeviceSample& d, int cl
 
 }  // namespace
 
-// The driver keeps 4000 records (the card answers 4000).
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingBufferSize(nvmlDevice_t device, unsigned int* bufferSize) {
-  NVML_DEV(device);
-  NVML_ARG(bufferSize);
-  *bufferSize = 4000;
-  return NVML_SUCCESS;
-}
-// Off by default, as on the card.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingMode(nvmlDevice_t device, nvmlEnableState_t* mode) {
-  NVML_DEV(device);
-  NVML_ARG(mode);
-  *mode = accounting_on(*d) ? NVML_FEATURE_ENABLED : NVML_FEATURE_DISABLED;
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingPids(nvmlDevice_t device, unsigned int* count, unsigned int* pids) {
-  NVML_DEV(device);
-  NVML_ARG(count);
-  // Measured: with accounting off the card answers an empty list, not
-  // NOT_SUPPORTED as nvml.h says.
-  const std::vector<AcctRecord> recs = accounting_on(*d) ? acct_sync(*d) : std::vector<AcctRecord>{};
-  const unsigned have = static_cast<unsigned>(recs.size());
-  // Measured: the sizing call (a NULL list) is INSUFFICIENT_SIZE with the count,
-  // as nvml.h documents, and so is any list the records do not fit.
-  if (!pids || *count < have) {
-    *count = have;
-    return NVML_ERROR_INSUFFICIENT_SIZE;
-  }
-  for (unsigned i = 0; i < have; ++i) pids[i] = recs[i].pid;
-  *count = have;
-  return NVML_SUCCESS;
-}
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingStats(nvmlDevice_t device, unsigned int pid,
-                                                      nvmlAccountingStats_t* stats) {
-  NVML_DEV(device);
-  NVML_ARG(stats);
-  // Measured: with accounting off no pid is found.
-  if (!accounting_on(*d)) return NVML_ERROR_NOT_FOUND;
-  const std::vector<AcctRecord> recs = acct_sync(*d);
-  for (auto it = recs.rbegin(); it != recs.rend(); ++it) {   // a reused pid reports its latest process
-    if (it->pid != pid) continue;
-    std::memset(stats, 0, sizeof *stats);
-    stats->gpuUtilization = static_cast<unsigned>(NVML_VALUE_NOT_AVAILABLE);
-    stats->memoryUtilization = static_cast<unsigned>(NVML_VALUE_NOT_AVAILABLE);
-    stats->maxMemoryUsage = it->max_mem;
-    stats->startTime = it->start_us;
-    stats->isRunning = it->running ? 1 : 0;
-    stats->time = it->running ? 0 : (it->last_us - it->start_us) / 1000;
-    return NVML_SUCCESS;
-  }
-  return NVML_ERROR_NOT_FOUND;   // measured: a pid the GPU never saw
-}
 // Used by the setters (nvml_set.inc): forget every record.
 namespace {
 void accounting_clear(const vgpu::telemetry::DeviceSample& d, bool finished_only) {
@@ -598,7 +489,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSamples(nvmlDevice_t device, nvmlSamplingT
     case 8: if (!has_jpeg(*d)) return NVML_ERROR_NOT_SUPPORTED; break;
     default: if (!has_ofa(*d)) return NVML_ERROR_NOT_SUPPORTED; break;
   }
-  const unsigned long long now = now_us();
+  const unsigned long long now = ras_now_us();
   *sampleValType = NVML_VALUE_TYPE_UNSIGNED_INT;
   if (lastSeenTimeStamp >= now) {
     *sampleCount = 0;

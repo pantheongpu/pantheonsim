@@ -1,0 +1,2 @@
+simd_lane_forms sm_89 rc=0 PASS (card, sm_89, 60 lines, simd_lane_forms.rtx3060.txt)
+float_half_forms sm_89 rc=0 PASS (card, sm_89, 169 lines, float_half_forms.rtx3060.txt)

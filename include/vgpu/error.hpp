@@ -27,14 +27,19 @@ enum class Err {
   UninitializedRegister,  // kernel read a register before writing it
   DataRace,               // two warps reached the same shared word unordered
   Trap,                   // kernel executed "trap": an unreachable path
+  IllegalInstruction,     // an instruction the hardware refuses to run: a *.sync with the thread outside its member mask
   DeviceAssert,           // a device-side assert() failed, with its own message
-  LaunchConfig,           // grid/block/shared config violates profile limits
+  LaunchConfig,           // grid/block/shared config violates profile limits (cudaErrorInvalidValue, as an RTX 3060's 13.0 runtime and driver)
+  LaunchResources,        // the block needs more registers than a multiprocessor has (cudaErrorLaunchOutOfResources, 701)
+  LaunchCluster,          // a thread-block cluster the launch or the part cannot have (cudaErrorInvalidClusterSize, 912)
   ExecLimit,              // step budget exceeded (likely infinite loop)
   EccUncorrectable,       // an uncorrectable ECC error in device memory (vgpu fault arm)
   DeviceLost,             // the GPU has fallen off the bus (vgpu fault lose)
   NotFound,               // module/function lookup failure
   Unsupported,            // unimplemented runtime feature
   Internal,               // invariant violation in the emulator itself
+  PtxVersion,             // a .version newer than the driver's PTX compiler takes (CUDA_ERROR_UNSUPPORTED_PTX_VERSION, 222)
+  InvalidImage,           // text the driver does not recognise as PTX or a binary (CUDA_ERROR_INVALID_IMAGE, 200)
 };
 
 const char* err_name(Err e);

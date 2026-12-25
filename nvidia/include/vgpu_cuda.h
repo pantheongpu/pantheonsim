@@ -39,6 +39,7 @@ typedef enum cudaError_enum {
   CUDA_ERROR_INVALID_HANDLE = 400,
   CUDA_ERROR_ECC_UNCORRECTABLE = 214,
   CUDA_ERROR_INVALID_PTX = 218,
+  CUDA_ERROR_UNSUPPORTED_PTX_VERSION = 222,
   CUDA_ERROR_NOT_FOUND = 500,
   CUDA_ERROR_ILLEGAL_ADDRESS = 700,
   CUDA_ERROR_ILLEGAL_INSTRUCTION = 715,
@@ -54,6 +55,7 @@ typedef enum cudaError_enum {
   CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED = 713,
   CUDA_ERROR_NOT_SUPPORTED = 801,
   CUDA_ERROR_UNKNOWN = 999,
+  CUDA_ERROR_DEINITIALIZED = 4,   // every call once exit() has torn the driver down (#646)
 } CUresult;
 
 typedef int CUdevice;
@@ -65,6 +67,7 @@ typedef unsigned long long CUdeviceptr;
 typedef struct CUipcEventHandle_st { char reserved[VGPU_CU_IPC_HANDLE_SIZE]; } CUipcEventHandle;
 typedef struct CUipcMemHandle_st { char reserved[VGPU_CU_IPC_HANDLE_SIZE]; } CUipcMemHandle;
 typedef struct CUctx_st* CUcontext;
+typedef struct CUgreenCtx_st* CUgreenCtx;
 typedef struct CUmod_st* CUmodule;
 typedef struct CUfunc_st* CUfunction;
 typedef struct CUstream_st* CUstream;

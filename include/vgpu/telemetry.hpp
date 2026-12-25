@@ -27,6 +27,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 #include <string>
 
@@ -35,8 +36,12 @@
 namespace vgpu::telemetry {
 
 inline constexpr uint32_t kMagic = 0x56475054;  // "VGPT"
-inline constexpr uint32_t kVersion = 4;  // 2: reliability and link; 3: clock-event reasons;
-                                         // 4: the link's maximum apart from its current state
+inline constexpr uint32_t kVersion = 8;  // 2: reliability and link; 3: clock-event reasons;
+                                         // 4: the link's maximum apart from its current state;
+                                         // 5: NVLink generation and link count;
+                                         // 6: the framebuffer the driver keeps for itself;
+                                         // 7: whether two of these devices have a peer path;
+                                         // 8: the bytes of peer copies between each pair (NVLink traffic, #787)
 inline constexpr int kMaxDevices = 16;
 inline constexpr int kMaxProcs = 8;
 
@@ -86,13 +91,35 @@ struct DeviceSample {
   uint32_t pcie_width;              // (`vgpu fault link`, applied by ras::apply_link)
   uint32_t pcie_gen_max;            // profile: the link real cards most often run at
   uint32_t pcie_width_max;
+  uint32_t nvlink_version;          // profile: NVLink generation (3 = A100, 4 = H100), 0 none
+  uint32_t nvlink_count;            // profile: links on the card's data sheet, 0 none
+  uint32_t peer_access;             // profile: 1 when two of these can reach each other's memory (CudaClass)
   // Clock-event reasons injected with `vgpu fault throttle`, NVML's bits. Set
   // when a reading is taken (ras::apply_throttle), never by a publisher.
   uint64_t clock_event_reasons;
+  // The part of vram_total_bytes the driver sets aside for itself (profile): NVML counts it in the
+  // total, and not in what is free or used. ECC and page tables, as on a card.
+  uint64_t vram_reserved_bytes;
+
+  // Peer traffic (a copy between two devices with peer access enabled between them, and the loads, stores and atomics a
+  // kernel makes through a peer pointer), by the other device's ordinal on the machine: the bytes this device sent to it
+  // and received from it. REAL counts of the bytes moved; whether a
+  // pair's copies went over NVLink, and over which links, is decided where they are read (vgpu/nvlink_traffic.hpp).
+  uint64_t peer_tx_bytes[kMaxDevices];
+  uint64_t peer_rx_bytes[kMaxDevices];
 
   uint32_t proc_count;
   ProcSample procs[kMaxProcs];
 };
+
+// Links joining two devices of one profile that names its NVLinks (an HGX board's NVSwitch reaches every GPU
+// of the board by all of its links): the profile's count, else 0. Two different profiles, or a profile
+// without NVLinks, have none. The profile's data-sheet count, not a measured topology.
+inline uint32_t nvlink_pair_links(const DeviceSample& a, const DeviceSample& b) {
+  if (a.nvlink_count == 0 || a.nvlink_count != b.nvlink_count || a.nvlink_version != b.nvlink_version) return 0;
+  if (a.pci_device_id != b.pci_device_id || std::strcmp(a.name, b.name) != 0) return 0;
+  return a.nvlink_count;
+}
 
 struct Shared {
   uint32_t magic;
@@ -134,10 +161,14 @@ class Publisher {
   // Called by the runtime as work happens.
   void note_memory(uint32_t ordinal, uint64_t used_bytes);
   void note_kernel(uint32_t ordinal, double seconds_busy);
-  void note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy);
+  // `now_ns`, when the caller has just read the steady clock (the one now_ns() in telemetry.cpp reads, in
+  // nanoseconds since its epoch), saves reading it again here.
+  void note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now_ns = -1);
+  // A peer copy of `bytes` from device `src` to device `dst` (machine ordinals): counted once for each side.
+  void note_peer_copy(uint32_t src, uint32_t dst, uint64_t bytes);
   // Recomputes the derived (synthetic) columns from real activity. Cheap;
-  // called on every update and by observers' liveness checks.
-  void refresh(uint32_t ordinal);
+  // called on every update and by observers' liveness checks. `now_ns` as above.
+  void refresh(uint32_t ordinal, int64_t now_ns = -1);
 
  private:
   // Per-device integration state. Owned by the Publisher rather than kept in a
@@ -153,12 +184,15 @@ class Publisher {
     bool primed = false;
   };
 
+  // refresh() with writers_ held (the note_* calls update and refresh under one lock).
+  void refresh_locked(uint32_t ordinal, int64_t now_ns);
   void begin_update();
-  void end_update();
+  // Stamps the segment with `now_ns` (or the clock, if -1) and returns the stamp.
+  int64_t end_update(int64_t now_ns = -1);
   // One writer at a time: kernels and copies on different streams finish on
   // different threads, and each updates the segment's counters and the seqlock
-  // around them. Recursive, since the writers refresh as they go.
-  std::recursive_mutex writers_;
+  // around them. Not recursive: the writers refresh as they go, through refresh_locked.
+  std::mutex writers_;
   Shared* shared_ = nullptr;
   int fd_ = -1;
   size_t size_ = 0;

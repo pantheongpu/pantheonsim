@@ -7,7 +7,7 @@ name: vLLM nightly
 # (amd/tests/e2e/run_vllm_amd.sh). ROCm's libraries are AMD's 7.2.3 release;
 # the HIP and HSA runtimes and the ROCm SMI and AMD SMI libraries are the
 # simulator's. Nightly, as it takes ROCm's libraries and vLLM's wheels, some
-# 30 GB, on every run.
+# 30 GB, on every run. Each GPU runs vLLM twice: eager, and as it runs by default (torch.compile and CUDA graphs).
 
 on:
   schedule:
@@ -29,8 +29,10 @@ jobs:
       fail-fast: false
       matrix:
         gpu: [amd/mi300x, amd/mi325x, amd/mi250x, amd/mi350x, amd/rx7900xtx, amd/rx9070xt]
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
       - name: Make room for ROCm and vLLM
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
@@ -40,9 +42,9 @@ jobs:
         run: amd/tests/vllm/install.sh "$HOME/vllm-venv"
       - name: Build the simulator's libraries
         run: |
-          sudo apt-get install -y -qq --no-install-recommends ninja-build
+          scripts/apt-retry.sh install -y -qq --no-install-recommends ninja-build
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)" --target vgpuhip vgpursmi vgpuamdsmi vgpurocprof
+          cmake --build build -j"$(ci/jobs.sh -p release)" --target vgpuhip vgpursmi vgpuamdsmi vgpurocprof
       - name: vLLM generates what the CPU does
         run: |
           set -o pipefail
@@ -50,3 +52,19 @@ jobs:
           VGPU_BUILD_DIR=build amd/tests/e2e/run_vllm_amd.sh "${{ matrix.gpu }}" | tee vllm.log
           # A skip means the job lost what it installed: here that is a failure.
           if grep -q '^SKIP' vllm.log; then echo "::error::the vLLM test skipped"; exit 1; fi
+      - name: vLLM as it runs by default, with torch.compile and CUDA graphs
+        run: |
+          set -o pipefail
+          export VGPU_VLLM_PYTHON="$HOME/vllm-venv/bin/python"
+          # Compiled by Inductor and Triton, the decode step captured into HIP graphs
+          # (piecewise and full) for batch sizes 1 and 2, two prompts together.
+          VGPU_VLLM_MODE=graphs VGPU_BUILD_DIR=build amd/tests/e2e/run_vllm_amd.sh "${{ matrix.gpu }}" | tee vllm-graphs.log
+          if grep -q '^SKIP' vllm-graphs.log; then echo "::error::the vLLM test skipped"; exit 1; fi
+      - name: vLLM sharded over two GPUs (tensor parallel), with CUDA graphs
+        if: matrix.gpu == 'amd/mi300x'
+        run: |
+          set -o pipefail
+          export VGPU_VLLM_PYTHON="$HOME/vllm-venv/bin/python"
+          # Two worker processes, each a simulated GPU; the all-reduces inside the captured graphs.
+          VGPU_VLLM_MODE=graphs VGPU_VLLM_TP=2 VGPU_BUILD_DIR=build amd/tests/e2e/run_vllm_amd.sh "${{ matrix.gpu }}" | tee vllm-tp2.log
+          if grep -q '^SKIP' vllm-tp2.log; then echo "::error::the vLLM test skipped"; exit 1; fi

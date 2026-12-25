@@ -5,6 +5,7 @@
 //   vgpu info --gpu <id>        show one device profile (--json for JSON)
 //   vgpu demo vectoradd         (added with the execution engine)
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -15,7 +16,10 @@
 
 namespace {
 
-constexpr const char* kVersion = "0.1.0";
+#ifndef VGPU_VERSION
+#define VGPU_VERSION "unknown"   // (set by CMakeLists.txt from project(VERSION))
+#endif
+constexpr const char* kVersion = VGPU_VERSION;
 
 int usage(FILE* to) {
   std::fprintf(to,
@@ -41,6 +45,8 @@ int usage(FILE* to) {
                "                                       breakpoints, stepping, registers (vgpu debug --help)\n"
                "  vgpu test --matrix <program> [args]  Run a program on every device profile and\n"
                "                                       compare the results (vgpu test --help)\n"
+               "  vgpu check <program> [args]         Run a program on this machine's real NVIDIA card and\n"
+               "                                       on the simulator, and compare (vgpu check --help)\n"
                "  vgpu fault inject|arm|stuck|lose|... Inject faults: ECC, PCIe, hangs, a lost GPU,\n"
                "                                       a degraded link (vgpu fault --help)\n"
                "  vgpu regs list|read|write|dump|log   A device's registers: PCI configuration\n"
@@ -48,6 +54,8 @@ int usage(FILE* to) {
                "  vgpu shell                           Interactive machine simulator: pick a GPU,\n"
                "                                       CUDA/driver and OS, then get a shell where\n"
                "                                       nvidia-smi/rocm-smi/lspci/dmesg all work\n"
+               "  vgpu config show|init|keys           The settings file (pantheonsim.yaml) that stands in for\n"
+               "                                       the VGPU_* variables: what is in effect, a starter file\n"
                "  vgpu --version | --help\n",
                kVersion);
   return to == stdout ? 0 : 2;
@@ -167,7 +175,48 @@ int cmd_info(const std::string& gpu, bool json) {
       std::printf("%s\n    \"%s\": %s", first ? "" : ",", json_escape(k).c_str(), v ? "true" : "false");
       first = false;
     }
-    std::printf("\n  }\n}\n");
+    std::printf("\n  },\n");
+    // The numerics and what they rest on (nvidia/docs/profiles.md). Empty objects on a profile without the sections.
+    std::printf("  \"numerics\": {");
+    if (p.numerics.present) {
+      std::printf("\n    \"tensor_sum\": \"%s\"", vgpu::tensor_sum_name(p.numerics.tensor_sum));
+      if (vgpu::tensor_sum_rule(p.numerics.tensor_sum))
+        std::printf(",\n    \"tensor_sum_chunk\": %u,\n    \"tensor_sum_chunk_tf32\": %u,\n    \"tensor_sum_grid\": %d",
+                    p.numerics.tensor_sum_chunk, p.numerics.tensor_sum_chunk_tf32, p.numerics.tensor_sum_grid);
+      if (p.numerics.tensor_sum_published != vgpu::TensorSum::Sequential)
+        std::printf(",\n    \"tensor_sum_published\": \"%s\"", vgpu::tensor_sum_name(p.numerics.tensor_sum_published));
+      if (p.numerics.tensor_sum_fp8 != vgpu::Fp8Sum::Sequential) std::printf(",\n    \"tensor_sum_fp8\": \"%s\"", vgpu::fp8_sum_name(p.numerics.tensor_sum_fp8));
+      if (vgpu::fp8_sum_rule(p.numerics.tensor_sum_fp8))
+        std::printf(",\n    \"tensor_sum_fp8_chunk\": %u,\n    \"tensor_sum_fp8_grid\": %d,\n    \"tensor_sum_fp8_out_bits\": %d",
+                    p.numerics.tensor_sum_fp8_chunk, p.numerics.tensor_sum_fp8_grid, p.numerics.tensor_sum_fp8_out_bits);
+      if (p.numerics.tensor_sum_wgmma_fp8 != vgpu::WgmmaFp8Sum::Sequential)
+        std::printf(",\n    \"tensor_sum_wgmma_fp8\": \"%s\",\n    \"tensor_sum_wgmma_fp8_chunk\": %u,\n    \"tensor_sum_wgmma_fp8_grid\": %d,\n    \"tensor_sum_wgmma_fp8_out_bits\": %d",
+                    vgpu::wgmma_fp8_sum_name(p.numerics.tensor_sum_wgmma_fp8), p.numerics.tensor_sum_wgmma_fp8_chunk,
+                    p.numerics.tensor_sum_wgmma_fp8_grid, p.numerics.tensor_sum_wgmma_fp8_out_bits);
+      if (p.numerics.tensor_sum_wgmma != vgpu::FormSum::Sequential)
+        std::printf(",\n    \"tensor_sum_wgmma\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_wgmma));
+      if (p.numerics.tensor_sum_tcgen05 != vgpu::FormSum::Sequential)
+        std::printf(",\n    \"tensor_sum_tcgen05\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_tcgen05));
+      if (p.numerics.tensor_sum_m8n8k4 != vgpu::FormSum::Sequential)
+        std::printf(",\n    \"tensor_sum_m8n8k4\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_m8n8k4));
+      if (p.numerics.tensor_sum_sparse != vgpu::FormSum::Sequential)
+        std::printf(",\n    \"tensor_sum_sparse\": \"%s\"", vgpu::form_sum_name(p.numerics.tensor_sum_sparse));
+      if (p.numerics.tensor_int_sat_once) std::printf(",\n    \"tensor_int_sat_blocks\": \"once\"");
+      std::printf("\n  ");
+    }
+    std::printf("},\n  \"provenance\": {");
+    first = true;
+    for (auto& [k, c] : p.provenance) {
+      std::printf("%s\n    \"%s\": \"%s\"", first ? "" : ",", json_escape(k).c_str(), vgpu::provenance_name(c));
+      first = false;
+    }
+    std::printf("%s},\n  \"evidence\": {", first ? "" : "\n  ");
+    first = true;
+    for (auto& [k, text] : p.evidence) {
+      std::printf("%s\n    \"%s\": \"%s\"", first ? "" : ",", json_escape(k).c_str(), json_escape(text).c_str());
+      first = false;
+    }
+    std::printf("%s}\n}\n", first ? "" : "\n  ");
   } else {
     double gib = static_cast<double>(p.vram_bytes) / (1024.0 * 1024.0 * 1024.0);
     std::printf("VirtualGPU device: %s\n", p.id.c_str());
@@ -201,6 +250,57 @@ int cmd_info(const std::string& gpu, bool json) {
       }
     }
     std::printf("\n");
+    // The numerics, each with the class of evidence its value rests on, then every other key the profile tags, then the evidence
+    // itself. A key that is not listed carries no per-key class (nvidia/docs/profiles.md, "Numerics and provenance").
+    const auto tag_of = [&](const std::string& key) {
+      const auto c = p.provenance_of(key);
+      return c ? vgpu::provenance_name(*c) : "untagged";
+    };
+    if (p.numerics.present) {
+      std::printf("  numerics:\n");
+      std::printf("    tensor_sum:            %-10s [%s]\n", vgpu::tensor_sum_name(p.numerics.tensor_sum), tag_of("numerics.tensor_sum"));
+      if (vgpu::tensor_sum_rule(p.numerics.tensor_sum)) {
+        std::printf("    tensor_sum_chunk:      %-10u [%s]\n", p.numerics.tensor_sum_chunk, tag_of("numerics.tensor_sum_chunk"));
+        std::printf("    tensor_sum_chunk_tf32: %-10u [%s]\n", p.numerics.tensor_sum_chunk_tf32, tag_of("numerics.tensor_sum_chunk_tf32"));
+        std::printf("    tensor_sum_grid:       %-10d [%s]\n", p.numerics.tensor_sum_grid, tag_of("numerics.tensor_sum_grid"));
+      }
+      if (p.numerics.tensor_sum_published != vgpu::TensorSum::Sequential)
+        std::printf("    tensor_sum_published:  %-10s [%s]  (not in force: VGPU_TC_EXACT=published)\n",
+                    vgpu::tensor_sum_name(p.numerics.tensor_sum_published), tag_of("numerics.tensor_sum_published"));
+      if (p.numerics.tensor_sum_fp8 != vgpu::Fp8Sum::Sequential)
+        std::printf("    tensor_sum_fp8:        %-10s [%s]\n", vgpu::fp8_sum_name(p.numerics.tensor_sum_fp8), tag_of("numerics.tensor_sum_fp8"));
+      if (vgpu::fp8_sum_rule(p.numerics.tensor_sum_fp8)) {
+        std::printf("    tensor_sum_fp8_chunk:  %-10u [%s]\n", p.numerics.tensor_sum_fp8_chunk, tag_of("numerics.tensor_sum_fp8_chunk"));
+        std::printf("    tensor_sum_fp8_grid:   %-10d [%s]\n", p.numerics.tensor_sum_fp8_grid, tag_of("numerics.tensor_sum_fp8_grid"));
+        std::printf("    tensor_sum_fp8_out_bits: %-8d [%s]\n", p.numerics.tensor_sum_fp8_out_bits, tag_of("numerics.tensor_sum_fp8_out_bits"));
+      }
+      if (p.numerics.tensor_sum_wgmma_fp8 != vgpu::WgmmaFp8Sum::Sequential) {
+        std::printf("    tensor_sum_wgmma_fp8:  %-10s [%s]\n", vgpu::wgmma_fp8_sum_name(p.numerics.tensor_sum_wgmma_fp8), tag_of("numerics.tensor_sum_wgmma_fp8"));
+        std::printf("    tensor_sum_wgmma_fp8_chunk: %-5u [%s]\n", p.numerics.tensor_sum_wgmma_fp8_chunk, tag_of("numerics.tensor_sum_wgmma_fp8_chunk"));
+        std::printf("    tensor_sum_wgmma_fp8_grid: %-6d [%s]\n", p.numerics.tensor_sum_wgmma_fp8_grid, tag_of("numerics.tensor_sum_wgmma_fp8_grid"));
+        std::printf("    tensor_sum_wgmma_fp8_out_bits: %-3d [%s]\n", p.numerics.tensor_sum_wgmma_fp8_out_bits, tag_of("numerics.tensor_sum_wgmma_fp8_out_bits"));
+      }
+      if (p.numerics.tensor_sum_wgmma != vgpu::FormSum::Sequential)
+        std::printf("    tensor_sum_wgmma:      %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_wgmma), tag_of("numerics.tensor_sum_wgmma"));
+      if (p.numerics.tensor_sum_tcgen05 != vgpu::FormSum::Sequential)
+        std::printf("    tensor_sum_tcgen05:    %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_tcgen05), tag_of("numerics.tensor_sum_tcgen05"));
+      if (p.numerics.tensor_sum_m8n8k4 != vgpu::FormSum::Sequential)
+        std::printf("    tensor_sum_m8n8k4:     %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_m8n8k4), tag_of("numerics.tensor_sum_m8n8k4"));
+      if (p.numerics.tensor_sum_sparse != vgpu::FormSum::Sequential)
+        std::printf("    tensor_sum_sparse:     %-10s [%s]\n", vgpu::form_sum_name(p.numerics.tensor_sum_sparse), tag_of("numerics.tensor_sum_sparse"));
+      if (p.numerics.tensor_int_sat_once) std::printf("    tensor_int_sat_blocks: %-10s [%s]\n", "once", tag_of("numerics.tensor_int_sat_blocks"));
+    }
+    bool other = false;
+    for (auto& [k, c] : p.provenance) {
+      if (k.rfind("numerics.", 0) == 0) continue;
+      if (!other) std::printf("  provenance:\n");
+      other = true;
+      std::printf("    %-40s [%s]\n", k.c_str(), vgpu::provenance_name(c));
+    }
+    if (!p.evidence.empty()) {
+      std::printf("  evidence:\n");
+      for (auto& [k, text] : p.evidence) std::printf("    %s: %s\n", k.c_str(), text.c_str());
+    }
     if (!p.verified)
       std::printf(
           "  NOTE: not confirmed by hardware characterization (verified: false).\n"
@@ -227,14 +327,23 @@ int cmd_run(const std::vector<std::string>& args);
 int cmd_debug(const std::vector<std::string>& args);
 // Implemented in test.cpp.
 int cmd_test(const std::vector<std::string>& args);
+// Implemented in check.cpp.
+int cmd_check(const std::vector<std::string>& args);
 // Implemented in ncu.cpp.
 int cmd_ncu(const std::vector<std::string>& args);
+// Implemented in config_cmd.cpp: `vgpu config`, and the settings file (see docs/config.md).
+int cmd_config(const std::vector<std::string>& args);
+int config_prepare(std::vector<std::string>& args);
 
 int main(int argc, char** argv) {
   std::vector<std::string> args(argv + 1, argv + argc);
   if (args.empty()) return usage(stderr);
 
   try {
+    // The settings file: fills in VGPU_* variables nothing has set (flags and the
+    // environment still win). Strips a leading --config PATH.
+    if (int rc = config_prepare(args); rc >= 0) return rc;
+    if (args.empty()) return usage(stderr);
     const std::string& cmd = args[0];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") return usage(stdout);
     if (cmd == "--version") {
@@ -247,10 +356,12 @@ int main(int argc, char** argv) {
     if (cmd == "serve") return cmd_serve({args.begin() + 1, args.end()});
     if (cmd == "fault") return cmd_fault({args.begin() + 1, args.end()});
     if (cmd == "regs") return cmd_regs({args.begin() + 1, args.end()});
+    if (cmd == "config") return cmd_config({args.begin() + 1, args.end()});
     if (cmd == "shell") return cmd_shell({args.begin() + 1, args.end()});
     if (cmd == "run") return cmd_run({args.begin() + 1, args.end()});
     if (cmd == "debug") return cmd_debug({args.begin() + 1, args.end()});
     if (cmd == "test") return cmd_test({args.begin() + 1, args.end()});
+    if (cmd == "check") return cmd_check({args.begin() + 1, args.end()});
     if (cmd == "ncu") return cmd_ncu({args.begin() + 1, args.end()});
     if (cmd == "info") {
       std::string gpu;
@@ -270,7 +381,11 @@ int main(int argc, char** argv) {
         }
       }
       if (gpu.empty()) {
-        std::fprintf(stderr, "vgpu info: missing --gpu <vendor/model>\n");
+        const char* e = std::getenv("VGPU_GPU");  // also where pantheonsim.yaml's `gpu` lands
+        if (e && e[0]) gpu = e;
+      }
+      if (gpu.empty()) {
+        std::fprintf(stderr, "vgpu info: missing --gpu <vendor/model> (or set VGPU_GPU, or gpu: in pantheonsim.yaml)\n");
         return 2;
       }
       return cmd_info(gpu, json);
@@ -281,7 +396,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "vgpu demo: expected 'vectoradd', got '%s'\n", kernel.c_str());
         return 2;
       }
-      std::string gpu = "nvidia/h100";
+      const char* gpu_env = std::getenv("VGPU_GPU");  // also where pantheonsim.yaml's `gpu` lands
+      std::string gpu = gpu_env && gpu_env[0] ? gpu_env : "nvidia/h100";
       long long n = 65536;
       for (size_t i = 2; i < args.size(); ++i) {
         if ((args[i] == "--gpu" || args[i] == "-n") && i + 1 >= args.size()) {

@@ -23,6 +23,7 @@ limits:
   max_blocks_per_sm: 32
   max_registers_per_thread: 255
   shared_mem_per_sm: 233472
+  l2_cache_bytes: 52428800          # GH100 datasheet
 features:
   fp16: true
   bf16: true
@@ -44,10 +45,63 @@ telemetry:
   memory: hbm                  # rows are remapped on failure
   memory_temperature: false    # most real runs report no memory sensor
   pcie_link: "Gen5 x16"        # most common link on real cards (864 runs in the benchmark database)
+  nvlink: "NVLink4 x18"        # data sheet: SXM part, NVLink generation 4, 18 links
+
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# Datasheet: five active HBM3 stacks, 50 MB L2. The persisting L2 maximum is three quarters of L2, as the A100's: not read from a card.
+cuda:
+  memory_bus_width_bits: 5120
+  persisting_l2_bytes: 39321600
+
+# How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
+# (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
+# disabled, so the spread across GPCs is always derived (even, larger first; vgpu::GpuLayout).
+# Source: NVIDIA Hopper Architecture In-Depth: 'H100 SXM5: 8 GPCs, 66 TPCs, 2 SMs/TPC, 132 SMs per GPU' (full GH100: 8 GPCs, 72 TPCs, 9 TPCs/GPC, 144 SMs).
+layout:
+  gpcs: 8
+  tpcs: 66
+  sms_per_tpc: 2
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: hopper               # sequential | ampere | hopper
+  tensor_sum_chunk: 16             # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 8         # ... tf32
+  tensor_sum_grid: 26              # a chunk's terms are cut at 2^(top - 26)
+  tensor_sum_fp8: via_f16          # sequential | ada | via_f16: the e4m3 and e5m2 forms (mma.sync), summed as f16 ones are
+  tensor_sum_wgmma_fp8: hopper     # sequential | hopper: the e4m3 and e5m2 forms of wgmma (dense)
+  tensor_sum_wgmma_fp8_chunk: 32   # products to a chunk (all of K)
+  tensor_sum_wgmma_fp8_grid: 14    # a chunk's terms are cut at 2^(top - 14)
+  tensor_sum_wgmma_fp8_out_bits: 13  # fraction bits an f32 result keeps
+  tensor_sum_wgmma: hopper          # sequential | hopper: wgmma with f16, bf16 and tf32 operands (dense)
+  cudnn_rope_alone: true            # cuDNN has an engine for a rotary embedding alone in its graph (the RTX 3060 has none)
+  cublaslt_outer_vector_align: true # cuBLASLt refuses FP8 outer-vector (row-wise) scales unless m % 8 == 0 and the leading dimensions are multiples of 16
+  cublaslt_hopper_scale_n_any: true # the 128-element scale modes accept n = 3 (status 0 on the card)
+  cublaslt_fp8_out_align: true      # cuBLASLt refuses an FP8 matmul into an E4M3 D (tensor-wise scales) unless m, k and the leading dimensions are multiples of 16
+  tensor_int_sat_blocks: once      # block | once: where an integer mma.sync .satfinite clamps (block: every 128 bits of K; once: after the whole K)
+  cublas_recorded: h100              # none | rtx3060 | t4 | a10g | a100 | h100: calls recorded on the card (nvidia/src/cublas_recorded.hpp)
+provenance:
+  documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc, telemetry.nvlink]
+  inferred: [numerics.tensor_sum_fp8, numerics.tensor_sum_wgmma_fp8, numerics.tensor_sum_wgmma_fp8_chunk, numerics.tensor_sum_wgmma_fp8_grid, numerics.tensor_sum_wgmma_fp8_out_bits]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_wgmma, numerics.tensor_int_sat_blocks, numerics.cudnn_rope_alone, numerics.cublaslt_outer_vector_align, numerics.cublaslt_hopper_scale_n_any, numerics.cublaslt_fp8_out_align, numerics.cublas_recorded]
+evidence:
+  numerics.cublas_recorded: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda; driver 580.105.08; date 2026-12-22. Every product but one is the Hopper rule's plain chain that the shim takes already; the MLP down projection (K 3072) is two slices of 1536 with f32 partials (FITTED to the card's outputs, not probed), and the head (n = 1) the plain chain (probe). The H100 PCIe gave the same orders. cuBLAS 13.1.0.3 (the nvidia-cublas wheel of PyTorch 2.10.0+cu130). Each row was checked against the outputs the card itself produced for those calls in a 28-layer transformer (Qwen3-0.6B: hidden size 1024, prompts of 5 and 9 tokens, the inputs and outputs of every linear layer saved on the card): every element of all 28 layers bit for bit, FP16 and BF16, both prompts, fed the card's own inputs. Calls other than these exact ones are unchanged. nvidia/docs/cublas.md (Products recorded on the card). Calls, kernel names and the card's outputs: nvidia/tests/data/cublas_recorded/h100-sxm5.txt."
+  numerics.tensor_int_sat_blocks: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88; date: 2026-12-15. mma_forms: 122 of 123 forms match the RTX 3060; the one that does not is s8_m16n8k32_satfinite, card hash 78eaef8c79913f66 against the RTX 3060's 4168a5c5ce5afb48 (nvidia/tests/data/card/h100/logs/native/mma_forms.txt.gz). One clamp after the whole K reproduces the card's hash, a clamp after every 16 products reproduces the 3060's (tools/tcpapers/h100_card_replicas.py). Measured for the dense int8 m16n8k32 form only; no other multi-block .satfinite form is in the harness, so the int4 m16n8k64 form is applied by analogy (INFERRED) and the sparse forms keep block (not measured). docs/accuracy/followups-h100-native-checks.md"
+  layout: "NVIDIA Hopper Architecture In-Depth: 'H100 SXM5: 8 GPCs, 66 TPCs, 2 SMs/TPC, 132 SMs per GPU' (full GH100: 8 GPCs, 72 TPCs, 9 TPCs/GPC, 144 SMs). The spread of the TPCs over the GPCs is derived (even, larger first), never published. A cluster occupancy query ran on the card on 2026-12-15 (132 multiprocessors; 1,056 clusters of 1, 528 of 2, 248 of 4, 124 of 8 active; nvidia/tests/data/card/h100/native/cluster_occupancy.txt), the layout values stay the published ones (nvidia/docs/clusters.md)."
+  numerics: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88 (through cuda-compat-13-0); date: 2026-12-15. Both probes print the card lines, 60 of 60 and 169 of 169 (nvidia/tests/data/simd_lane_forms.h100.txt, float_half_forms.h100.txt; nvidia/tests/data/card/h100/probe/rc.txt); FTTN, the six corners (nvidia/tests/data/card/h100/corners.txt) and a dump of 8,388,608 wmma results recorded (not yet checked against the rule). cuBLAS FP16 and BF16 GEMMs and the K sweep print the H100 PCIe's bytes (nvidia/tests/data/cublas_tc_gemm.h100.txt and nvidia/tests/data/cublas_tc_gemm.h100.sweep.txt, held by e2e_cublas_tc_gemm). docs/matrix-numerics.md"
+  numerics.tensor_sum_wgmma: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88 (through cuda-compat-13-0); date: 2026-12-15. A real wgmma (sm_90a) with f16, f16 into an f16 accumulator, bf16 and tf32 operands reproduces the 5,000 H100 vectors of each form that Khattak and Mikaitis recorded (arXiv 2512.07004), no mismatch (nvidia/tests/data/card/h100/native/wgmma_counts.txt). Dense forms only. docs/matrix-numerics.md"
+  numerics.cudnn_rope_alone: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5, cuDNN 9 with cudnn-frontend, 2026-12-15 (nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt.gz): the graphs of nvidia/tests/e2e/dnn_frontend_ops.cpp for a rotary embedding alone and its backward alone went through validate, build_operation_graph, create_execution_plans, check_support and build_plans with code 0 (printed 'planned at (code 0)'), where an RTX 3060 (sm_86) gets 'No valid engine configs'. Measured for this card only: nothing was run on the planned graphs (no output was compared), and no other compute capability 9.0 profile (H100 PCIe, H200, GH200) was run, so those keep the refusal."
+  numerics.cublaslt_outer_vector_align: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88 (cublasLt 13.3.0 reported by the probe); date: 2026-12-17. nvidia/tools/h100_probes/lt_rowwise_sweep.cu swept E4M3 x E4M3 into BF16 (A transposed, FAST_ACCUM) over m in 4..64, n in 3..32, k in 8..32, leading dimensions 8..48 bytes: 576 rows in nvidia/tests/data/card/h100/probes/lt_rowwise_sweep.txt. The tensor-wise control was accepted in all 576; the outer-vector matmul (scale mode 3 for A and B) got AlgoGetHeuristic status 15 in 336 rows and was accepted in 240, and the refusal is exactly m % 8 != 0 or lda % 16 != 0 (0 violations in 576; replayed row by row by e2e_lt_h100_rules). NOT measured (so the rule is applied only to a BF16 D with E4M3 operands): lda != ldb (the sweep kept them equal, so refusing on either is inferred), an FP8 or other output type, E5M2 operands, B transposed, mixed scalar and outer-vector scales, batched matmuls; h100-pcie, h100-nvl and the other cc 9.0 profiles were not run and keep accepting every shape."
+  numerics.cublaslt_fp8_out_align: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88 (cublasLt 13.3.0 reported by the probe); date: 2026-12-19. nvidia/tools/h100_probes/lt_fp8d_sweep.cu swept E4M3 x E4M3 with tensor-wise A and B scales into an E4M3 D with a D scale and amax (BF16 C, A transposed) over m in 4..64, n in 3..32, k in 8..32, leading dimensions 8..48 bytes: 576 rows in nvidia/tests/data/card/h100/probes/lt_fp8d_sweep.txt. 432 are refused (heuristic status 15, no algorithm) and 144 accepted (matmul status 0); the refused ones are exactly those where m, k or the leading dimension of A and B is not a multiple of 16, 0 violations; n is free. The sweep had lda = ldb and ldc = ldd, and ldc a multiple of 16 whenever m was, so which of m, ldc or ldd refuses is inferred, as is the same rule on any other Hopper. The call that lt_paths made (m 4, n 6, k 8) is one of the refused rows. A BF16 D with the same D scale pointer was refused in all 576 rows (status 7, INVALID_VALUE), so the sweep has no BF16-D control. e2e_lt_h100_rules replays every row."
+  numerics.cublaslt_hopper_scale_n_any: "card: NVIDIA H100 80GB HBM3 (this model), SXM5, Lambda gpu_1x_h100_sxm5; driver: 570.148.08; toolkit: CUDA 13.0.88; date: 2026-12-15. nvidia/tests/e2e/lt_blockscaled_paths.cu on the card printed 'note: n = 3 with the 128-element modes returned status 0' (nvidia/tests/data/card/h100/probes/session-lt_blockscaled_paths.txt.gz, line 4): FP8 E4M3 with VEC128_32F A scales and BLK128x128_32F B scales at m 8, n 3 was accepted, where the simulator answered INVALID_VALUE (m % 4 or n % 4). One point only: other n that are not multiples of 4 (1, 2, 5..7, ...) and m that are not multiples of 4 were NOT swept, so only the N half of the rule is lifted and m % 4 still refuses; whether the card checks M at all is unknown. Other profiles keep INVALID_VALUE."
+  numerics.tensor_sum_fp8: "inferred, NOT run by us on a card. ptxas turns an FP8 mma.sync for sm_90 into a conversion to f16 and HMMA (the SASS shows F2FP.F16.E4M3.UNPACK_B), so the device's f16 rule sums the products. The 5,000 e4m3 and 5,000 e5m2 vectors with an f16 accumulator that Khattak and Mikaitis (arXiv 2512.07004) recorded on an H100 and on an H200 are reproduced by it; their f32-accumulator sets were recorded through wgmma with a zero accumulator and say nothing about mma.sync. The f32-accumulator form of mma.sync (the f32 FADD of C after the two HMMAs) is **inferred, sm_100 data only**: it rests on the 5,000 e4m3 and 5,000 e5m2 f32-accumulator vectors recorded on a B200 and on the SASS of nvcc 13.0.88; no Hopper mma.sync f32-accumulator vectors exist. docs/numerics/fp8-vectors.md, docs/matrix-numerics.md"
+  numerics.tensor_sum_wgmma_fp8: "inferred, NOT run by us on a card. The 5,000 e4m3 and 5,000 e5m2 f32-accumulator vectors Khattak and Mikaitis recorded on an H100 and on an H200 through wgmma with a zero accumulator (arXiv 2512.07004; samples in nvidia/tests/data/tcpapers/fp8/) are reproduced bit for bit by one chunk of 32 products, each term cut 13 bits below the largest, the result cut to 13 fraction bits (tools/tcpapers/fit_fp8.py --zero-c); it is also MMA-Sim's Hopper wgmma FP8 rule (arXiv 2511.10909). Not seen with a non-zero accumulator or an f16 accumulator (the accumulator joins the chunk as it does on Ada), and not on a card of ours. Dense forms only: the sparse ones keep the sequential sum. A second, independent source agrees: Hawkeye (Badash et al., arXiv 2603.20421, MIT code github.com/badasherez/gpu-simulator, utils/utils.h) characterised an H100's QGMMA E4M3 as significand width 14 and one group of accumulator + 32 products (documented there, not run by us; the class stays inferred). docs/numerics/hawkeye-taming.md"
+  telemetry.nvlink: "NVIDIA H100 data sheet and Hopper Architecture In-Depth: fourth-generation NVLink, 18 links, 900 GB/s per GPU on the SXM5 board. Not measured by us: no NVLink counter was read on a card, and the simulator keeps the counters at zero."
 
 # Facts only NVML reports. Sources are per line; none reaches the execution engine.
 nvml:
-  memory_bus_width_bits: 5120      # 5120-bit HBM3 (NVIDIA H100 datasheet; 2619 MHz x 2 x 640 B = 3.35 TB/s, the datasheet's bandwidth)
   brand: nvidia
   nvlink_links: 18              # H100 SXM5: 18 fourth-generation NVLink ports (900 GB/s total)
   nvlink_version: 4

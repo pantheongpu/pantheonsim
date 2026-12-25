@@ -1,0 +1,33 @@
+[06:16:16] slug=h100 compute_cap=90 arch=sm_90a toolkit=/usr/local/cuda-13.0
+[06:16:48] lowprec-lt rc=134 6s: /home/ubuntu/repo/nvidia/tests/e2e/run_lowprec.sh: line 159:  9702 Aborted                 LD_LIBRARY_PATH="$libdir:$cud
+[06:16:53] lowprec-sparselt rc=139 5s: /home/ubuntu/repo/nvidia/tests/e2e/run_lowprec.sh: line 159:  9747 Segmentation fault      LD_LIBRARY_PATH="$libdir:$cud
+[06:16:55] lowprec-cvt rc=0 2s: wrote /home/ubuntu/repo/nvidia/tests/data/lowprec/cvt.h100.txt
+[06:17:01] dnn-fp8-attention rc=1 3s: FAIL
+[06:17:05] dnn-fp8-attention-probe rc=0 4s: PASS
+[06:17:31] dnn-fp8-attention-frontend rc=1 26s: FAIL
+[06:17:38] native dsmem_cluster rc=0 3s: PASS
+[06:17:42] native cooperative_cluster rc=0 4s: PASS
+[06:17:45] native setmaxnreg rc=0 3s: PASS
+[06:17:46] native stmatrix rc=0 1s: PASS
+[06:17:50] native vector_atomics rc=0 4s: PASS
+[06:18:34] native wgmma_cute rc=0 44s: PASS
+[06:19:04] native tma_gemm_cute rc=0 30s: PASS
+[06:19:05] native tma_im2col rc=0 1s: PASS
+[06:19:19] native tma_reduce_cute rc=0 14s: PASS
+[06:19:27] native mma_forms rc=1 8s: FAIL: 122 of 123 mma forms match the RTX 3060
+[06:19:29] native mma_fragment_layout rc=0 2s: PASS
+[06:19:31] native wmma_gemm rc=0 2s: PASS
+[06:19:34] native wmma_types rc=0 3s: PASS
+[06:19:35] native uldc_narrow rc=0 1s: PASS: every narrow constant read
+[06:19:39] native lt_paths rc=1 4s: FAIL: 1 cuBLASLt checks
+[06:19:43] native lt_epilogue_paths rc=0 4s: PASS: every cuBLASLt epilogue check
+[06:19:45] native lt_blockscaled_paths rc=1 2s: FAIL: 5 block-scaled cuBLASLt checks
+[06:19:48] native sparselt_paths rc=1 3s: FAIL (25 failures)
+[06:19:50] cluster-occupancy rc=0 2s: wrote /home/ubuntu/repo/nvidia/tests/data/cluster_occupancy.h100.expected
+[06:20:12] cudnn-dnn_hopper_engines rc=0 22s: PASS
+[06:20:45] cudnn-dnn_frontend_ops rc=1 33s: FAIL
+[06:21:30] cudnn-dnn_attention rc=1 44s: FAIL
+[06:22:01] cudnn-dnn_sdpa_mask rc=0 31s: PASS
+[06:22:04] characterize: 41 lines of profile
+[06:22:07] device_attributes --dump: 409 lines
+[06:22:08] done

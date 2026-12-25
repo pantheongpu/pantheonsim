@@ -76,6 +76,7 @@ struct Operand {
   uint32_t fbits = 0;       // FImm: the float's bits
   uint8_t fwidth = 32;      // FImm: 16, 32 or 64
   uint8_t slot = 0;         // ALU sources: the encoding field it came from
+  bool bars_after = false;  // |.| closes after the suffix, as |UR8.F32x2.HI_LO| (the packed fp32 ops' uniform operands)
 };
 
 // Every instruction VirtualGPU decodes. The executor switches on this.
@@ -103,6 +104,15 @@ struct Instr {
   // Op-specific decoded fields the executor reads (what each means is set by
   // the op's decoder, and documented there).
   uint32_t f[8] = {};
+  // Facts about the instruction the executor used to work out again on every
+  // execution, set once when the code section is decoded (Code::instr,
+  // annotate in exec.cpp): its profiler class (exec::InstClass), whether it is
+  // a tensor-core instruction, and whether it leaves every lane's program
+  // counter to its caller (straight-line arithmetic, conversions and plain
+  // memory access; Runner::step_warp).
+  uint8_t cls = 0;
+  bool tensor = false;
+  bool straight = false;
 };
 
 // Decodes one instruction. `pc` is its address (branch targets are relative to

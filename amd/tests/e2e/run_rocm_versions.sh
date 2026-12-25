@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The same HIP programs, built by each current ROCm release (6.4, 7.0, 7.1,
-# 7.2), run unmodified on a simulated MI300X, each giving what every other
+# 7.2, 7.2.4, and the new stream's 7.14.0, 7.14.1, 10.0.0, 10.1.0, 10.2.0), run unmodified on a simulated MI300X, each giving what every other
 # gives.
 #
 # Each release links a HIP runtime of its own name (libamdhip64.so.6, then

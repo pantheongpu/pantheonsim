@@ -22,6 +22,7 @@ limits:
   max_blocks_per_sm: 16
   max_registers_per_thread: 255
   shared_mem_per_sm: 102400
+  l2_cache_bytes: 2359296          # read from the card
 features:
   fp16: true
   bf16: true
@@ -39,9 +40,42 @@ telemetry:
   memory: gddr                 # no ECC, so nothing is retired
   pcie_link: "Gen4 x16"        # most common link on real cards (275 of 335 runs in the benchmark database)
 
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# Read from an RTX 3060 (cudaDeviceProp, driver 13.0): bus width, L2, clockRate, copy engines and the persisting L2 maximum.
+cuda:
+  memory_bus_width_bits: 192
+  clock_khz: 1837000
+  async_engine_count: 1
+  persisting_l2_bytes: 1622016
+  # Measured on this pair of RTX 3060s (driver 13.0, WSL2, nvidia/tests/e2e/p2p_managed.cu): no peer path
+  # between them, and no concurrent managed access (WSL's driver does not page managed memory on demand).
+  peer_access: false
+  concurrent_managed_access: false
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: ampere               # sequential | ampere | hopper
+  tensor_sum_chunk: 8              # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 4         # ... tf32
+  tensor_sum_grid: 25              # a chunk's terms are cut at 2^(top - 25)
+  tensor_sum_m8n8k4: chain_c_last   # sequential | volta | chain_c_last: mma.m8n8k4 (f32 accumulator; PTX engine)
+  tensor_sum_sparse: ampere         # sequential | ampere: mma.sp / HMMA.SP with f16, bf16, tf32 operands
+  cublas_recorded: rtx3060           # none | rtx3060 | t4 | a10g | a100 | h100: calls recorded on the card (nvidia/src/cublas_recorded.hpp)
+provenance:
+  inferred: [numerics.tensor_sum_m8n8k4, numerics.tensor_sum_sparse]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, cuda.peer_access, cuda.concurrent_managed_access, numerics.cublas_recorded]
+evidence:
+  numerics.cublas_recorded: "card: NVIDIA GeForce RTX 3060 (this model), local machine; driver 610.88; dates 2026-12-07 and 2026-12-22. The head (151,936 x 1 x 1024, op(A) transposed) runs gemv2T_kernel_val: a pairwise summation-tree probe (two big products of opposite sign at k = i and j, all others tiny, every pair; the tiny ones that survive count the sub-sum holding both) gave a binary tree of f32 additions (nvidia/src/cublas_recorded_tree_sm86.inc). The 48-column MLP down projection (1024 x 48 x 3072) is two slices of 1536 whose sums are rounded to the output type before they are added (the same probe on the card). cuBLAS 13.1.0.3 (the nvidia-cublas wheel of PyTorch 2.10.0+cu130). Each row was checked against the outputs the card itself produced for those calls in a 28-layer transformer (Qwen3-0.6B: hidden size 1024, prompts of 5 and 9 tokens, the inputs and outputs of every linear layer saved on the card): every element of all 28 layers bit for bit, FP16 and BF16, both prompts, fed the card's own inputs. Calls other than these exact ones are unchanged. nvidia/docs/cublas.md (Products recorded on the card). Calls, kernel names and the card's outputs: nvidia/tests/data/cublas_recorded/rtx3060.txt."
+  numerics: "card: NVIDIA GeForce RTX 3060 (this model), local machine; driver: not recorded; toolkit: CUDA 13.0; date: before 2026-10 and 2026-11-15. 106,496 element-by-element results of mma.sync and wmma in f16, bf16 and tf32 fixed the rule, all reproduced; both probes (nvidia/tests/data/simd_lane_forms.rtx3060.txt, float_half_forms.rtx3060.txt); FTTN; the corner inputs S1 and S2. docs/matrix-numerics.md"
+  numerics.tensor_sum_m8n8k4: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_m8n8k4 of nvidia/profiles/a10g.yaml): ptxas emulates mma.m8n8k4 as f32 products added in order with C last on sm_80 and later; no card of this model was run, and the emulation is the cubin's (nvcc 13.0.88), not the hardware's. An f32 accumulator only. docs/numerics/m8n8k4-and-sparse.md"
+  numerics.tensor_sum_sparse: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_sparse of nvidia/profiles/a10g.yaml): the Ampere rule over the stored products; no card of this model was run. docs/numerics/m8n8k4-and-sparse.md"
+  cuda.peer_access: "card: this pair of NVIDIA GeForce RTX 3060s, local machine; driver: 13.0 (WSL2); toolkit: CUDA 13.0; date: before 2026-10. cudaDeviceCanAccessPeer is 0 in both directions and cudaDeviceGetP2PAttribute / peer enabling refuse, read by nvidia/tests/e2e/p2p_managed.cu; nvidia/tests/data/p2p_managed.rtx3060.expected"
+  cuda.concurrent_managed_access: "card: this RTX 3060, local machine; driver: 13.0 (WSL2); toolkit: CUDA 13.0; date: before 2026-10. cudaDevAttrConcurrentManagedAccess is 0 (WSL does not page managed memory on demand), read by nvidia/tests/e2e/p2p_managed.cu; nvidia/tests/data/p2p_managed.rtx3060.expected"
+
 # Facts only NVML reports. Sources are per line; none reaches the execution engine.
 nvml:
-  memory_bus_width_bits: 192      # 192-bit GDDR6, read from the card: nvmlDeviceGetMemoryBusWidth through NVIDIA's NVML 13.0 (WSL driver 596.36) answers 192; brand 5 (NVML_BRAND_GEFORCE); 2 fans (nvmlDeviceGetNumFans); no NVLink (every NVLink query is NOT_SUPPORTED)
   brand: geforce
   fans: 2                     # measured on the card (nvmlDeviceGetNumFans)
   mig: false                    # no Multi-Instance GPU (datasheet)

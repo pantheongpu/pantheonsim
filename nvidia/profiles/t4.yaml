@@ -22,6 +22,7 @@ limits:
   max_blocks_per_sm: 16
   max_registers_per_thread: 255
   shared_mem_per_sm: 65536
+  l2_cache_bytes: 4194304          # TU104 datasheet
 features:
   fp16: true
   bf16: false
@@ -39,9 +40,47 @@ telemetry:
   memory: gddr                 # pages are retired on failure
   pcie_link: "Gen3 x8"         # most common link on real cards (596 runs in the benchmark database)
 
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# Datasheet: TU104 memory interface and 4 MB L2; three copy engines, as deviceQuery lists them. Turing has no access policy window, so no persisting L2.
+cuda:
+  memory_bus_width_bits: 256
+  async_engine_count: 3
+  persisting_l2_bytes: 0
+
+# How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
+# (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
+# disabled, so the spread across GPCs is always derived (even, larger first; vgpu::GpuLayout).
+# Source: NVIDIA Ada GPU Architecture whitepaper, Table 5 (NVIDIA T4): GPCs 5, TPCs 20, SMs 40.
+layout:
+  gpcs: 5
+  tpcs: 20
+  sms_per_tpc: 2
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: ampere               # sequential | ampere | hopper
+  tensor_sum_chunk: 8              # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 4         # ... tf32
+  tensor_sum_grid: 25              # a chunk's terms are cut at 2^(top - 25)
+  tensor_sum_m8n8k4: volta          # sequential | volta: mma.m8n8k4 with f16 operands (PTX engine)
+  cublas_splitk: t4                 # none | t4 | a10g: the cuBLAS split-K table (nvidia/src/cublas_splitk_t4.inc)
+  cublas_recorded: t4                # none | rtx3060 | t4 | a10g | a100 | h100: calls recorded on the card (nvidia/src/cublas_recorded.hpp)
+provenance:
+  documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_grid, numerics.tensor_sum_m8n8k4, numerics.cublas_splitk, numerics.cublas_recorded]
+  inferred: [numerics.tensor_sum_chunk_tf32]
+evidence:
+  numerics.cublas_recorded: "card: Tesla T4 (this model), AWS g4dn.xlarge; driver 620.70.10; date 2026-12-22. The head (151,936 x 1 x 1024, op(A) transposed) runs the sm_75 GEMV kernel: the pairwise summation-tree probe gave a binary tree of f32 additions (nvidia/src/cublas_recorded_tree_sm75.inc). cuBLAS 13.1.0.3 (the nvidia-cublas wheel of PyTorch 2.10.0+cu130). Each row was checked against the outputs the card itself produced for those calls in a 28-layer transformer (Qwen3-0.6B: hidden size 1024, prompts of 5 and 9 tokens, the inputs and outputs of every linear layer saved on the card): every element of all 28 layers bit for bit, FP16 and BF16, both prompts, fed the card's own inputs. Calls other than these exact ones are unchanged. nvidia/docs/cublas.md (Products recorded on the card). Calls, kernel names and the card's outputs: nvidia/tests/data/cublas_recorded/t4.txt."
+  layout: "NVIDIA Ada GPU Architecture whitepaper, Table 5 (NVIDIA T4): GPCs 5, TPCs 20, SMs 40. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
+  numerics.cublas_splitk: "card: Tesla T4 (AWS g4dn.xlarge, 40 multiprocessors), driver 595.112.07, CUDA 13.0.88 cuBLAS, 2026-11-25 and 2026-11-26. tools/cublas_splitk/split_probe.cu (a summation-tree probe) FP16 into FP32 and FP16 surveyed cublasGemmEx over m, n in 32..1024 and k in 64..8192, all four transposes: where the slices are chains of tensor-core chunks added in order the table lists the slice length, each row confirmed bit for bit on random inputs with alpha = 1.3, beta = 0.7 (tools/cublas_splitk/classify.cu) when m n k <= 2^25. Products off that grid are not known and are the plain chain; products whose tree is another kind (an interleaved k-parallel accumulator, partial sums rounded to half precision) are not in the table. nvidia/docs/cublas.md. Vectors: nvidia/tests/data/cublas_tc_gemm.t4.txt (the products of the e2e_cublas_tc_gemm cases, checksums as the card printed them)"
+  numerics: "card: Tesla T4 (this model), AWS; driver: 595.112.07; toolkit: CUDA 13.0; date: 2026-11-15. simd_lane_forms built -DNO80 prints the 56 lines of the RTX 3060 that remain, the four wmma f16 lines among them (nvidia/tests/data/simd_lane_forms.t4.txt); FTTN fp16. f16 forms only; float_half_forms has not run on it. docs/matrix-numerics.md 2026-12-16 (AWS g4dn.xlarge, driver 595.112.13, nvcc 13.0.88): tools/fttn/card-run.sh again (nvidia/tests/data/card/t4/fttn/fit.txt): simd_lane_forms 56 of 56 and float_half_forms 152 of 152 (-DNO80) the RTX 3060's lines, the corners S1 0x0000 and R4 0x0000, and a dump of 4,194,304 wmma f16 results (both accumulators) all reproduced by the ampere rule (chunk 8, grid 25, trunc, rz; the V100's chunk 4 / grid 24 rule 4,193,628, the hopper rule 4,193,596), fttn/fit.txt. The T4 and the A10G share the rule for f16."
+  numerics.tensor_sum_chunk_tf32: "not measurable on this card: a Turing tensor core has no tf32 form. The number is the ampere model's, as measured on the 8.0, 8.6 and 8.9 cards, written so that the rule is complete. docs/matrix-numerics.md"
+  numerics.tensor_sum_m8n8k4: "card: Tesla T4 (this model), AWS g4dn.xlarge, driver 595.112.07, nvcc 13.0.88 (sm_75 build), 2026-11-23. tools/tcpapers/m8n8k4_vectors.cu ran the 5,000 f32-accumulator and the 5,000 f16-accumulator vectors Khattak and Mikaitis recorded on a V100 (arXiv 2512.07004): 0 mismatches of 5,000 in each, so a Turing m8n8k4 (HMMA.884) sums as a Volta one: one step of 4 products and C, terms cut at 2^(top - 24); and 800 inputs of our own for each accumulator (subnormals, cancellation, large and small terms), whose T4 results the simulator reproduces (nvidia/tests/data/tcpapers/m8n8k4.t4.fp32.txt, .fp16.txt). docs/numerics/m8n8k4-and-sparse.md"
+
 # Facts only NVML reports. Sources are per line; none reaches the execution engine.
 nvml:
-  memory_bus_width_bits: 256      # 256-bit GDDR6 (NVIDIA T4 datasheet; 5001 MHz x 2 x 32 B = 320 GB/s, the datasheet's bandwidth)
   brand: nvidia
   mig: false                    # no Multi-Instance GPU (datasheet)
   nvenc: true                 # has NVENC engines (datasheet)

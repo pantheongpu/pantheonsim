@@ -1,0 +1,2 @@
+simd_lane_forms rc=1 FAIL: the card (sm_100) disagrees with simd_lane_forms.rtx3060.txt
+float_half_forms rc=1 FAIL: the card (sm_100) disagrees with float_half_forms.rtx3060.txt

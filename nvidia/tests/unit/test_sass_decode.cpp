@@ -27,8 +27,8 @@ bool runs_instr(const Instr& ins);   // src/sass/exec.cpp
 namespace {
 
 // What the executor refuses on purpose, leaving a kernel to its PTX
-// (nvidia/docs/sass.md): multimem's LDGMC, TMA's im2col::w modes, and the
-// texture forms it does not implement. Anything else refused is a
+// (nvidia/docs/sass.md): multimem's LDGMC, TMA's im2col::w modes, the
+// texture forms it does not implement, and the packed fp32 forms nothing here knows the meaning of. Anything else refused is a
 // mistake -- twice a case inserted into executes() fell through and turned
 // away most instructions, which only showed as kernels quietly running on
 // PTX.
@@ -38,6 +38,8 @@ bool refused_on_purpose(const sass::Instr& ins) {
       if (x == m) return true;
     return false;
   };
+  // The packed fp32 forms whose meaning is unknown (.FMZ, both swizzle bits, an immediate without .F32; dec_f32x2): left to PTX.
+  if ((ins.mnemonic == "FFMA2" || ins.mnemonic == "FMUL2" || ins.mnemonic == "FADD2") && ins.f[4]) return true;
   return ins.mnemonic == "LDGMC" || (ins.mnemonic == "UTMALDG" && (has("W") || has("W128"))) ||
          ins.mnemonic == "TEX" || ins.mnemonic == "TLD" || ins.mnemonic == "TLD4";
 }
@@ -146,6 +148,23 @@ VTEST(fields_straddle_the_two_words) {
   VCHECK_EQ(w.field(60, 8), 0x5full);
   VCHECK_EQ(w.sfield(60, 8), static_cast<int64_t>(0x5f));
   VCHECK_EQ(w.sfield(64, 3), -3);
+}
+
+// FRND, F2I and F2F with an f16 source read the half the instruction selects (bits 60-61, the field I2F's narrow sources use): the decoder
+// used to ignore it, so `FRND.F16 R204, R109.H1` converted the low half (an RTX 3060 converts the high one; sm_86.txt holds the .H1 lines
+// printed by cuobjdump, and sass_fastpath's conv_forms the card's results).
+VTEST(an_f16_source_carries_its_half_select) {
+  sass::Word w;
+  w.lo = 0x1000006d00c67307ull;   // FRND.F16.CEIL R198, R109.H1
+  w.hi = 0x0008300000108800ull;
+  sass::Instr high = sass::decode(w, 0x2690, 86);
+  VCHECK(high.op == sass::Op::FRND);
+  VCHECK_EQ(high.f[5], 1u);
+  VCHECK_EQ(high.src[0].suffix, std::string(".H1"));
+  w.lo &= ~(uint64_t{3} << 60);   // the same instruction on the low half
+  const sass::Instr low = sass::decode(w, 0x2690, 86);
+  VCHECK_EQ(low.f[5], 0u);
+  VCHECK_EQ(low.src[0].suffix, std::string());
 }
 
 VTEST_MAIN

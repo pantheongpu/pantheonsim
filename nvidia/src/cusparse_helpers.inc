@@ -32,9 +32,10 @@
 //   * gebsr2gebsc moves whole blocks (no block is transposed); its index base
 //     is both the input's and the output's.
 //   * csrcolor colors the adjacency graph: neighbours never share a color,
-//     and reordering lists the nodes by color. NVIDIA's coloring algorithm is
-//     undocumented and randomized (a 6-node path gets 11 colors); this one is
-//     greedy, so the colors differ but have the same properties.
+//     rounds stop at `fraction` colored, the rest get colors of their own, and
+//     reordering lists the nodes by color (see csrcolor below). NVIDIA's
+//     hashes are not public, so the colors differ but have the documented
+//     properties.
 
 namespace {
 
@@ -221,14 +222,16 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyPruneInfo(pruneInfo_t info) {
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneDense2csrNnz(cusparseHandle_t h, int m, int n, const T* A,        \
                                                               int lda, const T* th, const cusparseMatDescr_t dC,   \
-                                                              int* offC, int* total, void*) {                      \
+                                                              int* offC, int* total, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneDense2csrNnz, h, m, n, A, lda, th, dC, offC, total, unused9); \
     if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;                                                          \
     return prune_dense<T>(h, m, n, A, lda, read_threshold(h, th), false, 0.0f, dC, nullptr, offC, nullptr, total,  \
                           nullptr);                                                                                 \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneDense2csr(cusparseHandle_t h, int m, int n, const T* A, int lda,  \
                                                            const T* th, const cusparseMatDescr_t dC, T* valC,      \
-                                                           const int*, int* colC, void*) {                         \
+                                                           const int* unused8, int* colC, void* unused10) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneDense2csr, h, m, n, A, lda, th, dC, valC, unused8, colC, unused10); \
     if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;                                                          \
     return prune_dense<T>(h, m, n, A, lda, read_threshold(h, th), false, 0.0f, dC, valC, nullptr, colC, nullptr,   \
                           nullptr);                                                                                 \
@@ -240,14 +243,16 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyPruneInfo(pruneInfo_t info) {
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneCsr2csrNnz(                                                        \
       cusparseHandle_t h, int m, int n, int nnzA, const cusparseMatDescr_t dA, const T* valA, const int* offA,     \
-      const int* colA, const T* th, const cusparseMatDescr_t dC, int* offC, int* total, void*) {                   \
+      const int* colA, const T* th, const cusparseMatDescr_t dC, int* offC, int* total, void* unused12) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneCsr2csrNnz, h, m, n, nnzA, dA, valA, offA, colA, th, dC, offC, total, unused12); \
     if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;                                                          \
     return prune_csr<T>(h, m, n, nnzA, dA, valA, offA, colA, read_threshold(h, th), false, 0.0f, dC, nullptr,      \
                         offC, nullptr, total, nullptr);                                                             \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneCsr2csr(                                                           \
       cusparseHandle_t h, int m, int n, int nnzA, const cusparseMatDescr_t dA, const T* valA, const int* offA,     \
-      const int* colA, const T* th, const cusparseMatDescr_t dC, T* valC, const int*, int* colC, void*) {          \
+      const int* colA, const T* th, const cusparseMatDescr_t dC, T* valC, const int* unused11, int* colC, void* unused13) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneCsr2csr, h, m, n, nnzA, dA, valA, offA, colA, th, dC, valC, unused11, colC, unused13);          \
     if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;                                                          \
     return prune_csr<T>(h, m, n, nnzA, dA, valA, offA, colA, read_threshold(h, th), false, 0.0f, dC, valC,         \
                         nullptr, colC, nullptr, nullptr);                                                           \
@@ -259,12 +264,14 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyPruneInfo(pruneInfo_t info) {
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneDense2csrNnzByPercentage(                                          \
       cusparseHandle_t h, int m, int n, const T* A, int lda, float pct, const cusparseMatDescr_t dC, int* offC,    \
-      int* total, pruneInfo_t info, void*) {                                                                        \
+      int* total, pruneInfo_t info, void* unused10) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneDense2csrNnzByPercentage, h, m, n, A, lda, pct, dC, offC, total, info, unused10); \
     return prune_dense<T>(h, m, n, A, lda, 0.0, true, pct, dC, nullptr, offC, nullptr, total, info);               \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneDense2csrByPercentage(                                             \
       cusparseHandle_t h, int m, int n, const T* A, int lda, float pct, const cusparseMatDescr_t dC, T* valC,      \
-      const int*, int* colC, pruneInfo_t info, void*) {                                                             \
+      const int* unused8, int* colC, pruneInfo_t info, void* unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneDense2csrByPercentage, h, m, n, A, lda, pct, dC, valC, unused8, colC, info, unused11); \
     return prune_dense<T>(h, m, n, A, lda, 0.0, true, pct, dC, valC, nullptr, colC, nullptr, info);                \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneCsr2csrByPercentage_bufferSizeExt(                                \
@@ -274,14 +281,16 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyPruneInfo(pruneInfo_t info) {
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneCsr2csrNnzByPercentage(                                            \
       cusparseHandle_t h, int m, int n, int nnzA, const cusparseMatDescr_t dA, const T* valA, const int* offA,     \
-      const int* colA, float pct, const cusparseMatDescr_t dC, int* offC, int* total, pruneInfo_t info, void*) {   \
+      const int* colA, float pct, const cusparseMatDescr_t dC, int* offC, int* total, pruneInfo_t info, void* unused13) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneCsr2csrNnzByPercentage, h, m, n, nnzA, dA, valA, offA, colA, pct, dC, offC, total, info, unused13);   \
     return prune_csr<T>(h, m, n, nnzA, dA, valA, offA, colA, 0.0, true, pct, dC, nullptr, offC, nullptr, total,    \
                         info);                                                                                      \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##pruneCsr2csrByPercentage(                                               \
       cusparseHandle_t h, int m, int n, int nnzA, const cusparseMatDescr_t dA, const T* valA, const int* offA,     \
-      const int* colA, float pct, const cusparseMatDescr_t dC, T* valC, const int*, int* colC, pruneInfo_t info,   \
-      void*) {                                                                                                      \
+      const int* colA, float pct, const cusparseMatDescr_t dC, T* valC, const int* unused11, int* colC, pruneInfo_t info,   \
+      void* unused14) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##pruneCsr2csrByPercentage, h, m, n, nnzA, dA, valA, offA, colA, pct, dC, valC, unused11, colC, info, unused14); \
     return prune_csr<T>(h, m, n, nnzA, dA, valA, offA, colA, 0.0, true, pct, dC, valC, nullptr, colC, nullptr,     \
                         info);                                                                                      \
   }
@@ -397,17 +406,20 @@ cusparseStatus_t csr2csr_compress(cusparseHandle_t h, int m, int n, cusparseMatD
 #define VGPU_NNZ(P, T)                                                                                              \
   VGPU_EXPORT cusparseStatus_t cusparse##P##nnz(cusparseHandle_t h, cusparseDirection_t dir, int m, int n,         \
                                                 const cusparseMatDescr_t d, const T* A, int lda, int* per,         \
-                                                int* total) {                                                       \
+                                                int* total) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##nnz, h, dir, m, n, d, A, lda, per, total); \
     return nnz_dense<T>(h, dir, m, n, d, A, lda, per, total);                                                       \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##nnz_compress(cusparseHandle_t h, int m, const cusparseMatDescr_t d,    \
                                                          const T* val, const int* off, int* per, int* total,       \
-                                                         T tol) {                                                   \
+                                                         T tol) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##nnz_compress, h, m, d, val, off, per, total, tol); \
     return nnz_compress<T>(h, m, d, val, off, per, total, tol);                                                     \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csr2csr_compress(                                                       \
       cusparseHandle_t h, int m, int n, const cusparseMatDescr_t d, const T* valA, const int* colA,                \
-      const int* offA, int nnzA, const int* per, T* valC, int* colC, int* offC, T tol) {                           \
+      const int* offA, int nnzA, const int* per, T* valC, int* colC, int* offC, T tol) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csr2csr_compress, h, m, n, d, valA, colA, offA, nnzA, per, valC, colC, offC, tol); \
     return csr2csr_compress<T>(h, m, n, d, valA, colA, offA, nnzA, per, valC, colC, offC, tol);                     \
   }
 VGPU_NNZ(S, float)
@@ -488,12 +500,14 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyCsru2csrInfo(csru2csrInfo_t info) {
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csru2csr(cusparseHandle_t h, int m, int n, int nnz,                    \
                                                      const cusparseMatDescr_t d, T* val, const int* off, int* col, \
-                                                     csru2csrInfo_t info, void*) {                                  \
+                                                     csru2csrInfo_t info, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csru2csr, h, m, n, nnz, d, val, off, col, info, unused9); \
     return csru<T>(h, m, n, nnz, d, val, off, col, info, true);                                                     \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csr2csru(cusparseHandle_t h, int m, int n, int nnz,                    \
                                                      const cusparseMatDescr_t d, T* val, const int* off, int* col, \
-                                                     csru2csrInfo_t info, void*) {                                  \
+                                                     csru2csrInfo_t info, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csr2csru, h, m, n, nnz, d, val, off, col, info, unused9); \
     return csru<T>(h, m, n, nnz, d, val, off, col, info, false);                                                    \
   }
 VGPU_CSRU(S, float)
@@ -622,7 +636,8 @@ cusparseStatus_t gebsr2gebsc(cusparseHandle_t h, int mb, int nb, int nnzb, const
 VGPU_EXPORT cusparseStatus_t cusparseXgebsr2gebsrNnz(cusparseHandle_t h, cusparseDirection_t dir, int mb, int nb,
                                                      int nnzb, const cusparseMatDescr_t dA, const int* offA,
                                                      const int* colA, int rbdA, int cbdA, const cusparseMatDescr_t dC,
-                                                     int* offC, int rbdC, int cbdC, int* total, void*) {
+                                                     int* offC, int rbdC, int cbdC, int* total, void* unused15) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXgebsr2gebsrNnz, h, dir, mb, nb, nnzb, dA, offA, colA, rbdA, cbdA, dC, offC, rbdC, cbdC, total, unused15);
   return gebsr2gebsr<float>(h, dir, mb, nb, nnzb, dA, nullptr, offA, colA, rbdA, cbdA, dC, nullptr, offC, nullptr,
                             rbdC, cbdC, total);
 }
@@ -641,7 +656,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2gebsrNnz(cusparseHandle_t h, cuspars
   VGPU_EXPORT cusparseStatus_t cusparse##P##gebsr2gebsr(                                                            \
       cusparseHandle_t h, cusparseDirection_t dir, int mb, int nb, int nnzb, const cusparseMatDescr_t dA,          \
       const T* valA, const int* offA, const int* colA, int rbdA, int cbdA, const cusparseMatDescr_t dC, T* valC,   \
-      int* offC, int* colC, int rbdC, int cbdC, void*) {                                                            \
+      int* offC, int* colC, int rbdC, int cbdC, void* unused17) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##gebsr2gebsr, h, dir, mb, nb, nnzb, dA, valA, offA, colA, rbdA, cbdA, dC, valC, offC, colC, rbdC, cbdC, unused17); \
     if (!valC) return CUSPARSE_STATUS_INVALID_VALUE;                                                                \
     return gebsr2gebsr<T>(h, dir, mb, nb, nnzb, dA, valA, offA, colA, rbdA, cbdA, dC, valC, offC, colC, rbdC,      \
                           cbdC, nullptr);                                                                           \
@@ -657,7 +673,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2gebsrNnz(cusparseHandle_t h, cuspars
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##gebsr2gebsc(                                                            \
       cusparseHandle_t h, int mb, int nb, int nnzb, const T* val, const int* off, const int* col, int rbd,         \
-      int cbd, T* bscVal, int* bscRow, int* bscColPtr, cusparseAction_t action, cusparseIndexBase_t base, void*) { \
+      int cbd, T* bscVal, int* bscRow, int* bscColPtr, cusparseAction_t action, cusparseIndexBase_t base, void* unused14) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##gebsr2gebsc, h, mb, nb, nnzb, val, off, col, rbd, cbd, bscVal, bscRow, bscColPtr, action, base, unused14); \
     return gebsr2gebsc<T>(h, mb, nb, nnzb, val, off, col, rbd, cbd, bscVal, bscRow, bscColPtr, action, base);       \
   }
 VGPU_GEBSR(S, float)
@@ -671,11 +688,42 @@ VGPU_GEBSR(Z, cuDoubleComplex)
 namespace {
 struct ColorInfo {};
 
-template <class T>
+// The fraction argument, from where the pointer mode says (single precision
+// for S and C, double for D and Z).
+template <class F>
+F color_fraction(cusparseHandle_t h, const F* p) {
+  if (reinterpret_cast<const Handle*>(h)->mode != CUSPARSE_POINTER_MODE_DEVICE) return *p;
+  F v{};
+  cudaMemcpy(&v, p, sizeof v, cudaMemcpyDeviceToHost);
+  return v;
+}
+
+// Jones-Plassmann-Luby rounds on a fixed hash of the node number: in each
+// round every uncolored node that outranks (or is outranked by) all its
+// uncolored neighbours takes the next color of its kind, an independent set
+// each. The documentation's contract is what is kept and checked
+// (nvidia/tests/e2e/sparse_color_paths.cu, against an RTX 3060's): neighbours
+// never share a color, rounds stop once `fraction` of the nodes are colored
+// and every node left over gets a color of its own, counting on from the last
+// one used; ncolors is the number of colors; `reordering` lists the nodes
+// color by color, each color's nodes in ascending order; the arrays are in
+// the matrix descriptor's index base. NVIDIA's own hash functions and round
+// structure are not public, so the colors themselves differ from its (its
+// numbers are not contiguous either: ncolors there is the largest color plus
+// one, 47 colors in a count of 39 distinct on a 100000-node random graph).
+// Measured on the card (cuSPARSE 12.6.3): a fraction outside [0, 1] is
+// INVALID_VALUE, a symmetric (or any non-general) matrix type is
+// MATRIX_TYPE_NOT_SUPPORTED, m = 0 succeeds and writes nothing, a negative m
+// is INVALID_VALUE, a null reordering is skipped.
+template <class T, class F>
 cusparseStatus_t csrcolor(cusparseHandle_t h, int m, int nnz, cusparseMatDescr_t d, const int* off, const int* col,
-                          const void* fraction, int* ncolors, int* coloring, int* reordering) {
+                          const F* fraction, int* ncolors, int* coloring, int* reordering) {
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || nnz < 0 || !descr(d) || !fraction || !ncolors || !coloring) return CUSPARSE_STATUS_INVALID_VALUE;
+  if (descr(d)->type != CUSPARSE_MATRIX_TYPE_GENERAL) return CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+  const F f = color_fraction(h, fraction);
+  if (!(f >= F(0) && f <= F(1))) return CUSPARSE_STATUS_INVALID_VALUE;
+  if (m == 0) return CUSPARSE_STATUS_SUCCESS;
   std::vector<int> o, c;
   if (!read_legacy_csr(m, nnz, d, off, col, &o, &c)) return CUSPARSE_STATUS_INVALID_VALUE;
   // The adjacency graph, made symmetric, without self-loops.
@@ -687,26 +735,47 @@ cusparseStatus_t csrcolor(cusparseHandle_t h, int m, int nnz, cusparseMatDescr_t
       adj[(size_t)i].push_back(j);
       adj[(size_t)j].push_back(i);
     }
-  // Greedy, in node order: the smallest color no colored neighbour has. It
-  // colors every node, which is at least the fraction asked for.
+  auto weight = [](int i) {   // a fixed integer hash: the ranking is the same on every run
+    uint32_t x = (uint32_t)i * 2654435761u + 0x9E3779B9u;
+    x ^= x >> 15; x *= 2246822519u; x ^= x >> 13; x *= 3266489917u; x ^= x >> 16;
+    return x;
+  };
+  auto outranks = [&](int a, int b) { return weight(a) != weight(b) ? weight(a) > weight(b) : a > b; };
   std::vector<int> color((size_t)m, -1);
+  const size_t want = (size_t)std::ceil((double)f * (double)m);
+  size_t colored = 0;
   int used = 0;
+  while (colored < want && colored < (size_t)m) {
+    std::vector<int> high, low;
+    for (int i = 0; i < m; ++i) {
+      if (color[(size_t)i] >= 0) continue;
+      bool is_max = true, is_min = true;
+      for (int j : adj[(size_t)i]) {
+        if (color[(size_t)j] >= 0) continue;
+        if (outranks(j, i)) is_max = false; else is_min = false;
+      }
+      if (is_max) high.push_back(i); else if (is_min) low.push_back(i);
+    }
+    // Chosen against the round's start, so the nodes of one kind never touch.
+    for (const auto* set : {&high, &low}) {
+      if (set->empty()) continue;
+      for (int i : *set) color[(size_t)i] = used;
+      colored += set->size();
+      ++used;
+    }
+  }
+  for (int i = 0; i < m; ++i)
+    if (color[(size_t)i] < 0) color[(size_t)i] = used++;
+  const int base = base_of(d);
+  std::vector<int> out_color((size_t)m), order((size_t)m);
   for (int i = 0; i < m; ++i) {
-    std::vector<char> taken((size_t)used + 1, 0);
-    for (int j : adj[(size_t)i])
-      if (color[(size_t)j] >= 0 && color[(size_t)j] <= used) taken[(size_t)color[(size_t)j]] = 1;
-    int k = 0;
-    while (taken[(size_t)k]) ++k;
-    color[(size_t)i] = k;
-    used = std::max(used, k + 1);
+    out_color[(size_t)i] = color[(size_t)i] + base;
+    order[(size_t)i] = i;
   }
-  if (!put_ints(coloring, color)) return CUSPARSE_STATUS_EXECUTION_FAILED;
-  if (reordering) {
-    std::vector<int> order((size_t)m);
-    for (int i = 0; i < m; ++i) order[(size_t)i] = i;
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return color[(size_t)x] < color[(size_t)y]; });
-    if (!put_ints(reordering, order)) return CUSPARSE_STATUS_EXECUTION_FAILED;
-  }
+  std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return color[(size_t)x] < color[(size_t)y]; });
+  for (int& v : order) v += base;
+  if (!put_ints(coloring, out_color)) return CUSPARSE_STATUS_EXECUTION_FAILED;
+  if (reordering && !put_ints(reordering, order)) return CUSPARSE_STATUS_EXECUTION_FAILED;
   put_count(h, ncolors, used);
   return CUSPARSE_STATUS_SUCCESS;
 }
@@ -727,10 +796,11 @@ VGPU_EXPORT cusparseStatus_t cusparseDestroyColorInfo(cusparseColorInfo_t info) 
 // The fraction is single precision for S and C, double for D and Z.
 #define VGPU_COLOR(P, T, F)                                                                                         \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrcolor(cusparseHandle_t h, int m, int nnz, const cusparseMatDescr_t d,\
-                                                     const T*, const int* off, const int* col,                     \
+                                                     const T* unused4, const int* off, const int* col,                     \
                                                      const F* fraction, int* ncolors, int* coloring,               \
-                                                     int* reordering, const cusparseColorInfo_t) {                 \
-    return csrcolor<T>(h, m, nnz, d, off, col, fraction, ncolors, coloring, reordering);                            \
+                                                     int* reordering, const cusparseColorInfo_t unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csrcolor, h, m, nnz, d, unused4, off, col, fraction, ncolors, coloring, reordering, unused11); \
+    return csrcolor<T, F>(h, m, nnz, d, off, col, fraction, ncolors, coloring, reordering);                            \
   }
 VGPU_COLOR(S, float, float)
 VGPU_COLOR(D, double, double)

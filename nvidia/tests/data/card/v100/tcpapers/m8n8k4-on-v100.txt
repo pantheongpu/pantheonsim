@@ -1,0 +1,12 @@
+nvidia/tests/data/tcpapers/m8n8k4.t4.fp32.txt: m8n8k4 out=fp32 vectors=800 mismatches=0
+nvidia/tests/data/tcpapers/m8n8k4.a10g.fp32.txt:   vector 0: recorded c15c7f11  here c15c7f13
+  vector 3: recorded b7190000  here 00000000
+  vector 4: recorded c3933cba  here c3933cbb
+m8n8k4 out=fp32 vectors=800 mismatches=286
+nvidia/tests/data/tcpapers/V100.fp16.fp32.txt: m8n8k4 out=fp32 vectors=24 mismatches=0
+nvidia/tests/data/tcpapers/m8n8k4.t4.fp16.txt: m8n8k4 out=fp16 vectors=800 mismatches=0
+nvidia/tests/data/tcpapers/m8n8k4.a10g.fp16.txt:   vector 38: recorded bc3a4000  here bc3a6000
+  vector 61: recorded 80000000  here 00000000
+  vector 229: recorded 80000000  here 00000000
+m8n8k4 out=fp16 vectors=800 mismatches=23
+nvidia/tests/data/tcpapers/V100.fp16.fp16.txt: m8n8k4 out=fp16 vectors=24 mismatches=0

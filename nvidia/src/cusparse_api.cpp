@@ -18,6 +18,9 @@
 // type on the way out. Anything unimplemented returns
 // CUSPARSE_STATUS_NOT_SUPPORTED so a caller can fall back rather than receive a
 // plausible wrong answer.
+// The legacy routines and types below are deprecated in the toolkit's cusparse.h and removed in its next major
+// release; an application may still call them, so this library provides them all.
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <cusparse.h>
 
 #include <algorithm>
@@ -37,6 +40,14 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+
+#include "capture_defer.hpp"
+#include "host_parallel.hpp"
+
+// The reads and writes of device memory below are the commit points of a call made on a capturing stream
+// (capture_defer.hpp); the calls that record themselves (SpMV, SpMM, ...) do not need them.
+#define cudaMemcpy ::vgpu_capture::memcpy_commit
+#define cudaMemset ::vgpu_capture::memset_commit
 
 #include "vgpu/runtime/capture.hpp"
 
@@ -103,11 +114,12 @@ struct Handle {
 // The live-descriptor registry is never destroyed: a graph a program leaks
 // holds copies of descriptors (see Held), and it is released by libcudart's
 // destructors at exit, which may run after this library's.
-std::mutex& g_mu = *new std::mutex;
-std::set<const void*>& g_live = *new std::set<const void*>;
-template <class T> T* track(T* p) { std::lock_guard<std::mutex> l(g_mu); g_live.insert(p); return p; }
-bool known(const void* p) { std::lock_guard<std::mutex> l(g_mu); return p && g_live.count(p); }
-void untrack(const void* p) { std::lock_guard<std::mutex> l(g_mu); g_live.erase(p); }
+vgpu_capture::Registry& g_reg = *new vgpu_capture::Registry;
+template <class T> T* track(T* p) { return g_reg.track(p); }
+bool known(const void* p) { return g_reg.known(p); }
+void untrack(const void* p) { g_reg.untrack(p); }
+// The stream a call on `h` is on; null for a handle that is not one.
+cudaStream_t stream_of(const void* h) { return known(h) ? static_cast<const Handle*>(h)->stream : nullptr; }
 
 bool is_complex(cudaDataType t) {
   return t == CUDA_C_16F || t == CUDA_C_16BF || t == CUDA_C_32F || t == CUDA_C_64F;
@@ -234,19 +246,46 @@ template <class V> bool decode(const uint8_t* raw, size_t n, cudaDataType t, std
   const bool cplx = is_complex(t);
   if (cplx && std::is_same_v<V, double>) return false;  // a complex value has no real-only form
   out->resize(n);
-  for (size_t i = 0; i < n; ++i) {
-    const uint8_t* p = raw + i * eb;
-    (*out)[i] = make_value<V>(get_part(p, t), cplx ? get_part(p + eb / 2, t) : 0.0);
-  }
+  V* o = out->data();
+  // The usual types with the type chosen once, the elements over the host's threads (they are independent); the rest one at a time.
+  vgpu::hostpar::for_range(n, 3, [&](size_t b, size_t e) {
+    if (t == CUDA_R_32F) {
+      for (size_t i = b; i < e; ++i) { float f; std::memcpy(&f, raw + i * 4, 4); o[i] = make_value<V>(f, 0.0); }
+    } else if (t == CUDA_R_64F) {
+      for (size_t i = b; i < e; ++i) { double d; std::memcpy(&d, raw + i * 8, 8); o[i] = make_value<V>(d, 0.0); }
+    } else if (t == CUDA_C_32F) {
+      for (size_t i = b; i < e; ++i) { float f[2]; std::memcpy(f, raw + i * 8, 8); o[i] = make_value<V>(f[0], f[1]); }
+    } else if (t == CUDA_C_64F) {
+      for (size_t i = b; i < e; ++i) { double d[2]; std::memcpy(d, raw + i * 16, 16); o[i] = make_value<V>(d[0], d[1]); }
+    } else {
+      for (size_t i = b; i < e; ++i) {
+        const uint8_t* p = raw + i * eb;
+        o[i] = make_value<V>(get_part(p, t), cplx ? get_part(p + eb / 2, t) : 0.0);
+      }
+    }
+  });
   return true;
 }
 template <class V> void encode(const std::vector<V>& in, cudaDataType t, uint8_t* raw) {
   const size_t eb = type_bytes(t);
   const bool cplx = is_complex(t);
-  for (size_t i = 0; i < in.size(); ++i) {
-    put_part(raw + i * eb, re(in[i]), t);
-    if (cplx) put_part(raw + i * eb + eb / 2, im(in[i]), t);
-  }
+  const V* v = in.data();
+  vgpu::hostpar::for_range(in.size(), 3, [&](size_t b, size_t e) {
+    if (t == CUDA_R_32F) {
+      for (size_t i = b; i < e; ++i) { const float f = (float)re(v[i]); std::memcpy(raw + i * 4, &f, 4); }
+    } else if (t == CUDA_R_64F) {
+      for (size_t i = b; i < e; ++i) { const double d = re(v[i]); std::memcpy(raw + i * 8, &d, 8); }
+    } else if (t == CUDA_C_32F) {
+      for (size_t i = b; i < e; ++i) { const float f[2] = {(float)re(v[i]), (float)im(v[i])}; std::memcpy(raw + i * 8, f, 8); }
+    } else if (t == CUDA_C_64F) {
+      for (size_t i = b; i < e; ++i) { const double d[2] = {re(v[i]), im(v[i])}; std::memcpy(raw + i * 16, d, 16); }
+    } else {
+      for (size_t i = b; i < e; ++i) {
+        put_part(raw + i * eb, re(v[i]), t);
+        if (cplx) put_part(raw + i * eb + eb / 2, im(v[i]), t);
+      }
+    }
+  });
 }
 
 template <class V> bool fetch_values(const void* dev, size_t n, cudaDataType t, std::vector<V>* out) {
@@ -274,7 +313,9 @@ bool fetch_indices(const void* dev, size_t n, cusparseIndexType_t t, std::vector
   if (t == CUSPARSE_INDEX_32I) {
     std::vector<int32_t> tmp(n);
     if (cudaMemcpy(tmp.data(), dev, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    for (size_t i = 0; i < n; ++i) (*out)[i] = tmp[i];
+    int64_t* o = out->data();
+    const int32_t* in = tmp.data();
+    vgpu::hostpar::for_range(n, 1, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) o[i] = in[i]; });
     return true;
   }
   if (t == CUSPARSE_INDEX_64I)
@@ -364,6 +405,29 @@ template <class V> bool expand_ell(const SpMat& a, Triplets<V>* t) {
       }
   }
   return true;
+}
+
+// A compressed-row matrix whose structure is sound: row offsets that start at the base, never decrease and end at nnz,
+// and column indices inside the matrix. The row-parallel products below take it as it is; anything else (a matrix the
+// triplet path would refuse, or read in a way of its own) goes the triplet way.
+template <class V> struct CsrData {
+  std::vector<int64_t> offs, cols;
+  std::vector<V> val;
+};
+template <class V> bool csr_load(const SpMat& a, CsrData<V>* c) {
+  if (a.format != CUSPARSE_FORMAT_CSR || a.nnz < 0 || a.rows < 0) return false;
+  const int64_t off = a.base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
+  if (!fetch_indices(a.rows_ptr, (size_t)a.rows + 1, a.row_type, &c->offs)) return false;
+  if (c->offs[0] - off != 0 || c->offs[(size_t)a.rows] - off != a.nnz) return false;
+  for (size_t r = 0; r < (size_t)a.rows; ++r)
+    if (c->offs[r + 1] < c->offs[r]) return false;
+  if (!fetch_indices(a.cols_ptr, (size_t)a.nnz, a.col_type, &c->cols)) return false;
+  for (auto& v : c->offs) v -= off;
+  for (auto& v : c->cols) {
+    v -= off;
+    if (v < 0 || v >= a.cols) return false;
+  }
+  return fetch_values(a.values, (size_t)a.nnz, a.value_type, &c->val);
 }
 
 template <class V> bool expand(const SpMat& a, Triplets<V>* t) {
@@ -515,7 +579,9 @@ VGPU_EXPORT cusparseStatus_t cusparseCreate(cusparseHandle_t* h) {
     std::fprintf(stderr, "[vgpu] cuSPARSE handle created (host-computed)\n");
   return CUSPARSE_STATUS_SUCCESS;
 }
+// Destroying nothing (a null handle or descriptor) is a success, as on an RTX 3060's cuSPARSE 13.0.
 VGPU_EXPORT cusparseStatus_t cusparseDestroy(cusparseHandle_t h) {
+  if (!h) return CUSPARSE_STATUS_SUCCESS;
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   untrack(h); delete reinterpret_cast<Handle*>(h);
   return CUSPARSE_STATUS_SUCCESS;
@@ -545,16 +611,42 @@ VGPU_EXPORT cusparseStatus_t cusparseGetProperty(libraryPropertyType type, int* 
   }
   return CUSPARSE_STATUS_SUCCESS;
 }
-VGPU_EXPORT const char* cusparseGetErrorString(cusparseStatus_t s) {
+// Each status's name and sentence as an RTX 3060's cuSPARSE 13.0 gives them; a value that is no status is
+// "unrecognized error code" in both.
+VGPU_EXPORT const char* cusparseGetErrorName(cusparseStatus_t s) {
   switch (s) {
     case CUSPARSE_STATUS_SUCCESS: return "CUSPARSE_STATUS_SUCCESS";
     case CUSPARSE_STATUS_NOT_INITIALIZED: return "CUSPARSE_STATUS_NOT_INITIALIZED";
+    case CUSPARSE_STATUS_ALLOC_FAILED: return "CUSPARSE_STATUS_ALLOC_FAILED";
     case CUSPARSE_STATUS_INVALID_VALUE: return "CUSPARSE_STATUS_INVALID_VALUE";
+    case CUSPARSE_STATUS_ARCH_MISMATCH: return "CUSPARSE_STATUS_ARCH_MISMATCH";
+    case CUSPARSE_STATUS_MAPPING_ERROR: return "CUSPARSE_STATUS_MAPPING_ERROR";
+    case CUSPARSE_STATUS_EXECUTION_FAILED: return "CUSPARSE_STATUS_EXECUTION_FAILED";
+    case CUSPARSE_STATUS_INTERNAL_ERROR: return "CUSPARSE_STATUS_INTERNAL_ERROR";
+    case CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED: return "CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED";
+    case CUSPARSE_STATUS_ZERO_PIVOT: return "CUSPARSE_STATUS_ZERO_PIVOT";
     case CUSPARSE_STATUS_NOT_SUPPORTED: return "CUSPARSE_STATUS_NOT_SUPPORTED";
-    default: return "CUSPARSE_STATUS_INTERNAL_ERROR";
+    case CUSPARSE_STATUS_INSUFFICIENT_RESOURCES: return "CUSPARSE_STATUS_INSUFFICIENT_RESOURCES";
+    default: return "unrecognized error code";
   }
 }
-VGPU_EXPORT const char* cusparseGetErrorName(cusparseStatus_t s) { return cusparseGetErrorString(s); }
+VGPU_EXPORT const char* cusparseGetErrorString(cusparseStatus_t s) {
+  switch (s) {
+    case CUSPARSE_STATUS_SUCCESS: return "success";
+    case CUSPARSE_STATUS_NOT_INITIALIZED: return "initialization error";
+    case CUSPARSE_STATUS_ALLOC_FAILED: return "out of memory";
+    case CUSPARSE_STATUS_INVALID_VALUE: return "invalid value";
+    case CUSPARSE_STATUS_ARCH_MISMATCH: return "architecture mismatch";
+    case CUSPARSE_STATUS_MAPPING_ERROR: return "texture memory mapping error";
+    case CUSPARSE_STATUS_EXECUTION_FAILED: return "kernel launch failure";
+    case CUSPARSE_STATUS_INTERNAL_ERROR: return "internal error";
+    case CUSPARSE_STATUS_MATRIX_TYPE_NOT_SUPPORTED: return "matrix type not supported";
+    case CUSPARSE_STATUS_ZERO_PIVOT: return "zero pivot";
+    case CUSPARSE_STATUS_NOT_SUPPORTED: return "operation not supported";
+    case CUSPARSE_STATUS_INSUFFICIENT_RESOURCES: return "insufficient resources";
+    default: return "unrecognized error code";
+  }
+}
 
 /* ---- sparse matrix descriptors ---- */
 
@@ -564,6 +656,12 @@ static cusparseStatus_t make_sparse(cusparseSpMatDescr_t* out, cusparseFormat_t 
                                     cusparseIndexType_t idx_type, cusparseIndexBase_t base,
                                     cudaDataType vt) {
   if (!out || rows < 0 || cols < 0 || nnz < 0) return CUSPARSE_STATUS_INVALID_VALUE;
+  // An index base other than zero or one, and (CSR, CSC, COO) more entries than the matrix has places, are refused
+  // (an RTX 3060's cuSPARSE 13.0: "nnz (10) > matrix size (9)").
+  if (base != CUSPARSE_INDEX_BASE_ZERO && base != CUSPARSE_INDEX_BASE_ONE) return CUSPARSE_STATUS_INVALID_VALUE;
+  if ((fmt == CUSPARSE_FORMAT_CSR || fmt == CUSPARSE_FORMAT_CSC || fmt == CUSPARSE_FORMAT_COO) &&
+      static_cast<unsigned __int128>(nnz) > static_cast<unsigned __int128>(rows) * static_cast<unsigned __int128>(cols))
+    return CUSPARSE_STATUS_INVALID_VALUE;
   if (!type_bytes(vt) || !index_bytes(off_type) || !index_bytes(idx_type)) {
     std::fprintf(stderr, "[vgpu] cusparse: only half, bfloat16, float and double values, real or "
                          "complex, with 32- or 64-bit indices are implemented\n");
@@ -673,6 +771,7 @@ VGPU_EXPORT cusparseStatus_t cusparseCreateConstBsr(cusparseConstSpMatDescr_t* d
 }
 
 VGPU_EXPORT cusparseStatus_t cusparseDestroySpMat(cusparseConstSpMatDescr_t d) {
+  if (!d) return CUSPARSE_STATUS_SUCCESS;
   if (!known(d)) return CUSPARSE_STATUS_INVALID_VALUE;
   untrack(d); delete reinterpret_cast<const SpMat*>(d);
   return CUSPARSE_STATUS_SUCCESS;
@@ -773,6 +872,7 @@ VGPU_EXPORT cusparseStatus_t cusparseCreateConstDnVec(cusparseConstDnVecDescr_t*
   return rc;
 }
 VGPU_EXPORT cusparseStatus_t cusparseDestroyDnVec(cusparseConstDnVecDescr_t d) {
+  if (!d) return CUSPARSE_STATUS_SUCCESS;
   if (!known(d)) return CUSPARSE_STATUS_INVALID_VALUE;
   untrack(d); delete reinterpret_cast<const DnVec*>(d);
   return CUSPARSE_STATUS_SUCCESS;
@@ -801,6 +901,10 @@ VGPU_EXPORT cusparseStatus_t cusparseCreateDnMat(cusparseDnMatDescr_t* d, int64_
                                                  int64_t cols, int64_t ld, void* v, cudaDataType t,
                                                  cusparseOrder_t order) {
   if (!d || rows < 0 || cols < 0) return CUSPARSE_STATUS_INVALID_VALUE;
+  // The order is ROW or COL, and a row (ROW) or column (COL) fits in the leading dimension: an RTX 3060's
+  // cuSPARSE 13.0 refuses the rest ("ld (2) < rows (3) with order=COL").
+  if (order != CUSPARSE_ORDER_ROW && order != CUSPARSE_ORDER_COL) return CUSPARSE_STATUS_INVALID_VALUE;
+  if (ld < (order == CUSPARSE_ORDER_COL ? rows : cols)) return CUSPARSE_STATUS_INVALID_VALUE;
   if (!type_bytes(t)) return CUSPARSE_STATUS_NOT_SUPPORTED;
   auto* x = new DnMat{rows, cols, ld, v, t, order};
   *d = reinterpret_cast<cusparseDnMatDescr_t>(track(x));
@@ -816,6 +920,7 @@ VGPU_EXPORT cusparseStatus_t cusparseCreateConstDnMat(cusparseConstDnMatDescr_t*
   return rc;
 }
 VGPU_EXPORT cusparseStatus_t cusparseDestroyDnMat(cusparseConstDnMatDescr_t d) {
+  if (!d) return CUSPARSE_STATUS_SUCCESS;
   if (!known(d)) return CUSPARSE_STATUS_INVALID_VALUE;
   untrack(d); delete reinterpret_cast<const DnMat*>(d);
   return CUSPARSE_STATUS_SUCCESS;
@@ -880,6 +985,32 @@ cusparseStatus_t spmv(cusparseHandle_t h, cusparseOperation_t op, const void* al
   const int64_t n = transposed(op) ? A.rows : A.cols;
   if (X.size != n || Y.size != m) return CUSPARSE_STATUS_INVALID_VALUE;
 
+  // A sound CSR matrix, not transposed: every row is its own chain  y[r] = ((y[r] + a*v0*x0) + a*v1*x1) + ...  in storage
+  // order, so the rows (independent) go to the host's threads and each keeps its sum in a register.
+  if (op == CUSPARSE_OPERATION_NON_TRANSPOSE) {
+    CsrData<V> csr;
+    if (csr_load(A, &csr)) {
+      std::vector<V> x, y;
+      if (!fetch_values(X.values, (size_t)n, X.type, &x)) return CUSPARSE_STATUS_INTERNAL_ERROR;
+      const V a = scalar<V>(h, alpha, ct), b = scalar<V>(h, beta, ct);
+      if (b != V(0.0)) {
+        if (!fetch_values(Y.values, (size_t)m, Y.type, &y)) return CUSPARSE_STATUS_INTERNAL_ERROR;
+        for (auto& v : y) v *= b;
+      } else {
+        y.assign((size_t)m, V(0.0));
+      }
+      const uint64_t per_row = csr.val.size() / (size_t)(A.rows ? A.rows : 1) + 2;
+      vgpu::hostpar::for_range((size_t)A.rows, per_row * 3, [&](size_t r0, size_t r1) {
+        for (size_t r = r0; r < r1; ++r) {
+          V acc = y[r];
+          for (int64_t k = csr.offs[r]; k < csr.offs[r + 1]; ++k) acc += a * conj_op(csr.val[(size_t)k], op) * x[(size_t)csr.cols[(size_t)k]];
+          y[r] = acc;
+        }
+      });
+      return store_values(Y.values, y, Y.type) ? CUSPARSE_STATUS_SUCCESS : CUSPARSE_STATUS_INTERNAL_ERROR;
+    }
+  }
+
   Triplets<V> t;
   if (!expand(A, &t)) return CUSPARSE_STATUS_INTERNAL_ERROR;
   std::vector<V> x, y;
@@ -901,7 +1032,111 @@ cusparseStatus_t spmv(cusparseHandle_t h, cusparseOperation_t op, const void* al
                                            : CUSPARSE_STATUS_INTERNAL_ERROR;
 }
 
-cusparseStatus_t spmv_check(cusparseOperation_t op, const SpMat& A, const DnVec& X, const DnVec& Y,
+// What an RTX 3060's cuSPARSE 13.0 prints on stderr when it refuses SpMV's arguments: for an argument by its position,
+//   " ** On entry to cusparseSpMV() parameter number 10 (externalBuffer) had an illegal value: NULL pointer"
+// and for a combination, " ** On entry to cusparseSpMV(): dimension mismatch, ...", each followed by a blank line.
+// VGPU_QUIET=1 silences them, as it does the simulator's own lines.
+cusparseStatus_t sp_illegal(const char* api, int num, const char* name, const std::string& what) {
+  if (!quiet())
+    std::fprintf(stderr, " ** On entry to %s() parameter number %d (%s) had an illegal value: %s\n\n", api, num, name,
+                 what.c_str());
+  return CUSPARSE_STATUS_INVALID_VALUE;
+}
+cusparseStatus_t sp_refuse(const char* api, cusparseStatus_t st, const std::string& what) {
+  if (!quiet()) std::fprintf(stderr, " ** On entry to %s(): %s\n\n", api, what.c_str());
+  return st;
+}
+// The names the card's lines give the data types; the others are "UNKNOWN=(cudaDataType) 7".
+std::string sp_type_name(cudaDataType t) {
+  switch (static_cast<int>(t)) {
+    case CUDA_R_32F: return "CUDA_R_32F";
+    case CUDA_R_64F: return "CUDA_R_64F";
+    case CUDA_R_16F: return "CUDA_R_16F";
+    case CUDA_R_8I: return "CUDA_R_8I";
+    case CUDA_C_32F: return "CUDA_C_32F";
+    case CUDA_C_64F: return "CUDA_C_64F";
+    case CUDA_C_16F: return "CUDA_C_16F";
+    case CUDA_R_8U: return "CUDA_R_8U";
+    case CUDA_R_32I: return "CUDA_R_32I";
+    case CUDA_R_32U: return "CUDA_R_32U";
+    case CUDA_R_16BF: return "CUDA_R_16BF";
+    case CUDA_C_16BF: return "CUDA_C_16BF";
+    case 20: return "CUDA_R_16I";
+    case 22: return "CUDA_R_16U";
+    case 24: return "CUDA_R_64I";
+    case 26: return "CUDA_R_64U";
+    default: return "UNKNOWN=(cudaDataType) " + std::to_string(static_cast<int>(t));
+  }
+}
+const char* sp_op_name(cusparseOperation_t op) {
+  return op == CUSPARSE_OPERATION_NON_TRANSPOSE ? "NON_TRANSPOSE"
+         : op == CUSPARSE_OPERATION_TRANSPOSE   ? "TRANSPOSE"
+                                                : "CONJUGATE_TRANSPOSE";
+}
+const char* sp_spmv_alg_name(cusparseSpMVAlg_t alg) {
+  switch (static_cast<int>(alg)) {
+    case 1: return "SPMV_COO_ALG1";
+    case 2: return "SPMV_CSR_ALG1";
+    case 3: return "SPMV_CSR_ALG2";
+    case 4: return "SPMV_COO_ALG2";
+    case 5: return "SPMV_SELL_ALG1";
+    default: return "SPMV_BSR_ALG1";
+  }
+}
+
+// The (A, x, y, compute) types cusparseSpMV and its buffer size take: these fifteen, measured on an RTX 3060's cuSPARSE
+// 13.0 over every combination of the ten types SpMV computes in, for CSR, CSC and COO, each operation and algorithm
+// (the same fifteen for all); any other is NOT_SUPPORTED, "type combination ... is not supported". The simulator took
+// a real A with x, y or the compute type of another precision (single A with half vectors, double y with single x).
+bool spmv_types_ok(cudaDataType a, cudaDataType x, cudaDataType y, cudaDataType ct) {
+  struct Combo { int a, x, y, ct; };
+  static constexpr Combo kTaken[] = {
+      {CUDA_R_32F, CUDA_R_32F, CUDA_R_32F, CUDA_R_32F},   {CUDA_R_32F, CUDA_R_64F, CUDA_R_64F, CUDA_R_64F},
+      {CUDA_R_32F, CUDA_C_32F, CUDA_C_32F, CUDA_C_32F},   {CUDA_R_64F, CUDA_R_64F, CUDA_R_64F, CUDA_R_64F},
+      {CUDA_R_64F, CUDA_C_64F, CUDA_C_64F, CUDA_C_64F},   {CUDA_R_16F, CUDA_R_16F, CUDA_R_32F, CUDA_R_32F},
+      {CUDA_R_16F, CUDA_R_16F, CUDA_R_16F, CUDA_R_32F},   {CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F, CUDA_R_32F},
+      {CUDA_R_16BF, CUDA_R_16BF, CUDA_R_16BF, CUDA_R_32F}, {CUDA_C_32F, CUDA_C_32F, CUDA_C_32F, CUDA_C_32F},
+      {CUDA_C_64F, CUDA_C_64F, CUDA_C_64F, CUDA_C_64F},   {CUDA_C_16F, CUDA_C_16F, CUDA_C_16F, CUDA_C_32F},
+      {CUDA_C_16BF, CUDA_C_16BF, CUDA_C_16BF, CUDA_C_32F}, {CUDA_R_8I, CUDA_R_8I, CUDA_R_32F, CUDA_R_32F},
+      {CUDA_R_8I, CUDA_R_8I, CUDA_R_32I, CUDA_R_32I},
+  };
+  for (const Combo& c : kTaken)
+    if (c.a == static_cast<int>(a) && c.x == static_cast<int>(x) && c.y == static_cast<int>(y) &&
+        c.ct == static_cast<int>(ct))
+      return true;
+  return false;
+}
+
+// SpMV's arguments in the card's order, the descriptors' contents aside: the handle (1), the operation (2), alpha (3),
+// A (4), x (5), beta (6), y (7), the compute type (8: the ten types cuSPARSE computes in pass, any other is refused
+// here, by name), the algorithm (9: 0 to 6), and for cusparseSpMV_bufferSize the size (10). Measured on an RTX 3060.
+cusparseStatus_t spmv_args(const char* api, cusparseHandle_t h, cusparseOperation_t op, const void* alpha,
+                           const void* matA, const void* vecX, const void* beta, const void* vecY, cudaDataType ct,
+                           cusparseSpMVAlg_t alg, bool sizing, const void* bytes) {
+  const std::string null = "NULL pointer";
+  if (!h) return sp_illegal(api, 1, "handle", null);
+  if (op != CUSPARSE_OPERATION_NON_TRANSPOSE && op != CUSPARSE_OPERATION_TRANSPOSE &&
+      op != CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE)
+    return sp_illegal(api, 2, "opA", "(cusparseOperation_t) " + std::to_string(static_cast<int>(op)));
+  if (!alpha) return sp_illegal(api, 3, "alpha", null);
+  if (!matA) return sp_illegal(api, 4, "matA", null);
+  if (!vecX) return sp_illegal(api, 5, "vecX", null);
+  if (!beta) return sp_illegal(api, 6, "beta", null);
+  if (!vecY) return sp_illegal(api, 7, "vecY", null);
+  switch (static_cast<int>(ct)) {
+    case CUDA_R_32F: case CUDA_R_64F: case CUDA_R_16F: case CUDA_R_8I: case CUDA_C_32F: case CUDA_C_64F:
+    case CUDA_C_16F: case CUDA_R_32I: case CUDA_R_16BF: case CUDA_C_16BF:
+      break;
+    default:
+      return sp_illegal(api, 8, "computeType", "(cudaDataType) " + sp_type_name(ct));
+  }
+  if (static_cast<int>(alg) < 0 || static_cast<int>(alg) > 6)
+    return sp_illegal(api, 9, "alg", "(cusparseSpMVAlg_t) " + std::to_string(static_cast<int>(alg)));
+  if (sizing && !bytes) return sp_illegal(api, 10, "bufferSize", null);
+  return CUSPARSE_STATUS_SUCCESS;
+}
+
+cusparseStatus_t spmv_check(const char* api, cusparseOperation_t op, const SpMat& A, const DnVec& X, const DnVec& Y,
                             cudaDataType ct, cusparseSpMVAlg_t alg) {
   // Blocked-ELL is SpMM's alone; sliced ELL takes CUSPARSE_SPMV_SELL_ALG1 (5)
   // or the default, with A, x and y of one type (an RTX 3060's 13.0 refuses
@@ -912,24 +1147,106 @@ cusparseStatus_t spmv_check(cusparseOperation_t op, const SpMat& A, const DnVec&
     if (A.value_type != X.type || A.value_type != Y.type) return CUSPARSE_STATUS_NOT_SUPPORTED;
     if (A.slice <= 0) return CUSPARSE_STATUS_INVALID_VALUE;  // NVIDIA's faults on the device
   }
+  // x and y sized for op(A), y first (the card's order, before the types and the algorithm).
+  {
+    const bool t = op != CUSPARSE_OPERATION_NON_TRANSPOSE;
+    auto mismatch = [&](const char* dim, int64_t want, const char* vec, int64_t got) {
+      return sp_refuse(api, CUSPARSE_STATUS_INVALID_VALUE,
+                       std::string("dimension mismatch, matA.") + dim + " (" + std::to_string(want) + ") != " + vec +
+                           ".size (" + std::to_string(got) + ") with operation " + sp_op_name(op));
+    };
+    if ((t ? A.cols : A.rows) != Y.size) return mismatch(t ? "cols" : "rows", t ? A.cols : A.rows, "vecY", Y.size);
+    if ((t ? A.rows : A.cols) != X.size) return mismatch(t ? "rows" : "cols", t ? A.rows : A.cols, "vecX", X.size);
+  }
+  const std::string types = "matA (" + sp_type_name(A.value_type) + "), vecX (" + sp_type_name(X.type) + "), vecY (" +
+                            sp_type_name(Y.type) + "), compute (" + sp_type_name(ct) + ")";
   if (!type_bytes(ct)) return CUSPARSE_STATUS_NOT_SUPPORTED;
-  if (bad_conj(op, A.value_type)) return CUSPARSE_STATUS_INVALID_VALUE;
-  if (!complex_combo_ok(A.value_type, X.type, Y.type, ct, true)) return CUSPARSE_STATUS_NOT_SUPPORTED;
+  if (bad_conj(op, A.value_type))
+    return sp_refuse(api, CUSPARSE_STATUS_INVALID_VALUE,
+                     "type of " + types + " is not valid when opA is CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE");
+  const std::string unsupported = "type combination of " + types + " is not supported";
+  if (!spmv_types_ok(A.value_type, X.type, Y.type, ct))
+    return sp_refuse(api, CUSPARSE_STATUS_NOT_SUPPORTED, unsupported);
+  // CSR and CSC take the default, CSR_ALG1 and CSR_ALG2 (0, 2, 3), COO the default, COO_ALG1 and COO_ALG2 (0, 1, 4);
+  // the others are refused with the format's name (CSC's is CSR's).
+  {
+    const int a = static_cast<int>(alg);
+    const bool csr = A.format == CUSPARSE_FORMAT_CSR || A.format == CUSPARSE_FORMAT_CSC;
+    if ((csr && a != 0 && a != 2 && a != 3) || (A.format == CUSPARSE_FORMAT_COO && a != 0 && a != 1 && a != 4))
+      return sp_illegal(api, 9, "alg",
+                        std::string(sp_spmv_alg_name(alg)) + " is not valid with " + (csr ? "CSR" : "COO") +
+                            " matrix format");
+  }
   // BSR: only A itself, as NVIDIA's (CUSPARSE_SPMV_BSR_ALG1) takes it.
   if (A.format == kFormatBsr && op != CUSPARSE_OPERATION_NON_TRANSPOSE) return CUSPARSE_STATUS_NOT_SUPPORTED;
   return CUSPARSE_STATUS_SUCCESS;
 }
+
+// The workspace cusparseSpMV asks for. The simulator's SpMV needs none, but an RTX 3060's cuSPARSE 13.0 asks for some
+// whenever A has entries, and its cusparseSpMV refuses a null buffer then; so the size is the card's. Measured for
+// nnz from 1 to 4.2 million, CSR, CSC and COO with 32-bit and 64-bit indices, A, x and y of one type (half and
+// bfloat16 computed in single), every algorithm and operation; it depends on nnz alone:
+//   - CSR (and CSC for op(A) = A^T, which is CSR's A): CSR_ALG2 asks 507 + 2i + (c + i) * ceil(nnz / 1024) +
+//     c * ceil(nnz / 2^20) bytes, i the index size, c = 2i + 2 * (the compute type's size). The other algorithms, and
+//     CSR_ALG2 for the transposed product, ask 7 + 4 * ceil(nnz / p) (32-bit indices) or 15 + 8 * ceil(nnz / p),
+//     p = 1536 for single, 2048 for double, 512 for single complex (256 with 64-bit indices), 384 for double complex.
+//   - COO: 508 + s * (ceil(nnz / p) + ceil(nnz / 1024p)) for A itself, nothing for A^T and A^H; (p, s) is (2048, 16)
+//     for single with 32-bit indices, (2048, 24) for double and single complex, (1280, 40) for double complex, and with
+//     64-bit indices (2048, 24), (2048, 32), (1024, 32), (1024, 48) for single, double, single and double complex.
+//     Half and bfloat16 ask single's with COO_ALG2.
+// Anything else (half's other forms, mixed types or indices, BSR, sliced ELL) is given the single-precision CSR size.
+size_t spmv_buffer_bytes(cusparseOperation_t op, const SpMat& A, const DnVec& X, const DnVec& Y, cudaDataType ct,
+                         cusparseSpMVAlg_t alg) {
+  if (A.nnz <= 0) return 0;
+  const auto up = [&](int64_t per) { return static_cast<size_t>((A.nnz + per - 1) / per); };
+  const bool i64 = A.row_type == CUSPARSE_INDEX_64I;
+  const cudaDataType v = A.value_type;
+  const bool half = v == CUDA_R_16F || v == CUDA_R_16BF;
+  const bool measured = X.type == v && Y.type == v && ct == (half ? CUDA_R_32F : v) &&
+                        (half || v == CUDA_R_32F || v == CUDA_R_64F || v == CUDA_C_32F || v == CUDA_C_64F);
+  const int a = static_cast<int>(alg);
+  if (measured && (A.format == CUSPARSE_FORMAT_CSR || A.format == CUSPARSE_FORMAT_CSC) && A.row_type == A.col_type) {
+    const bool itself = (A.format == CUSPARSE_FORMAT_CSR) == (op == CUSPARSE_OPERATION_NON_TRANSPOSE);
+    if (a == 3 && itself) {
+      const size_t i = i64 ? 8 : 4, c = 2 * i + 2 * type_bytes(ct);
+      return 507 + 2 * i + (c + i) * up(1024) + c * up(1 << 20);
+    }
+    if (!half) {
+      const int64_t per = v == CUDA_R_32F ? 1536 : v == CUDA_R_64F ? 2048 : v == CUDA_C_32F ? (i64 ? 256 : 512) : 384;
+      return i64 ? 15 + 8 * up(per) : 7 + 4 * up(per);
+    }
+  }
+  if (measured && A.format == CUSPARSE_FORMAT_COO && (!half || a == 4)) {
+    if (op != CUSPARSE_OPERATION_NON_TRANSPOSE) {
+      if (!half) return 0;
+    } else {
+      const size_t s = half || v == CUDA_R_32F ? (i64 ? 24 : 16) : v == CUDA_R_64F ? (i64 ? 32 : 24)
+                     : v == CUDA_C_32F                       ? (i64 ? 32 : 24)
+                                                             : (i64 ? 48 : 40);
+      const int64_t per = v == CUDA_C_64F ? (i64 ? 1024 : 1280) : v == CUDA_C_32F && i64 ? 1024 : 2048;
+      return 508 + s * (up(per) + up(per * 1024));
+    }
+  }
+  const size_t chunks = up(1536);
+  return A.row_type == CUSPARSE_INDEX_64I || A.col_type == CUSPARSE_INDEX_64I ? 15 + 8 * chunks : 7 + 4 * chunks;
+}
 }  // namespace
 
-VGPU_EXPORT cusparseStatus_t cusparseSpMV_bufferSize(cusparseHandle_t, cusparseOperation_t op,
-                                                     const void*, cusparseConstSpMatDescr_t matA,
-                                                     cusparseConstDnVecDescr_t vecX, const void*,
+VGPU_EXPORT cusparseStatus_t cusparseSpMV_bufferSize(cusparseHandle_t h, cusparseOperation_t op,
+                                                     const void* alpha, cusparseConstSpMatDescr_t matA,
+                                                     cusparseConstDnVecDescr_t vecX, const void* beta,
                                                      cusparseDnVecDescr_t vecY, cudaDataType ct,
                                                      cusparseSpMVAlg_t alg, size_t* bytes) {
-  if (bytes) *bytes = 0;   // host-computed: no device workspace to size
-  if (known(matA) && known(vecX) && known(vecY))
-    return spmv_check(op, *reinterpret_cast<const SpMat*>(matA), *reinterpret_cast<const DnVec*>(vecX),
-                      *reinterpret_cast<const DnVec*>(vecY), ct, alg);
+  constexpr const char* api = "cusparseSpMV_bufferSize";
+  if (const cusparseStatus_t st = spmv_args(api, h, op, alpha, matA, vecX, beta, vecY, ct, alg, true, bytes)) return st;
+  *bytes = 0;
+  if (known(matA) && known(vecX) && known(vecY)) {
+    const auto& A = *reinterpret_cast<const SpMat*>(matA);
+    const auto& X = *reinterpret_cast<const DnVec*>(vecX);
+    const auto& Y = *reinterpret_cast<const DnVec*>(vecY);
+    if (const cusparseStatus_t st = spmv_check(api, op, A, X, Y, ct, alg)) return st;
+    *bytes = spmv_buffer_bytes(op, A, X, Y, ct, alg);
+  }
   return CUSPARSE_STATUS_SUCCESS;
 }
 
@@ -938,6 +1255,11 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMV(cusparseHandle_t h, cusparseOperation_
                                           cusparseConstDnVecDescr_t vecX, const void* beta,
                                           cusparseDnVecDescr_t vecY, cudaDataType ct,
                                           cusparseSpMVAlg_t alg, void* buffer) {
+  constexpr const char* api = "cusparseSpMV";
+  // A null handle or argument, an unknown operation, compute type or algorithm are invalid values (an RTX 3060),
+  // not read through; a descriptor the library does not know is not initialized.
+  if (const cusparseStatus_t st = spmv_args(api, h, op, alpha, matA, vecX, beta, vecY, ct, alg, false, nullptr))
+    return st;
   if (!known(h) || !known(matA) || !known(vecX) || !known(vecY))
     return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (capturing(h)) {
@@ -953,16 +1275,19 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMV(cusparseHandle_t h, cusparseOperation_
   const auto& A = *reinterpret_cast<const SpMat*>(matA);
   const auto& X = *reinterpret_cast<const DnVec*>(vecX);
   auto& Y = *reinterpret_cast<DnVec*>(vecY);
-  if (const cusparseStatus_t st = spmv_check(op, A, X, Y, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
+  if (const cusparseStatus_t st = spmv_check(api, op, A, X, Y, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
+  // The card refuses a null buffer where cusparseSpMV_bufferSize asks for one (A has entries).
+  if (!buffer && spmv_buffer_bytes(op, A, X, Y, ct, alg)) return sp_illegal(api, 10, "externalBuffer", "NULL pointer");
   return any_complex({A.value_type, X.type, Y.type, ct}) ? spmv<cd>(h, op, alpha, A, X, beta, Y, ct)
                                                          : spmv<double>(h, op, alpha, A, X, beta, Y, ct);
 }
 
-VGPU_EXPORT cusparseStatus_t cusparseSpMV_preprocess(cusparseHandle_t, cusparseOperation_t,
-                                                     const void*, cusparseConstSpMatDescr_t,
-                                                     cusparseConstDnVecDescr_t, const void*,
-                                                     cusparseDnVecDescr_t, cudaDataType,
-                                                     cusparseSpMVAlg_t, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseSpMV_preprocess(cusparseHandle_t unused0, cusparseOperation_t unused1,
+                                                     const void* unused2, cusparseConstSpMatDescr_t unused3,
+                                                     cusparseConstDnVecDescr_t unused4, const void* unused5,
+                                                     cusparseDnVecDescr_t unused6, cudaDataType unused7,
+                                                     cusparseSpMVAlg_t unused8, void* unused9) {
+  VGPU_DEFER_CALL(g_reg, stream_of(unused0), cusparseSpMV_preprocess, unused0, unused1, unused2, unused3, unused4, unused5, unused6, unused7, unused8, unused9);
   return CUSPARSE_STATUS_SUCCESS;   // nothing to precompute
 }
 
@@ -1002,6 +1327,54 @@ cusparseStatus_t spmm_one(cusparseOperation_t opA, cusparseOperation_t opB, V al
   const int64_t n = transposed(opB) ? B.rows : B.cols;
   if (bk != k || C.rows != m || C.cols != n) return CUSPARSE_STATUS_INVALID_VALUE;
 
+  // A sound CSR matrix, not transposed: row r of C is  c[r][j] = ((c + av0*b0) + av1*b1) + ...  over r's entries in storage order, for
+  // each column j. The rows (independent) go to the host's threads; a block of columns keeps its sums in registers.
+  if (opA == CUSPARSE_OPERATION_NON_TRANSPOSE) {
+    CsrData<V> csr;
+    if (csr_load(A, &csr)) {
+      std::vector<V> b, c;
+      if (!fetch_values(B.values, dn_elems(B), B.type, &b)) return CUSPARSE_STATUS_INTERNAL_ERROR;
+      if (be != V(0.0)) {
+        if (!fetch_values(C.values, dn_elems(C), C.type, &c)) return CUSPARSE_STATUS_INTERNAL_ERROR;
+        for (auto& v : c) v *= be;
+      } else {
+        c.assign(dn_elems(C), V(0.0));
+      }
+      const size_t nnz = csr.val.size();
+      std::vector<V> av(nnz);
+      vgpu::hostpar::for_range(nnz, 4, [&](size_t e0, size_t e1) { for (size_t e = e0; e < e1; ++e) av[e] = al * conj_op(csr.val[e], opA); });
+      // Columns j are taken in blocks: 8 together where B(., j) is contiguous in j, else one at a time (its column of B stays in
+      // the cache while the rows' entries go by). A block's sums are constants in size, so they stay in registers.
+      const bool contiguous_j = (B.order == CUSPARSE_ORDER_ROW) != transposed(opB);
+      const bool tb = transposed(opB);
+      const uint64_t per_row = (nnz / (size_t)(A.rows ? A.rows : 1) + 2) * static_cast<uint64_t>(n) * 2;
+      auto block = [&](auto jb_tag, size_t r0, size_t r1, int64_t j0) {
+        constexpr int JB = decltype(jb_tag)::value;
+        for (size_t r = r0; r < r1; ++r) {
+          V acc[JB];
+          for (int q = 0; q < JB; ++q) acc[q] = c[dn_index(C, (int64_t)r, j0 + q)];
+          for (int64_t k = csr.offs[r]; k < csr.offs[r + 1]; ++k) {
+            const int64_t cc = csr.cols[(size_t)k];
+            const V a_ = av[(size_t)k];
+            for (int q = 0; q < JB; ++q) {
+              const int64_t j = j0 + q;
+              const size_t bi = tb ? dn_index(B, j, cc) : dn_index(B, cc, j);
+              acc[q] += a_ * conj_op(b[bi], opB);
+            }
+          }
+          for (int q = 0; q < JB; ++q) c[dn_index(C, (int64_t)r, j0 + q)] = acc[q];
+        }
+      };
+      vgpu::hostpar::for_range((size_t)A.rows, per_row, [&](size_t r0, size_t r1) {
+        int64_t j0 = 0;
+        if (contiguous_j)
+          for (; j0 + 8 <= n; j0 += 8) block(std::integral_constant<int, 8>{}, r0, r1, j0);
+        for (; j0 < n; ++j0) block(std::integral_constant<int, 1>{}, r0, r1, j0);
+      });
+      return store_values(C.values, c, C.type) ? CUSPARSE_STATUS_SUCCESS : CUSPARSE_STATUS_INTERNAL_ERROR;
+    }
+  }
+
   Triplets<V> t;
   if (!expand(A, &t)) return CUSPARSE_STATUS_INTERNAL_ERROR;
   std::vector<V> b, c;
@@ -1012,16 +1385,37 @@ cusparseStatus_t spmm_one(cusparseOperation_t opA, cusparseOperation_t opB, V al
   } else {
     c.assign(dn_elems(C), V(0.0));
   }
-  for (size_t e = 0; e < t.val.size(); ++e) {
+  const size_t ne = t.val.size();
+  for (size_t e = 0; e < ne; ++e) {
     const int64_t r = transposed(opA) ? t.col[e] : t.row[e];
     const int64_t cc = transposed(opA) ? t.row[e] : t.col[e];
     if (r < 0 || r >= m || cc < 0 || cc >= k) return CUSPARSE_STATUS_INVALID_VALUE;
-    const V av = al * conj_op(t.val[e], opA);
-    for (int64_t j = 0; j < n; ++j) {
-      const size_t bi = transposed(opB) ? dn_index(B, j, cc) : dn_index(B, cc, j);
-      c[dn_index(C, r, j)] += av * conj_op(b[bi], opB);
-    }
   }
+  // C(r, j) is the sum over A's entries, in their order, of al*A(r,cc) * B(cc, j) added to what it held. Columns j of C do not
+  // meet, so they go to threads in ranges, and each range takes the entries in order (down one column of a column-major C at
+  // a time, where that is the contiguous way, and across a row of a row-major one).
+  std::vector<V> av(ne);
+  for (size_t e = 0; e < ne; ++e) av[e] = al * conj_op(t.val[e], opA);
+  const bool cmajor = C.order == CUSPARSE_ORDER_COL;
+  const int64_t range = 8;
+  const int64_t nrange = (n + range - 1) / range;
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(ne) * static_cast<uint64_t>(n) * 4u, nrange);
+  vgpu::hostpar::parallel_for(threads, nrange, [&](int64_t rg) {
+    const int64_t j0 = rg * range, j1 = std::min<int64_t>(n, j0 + range);
+    auto entry = [&](size_t e, int64_t j) {
+      const int64_t r = transposed(opA) ? t.col[e] : t.row[e];
+      const int64_t cc = transposed(opA) ? t.row[e] : t.col[e];
+      const size_t bi = transposed(opB) ? dn_index(B, j, cc) : dn_index(B, cc, j);
+      c[dn_index(C, r, j)] += av[e] * conj_op(b[bi], opB);
+    };
+    if (cmajor) {
+      for (int64_t j = j0; j < j1; ++j)
+        for (size_t e = 0; e < ne; ++e) entry(e, j);
+    } else {
+      for (size_t e = 0; e < ne; ++e)
+        for (int64_t j = j0; j < j1; ++j) entry(e, j);
+    }
+  });
   return store_values(C.values, c, C.type) ? CUSPARSE_STATUS_SUCCESS
                                            : CUSPARSE_STATUS_INTERNAL_ERROR;
 }
@@ -1120,12 +1514,13 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMM(cusparseHandle_t h, cusparseOperation_
                                                          : spmm<double>(h, opA, opB, alpha, A, B, beta, C, ct);
 }
 
-VGPU_EXPORT cusparseStatus_t cusparseSpMM_preprocess(cusparseHandle_t, cusparseOperation_t,
-                                                     cusparseOperation_t, const void*,
-                                                     cusparseConstSpMatDescr_t,
-                                                     cusparseConstDnMatDescr_t, const void*,
-                                                     cusparseDnMatDescr_t, cudaDataType,
-                                                     cusparseSpMMAlg_t, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseSpMM_preprocess(cusparseHandle_t unused0, cusparseOperation_t unused1,
+                                                     cusparseOperation_t unused2, const void* unused3,
+                                                     cusparseConstSpMatDescr_t unused4,
+                                                     cusparseConstDnMatDescr_t unused5, const void* unused6,
+                                                     cusparseDnMatDescr_t unused7, cudaDataType unused8,
+                                                     cusparseSpMMAlg_t unused9, void* unused10) {
+  VGPU_DEFER_CALL(g_reg, stream_of(unused0), cusparseSpMM_preprocess, unused0, unused1, unused2, unused3, unused4, unused5, unused6, unused7, unused8, unused9, unused10);
   return CUSPARSE_STATUS_SUCCESS;
 }
 
@@ -1280,7 +1675,8 @@ VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_bufferSize(cusparseHandle_t,
 VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_analysis(cusparseHandle_t h,
                                                             cusparseConstDnMatDescr_t matA,
                                                             cusparseSpMatDescr_t matB,
-                                                            cusparseDenseToSparseAlg_t, void*) {
+                                                            cusparseDenseToSparseAlg_t unused3, void* unused4) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseDenseToSparse_analysis, h, matA, matB, unused3, unused4);
   if (!known(h) || !known(matA) || !known(matB)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   const auto& A = *reinterpret_cast<const DnMat*>(matA);
   auto& B = *reinterpret_cast<SpMat*>(matB);
@@ -1292,7 +1688,8 @@ VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_analysis(cusparseHandle_t h,
 VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_convert(cusparseHandle_t h,
                                                            cusparseConstDnMatDescr_t matA,
                                                            cusparseSpMatDescr_t matB,
-                                                           cusparseDenseToSparseAlg_t, void*) {
+                                                           cusparseDenseToSparseAlg_t unused3, void* unused4) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseDenseToSparse_convert, h, matA, matB, unused3, unused4);
   if (!known(h) || !known(matA) || !known(matB)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   const auto& A = *reinterpret_cast<const DnMat*>(matA);
   auto& B = *reinterpret_cast<SpMat*>(matB);
@@ -1326,14 +1723,21 @@ size_t element_bytes(cudaDataType t) {
 }  // namespace
 
 VGPU_EXPORT cusparseStatus_t cusparseCsr2cscEx2_bufferSize(
-    cusparseHandle_t h, int, int, int, const void*, const int*, const int*, void*, int*, int*,
+    cusparseHandle_t h, int, int n, int nnz, const void*, const int*, const int*, void*, int*, int*,
     cudaDataType valType, cusparseAction_t copyValues, cusparseIndexBase_t,
-    cusparseCsr2CscAlg_t, size_t* bufferSize) {
+    cusparseCsr2CscAlg_t alg, size_t* bufferSize) {
+  if (!h) return CUSPARSE_STATUS_INVALID_VALUE;   // as on an RTX 3060
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (!bufferSize) return CUSPARSE_STATUS_INVALID_VALUE;
   if (copyValues == CUSPARSE_ACTION_NUMERIC && !element_bytes(valType))
     return CUSPARSE_STATUS_NOT_SUPPORTED;
-  *bufferSize = 0;  // the work happens on the host
+  // CUSPARSE_CSR2CSC_ALG1 (also the default, 1) is the only algorithm the card's cuSPARSE 13.0 takes.
+  if (alg != CUSPARSE_CSR2CSC_ALG1) return CUSPARSE_STATUS_INVALID_VALUE;
+  // The work happens on the host, but the card always asks for a workspace and cusparseCsr2cscEx2 refuses a null
+  // one, so the size is the card's for small problems: 1431 bytes, 8 per column, 256 + 4 per entry when there are
+  // any, and 384 more for values (it grows faster for many entries, its sort's own workspace).
+  *bufferSize = 1431 + 8 * static_cast<size_t>(std::max(n, 0)) + (nnz > 0 ? 256 + 4 * static_cast<size_t>(nnz) : 0) +
+                (copyValues == CUSPARSE_ACTION_NUMERIC ? 384 : 0);
   return CUSPARSE_STATUS_SUCCESS;
 }
 
@@ -1341,6 +1745,7 @@ VGPU_EXPORT cusparseStatus_t cusparseCsr2cscEx2(
     cusparseHandle_t h, int m, int n, int nnz, const void* csrVal, const int* csrRowPtr,
     const int* csrColInd, void* cscVal, int* cscColPtr, int* cscRowInd, cudaDataType valType,
     cusparseAction_t copyValues, cusparseIndexBase_t idxBase, cusparseCsr2CscAlg_t alg, void* buffer) {
+  if (!h) return CUSPARSE_STATUS_INVALID_VALUE;   // as on an RTX 3060
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (capturing(h)) {
     auto held = std::make_shared<Held>();
@@ -1357,6 +1762,8 @@ VGPU_EXPORT cusparseStatus_t cusparseCsr2cscEx2(
   if (!numeric && copyValues != CUSPARSE_ACTION_SYMBOLIC) return CUSPARSE_STATUS_INVALID_VALUE;
   const size_t vb = element_bytes(valType);
   if (numeric && !vb) return CUSPARSE_STATUS_NOT_SUPPORTED;
+  // Only CUSPARSE_CSR2CSC_ALG1, and the workspace cusparseCsr2cscEx2_bufferSize always asks for (an RTX 3060).
+  if (alg != CUSPARSE_CSR2CSC_ALG1 || !buffer) return CUSPARSE_STATUS_INVALID_VALUE;
   if (n == 0) return CUSPARSE_STATUS_SUCCESS;
   if (!cscColPtr) return CUSPARSE_STATUS_INVALID_VALUE;
   const int base = idxBase == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
@@ -1519,24 +1926,28 @@ VGPU_EXPORT cusparseStatus_t cusparseCreateMatDescr(cusparseMatDescr_t* d) {
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseDestroyMatDescr(cusparseMatDescr_t d) {
+  if (!d) return CUSPARSE_STATUS_SUCCESS;
   if (!descr(d)) return CUSPARSE_STATUS_INVALID_VALUE;
   untrack(d);
   delete reinterpret_cast<MatDescr*>(d);
   return CUSPARSE_STATUS_SUCCESS;
 }
-#define VGPU_DESCR_FIELD(Name, Type, field)                                                    \
+// Each field takes only the values its enum has (an RTX 3060: matrix types 0..3, and 0 or 1 for the others); any
+// other is an invalid value and the field keeps what it had.
+#define VGPU_DESCR_FIELD(Name, Type, field, last)                                              \
   VGPU_EXPORT cusparseStatus_t cusparseSetMat##Name(cusparseMatDescr_t d, Type v) {            \
     if (!descr(d)) return CUSPARSE_STATUS_INVALID_VALUE;                                       \
+    if (static_cast<unsigned>(v) > static_cast<unsigned>(last)) return CUSPARSE_STATUS_INVALID_VALUE; \
     descr(d)->field = v;                                                                       \
     return CUSPARSE_STATUS_SUCCESS;                                                            \
   }                                                                                            \
   VGPU_EXPORT Type cusparseGetMat##Name(const cusparseMatDescr_t d) {                          \
     return descr(d) ? descr(d)->field : Type{};                                                \
   }
-VGPU_DESCR_FIELD(Type, cusparseMatrixType_t, type)
-VGPU_DESCR_FIELD(FillMode, cusparseFillMode_t, fill)
-VGPU_DESCR_FIELD(DiagType, cusparseDiagType_t, diag)
-VGPU_DESCR_FIELD(IndexBase, cusparseIndexBase_t, base)
+VGPU_DESCR_FIELD(Type, cusparseMatrixType_t, type, CUSPARSE_MATRIX_TYPE_TRIANGULAR)
+VGPU_DESCR_FIELD(FillMode, cusparseFillMode_t, fill, CUSPARSE_FILL_MODE_UPPER)
+VGPU_DESCR_FIELD(DiagType, cusparseDiagType_t, diag, CUSPARSE_DIAG_TYPE_UNIT)
+VGPU_DESCR_FIELD(IndexBase, cusparseIndexBase_t, base, CUSPARSE_INDEX_BASE_ONE)
 #undef VGPU_DESCR_FIELD
 
 /* ---- legacy index conversions and sorts (32-bit indices, as the API defines them) ---- */
@@ -1569,6 +1980,7 @@ template <class Less> cusparseStatus_t sort_with(int nnz, int* P, Less less, con
 
 VGPU_EXPORT cusparseStatus_t cusparseXcoo2csr(cusparseHandle_t h, const int* rows, int nnz, int m,
                                               int* offsets, cusparseIndexBase_t base) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcoo2csr, h, rows, nnz, m, offsets, base);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (nnz < 0 || m < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   const int b = base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
@@ -1584,6 +1996,7 @@ VGPU_EXPORT cusparseStatus_t cusparseXcoo2csr(cusparseHandle_t h, const int* row
 }
 VGPU_EXPORT cusparseStatus_t cusparseXcsr2coo(cusparseHandle_t h, const int* offsets, int nnz, int m,
                                               int* rows, cusparseIndexBase_t base) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsr2coo, h, offsets, nnz, m, rows, base);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (nnz < 0 || m < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   const int b = base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
@@ -1627,12 +2040,14 @@ static cusparseStatus_t coosort(cusparseHandle_t h, int nnz, int* rows, int* col
       });
   return !ok ? CUSPARSE_STATUS_EXECUTION_FAILED : st;
 }
-VGPU_EXPORT cusparseStatus_t cusparseXcoosortByRow(cusparseHandle_t h, int, int, int nnz, int* rows, int* cols,
-                                                   int* P, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseXcoosortByRow(cusparseHandle_t h, int unused1, int unused2, int nnz, int* rows, int* cols,
+                                                   int* P, void* unused7) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcoosortByRow, h, unused1, unused2, nnz, rows, cols, P, unused7);
   return coosort(h, nnz, rows, cols, P, true);
 }
-VGPU_EXPORT cusparseStatus_t cusparseXcoosortByColumn(cusparseHandle_t h, int, int, int nnz, int* rows, int* cols,
-                                                      int* P, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseXcoosortByColumn(cusparseHandle_t h, int unused1, int unused2, int nnz, int* rows, int* cols,
+                                                      int* P, void* unused7) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcoosortByColumn, h, unused1, unused2, nnz, rows, cols, P, unused7);
   return coosort(h, nnz, rows, cols, P, false);
 }
 VGPU_EXPORT cusparseStatus_t cusparseXcsrsort_bufferSizeExt(cusparseHandle_t h, int, int, int, const int*,
@@ -1642,8 +2057,9 @@ VGPU_EXPORT cusparseStatus_t cusparseXcsrsort_bufferSizeExt(cusparseHandle_t h, 
   return CUSPARSE_STATUS_SUCCESS;
 }
 // Sorts the column indices within each row.
-VGPU_EXPORT cusparseStatus_t cusparseXcsrsort(cusparseHandle_t h, int m, int, int nnz, const cusparseMatDescr_t d,
-                                              const int* offsets, int* cols, int* P, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseXcsrsort(cusparseHandle_t h, int m, int unused2, int nnz, const cusparseMatDescr_t d,
+                                              const int* offsets, int* cols, int* P, void* unused8) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsrsort, h, m, unused2, nnz, d, offsets, cols, P, unused8);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || nnz < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   const int b = base_of(d);
@@ -1739,10 +2155,11 @@ cusparseStatus_t csrgeam2(cusparseHandle_t h, int m, int n, const T* alpha, cusp
 }
 }  // namespace
 
-VGPU_EXPORT cusparseStatus_t cusparseXcsrgeam2Nnz(cusparseHandle_t h, int m, int, cusparseMatDescr_t dA, int nnzA,
+VGPU_EXPORT cusparseStatus_t cusparseXcsrgeam2Nnz(cusparseHandle_t h, int m, int unused2, cusparseMatDescr_t dA, int nnzA,
                                                   const int* offA, const int* colA, cusparseMatDescr_t dB,
                                                   int nnzB, const int* offB, const int* colB,
-                                                  cusparseMatDescr_t dC, int* offC, int* nnz_total, void*) {
+                                                  cusparseMatDescr_t dC, int* offC, int* nnz_total, void* unused14) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsrgeam2Nnz, h, m, unused2, dA, nnzA, offA, colA, dB, nnzB, offB, colB, dC, offC, nnz_total, unused14);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || nnzA < 0 || nnzB < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   Csr<> a, b;
@@ -1776,7 +2193,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXcsrgeam2Nnz(cusparseHandle_t h, int m, int
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrgeam2(                                                            \
       cusparseHandle_t h, int m, int n, const T* alpha, const cusparseMatDescr_t dA, int nnzA, const T* valA,    \
       const int* offA, const int* colA, const T* beta, const cusparseMatDescr_t dB, int nnzB, const T* valB,     \
-      const int* offB, const int* colB, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC, void*) {     \
+      const int* offB, const int* colB, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC, void* unused19) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csrgeam2, h, m, n, alpha, dA, nnzA, valA, offA, colA, beta, dB, nnzB, valB, offB, colB, dC, valC, offC, colC, unused19);     \
     return csrgeam2<T>(h, m, n, alpha, dA, nnzA, valA, offA, colA, beta, dB, nnzB, valB, offB, colB, dC, valC,   \
                        offC, colC);                                                                              \
   }
@@ -1858,12 +2276,13 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_destroyDescr(cusparseSpGEMMDescr_t d
 // Both phases follow the two-call protocol: a NULL buffer asks for its size.
 // The size is a token, never zero, so the second call is told apart by its
 // non-NULL buffer.
-VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_workEstimation(cusparseHandle_t h, cusparseOperation_t,
-                                                           cusparseOperation_t, const void*,
+VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_workEstimation(cusparseHandle_t h, cusparseOperation_t unused1,
+                                                           cusparseOperation_t unused2, const void* unused3,
                                                            cusparseConstSpMatDescr_t matA, cusparseConstSpMatDescr_t matB,
-                                                           const void*, cusparseSpMatDescr_t, cudaDataType,
-                                                           cusparseSpGEMMAlg_t, cusparseSpGEMMDescr_t d,
+                                                           const void* unused6, cusparseSpMatDescr_t unused7, cudaDataType unused8,
+                                                           cusparseSpGEMMAlg_t unused9, cusparseSpGEMMDescr_t d,
                                                            size_t* bytes, void* buffer) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpGEMM_workEstimation, h, unused1, unused2, unused3, matA, matB, unused6, unused7, unused8, unused9, d, bytes, buffer);
   if (!known(h) || !known(d)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (!buffer && bytes) *bytes = 16;
   if (buffer && known(matA) && known(matB))
@@ -1875,8 +2294,9 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_compute(cusparseHandle_t h, cusparse
                                                     cusparseOperation_t opB, const void* alpha,
                                                     cusparseConstSpMatDescr_t matA, cusparseConstSpMatDescr_t matB,
                                                     const void* beta, cusparseSpMatDescr_t matC, cudaDataType ct,
-                                                    cusparseSpGEMMAlg_t, cusparseSpGEMMDescr_t d, size_t* bytes,
+                                                    cusparseSpGEMMAlg_t unused9, cusparseSpGEMMDescr_t d, size_t* bytes,
                                                     void* buffer) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpGEMM_compute, h, opA, opB, alpha, matA, matB, beta, matC, ct, unused9, d, bytes, buffer);
   if (!known(h) || !known(d) || !known(matA) || !known(matB) || !known(matC))
     return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (!buffer) {
@@ -1898,10 +2318,11 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_compute(cusparseHandle_t h, cusparse
              ? spgemm<cd>(h, alpha, A, B, beta, C, ct, &g)
              : spgemm<double>(h, alpha, A, B, beta, C, ct, &g);
 }
-VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_copy(cusparseHandle_t h, cusparseOperation_t, cusparseOperation_t,
-                                                 const void*, cusparseConstSpMatDescr_t, cusparseConstSpMatDescr_t,
-                                                 const void*, cusparseSpMatDescr_t matC, cudaDataType,
-                                                 cusparseSpGEMMAlg_t, cusparseSpGEMMDescr_t d) {
+VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_copy(cusparseHandle_t h, cusparseOperation_t unused1, cusparseOperation_t unused2,
+                                                 const void* unused3, cusparseConstSpMatDescr_t unused4, cusparseConstSpMatDescr_t unused5,
+                                                 const void* unused6, cusparseSpMatDescr_t matC, cudaDataType unused8,
+                                                 cusparseSpGEMMAlg_t unused9, cusparseSpGEMMDescr_t d) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpGEMM_copy, h, unused1, unused2, unused3, unused4, unused5, unused6, matC, unused8, unused9, d);
   if (!known(h) || !known(d) || !known(matC)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   auto& C = *reinterpret_cast<SpMat*>(matC);
   const auto& g = *reinterpret_cast<const SpGEMMDescr*>(d);
@@ -1978,10 +2399,11 @@ VGPU_EXPORT cusparseStatus_t cusparseSDDMM_bufferSize(cusparseHandle_t h, cuspar
                        *reinterpret_cast<const SpMat*>(matC), ct);
   return CUSPARSE_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusparseStatus_t cusparseSDDMM_preprocess(cusparseHandle_t h, cusparseOperation_t, cusparseOperation_t,
-                                                      const void*, cusparseConstDnMatDescr_t,
-                                                      cusparseConstDnMatDescr_t, const void*, cusparseSpMatDescr_t,
-                                                      cudaDataType, cusparseSDDMMAlg_t, void*) {
+VGPU_EXPORT cusparseStatus_t cusparseSDDMM_preprocess(cusparseHandle_t h, cusparseOperation_t unused1, cusparseOperation_t unused2,
+                                                      const void* unused3, cusparseConstDnMatDescr_t unused4,
+                                                      cusparseConstDnMatDescr_t unused5, const void* unused6, cusparseSpMatDescr_t unused7,
+                                                      cudaDataType unused8, cusparseSDDMMAlg_t unused9, void* unused10) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSDDMM_preprocess, h, unused1, unused2, unused3, unused4, unused5, unused6, unused7, unused8, unused9, unused10);
   return known(h) ? CUSPARSE_STATUS_SUCCESS : CUSPARSE_STATUS_NOT_INITIALIZED;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSDDMM(cusparseHandle_t h, cusparseOperation_t opA, cusparseOperation_t opB,
@@ -2171,10 +2593,11 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSV_bufferSize(cusparseHandle_t h, cuspars
                       reinterpret_cast<const DnVec*>(vecY)->type, ct);
   return CUSPARSE_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusparseStatus_t cusparseSpSV_analysis(cusparseHandle_t h, cusparseOperation_t op, const void*,
+VGPU_EXPORT cusparseStatus_t cusparseSpSV_analysis(cusparseHandle_t h, cusparseOperation_t op, const void* unused2,
                                                    cusparseConstSpMatDescr_t matA, cusparseConstDnVecDescr_t vecX,
-                                                   cusparseDnVecDescr_t vecY, cudaDataType ct, cusparseSpSVAlg_t,
-                                                   cusparseSpSVDescr_t d, void*) {
+                                                   cusparseDnVecDescr_t vecY, cudaDataType ct, cusparseSpSVAlg_t unused7,
+                                                   cusparseSpSVDescr_t d, void* unused9) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpSV_analysis, h, op, unused2, matA, vecX, vecY, ct, unused7, d, unused9);
   if (!known(h) || !known(d)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (known(matA)) {
     reinterpret_cast<TriDescr*>(d)->mat = *reinterpret_cast<const SpMat*>(matA);
@@ -2224,10 +2647,11 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSM_bufferSize(cusparseHandle_t h, cuspars
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpSM_analysis(cusparseHandle_t h, cusparseOperation_t opA,
-                                                   cusparseOperation_t opB, const void*,
+                                                   cusparseOperation_t opB, const void* unused3,
                                                    cusparseConstSpMatDescr_t matA, cusparseConstDnMatDescr_t matB,
-                                                   cusparseDnMatDescr_t matC, cudaDataType ct, cusparseSpSMAlg_t,
-                                                   cusparseSpSMDescr_t d, void*) {
+                                                   cusparseDnMatDescr_t matC, cudaDataType ct, cusparseSpSMAlg_t unused8,
+                                                   cusparseSpSMDescr_t d, void* unused10) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpSM_analysis, h, opA, opB, unused3, matA, matB, matC, ct, unused8, d, unused10);
   if (!known(h) || !known(d)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (known(matA)) {
     reinterpret_cast<TriDescr*>(d)->mat = *reinterpret_cast<const SpMat*>(matA);
@@ -2617,7 +3041,8 @@ void factor0(HostBsr<V>& a, bool cholesky, LegacyInfo* info) {
     return CUSPARSE_STATUS_SUCCESS;                                                              \
   }                                                                                              \
   VGPU_EXPORT cusparseStatus_t cusparseX##Name##_zeroPivot(cusparseHandle_t h, Name##Info_t info, \
-                                                           int* position) {                      \
+                                                           int* position) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseX##Name##_zeroPivot, h, info, position); \
     return zero_pivot(h, info, position);                                                        \
   }
 VGPU_LEGACY_INFO(Bsrsv2, bsrsv2)
@@ -2802,20 +3227,23 @@ cusparseStatus_t gebsr2csr(cusparseHandle_t h, cusparseDirection_t dir, int mb, 
 }
 }  // namespace
 
-VGPU_EXPORT cusparseStatus_t cusparseXcsr2bsrNnz(cusparseHandle_t h, cusparseDirection_t, int m, int n,
+VGPU_EXPORT cusparseStatus_t cusparseXcsr2bsrNnz(cusparseHandle_t h, cusparseDirection_t unused1, int m, int n,
                                                  const cusparseMatDescr_t dA, const int* off, const int* col, int bd,
                                                  const cusparseMatDescr_t dC, int* offC, int* nnz_total) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsr2bsrNnz, h, unused1, m, n, dA, off, col, bd, dC, offC, nnz_total);
   return csr2gebsr_nnz(h, m, n, dA, off, col, dC, offC, bd, bd, nnz_total);
 }
-VGPU_EXPORT cusparseStatus_t cusparseXcsr2gebsrNnz(cusparseHandle_t h, cusparseDirection_t, int m, int n,
+VGPU_EXPORT cusparseStatus_t cusparseXcsr2gebsrNnz(cusparseHandle_t h, cusparseDirection_t unused1, int m, int n,
                                                    const cusparseMatDescr_t dA, const int* off, const int* col,
                                                    const cusparseMatDescr_t dC, int* offC, int rbd, int cbd,
-                                                   int* nnz_total, void*) {
+                                                   int* nnz_total, void* unused12) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsr2gebsrNnz, h, unused1, m, n, dA, off, col, dC, offC, rbd, cbd, nnz_total, unused12);
   return csr2gebsr_nnz(h, m, n, dA, off, col, dC, offC, rbd, cbd, nnz_total);
 }
 VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDirection_t dir, int mb, int nb,
                                                 const cusparseMatDescr_t dA, const int* off, const int* col, int rbd,
                                                 int cbd, const cusparseMatDescr_t dC, int* offC, int* colC) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXgebsr2csr, h, dir, mb, nb, dA, off, col, rbd, cbd, dC, offC, colC);
   return gebsr2csr<float>(h, dir, mb, nb, dA, nullptr, off, col, rbd, cbd, dC, nullptr, offC, colC);
 }
 
@@ -2823,20 +3251,23 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrmv(                                                                  \
       cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t trans, int mb, int nb, int nnzb,            \
       const T* alpha, const cusparseMatDescr_t d, const T* val, const int* off, const int* col, int bd, const T* x, \
-      const T* beta, T* y) {                                                                                        \
+      const T* beta, T* y) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrmv, h, dir, trans, mb, nb, nnzb, alpha, d, val, off, col, bd, x, beta, y); \
     return bsrmv<T>(h, dir, trans, 0, nullptr, nullptr, mb, nb, nnzb, alpha, d, val, off, col, bd, x, beta, y);     \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrxmv(                                                                 \
       cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t trans, int mask_size, int mb, int nb,       \
       int nnzb, const T* alpha, const cusparseMatDescr_t d, const T* val, const int* mask, const int* off,          \
-      const int* end, const int* col, int bd, const T* x, const T* beta, T* y) {                                    \
+      const int* end, const int* col, int bd, const T* x, const T* beta, T* y) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrxmv, h, dir, trans, mask_size, mb, nb, nnzb, alpha, d, val, mask, off, end, col, bd, x, beta, y); \
     if (!mask || !end) return CUSPARSE_STATUS_INVALID_VALUE;                                                        \
     return bsrmv<T>(h, dir, trans, mask_size, mask, end, mb, nb, nnzb, alpha, d, val, off, col, bd, x, beta, y);    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrmm(                                                                  \
       cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t transA, cusparseOperation_t transB, int mb, \
       int n, int kb, int nnzb, const T* alpha, const cusparseMatDescr_t d, const T* val, const int* off,            \
-      const int* col, const int bd, const T* B, const int ldb, const T* beta, T* C, int ldc) {                      \
+      const int* col, const int bd, const T* B, const int ldb, const T* beta, T* C, int ldc) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrmm, h, dir, transA, transB, mb, n, kb, nnzb, alpha, d, val, off, col, bd, B, ldb, beta, C, ldc); \
     return bsrmm<T>(h, dir, transA, transB, mb, n, kb, nnzb, alpha, d, val, off, col, bd, B, ldb, beta, C, ldc);    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrsv2_bufferSize(cusparseHandle_t h, cusparseDirection_t,             \
@@ -2852,15 +3283,17 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrsv2_analysis(                                                        \
-      cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t, int mb, int nnzb,                          \
+      cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t unused2, int mb, int nnzb,                          \
       const cusparseMatDescr_t d, const T* val, const int* off, const int* col, int bd, bsrsv2Info_t info,         \
-      cusparseSolvePolicy_t, void*) {                                                                               \
+      cusparseSolvePolicy_t unused11, void* unused12) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrsv2_analysis, h, dir, unused2, mb, nnzb, d, val, off, col, bd, info, unused11, unused12); \
     return bsrsv2_analysis<T>(h, dir, mb, nnzb, d, val, off, col, bd, info);                                        \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrsv2_solve(                                                           \
       cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t trans, int mb, int nnzb, const T* alpha,    \
       const cusparseMatDescr_t d, const T* val, const int* off, const int* col, int bd, bsrsv2Info_t info,         \
-      const T* f, T* x, cusparseSolvePolicy_t, void*) {                                                             \
+      const T* f, T* x, cusparseSolvePolicy_t unused14, void* unused15) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrsv2_solve, h, dir, trans, mb, nnzb, alpha, d, val, off, col, bd, info, f, x, unused14, unused15); \
     return bsrsm<T>(h, dir, trans, false, mb, 1, nnzb, alpha, d, val, off, col, bd, info, f, std::max(1, mb * bd),  \
                     x, std::max(1, mb * bd));                                                                       \
   }                                                                                                                 \
@@ -2878,16 +3311,18 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrsm2_analysis(                                                        \
-      cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t, cusparseOperation_t, int mb, int,          \
+      cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t unused2, cusparseOperation_t unused3, int mb, int unused5,          \
       int nnzb, const cusparseMatDescr_t d, const T* val, const int* off, const int* col, int bd,                  \
-      bsrsm2Info_t info, cusparseSolvePolicy_t, void*) {                                                            \
+      bsrsm2Info_t info, cusparseSolvePolicy_t unused13, void* unused14) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrsm2_analysis, h, dir, unused2, unused3, mb, unused5, nnzb, d, val, off, col, bd, info, unused13, unused14); \
     return bsrsv2_analysis<T>(h, dir, mb, nnzb, d, val, off, col, bd, info);                                        \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrsm2_solve(                                                           \
       cusparseHandle_t h, cusparseDirection_t dir, cusparseOperation_t transA, cusparseOperation_t transXY,        \
       int mb, int n, int nnzb, const T* alpha, const cusparseMatDescr_t d, const T* val, const int* off,           \
-      const int* col, int bd, bsrsm2Info_t info, const T* B, int ldb, T* X, int ldx, cusparseSolvePolicy_t,        \
-      void*) {                                                                                                      \
+      const int* col, int bd, bsrsm2Info_t info, const T* B, int ldb, T* X, int ldx, cusparseSolvePolicy_t unused18,        \
+      void* unused19) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrsm2_solve, h, dir, transA, transXY, mb, n, nnzb, alpha, d, val, off, col, bd, info, B, ldb, X, ldx, unused18, unused19); \
     if (transXY == CUSPARSE_OPERATION_CONJUGATE_TRANSPOSE) return CUSPARSE_STATUS_INVALID_VALUE;                    \
     return bsrsm<T>(h, dir, transA, transXY == CUSPARSE_OPERATION_TRANSPOSE, mb, n, nnzb, alpha, d, val, off, col, \
                     bd, info, B, ldb, X, ldx);                                                                      \
@@ -2903,18 +3338,21 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsric02_analysis(                                                       \
-      cusparseHandle_t h, cusparseDirection_t dir, int mb, int nnzb, const cusparseMatDescr_t d, const T*,         \
-      const int* off, const int* col, int bd, bsric02Info_t info, cusparseSolvePolicy_t, void*) {                  \
+      cusparseHandle_t h, cusparseDirection_t dir, int mb, int nnzb, const cusparseMatDescr_t d, const T* unused5,         \
+      const int* off, const int* col, int bd, bsric02Info_t info, cusparseSolvePolicy_t unused10, void* unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsric02_analysis, h, dir, mb, nnzb, d, unused5, off, col, bd, info, unused10, unused11); \
     return factor_analysis<T>(h, dir, mb, nnzb, d, off, col, bd, info);                                            \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsric02(cusparseHandle_t h, cusparseDirection_t dir, int mb, int nnzb, \
                                                     const cusparseMatDescr_t d, T* val, const int* off,            \
                                                     const int* col, int bd, bsric02Info_t info,                    \
-                                                    cusparseSolvePolicy_t, void*) {                                \
+                                                    cusparseSolvePolicy_t unused10, void* unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsric02, h, dir, mb, nnzb, d, val, off, col, bd, info, unused10, unused11); \
     return factor<T>(h, dir, mb, nnzb, d, val, off, col, bd, info, true);                                           \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrilu02_numericBoost(cusparseHandle_t h, bsrilu02Info_t info,         \
-                                                                  int enable, double* tol, T* boost) {             \
+                                                                  int enable, double* tol, T* boost) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrilu02_numericBoost, h, info, enable, tol, boost); \
     return numeric_boost<T>(h, info, enable, tol, boost);                                                           \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrilu02_bufferSize(cusparseHandle_t h, cusparseDirection_t, int, int, \
@@ -2928,14 +3366,16 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrilu02_analysis(                                                      \
-      cusparseHandle_t h, cusparseDirection_t dir, int mb, int nnzb, const cusparseMatDescr_t d, T*,               \
-      const int* off, const int* col, int bd, bsrilu02Info_t info, cusparseSolvePolicy_t, void*) {                 \
+      cusparseHandle_t h, cusparseDirection_t dir, int mb, int nnzb, const cusparseMatDescr_t d, T* unused5,               \
+      const int* off, const int* col, int bd, bsrilu02Info_t info, cusparseSolvePolicy_t unused10, void* unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrilu02_analysis, h, dir, mb, nnzb, d, unused5, off, col, bd, info, unused10, unused11); \
     return factor_analysis<T>(h, dir, mb, nnzb, d, off, col, bd, info);                                            \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsrilu02(cusparseHandle_t h, cusparseDirection_t dir, int mb,          \
                                                      int nnzb, const cusparseMatDescr_t d, T* val, const int* off, \
                                                      const int* col, int bd, bsrilu02Info_t info,                  \
-                                                     cusparseSolvePolicy_t, void*) {                               \
+                                                     cusparseSolvePolicy_t unused10, void* unused11) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsrilu02, h, dir, mb, nnzb, d, val, off, col, bd, info, unused10, unused11); \
     return factor<T>(h, dir, mb, nnzb, d, val, off, col, bd, info, false);                                          \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csric02_bufferSize(cusparseHandle_t h, int, int,                       \
@@ -2949,18 +3389,21 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csric02_analysis(cusparseHandle_t h, int m, int nnz,                   \
-                                                             const cusparseMatDescr_t d, const T*, const int* off, \
+                                                             const cusparseMatDescr_t d, const T* unused4, const int* off, \
                                                              const int* col, csric02Info_t info,                   \
-                                                             cusparseSolvePolicy_t, void*) {                       \
+                                                             cusparseSolvePolicy_t unused8, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csric02_analysis, h, m, nnz, d, unused4, off, col, info, unused8, unused9); \
     return factor_analysis<T>(h, CUSPARSE_DIRECTION_ROW, m, nnz, d, off, col, 1, info);                            \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csric02(cusparseHandle_t h, int m, int nnz, const cusparseMatDescr_t d, \
                                                     T* val, const int* off, const int* col, csric02Info_t info,    \
-                                                    cusparseSolvePolicy_t, void*) {                                \
+                                                    cusparseSolvePolicy_t unused8, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csric02, h, m, nnz, d, val, off, col, info, unused8, unused9); \
     return factor<T>(h, CUSPARSE_DIRECTION_ROW, m, nnz, d, val, off, col, 1, info, true);                           \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrilu02_numericBoost(cusparseHandle_t h, csrilu02Info_t info,         \
-                                                                  int enable, double* tol, T* boost) {             \
+                                                                  int enable, double* tol, T* boost) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csrilu02_numericBoost, h, info, enable, tol, boost); \
     return numeric_boost<T>(h, info, enable, tol, boost);                                                           \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrilu02_bufferSize(cusparseHandle_t h, int, int,                      \
@@ -2974,25 +3417,29 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
     return token_size(h, bytes);                                                                                    \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrilu02_analysis(cusparseHandle_t h, int m, int nnz,                  \
-                                                              const cusparseMatDescr_t d, const T*,                \
+                                                              const cusparseMatDescr_t d, const T* unused4,                \
                                                               const int* off, const int* col,                      \
-                                                              csrilu02Info_t info, cusparseSolvePolicy_t, void*) { \
+                                                              csrilu02Info_t info, cusparseSolvePolicy_t unused8, void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csrilu02_analysis, h, m, nnz, d, unused4, off, col, info, unused8, unused9); \
     return factor_analysis<T>(h, CUSPARSE_DIRECTION_ROW, m, nnz, d, off, col, 1, info);                            \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csrilu02(cusparseHandle_t h, int m, int nnz,                           \
                                                      const cusparseMatDescr_t d, T* val, const int* off,           \
-                                                     const int* col, csrilu02Info_t info, cusparseSolvePolicy_t,   \
-                                                     void*) {                                                      \
+                                                     const int* col, csrilu02Info_t info, cusparseSolvePolicy_t unused8,   \
+                                                     void* unused9) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csrilu02, h, m, nnz, d, val, off, col, info, unused8, unused9); \
     return factor<T>(h, CUSPARSE_DIRECTION_ROW, m, nnz, d, val, off, col, 1, info, false);                          \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csr2bsr(                                                                \
       cusparseHandle_t h, cusparseDirection_t dir, int m, int n, const cusparseMatDescr_t dA, const T* val,        \
-      const int* off, const int* col, int bd, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC) {        \
+      const int* off, const int* col, int bd, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csr2bsr, h, dir, m, n, dA, val, off, col, bd, dC, valC, offC, colC);        \
     return csr2gebsr<T>(h, dir, m, n, dA, val, off, col, dC, valC, offC, colC, bd, bd);                            \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##bsr2csr(                                                                \
       cusparseHandle_t h, cusparseDirection_t dir, int mb, int nb, const cusparseMatDescr_t dA, const T* val,      \
-      const int* off, const int* col, int bd, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC) {        \
+      const int* off, const int* col, int bd, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##bsr2csr, h, dir, mb, nb, dA, val, off, col, bd, dC, valC, offC, colC);        \
     return gebsr2csr<T>(h, dir, mb, nb, dA, val, off, col, bd, bd, dC, valC, offC, colC);                          \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##csr2gebsr_bufferSize(cusparseHandle_t h, cusparseDirection_t, int,     \
@@ -3009,13 +3456,15 @@ VGPU_EXPORT cusparseStatus_t cusparseXgebsr2csr(cusparseHandle_t h, cusparseDire
   VGPU_EXPORT cusparseStatus_t cusparse##P##csr2gebsr(                                                              \
       cusparseHandle_t h, cusparseDirection_t dir, int m, int n, const cusparseMatDescr_t dA, const T* val,        \
       const int* off, const int* col, const cusparseMatDescr_t dC, T* valC, int* offC, int* colC, int rbd,         \
-      int cbd, void*) {                                                                                             \
+      int cbd, void* unused14) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##csr2gebsr, h, dir, m, n, dA, val, off, col, dC, valC, offC, colC, rbd, cbd, unused14); \
     return csr2gebsr<T>(h, dir, m, n, dA, val, off, col, dC, valC, offC, colC, rbd, cbd);                          \
   }                                                                                                                 \
   VGPU_EXPORT cusparseStatus_t cusparse##P##gebsr2csr(                                                              \
       cusparseHandle_t h, cusparseDirection_t dir, int mb, int nb, const cusparseMatDescr_t dA, const T* val,      \
       const int* off, const int* col, int rbd, int cbd, const cusparseMatDescr_t dC, T* valC, int* offC,           \
-      int* colC) {                                                                                                  \
+      int* colC) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusparse##P##gebsr2csr, h, dir, mb, nb, dA, val, off, col, rbd, cbd, dC, valC, offC, colC); \
     return gebsr2csr<T>(h, dir, mb, nb, dA, val, off, col, rbd, cbd, dC, valC, offC, colC);                        \
   }
 VGPU_LEGACY_BSR(S, float)

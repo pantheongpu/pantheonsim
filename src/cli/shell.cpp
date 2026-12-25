@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "args.hpp"
+#include "shell_rootfs.hpp"
 #include "vgpu/driver_version.hpp"
 #include "vgpu/amd_kfd.hpp"
 #include "vgpu/amd_metrics.hpp"
@@ -85,6 +86,10 @@ struct Config {
   std::string hostname = "vgpu-sim";
   double load = 0.0;
   bool isolate = true;
+  // --rootfs: the session builds its own root (shell_rootfs.hpp); -v and --home add to it.
+  bool rootfs = false;
+  std::vector<vgpu::cli::Volume> volumes;
+  std::string home;
 };
 
 // What each value must look like, checked the same way for a flag and for an
@@ -477,7 +482,13 @@ Session build_session(const Config& c, const vgpu::DeviceProfile& p) {
   // The AMD kernel driver's topology, which tools read to find AMD GPUs
   // without a runtime (vgpu/amd_kfd.hpp).
   if (!nvidia) {
-    const std::string topology = s.root + "/sys/class/kfd/kfd/topology/";
+    // The driver's directory is /sys/devices/virtual/kfd/kfd and /sys/class/kfd/kfd
+    // a link to it, which is how offload-arch (amdgpu-arch) reads it: by the
+    // real path, not through the class.
+    const std::string topology = s.root + "/sys/devices/virtual/kfd/kfd/topology/";
+    make_dirs(s.root + "/sys/class/kfd");
+    std::error_code link_ec;
+    std::filesystem::create_symlink("../../devices/virtual/kfd/kfd", s.root + "/sys/class/kfd/kfd", link_ec);
     const long pages = ::sysconf(_SC_PHYS_PAGES), page = ::sysconf(_SC_PAGE_SIZE);
     const uint64_t memory = pages > 0 && page > 0 ? uint64_t(pages) * uint64_t(page) : 0;
     for (const auto& f : vgpu::amd::kfd_topology(p, c.count, std::max(1u, std::thread::hardware_concurrency()), memory)) {
@@ -534,8 +545,9 @@ Session build_session(const Config& c, const vgpu::DeviceProfile& p) {
   tool("rocm_agent_enumerator", "exec -a rocm_agent_enumerator \"" + vgpu + "\" smi --agents \"$@\"\n");
   // rocminfo: ROCm's own where the host has it and it can run -- it reads the
   // simulated agents through the session's HSA runtime, but first asks for
-  // the amdgpu kernel module (/sys/module/amdgpu/initstate) and stops without
-  // it, except under WSL (/dev/dxg) -- and otherwise VirtualGPU's, which
+  // the amdgpu kernel module (/sys/module/amdgpu/initstate) and opens /dev/kfd,
+  // and stops where either is missing (a container on a machine with an AMD
+  // GPU), except under WSL (/dev/dxg) -- and otherwise VirtualGPU's, which
   // prints the same from the same runtime (amd/src/rocminfo.cpp).
   {
     std::string real_rocminfo;
@@ -549,7 +561,7 @@ Session build_session(const Config& c, const vgpu::DeviceProfile& p) {
     tool("rocminfo",
          "# VirtualGPU session tool: the simulated HSA agents.\n"
          "REAL='" + real_rocminfo + "'\n"
-         "if [ -x \"$REAL\" ] && { [ -e /sys/module/amdgpu/initstate ] || [ -e /dev/dxg ]; }; then\n"
+         "if [ -x \"$REAL\" ] && { { [ -e /sys/module/amdgpu/initstate ] && [ -r /dev/kfd ] && [ -w /dev/kfd ]; } || [ -e /dev/dxg ]; }; then\n"
          "  exec \"$REAL\" \"$@\"\n"
          "fi\n"
          "exec -a rocminfo \"" + ours + "\" \"$@\"\n");
@@ -848,6 +860,22 @@ int cmd_shell(const std::vector<std::string>& args) {
       }
     }
     else if (a == "--no-isolate") c.isolate = false;
+    else if (a == "--rootfs") c.rootfs = true;
+    else if (a == "-v" || a == "--volume" || a == "--mount") {
+      vgpu::cli::Volume v;
+      std::string why;
+      if (!vgpu::cli::parse_volume(next(), &v, &why)) {
+        std::fprintf(stderr, "vgpu shell: %s\n", why.c_str());
+        return 2;
+      }
+      c.volumes.push_back(v);
+    } else if (a == "--home") {
+      std::string why;
+      if (!vgpu::cli::parse_home(next(), &c.home, &why)) {
+        std::fprintf(stderr, "vgpu shell: %s\n", why.c_str());
+        return 2;
+      }
+    }
     else if (a == "-c" || a == "--command") {
       c.command = next();
       c.has_command = true;
@@ -888,6 +916,25 @@ int cmd_shell(const std::vector<std::string>& args) {
       std::fprintf(stderr, "vgpu shell: unknown argument '%s'\n", a.c_str());
       return 2;
     }
+  }
+
+  if (!c.rootfs && (!c.volumes.empty() || !c.home.empty())) {
+    std::fprintf(stderr, "vgpu shell: %s needs --rootfs (without it the session sees the host's files, and there is nothing to add to)\n",
+                 c.volumes.empty() ? "--home" : "-v");
+    return 2;
+  }
+  if (c.rootfs && !c.isolate) {
+    std::fprintf(stderr, "vgpu shell: --rootfs and --no-isolate contradict each other: the private root needs the namespaces\n");
+    return 2;
+  }
+  // The private root is what the user asked for isolation with: where it cannot
+  // be built the session does not start, rather than run on the host's files.
+  if (c.rootfs && stage2_session.empty() && vgpu::cli::namespaces_unavailable()) {
+    std::fprintf(stderr,
+                 "vgpu shell: --rootfs needs user namespaces, and this host does not allow them "
+                 "(on Ubuntu 24.04: kernel.apparmor_restrict_unprivileged_userns=1). Not starting on the host's filesystem; "
+                 "drop --rootfs to run as before.\n");
+    return 1;
   }
 
   // Prompting only makes sense when there is someone to answer. With -c the
@@ -967,10 +1014,24 @@ int cmd_shell(const std::vector<std::string>& args) {
       argv.push_back("-c");
       argv.push_back(c.command);
     }
+    if (c.rootfs) argv.push_back("--rootfs");
+    for (const auto& v : c.volumes) {
+      argv.push_back("-v");
+      argv.push_back(v.host + ":" + v.dest + (v.ro ? ":ro" : ":rw"));
+    }
+    if (!c.home.empty()) {
+      argv.push_back("--home");
+      argv.push_back(c.home);
+    }
     std::vector<char*> cargv;
     for (auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
     cargv.push_back(nullptr);
     ::execvp("unshare", cargv.data());
+    if (c.rootfs) {
+      std::fprintf(stderr, "vgpu shell: --rootfs needs `unshare`, which is not installed. Not starting on the host's filesystem.\n");
+      remove_session_dir(s.dir);
+      return 1;
+    }
     // unshare unavailable: fall through and run without isolation -- and
     // actually without it. This used to print that message and then carry on
     // with c.isolate still set, so the bind mounts below ran in the *host's*
@@ -1076,6 +1137,7 @@ int cmd_shell(const std::vector<std::string>& args) {
         // KFD's topology, the session's in place of any the host has, beside
         // the session's drm and hwmon classes (bound above, and staged here too).
         overlay("/sys/class", s.root + "/sys/class");
+        overlay("/sys/devices/virtual", s.root + "/sys/devices/virtual");
         // /dev/kfd and /dev/dri/{card,renderD}N, opening as /dev/null does: a
         // program that looks for them finds an AMD machine; one that asks the
         // kernel driver something (an ioctl) is refused, as a machine without
@@ -1105,6 +1167,40 @@ int cmd_shell(const std::vector<std::string>& args) {
     // -- becomes the configured name. Best-effort like the mounts: on failure
     // the session tools still print it.
     renamed = ::sethostname(c.hostname.c_str(), c.hostname.size()) == 0;
+  }
+
+  // The private root. Everything above ran against the host's tree (the
+  // overlays are inherited into the new root); from here the session has its own.
+  std::vector<std::string> rootfs_summary;
+  if (c.rootfs) {
+    vgpu::cli::RootfsResult built;
+    bool ok = isolated;
+    if (!ok) built.error = "the namespace's mounts could not be made private";
+    if (ok) {
+      vgpu::cli::RootfsInput in;
+      in.session_dir = s.dir;
+      in.session_root = s.root;
+      in.volumes = c.volumes;
+      in.home = c.home;
+      in.install_dirs.push_back(shim_dir().substr(0, shim_dir().size() - 5));   // the directory holding shim/ and bin/
+      {
+        const std::string exe = exe_path();
+        in.install_dirs.push_back(exe.substr(0, exe.find_last_of('/')));
+      }
+      ok = vgpu::cli::enter_rootfs(in, &built);
+    }
+    if (!ok) {
+      std::fprintf(stderr, "vgpu shell: --rootfs: %s\n", built.error.c_str());
+      remove_session_dir(s.dir);
+      return 1;
+    }
+    rootfs_summary = built.summary;
+    // The host's home, user and temporary directory are not here.
+    setenv("HOME", "/root", 1);
+    setenv("USER", "root", 1);
+    setenv("LOGNAME", "root", 1);
+    setenv("PWD", "/root", 1);
+    if (const char* t = std::getenv("TMPDIR"); t && ::access(t, W_OK) != 0) unsetenv("TMPDIR");
   }
 
   setenv("VGPU_TELEMETRY_PATH", s.telemetry.c_str(), 1);
@@ -1177,6 +1273,10 @@ int cmd_shell(const std::vector<std::string>& args) {
                                   : "on (/proc/driver/nvidia and /etc/os-release overlaid)")
                        : renamed ? "partial (hostname set; /proc and /etc left as the host's)"
                                  : "off (session tools only)");
+  if (c.rootfs) {
+    std::printf("    Root     : private (your own tmpfs root; the host's files are not here unless listed)\n");
+    for (const std::string& line : rootfs_summary) std::printf("               %s\n", line.c_str());
+  }
   std::printf("\n  Try: %s | lspci | dmesg | uname -a\n",
               profile.vendor == "amd" ? "rocm-smi | amd-smi | rocm_agent_enumerator"
                                       : "nvidia-smi | rocm-smi | rocm_agent_enumerator");
@@ -1269,7 +1369,10 @@ int cmd_shell(const std::vector<std::string>& args) {
   // tools and system files behind in /tmp.
   // No shell: the path is ours and the prefix check stays, but removing a
   // directory does not need /bin/sh, quoting, or a return value to ignore.
-  if (s.dir.rfind("/tmp/vgpu-session-", 0) == 0) remove_session_dir(s.dir);
+  if (s.dir.rfind("/tmp/vgpu-session-", 0) == 0) {
+    remove_session_dir(s.dir);
+    if (c.rootfs) vgpu::cli::rootfs_release_session_dir(s.dir);
+  }
   if (!c.has_command)
     std::printf("\n  Session ended. Simulated %d x %s.\n", c.count, profile.model.c_str());
   // A shell killed by a signal reports 128+N, as every shell and `vgpu run`

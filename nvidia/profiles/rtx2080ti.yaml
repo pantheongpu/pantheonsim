@@ -1,0 +1,97 @@
+# VirtualGPU device profile: NVIDIA GeForce RTX 2080 Ti (Turing, TU102, sm_75).
+# Public values; verified: false -- nothing here has been measured on a card.
+# Where each value comes from:
+#   - compute capability 7.5: NVIDIA's CUDA GPUs table (developer.nvidia.com/cuda-gpus).
+#   - SMs 68: NVIDIA Turing GPU Architecture whitepaper (WP-09183-001), Table 1
+#     (68 SMs, 4352 CUDA cores at 64 an SM, 544 Tensor Cores); the Ada
+#     whitepaper's Table 1 repeats it.
+#   - memory 11 GB GDDR6, 14 Gbps, 352-bit, 616 GB/s: the same Turing table, which
+#     gives the frame buffer as 11264 MB. NVIDIA's "GB" for graphics memory is
+#     binary (the whitepapers' MB figures are 1024 x the GB), so vram_bytes is
+#     11264 MiB; a real card's nvidia-smi total is a little smaller, so this is
+#     an upper bound.
+#   - boost clock 1545 MHz and board power 250 W: the Turing whitepaper's
+#     reference-card figures (the Founders Edition is 1635 MHz and 260 W).
+#   - PCIe Gen3: the Ada whitepaper's Table 2 "PCI Express Interface" row; x16 is
+#     the slot the card is built for, not a figure NVIDIA states there.
+#   - PCI device 0x1E04, "NVIDIA GeForce RTX 2080 Ti", from the name table in
+#     NVIDIA's open GPU kernel modules (g_nv_name_released.h). The table also
+#     lists 0x1E07 for the same name (a later revision); 0x1E04 is the first.
+#   - Per-SM limits are compute capability 7.5's: the same as nvidia/t4, which was
+#     read from a physical card (registers 64K, 1024 threads, 16 blocks, 64 KB
+#     shared memory), and as the CUDA C++ Programming Guide's table gives.
+#   - CUDA attributes (the `cuda:` section and l2_cache_bytes): L2 5632 KB and the 352-bit bus: Turing whitepaper Table 1; no persisting L2 before 8.0 (as nvidia/t4).
+id: nvidia/rtx2080ti
+vendor: nvidia
+model: "NVIDIA GeForce RTX 2080 Ti"
+architecture: turing
+compute_capability: "7.5"
+warp_size: 32
+vram_bytes: 11811160064          # 11264 MiB (Turing whitepaper); an upper bound, as for the B200
+verified: false
+limits:
+  max_threads_per_block: 1024
+  max_block_dim: [1024, 1024, 64]
+  max_grid_dim: [2147483647, 65535, 65535]
+  shared_mem_per_block_bytes: 49152
+  shared_mem_per_block_optin_bytes: 65536
+  registers_per_block: 65536
+  multiprocessors: 68
+  registers_per_sm: 65536
+  max_threads_per_sm: 1024
+  max_blocks_per_sm: 16
+  max_registers_per_thread: 255
+  shared_mem_per_sm: 65536
+  l2_cache_bytes: 5767168
+features:
+  fp16: true
+  bf16: false                    # no bf16 arithmetic before compute capability 8.0 (same as nvidia/t4)
+  fp64: true
+  tensor_cores: true
+
+# Presentation-only values for monitoring tools (nvidia-smi / vgpu smi).
+# NOT used by the execution engine -- VirtualGPU does not model performance.
+telemetry:
+  framebuffer_mb: 11264          # Turing whitepaper; not measured on a card
+  power_limit_w: 250             # reference card (Turing whitepaper); Founders Edition 260 W
+  sm_clock_max_mhz: 1545         # reference boost clock (Turing whitepaper)
+  mem_clock_max_mhz: 7000        # half the published 14 Gbps data rate; nvidia-smi reports 1 MHz more on real cards
+  pci_vendor_id: 4318            # 0x10DE NVIDIA
+  pci_device_id: 7684            # 0x1E04 [GeForce RTX 2080 Ti]
+  ecc: false                     # GeForce: no ECC
+  memory: gddr
+  pcie_link: "Gen3 x16"          # see the header
+
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# L2 5632 KB and the 352-bit memory interface: NVIDIA Turing whitepaper, Table 1.
+# Persisting L2 is 0: the access policy window starts at compute capability 8.0 (as nvidia/t4).
+cuda:
+  memory_bus_width_bits: 352
+  persisting_l2_bytes: 0
+
+# How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
+# (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
+# disabled, so the spread across GPCs is always derived (even, larger first; vgpu::GpuLayout).
+# Source: NVIDIA Ada GPU Architecture whitepaper, Table 1 (GeForce RTX 2080 Ti): GPCs 6, TPCs 34, SMs 68.
+layout:
+  gpcs: 6
+  tpcs: 34
+  sms_per_tpc: 2
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: ampere               # sequential | ampere | hopper
+  tensor_sum_chunk: 8              # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 4         # ... tf32
+  tensor_sum_grid: 25              # a chunk's terms are cut at 2^(top - 25)
+  tensor_sum_m8n8k4: volta          # sequential | volta: mma.m8n8k4 with f16 operands (PTX engine)
+provenance:
+  documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
+  inferred: [numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_m8n8k4]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_grid]
+evidence:
+  layout: "NVIDIA Ada GPU Architecture whitepaper, Table 1 (GeForce RTX 2080 Ti): GPCs 6, TPCs 34, SMs 68. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
+  numerics: "card: NVIDIA GeForce RTX 2080 Ti (this model), Vast.ai (RTX 2080 Ti, 1 GPU); driver: 595.71.05; toolkit: nvcc 12.8.93; date: 2026-12-17. Run by tools/fttn/card-run.sh, recorded in nvidia/tests/data/card/rtx2080ti/fttn/fit.txt, nvidia/tests/data/card/rtx2080ti/corners.txt and nvidia/tests/data/card/rtx2080ti/probe/rc.txt: both probes print the RTX 3060's lines (probe/*.txt), FTTN rows in fttn/, the corners in corners.txt (S1 0x0000 and R4 0x0000, the two f16 corners: the Ampere model's; tests/numerics/check_numerics_tools.py holds corners.txt to this profile's tensor_sum), and a dump of 4,194,304 wmma f16 results (a Turing card has no bf16 or tf32 form) all reproduced by chunk=8,grid=25,cut=trunc,final=rz (Ampere rule; the other rule's count is in fttn/fit.txt, the dump's sha256 in fttn/dump-sha256.txt, the 65 MB dump itself not kept). Measured: numerics.tensor_sum, tensor_sum_chunk, tensor_sum_grid; the tf32 chunk stays inferred (no tf32 form on Turing). The other numerics keys stay inferred. docs/matrix-numerics.md"
+  numerics.tensor_sum_m8n8k4: "inferred, NOT run by us on a card yet. Valpey et al. (arXiv 2502.15999) and Xie et al. (arXiv 2511.10909, MMA-Sim) give a Turing tensor core the numbers of Volta for the m8n8k4 form (HMMA.884): one step of 4 products and the accumulator, terms cut at 2^(top - 24). 5,000 of 5,000 f32-accumulator vectors recorded on a V100 by Khattak and Mikaitis (arXiv 2512.07004) are reproduced by that rule (nvidia/tests/data/tcpapers/V100.fp16.fp32.txt holds 24). docs/matrix-numerics.md"

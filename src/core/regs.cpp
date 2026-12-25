@@ -101,6 +101,7 @@ std::vector<Register> load(const char* yaml, const std::string& origin, uint32_t
       throw Error::make(Err::ProfileParse, where, ": capability is pm, msi, pcie or aer");
     r.fields = list("fields");
     r.surfaces = list("surfaces");
+    r.arch = list("arch");
     if (r.access == Access::Rw && !r.write_mask)
       throw Error::make(Err::ProfileParse, where, ": a rw register needs a write_mask");
     if ((r.access == Access::Rw1c || r.access == Access::Bar) && r.backing.empty())
@@ -109,9 +110,23 @@ std::vector<Register> load(const char* yaml, const std::string& origin, uint32_t
     out.push_back(std::move(r));
   }
   std::sort(out.begin(), out.end(), [](const Register& x, const Register& y) { return x.offset < y.offset; });
-  for (size_t i = 1; i < out.size(); ++i)
-    if (out[i].offset < out[i - 1].offset + out[i - 1].width / 8)
-      throw Error::make(Err::ProfileParse, origin, ": ", out[i].name, " overlaps ", out[i - 1].name);
+  // Registers gated to different architectures may share an offset: a GPU has
+  // only the ones its own headers define.
+  const auto same_arch = [](const std::string& x, const std::string& y) {
+    const auto blackwell_die = [](const std::string& t) { return t == "gb100" || t == "gb20x"; };
+    return x == y || (x == "blackwell" && blackwell_die(y)) || (y == "blackwell" && blackwell_die(x));
+  };
+  const auto shares_an_arch = [&](const Register& a, const Register& b) {
+    if (a.arch.empty() || b.arch.empty()) return true;
+    for (const auto& x : a.arch)
+      for (const auto& y : b.arch)
+        if (same_arch(x, y)) return true;
+    return false;
+  };
+  for (size_t i = 0; i < out.size(); ++i)
+    for (size_t j = i + 1; j < out.size() && out[j].offset < out[i].offset + out[i].width / 8; ++j)
+      if (shares_an_arch(out[i], out[j]))
+        throw Error::make(Err::ProfileParse, origin, ": ", out[j].name, " overlaps ", out[i].name);
   return out;
 }
 
@@ -327,8 +342,8 @@ const std::vector<GpuRegisters>& gpu_files() {
   }
   for (size_t i = 0; i < files.size(); ++i)
     for (size_t j = 0; j < i; ++j)
-      if (files[i].device_id == files[j].device_id)
-        throw Error::make(Err::ProfileParse, files[i].origin, ": its PCI device ID is ", files[j].origin, "'s too");
+      if (files[i].device_id == files[j].device_id && files[i].layout == files[j].layout)
+        throw Error::make(Err::ProfileParse, files[i].origin, ": its PCI device ID and layout are ", files[j].origin, "'s too");
   return by_dir.emplace(dir, std::move(files)).first->second;
 }
 
@@ -344,10 +359,20 @@ std::string gpu_registers_file(const std::string& profile) {
   return profile.substr(0, slash) + "/registers/gpus/" + profile.substr(slash + 1) + ".yaml";
 }
 
+// A model is a device id on a layout: two boards of one chip share the id (the RX 6800 and the RX 6900 XT
+// are both Navi 21's 0x73bf) and differ in whether they replay a captured configuration space. The one with
+// this device's layout wins; where only one model has the id it is returned whatever its layout, so that a
+// stale file is reported (by adopt()) and not silently passed over.
 const GpuRegisters* gpu_registers(const telemetry::DeviceSample& d) {
-  for (const auto& g : gpu_files())
-    if (g.device_id == d.pci_device_id >> 16) return &g;
-  return nullptr;
+  const embedded::ConfigImage* image = vendor::of(d).captured_config(d);
+  const std::string layout = image ? image->name : "generic";
+  const GpuRegisters* same_id = nullptr;
+  for (const auto& g : gpu_files()) {
+    if (g.device_id != d.pci_device_id >> 16) continue;
+    if (g.layout == layout) return &g;
+    if (!same_id) same_id = &g;
+  }
+  return same_id;
 }
 
 const char* access_name(Access a) {
@@ -429,6 +454,10 @@ struct RegisterSpace::Impl {
     if (image_src) caps = walk_capabilities(image_src->bytes);
     for (size_t i = 0; i < rs.size(); ++i) {
       const Register& r = rs[i];
+      if (space != Space::Config && !vend.has_register(d, r)) {   // not this architecture's
+        at[i] = RegisterSpace::kAbsent;
+        continue;
+      }
       if (!image_src || r.capability.empty()) {
         at[i] = r.offset;
         continue;
@@ -497,8 +526,8 @@ struct RegisterSpace::Impl {
   }
 
   State* state() { return derived ? fresh.get() : static_cast<State*>(file->payload()); }
-  vendor::Context context(const Register& r) {
-    return {d, base(r), state()->vendor_words, derived};
+  vendor::Context context(const Register& r, const ras::Counters& c) {
+    return {d, base(r), state()->vendor_words, derived, c};
   }
 
   // A GPU that has fallen off the bus (`vgpu fault lose`) no longer answers:
@@ -547,13 +576,13 @@ struct RegisterSpace::Impl {
     const uint32_t vendor = d.pci_device_id & 0xFFFF, device = d.pci_device_id >> 16;
     // A device replaying a capture of its own model has that board's subsystem
     // IDs; any other has its own vendor and device IDs there.
-    const bool same_card = image_src && (image_src->bytes[2] | image_src->bytes[3] << 8) == device;
+    const bool same_card = image_src && static_cast<uint32_t>(image_src->bytes[2] | image_src->bytes[3] << 8) == device;
     if ((k == "profile.subsystem_vendor_id" || k == "profile.subsystem_id") && same_card) return base(r);
     if (k == "profile.vendor_id" || k == "profile.subsystem_vendor_id") return vendor;
     if (k == "profile.device_id" || k == "profile.subsystem_id") return device;
     // What only the vendor's cards have: its profile values -- revision,
     // command, header type, class -- and its live device state.
-    if (uint32_t v = 0; vend.backed(k, context(r), &v)) return v;
+    if (uint32_t v = 0; vend.backed(k, context(r, c), &v)) return v;
     if (k.rfind("bar.", 0) == 0) return bar_value(static_cast<uint32_t>(k[4] - '0'));
     if (k == "link.capabilities") {
       // Max speed and width, from the profile; on a captured card the rest --
@@ -764,7 +793,7 @@ void RegisterSpace::write(uint32_t offset, uint32_t size, uint32_t value) {
         break;
       case Access::Rw: {
         if (!fixed_backing(r.backing)) {   // the vendor's device logic
-          impl_->vend.write(r.backing, impl_->context(r), (impl_->evaluate(r, c) & ~covered) | (bits & covered));
+          impl_->vend.write(r.backing, impl_->context(r, c), (impl_->evaluate(r, c) & ~covered) | (bits & covered));
           break;
         }
         const uint32_t old = impl_->evaluate(r, c);
@@ -837,11 +866,6 @@ Link link(RegisterSpace& cs) {
   l.width = (sta >> 4) & 0x3F;
   return l;
 }
-
-const char* const kSysfsFiles[12] = {"config", "resource", "vendor", "device", "class",
-                                     "subsystem_vendor", "subsystem_device", "revision",
-                                     "current_link_speed", "current_link_width", "max_link_speed",
-                                     "max_link_width"};
 
 namespace {
 // Replaces a file whole, so a reader never sees half of one.
@@ -954,7 +978,24 @@ std::string export_registers(const std::string& profile, const telemetry::Device
       "# Generated by `vgpu regs export " + profile + "` from the register database\n"
       "# (registers/pci-config.yaml, <vendor>/registers/mmio.yaml) and the profile.\n"
       "# Change those and regenerate: a test fails\n"
-      "# when this file and what they give differ. docs/registers.md has the details.\n\n";
+      "# when this file and what they give differ. docs/registers.md has the details.\n";
+  // The ids this project made up for GPUs NVIDIA has published none for
+  // (Rubin, Jetson Thor). Each is in no entry of NVIDIA's open GPU kernel modules
+  // name table, and below 0x8000, as a real id is: CUDA reports the id as
+  // (device << 16 | vendor) in a signed int. Add an id here when a profile gets one.
+  constexpr uint32_t kPlaceholderNvidiaIds[] = {0x7F10, 0x7F11};
+  const bool placeholder = std::strcmp(d.vendor, "nvidia") == 0 &&
+                           std::find(std::begin(kPlaceholderNvidiaIds), std::end(kPlaceholderNvidiaIds),
+                                     d.pci_device_id >> 16) != std::end(kPlaceholderNvidiaIds);
+  if (placeholder) {
+    std::snprintf(line, sizeof line, "#\n# THE PCI DEVICE ID BELOW (0x%04x) IS A PLACEHOLDER, not NVIDIA's: NVIDIA has not\n",
+                  d.pci_device_id >> 16);
+    out += line;
+    out +=
+        "# published an id for this GPU. Replace it, in the profile's telemetry\n"
+        "# pci_device_id, when NVIDIA does, and regenerate this file.\n";
+  }
+  out += "\n";
   RegisterSpace cs(Space::Config, d, true);
   std::snprintf(line, sizeof line, "profile: %s\npci_device_id: 0x%04x\nlayout: %s\n", profile.c_str(),
                 d.pci_device_id >> 16, cs.layout());

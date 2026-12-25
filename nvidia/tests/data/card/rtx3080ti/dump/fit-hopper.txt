@@ -1,0 +1,1 @@
+rule {'chunk': 16, 'grid': 26, 'cut': 'trunc', 'final': 'rz'}: 8366093 of 8388608 results reproduced (99.7316 %)

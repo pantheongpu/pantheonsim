@@ -49,7 +49,7 @@ if command -v objdump >/dev/null; then
 fi
 
 if [[ -n "$rocm" ]]; then
-  export ROCM_PATH=$rocm HIP_PATH=$rocm HIP_CLANG_PATH=$rocm/lib/llvm/bin HIP_DEVICE_LIB_PATH=$rocm/amdgcn/bitcode
+  export ROCM_PATH=$rocm HIP_PATH=$rocm HIP_CLANG_PATH=$rocm/lib/llvm/bin HIP_DEVICE_LIB_PATH=${HIP_DEVICE_LIB_PATH:-$rocm/amdgcn/bitcode}
   if ! "$rocm/bin/hipcc" -O2 -std=c++17 --offload-arch=gfx942 "$root/amd/tests/rocblas/blas.cpp" -o "$tmp/blas" \
        -L"$rocm/lib" -lrocblas 2>"$tmp/err"; then
     expect "hipcc builds the rocBLAS program" "yes" "no: $(grep -m2 error "$tmp/err")"
@@ -58,6 +58,11 @@ if [[ -n "$rocm" ]]; then
   # The shim takes libamdhip64's place; rocBLAS, hipBLASLt and the code
   # objects rocBLAS loads are ROCm's own.
   libs="$shim:$rocm/lib"
+  # The new stream's apt packages give hipcc's programs a DT_RPATH, which the loader searches before LD_LIBRARY_PATH: the shim
+  # goes ahead of it by preload.
+  if command -v readelf >/dev/null && readelf -d "$tmp/blas" 2>/dev/null | grep -q '(RPATH)'; then
+    preload="$preload $(readlink -f "$shim/libamdhip64.so.7")"
+  fi
 else
   # The wheel's libraries by the names the program asks for, HIP the
   # simulator's; rocBLAS finds its kernels beside itself, in rocblas/library.
@@ -88,4 +93,7 @@ expect "gemm_ex of halves, bfloat16s and bytes, through their matrix instruction
   "gemm_ex, halves, bfloat16s and bytes, every transpose: 100 of 100 right" "$(grep -o '^gemm_ex, .*' <<< "$out")"
 expect "complex GEMMs, float and double, each operand transposed, conjugated or neither" \
   "complex GEMMs, every transpose and conjugate: 90 of 90 right" "$(grep -o '^complex GEMMs.*' <<< "$out")"
+expect "double triangular solves: trsv (a stride that runs backwards too) and trsm from either side" \
+  "triangular solves, trsv and trsm in double, every fill, transpose and diagonal: 264 of 264 right" \
+  "$(grep -o '^triangular solves.*' <<< "$out")"
 exit $fail

@@ -354,6 +354,15 @@ VTEST(ldmatrix_records_whether_the_shared_space_was_named) {
   VCHECK(!lms[1]->shared_space);
 }
 
+// A bare "ldmatrix" (no modifiers) is the shortest opcode that reaches the "not a form the ISA defines" diagnostic; naming the
+// modifiers used opcode.substr(9), which throws std::out_of_range on the 8 characters (found by the libFuzzer job).
+VTEST(ldmatrix_without_modifiers_is_an_error_not_an_exception) {
+  auto err = VCAPTURE(Error, parse(".version 8.3\n.target sm_86\n.address_size 64\n"
+                                   ".visible .entry k()\n{\nldmatrix;\nret;\n}\n"));
+  VCHECK(err.code() == Err::UnsupportedPtx);
+  VCHECK_CONTAINS(err.what(), "ldmatrix");
+}
+
 // stmatrix takes the address first and the registers after it, the opposite of
 // ldmatrix, and the count in the modifier has to match how many were given.
 VTEST(stmatrix_parses_its_forms_and_checks_the_arity) {

@@ -871,6 +871,114 @@ VTEST(allocating_and_freeing_while_other_threads_read_is_safe) {
   VCHECK_EQ(wrong.load(), 0);
 }
 
+// A 16-byte or unaligned read() / write() (a kernel's LDG.128 / STG.128, one call a lane) asks the thread's memory of recent lookups
+// before the table (resolve_bulk). Whatever it answers must be what the table says: the bytes land in the right allocation (more
+// allocations than the memory has ways, so hits, misses and replacements all happen), an access that runs off the end or lies in
+// freed memory is the table's own error, and an allocation freed after the thread remembered it is never answered from memory.
+VTEST(bulk_reads_and_writes_through_the_lookup_memory_match_the_table) {
+  MemoryManager mm(64ull << 20);
+  constexpr int kAllocs = 24;   // three times the ways of a thread's lookup memory
+  constexpr uint64_t kSize = 4096;
+  std::vector<uint64_t> base(kAllocs);
+  std::vector<std::vector<uint8_t>> shadow(kAllocs, std::vector<uint8_t>(kSize, 0));
+  for (int i = 0; i < kAllocs; ++i) base[i] = mm.alloc(kSize);
+  uint64_t rng = 12345;
+  const auto next = [&] { rng = rng * 6364136223846793005ull + 1442695040888963407ull; return rng >> 33; };
+  for (int step = 0; step < 20000; ++step) {
+    const int i = static_cast<int>(next() % kAllocs);
+    const uint64_t len = (next() % 4 == 0) ? 1 + next() % 40 : 16;
+    const uint64_t off = (len == 16 ? (next() % (kSize / 16)) * 16 : next() % (kSize - len));
+    uint8_t buf[64], got[64];
+    if (next() % 2) {
+      for (uint64_t k = 0; k < len; ++k) buf[k] = static_cast<uint8_t>(next());
+      mm.write(base[i] + off, buf, len);
+      std::memcpy(&shadow[i][off], buf, len);
+    } else {
+      mm.read(base[i] + off, got, len);
+      VCHECK(std::memcmp(got, &shadow[i][off], len) == 0);
+    }
+  }
+  // Off the end: the table's error, the same on a repeat (the second goes past a remembered entry).
+  for (int rep = 0; rep < 2; ++rep) {
+    uint8_t buf[16] = {};
+    auto e1 = VCAPTURE(Error, mm.read(base[3] + kSize - 8, buf, 16));
+    VCHECK(e1.code() == Err::OutOfBounds);
+    VCHECK_CONTAINS(e1.what(), "runs past the end of the 4096-byte allocation");
+    auto e2 = VCAPTURE(Error, mm.write(base[3] + kSize - 8, buf, 16));
+    VCHECK(e2.code() == Err::OutOfBounds);
+    VCHECK_CONTAINS(e2.what(), "runs past the end of the 4096-byte allocation");
+  }
+  // Freed memory the thread remembered is freed memory: read it (so it is remembered), free it, read it again.
+  uint8_t buf[16] = {};
+  for (int round = 0; round < 3; ++round) {
+    const uint64_t p = mm.alloc(kSize);
+    mm.write(p + 32, buf, 16);
+    mm.read(p + 32, buf, 16);
+    mm.read(p + 48, buf, 16);
+    mm.free(p);
+    auto er = VCAPTURE(Error, mm.read(p + 32, buf, 16));
+    VCHECK(er.code() == Err::UseAfterFree);
+    auto ew = VCAPTURE(Error, mm.write(p + 32, buf, 16));
+    VCHECK(ew.code() == Err::UseAfterFree);
+  }
+  // A freed allocation of another (the epoch moves, the entry stays good): still answered, with its bytes.
+  for (int i = 0; i < 8; ++i) {
+    uint8_t got[16];
+    mm.read(base[5] + 16, got, 16);
+    const uint64_t q = mm.alloc(kSize);
+    mm.free(q);
+    mm.read(base[5] + 16, got, 16);
+    VCHECK(std::memcmp(got, &shadow[5][16], 16) == 0);
+  }
+  for (uint64_t b : base) mm.free(b);
+}
+
+// The same calls from several threads while another allocates and frees other memory: each thread's lookup memory is its own, and
+// the answers must hold as the table changes under them (and the ThreadSanitizer job must find nothing). The threads also write: each
+// to words of its own, which only it reads back.
+VTEST(bulk_access_from_many_threads_while_the_table_changes) {
+  MemoryManager mm(256ull << 20);
+  constexpr int kThreads = 6, kFixed = 12;
+  std::vector<uint64_t> fixed(kFixed);
+  for (int i = 0; i < kFixed; ++i) {
+    fixed[i] = mm.alloc(4096);
+    for (uint64_t w = 0; w < 2048; w += 16) {
+      uint64_t v[2] = {(uint64_t{static_cast<unsigned>(i)} << 32) | w, ~w};
+      mm.write(fixed[i] + w, v, 16);
+    }
+  }
+  std::atomic<bool> stop{false};
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; ++t)
+    threads.emplace_back([&, t] {
+      uint64_t n = static_cast<uint64_t>(t);
+      while (!stop.load(std::memory_order_relaxed)) {
+        const int i = static_cast<int>(n % kFixed);
+        const uint64_t w = ((n * 16) % 2048);
+        uint64_t v[2];
+        mm.read(fixed[i] + w, v, 16);
+        if (v[0] != ((uint64_t{static_cast<unsigned>(i)} << 32) | w) || v[1] != ~w) wrong.fetch_add(1);
+        // This thread's own 16 bytes in the upper half: written, then read back.
+        const uint64_t mine = fixed[i] + 2048 + 16 * static_cast<uint64_t>(t);
+        const uint64_t out[2] = {n, ~n};
+        mm.write(mine, out, 16);
+        uint64_t back[2];
+        mm.read(mine, back, 16);
+        if (back[0] != n || back[1] != ~n) wrong.fetch_add(1);
+        ++n;
+      }
+    });
+  for (int round = 0; round < 400; ++round) {
+    std::vector<uint64_t> tmp;
+    for (int j = 1; j <= 8; ++j) tmp.push_back(mm.alloc(static_cast<uint64_t>(j) * 1000));
+    for (uint64_t p : tmp) mm.free(p);
+  }
+  stop = true;
+  for (auto& th : threads) th.join();
+  VCHECK_EQ(wrong.load(), 0);
+}
+
 // The lock under the table: many readers at once, a writer that waits for
 // them and holds them off, and a writer that takes it again and reads under
 // it from its own thread (the table's mutators call one another).
@@ -1028,7 +1136,7 @@ VTEST(vmm_refuses_what_a_device_would) {
   MemoryManager mm(4 << 20);
   const uint64_t g = MemoryManager::kVmmGranularity;
   VCHECK(VCAPTURE(Error, mm.reserve(g + 1, 0)).code() == Err::InvalidValue);        // size
-  VCHECK(VCAPTURE(Error, mm.reserve(g, g / 2)).code() == Err::InvalidValue);        // alignment
+  VCHECK(VCAPTURE(Error, mm.reserve(g, 3 * g / 2)).code() == Err::InvalidValue);    // alignment: not a power of two
   VCHECK(VCAPTURE(Error, mm.create_handle(g - 1)).code() == Err::InvalidValue);
   VCHECK(VCAPTURE(Error, mm.create_handle(64 << 20)).code() == Err::OutOfMemory);   // past capacity
   uint64_t va = mm.reserve(2 * g, 0), h = mm.create_handle(g);
@@ -1051,6 +1159,65 @@ VTEST(vmm_refuses_what_a_device_would) {
   mm.unmap(va, g);
   mm.release_handle(h);
   mm.address_free(va, 2 * g);
+  VCHECK_EQ(mm.reservations(), size_t{0});
+}
+
+VTEST(the_granularity_is_two_mib_and_a_smaller_alignment_is_raised_to_it) {
+  MemoryManager mm(16 << 20);
+  VCHECK_EQ(MemoryManager::kVmmGranularity, uint64_t{2} << 20);   // what an RTX 3060 reports, minimum and recommended
+  const uint64_t g = MemoryManager::kVmmGranularity;
+  // An alignment below the granule is accepted and every reservation is aligned to a granule at least, as on the
+  // card; a power of two above it is honoured; one that is not a power of two is refused.
+  for (uint64_t alignment : {uint64_t{0}, uint64_t{4096}, uint64_t{64} << 10, g, 2 * g, uint64_t{1} << 30}) {
+    const uint64_t va = mm.reserve(g, alignment);
+    VCHECK_EQ(va % g, uint64_t{0});
+    if (alignment > g) VCHECK_EQ(va % alignment, uint64_t{0});
+    mm.address_free(va, g);
+  }
+  VCHECK(VCAPTURE(Error, mm.reserve(g, 5)).code() == Err::InvalidValue);
+  VCHECK(VCAPTURE(Error, mm.reserve(g, 3 * g)).code() == Err::InvalidValue);
+  VCHECK(VCAPTURE(Error, mm.reserve(64 << 10, 0)).code() == Err::InvalidValue);     // smaller than a granule
+  VCHECK(VCAPTURE(Error, mm.create_handle(64 << 10)).code() == Err::InvalidValue);
+  VCHECK(VCAPTURE(Error, mm.create_handle(g + 1)).code() == Err::InvalidValue);
+}
+
+VTEST(a_range_is_mapped_when_any_part_of_it_is) {
+  MemoryManager mm(16 << 20);
+  const uint64_t g = MemoryManager::kVmmGranularity;
+  const uint64_t va = mm.reserve(4 * g, 0), h = mm.create_handle(g);
+  VCHECK(!mm.range_mapped(va, 4 * g));
+  mm.map(va + g, g, 0, h);
+  VCHECK(mm.range_mapped(va, 4 * g));
+  VCHECK(mm.range_mapped(va + g, g));
+  VCHECK(mm.range_mapped(va + g + g / 2, 1));     // inside the mapping
+  VCHECK(!mm.range_mapped(va, g));                // before it
+  VCHECK(!mm.range_mapped(va + 2 * g, 2 * g));    // after it
+  mm.unmap(va + g, g);
+  VCHECK(!mm.range_mapped(va, 4 * g));
+  mm.release_handle(h);
+  mm.address_free(va, 4 * g);
+}
+
+VTEST(vmm_unmaps_a_run_of_whole_mappings_in_one_call) {
+  // ggml's VMM pool maps a chunk at a time and unmaps the whole pool at once.
+  MemoryManager mm(8 << 20);
+  const uint64_t g = MemoryManager::kVmmGranularity;
+  uint64_t va = mm.reserve(4 * g, 0);
+  uint64_t h[3];
+  for (int i = 0; i < 3; ++i) {
+    h[i] = mm.create_handle(g);
+    mm.map(va + i * g, g, 0, h[i]);
+  }
+  // Not a run of whole mappings: it ends inside one, or reaches past the last.
+  VCHECK_CONTAINS(VCAPTURE(Error, mm.unmap(va, g / 2)).what(), "no mapping of exactly");
+  VCHECK_CONTAINS(VCAPTURE(Error, mm.unmap(va, 4 * g)).what(), "no mapping of exactly");
+  VCHECK_CONTAINS(VCAPTURE(Error, mm.unmap(va + g / 2, g)).what(), "no mapping of exactly");
+  mm.unmap(va, 3 * g);
+  // All three are gone: each can be mapped again, and the handles are free to go.
+  mm.map(va, g, 0, h[0]);
+  mm.unmap(va, g);
+  for (int i = 0; i < 3; ++i) mm.release_handle(h[i]);
+  mm.address_free(va, 4 * g);
   VCHECK_EQ(mm.reservations(), size_t{0});
 }
 
@@ -1279,4 +1446,329 @@ VTEST(the_device_heap_holds_its_limit_across_threads) {
   for (std::thread& t : threads) t.join();
   VCHECK_EQ(got.load(), limit);
   VCHECK_EQ(mm.heap_used(), limit);
+}
+
+// ---- The host-memory guard ---------------------------------------------------
+//
+// A program that touches more memory than the host has must get an out-of-memory
+// error, not the kernel's OOM killer. The guard reads the host's figures from
+// files the configuration names, so these tests give it synthetic ones.
+namespace {
+
+constexpr uint64_t kMiB = 1024 * 1024, kGiB = 1024 * kMiB;
+
+struct FakeHost {
+  std::string dir;
+  FakeHost() {
+    char t[] = "/tmp/vgpu-hostguard-XXXXXX";
+    dir = ::mkdtemp(t) ? t : "";
+  }
+  ~FakeHost() {
+    if (!dir.empty()) std::filesystem::remove_all(dir);
+  }
+  void put(const std::string& rel, const std::string& text) const {
+    const std::filesystem::path p = std::filesystem::path(dir) / rel;
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream(p) << text;
+  }
+  void meminfo(uint64_t total, uint64_t available) const {
+    put("meminfo", "MemTotal:       " + std::to_string(total / 1024) + " kB\nMemFree:         1 kB\nMemAvailable:   " +
+                       std::to_string(available / 1024) + " kB\nBuffers:         1 kB\n");
+  }
+  // A v2 cgroup with a limit and its use; a limit of 0 writes "max".
+  void cgroup(const std::string& path, uint64_t limit, uint64_t current, uint64_t cache = 0) const {
+    put("cg" + path + "/memory.max", limit ? std::to_string(limit) + "\n" : "max\n");
+    put("cg" + path + "/memory.current", std::to_string(current) + "\n");
+    put("cg" + path + "/memory.stat",
+        "anon 1\nfile 1\ninactive_file " + std::to_string(cache) + "\nactive_file 0\nslab 1\n");
+  }
+  vgpu::backing::Config config(const std::string& cgroup_path = "/a/b") const {
+    put("self", "0::" + cgroup_path + "\n");
+    vgpu::backing::Config c;
+    c.meminfo_path = dir + "/meminfo";
+    c.cgroup_root = dir + "/cg";
+    c.cgroup_self = dir + "/self";
+    return c;
+  }
+};
+
+// One chunk, taken and given back.
+bool acquires(const vgpu::backing::Config& c) {
+  vgpu::backing::configure(c);
+  uint8_t* chunk = vgpu::backing::acquire();
+  vgpu::backing::release(chunk);
+  return chunk != nullptr;
+}
+
+}  // namespace
+
+VTEST(host_guard_stays_quiet_when_the_host_has_plenty) {
+  FakeHost h;
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  h.cgroup("/a/b", 4 * kGiB, 1 * kGiB);
+  VCHECK(acquires(h.config()));
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_refuses_a_chunk_when_mem_available_is_below_the_reserve) {
+  FakeHost h;
+  h.meminfo(16 * kGiB, 512 * kMiB);   // the reserve: 6% of 16 GiB is under 1 GiB, so 1 GiB
+  vgpu::backing::configure(h.config());
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK(err.code() == Err::OutOfMemory);
+  VCHECK_CONTAINS(err.what(), "MemAvailable 512 MB");
+  VCHECK_CONTAINS(err.what(), "reserve of 1024 MB");
+  VCHECK_CONTAINS(err.what(), "VGPU_MEMORY_HOST_RESERVE_MB");
+  VCHECK_CONTAINS(err.what(), "VGPU_MEMORY_HOST_GUARD=0");
+  VCHECK_CONTAINS(err.what(), "VGPU_MEMORY_DIR");
+  // Nothing was handed out, and once the host has memory again the next chunk comes.
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  uint8_t* chunk = vgpu::backing::acquire();
+  VCHECK(chunk != nullptr);
+  vgpu::backing::release(chunk);
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_reserve_is_six_percent_of_the_memory_between_one_and_four_gib) {
+  FakeHost h;
+  h.meminfo(128 * kGiB, 3 * kGiB + 512 * kMiB);   // 6% of 128 GiB is 7.7 GiB: capped at 4 GiB
+  vgpu::backing::configure(h.config());
+  const auto big = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK_CONTAINS(big.what(), "reserve of 4096 MB");
+  h.meminfo(128 * kGiB, 5 * kGiB);
+  VCHECK(acquires(h.config()));
+  h.meminfo(32 * kGiB, 1500 * kMiB);   // 6% of 32 GiB is 1.9 GiB
+  vgpu::backing::configure(h.config());
+  const auto mid = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK_CONTAINS(mid.what(), "reserve of 1966 MB");
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_refuses_a_chunk_on_cgroup_headroom_alone) {
+  FakeHost h;
+  h.meminfo(64 * kGiB, 48 * kGiB);   // the machine has plenty; the container does not
+  // A 2 GiB container using 1.75 GiB; a small container gives up at most a quarter of itself.
+  h.cgroup("/a/b", 2 * kGiB, 1792 * kMiB);
+  vgpu::backing::configure(h.config());
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK(err.code() == Err::OutOfMemory);
+  VCHECK_CONTAINS(err.what(), "cgroup headroom 256 MB");
+  VCHECK_CONTAINS(err.what(), "reserve of 512 MB");
+  // File cache the kernel can drop is not use: the same container with 1.5 GiB of it has room.
+  h.cgroup("/a/b", 2 * kGiB, 1792 * kMiB, 1536 * kMiB);
+  VCHECK(acquires(h.config()));
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_sees_a_limit_on_an_ancestor_cgroup) {
+  FakeHost h;
+  h.meminfo(64 * kGiB, 48 * kGiB);
+  h.cgroup("/a/b", 0, 100 * kMiB);                 // "max" here
+  h.cgroup("/a", 1 * kGiB, 900 * kMiB);            // the limit is the parent's
+  vgpu::backing::configure(h.config());
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK_CONTAINS(err.what(), "cgroup headroom 124 MB");
+  h.cgroup("/a", 1 * kGiB, 100 * kMiB);
+  VCHECK(acquires(h.config()));
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_reads_cgroup_v1) {
+  FakeHost h;
+  h.meminfo(64 * kGiB, 48 * kGiB);
+  h.put("cg/memory/m1/memory.limit_in_bytes", std::to_string(2 * kGiB) + "\n");
+  h.put("cg/memory/m1/memory.usage_in_bytes", std::to_string(1792 * kMiB) + "\n");
+  vgpu::backing::Config c = h.config();
+  h.put("self", "12:cpu,cpuacct:/m1\n4:memory:/m1\n");
+  vgpu::backing::configure(c);
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK_CONTAINS(err.what(), "cgroup headroom 256 MB");
+  // v1's "no limit" is a number near 2^63.
+  h.put("cg/memory/m1/memory.limit_in_bytes", "9223372036854771712\n");
+  VCHECK(acquires(c));
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_spills_to_disk_when_it_can_instead_of_failing) {
+  using vgpu::kChunkSize;
+  FakeHost h;
+  h.meminfo(16 * kGiB, 256 * kMiB);
+  char dir[] = "/tmp/vgpu-spill-XXXXXX";
+  VCHECK(::mkdtemp(dir) != nullptr);
+  vgpu::backing::Config c = h.config();
+  c.spill_dir = dir;
+  vgpu::backing::configure(c);
+  const uint64_t ram0 = vgpu::backing::ram_bytes();
+  uint8_t* chunk = vgpu::backing::acquire();   // no RAM limit set: only the guard sends it to the file
+  VCHECK(chunk != nullptr);
+  VCHECK_EQ(vgpu::backing::spill_bytes(), kChunkSize);
+  VCHECK_EQ(vgpu::backing::ram_bytes(), ram0);
+  chunk[0] = 7;
+  vgpu::backing::release(chunk);
+  VCHECK_EQ(vgpu::backing::spill_bytes(), 0ull);
+  // Nowhere to spill to is the out-of-memory error, said in the host's terms.
+  c.spill_dir = "/nonexistent/vgpu-spill";
+  vgpu::backing::configure(c);
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK(err.code() == Err::OutOfMemory);
+  VCHECK_CONTAINS(err.what(), "below the reserve");
+  vgpu::backing::configure({});
+  ::rmdir(dir);
+}
+
+VTEST(host_guard_can_be_switched_off_and_its_reserve_set) {
+  FakeHost h;
+  h.meminfo(16 * kGiB, 512 * kMiB);
+  vgpu::backing::Config c = h.config();
+  c.host_guard = false;
+  const uint64_t before = vgpu::backing::host_guard_samples();
+  VCHECK(acquires(c));
+  VCHECK_EQ(vgpu::backing::host_guard_samples(), before);   // it did not even look
+  c.host_guard = true;
+  c.host_reserve_bytes = 256 * kMiB;                         // 512 MB is enough for a 256 MB reserve
+  VCHECK(acquires(c));
+  c.host_reserve_bytes = 600 * kMiB;
+  vgpu::backing::configure(c);
+  auto err = VCAPTURE(Error, vgpu::backing::acquire());
+  VCHECK_CONTAINS(err.what(), "reserve of 600 MB");
+  c.host_reserve_bytes = 0;                                  // a zero reserve is a choice too
+  VCHECK(acquires(c));
+  vgpu::backing::configure({});
+}
+
+VTEST(host_guard_environment_variables) {
+  ::unsetenv("VGPU_MEMORY_HOST_GUARD");
+  ::unsetenv("VGPU_MEMORY_HOST_RESERVE_MB");
+  vgpu::backing::Config c = vgpu::backing::config_from_env();
+  VCHECK(c.host_guard);
+  VCHECK_EQ(c.host_reserve_bytes, vgpu::backing::kAutoReserve);
+  ::setenv("VGPU_MEMORY_HOST_RESERVE_MB", "100", 1);
+  ::setenv("VGPU_MEMORY_HOST_GUARD", "0", 1);
+  c = vgpu::backing::config_from_env();
+  VCHECK(!c.host_guard);
+  VCHECK_EQ(c.host_reserve_bytes, 100 * kMiB);
+  ::setenv("VGPU_MEMORY_HOST_GUARD", "1", 1);
+  VCHECK(vgpu::backing::config_from_env().host_guard);
+  // The reserve the variable sets is the one in force: 200 MB available passes a 100 MB reserve.
+  FakeHost h;
+  h.meminfo(16 * kGiB, 200 * kMiB);
+  c = vgpu::backing::config_from_env();
+  c.spill_dir.clear();                                     // whatever the environment says about spilling
+  c.ram_limit_bytes = vgpu::backing::Config{}.ram_limit_bytes;
+  c.meminfo_path = h.dir + "/meminfo";
+  c.cgroup_root = h.dir + "/cg";
+  c.cgroup_self = h.dir + "/self";
+  h.put("self", "0::/\n");
+  VCHECK(acquires(c));
+  ::setenv("VGPU_MEMORY_HOST_RESERVE_MB", "300", 1);
+  c.host_reserve_bytes = vgpu::backing::config_from_env().host_reserve_bytes;
+  vgpu::backing::configure(c);
+  VCHECK(VCAPTURE(Error, vgpu::backing::acquire()).code() == Err::OutOfMemory);
+  ::unsetenv("VGPU_MEMORY_HOST_GUARD");
+  ::unsetenv("VGPU_MEMORY_HOST_RESERVE_MB");
+  vgpu::backing::configure({});
+}
+
+// The look costs two or three file reads; it happens once per window of chunks,
+// not once per chunk, and a shortage that starts mid-window is caught at the next.
+VTEST(host_guard_looks_once_per_window_of_chunks) {
+  FakeHost h;
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  vgpu::backing::Config c = h.config();
+  vgpu::backing::configure(c);
+  const uint64_t before = vgpu::backing::host_guard_samples();
+  std::vector<uint8_t*> chunks;
+  for (int i = 0; i < 600; ++i) chunks.push_back(vgpu::backing::acquire());
+  VCHECK_EQ(vgpu::backing::host_guard_samples() - before, 3ull);   // chunks 1, 257 and 513
+  for (uint8_t* p : chunks) vgpu::backing::release(p);
+
+  // The host runs short after the first chunk: the rest of the window is let through, the next window is not.
+  vgpu::backing::configure(c);
+  chunks.clear();
+  chunks.push_back(vgpu::backing::acquire());
+  h.meminfo(16 * kGiB, 100 * kMiB);
+  for (int i = 1; i < 256; ++i) chunks.push_back(vgpu::backing::acquire());
+  VCHECK(VCAPTURE(Error, vgpu::backing::acquire()).code() == Err::OutOfMemory);
+  for (uint8_t* p : chunks) vgpu::backing::release(p);
+
+  // A window of one looks every time.
+  c.host_check_every_chunks = 1;
+  vgpu::backing::configure(c);
+  const uint64_t b2 = vgpu::backing::host_guard_samples();
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  for (int i = 0; i < 5; ++i) vgpu::backing::release(vgpu::backing::acquire());
+  VCHECK_EQ(vgpu::backing::host_guard_samples() - b2, 5ull);
+  vgpu::backing::configure({});
+}
+
+// Chunks given back are kept for the next acquire(), and they are the host's if the host is short: a look that finds the host below
+// its reserve gives the pool back and looks again before it refuses or spills anything. (With the host in plenty nothing is given back.)
+VTEST(host_guard_takes_the_pool_back_to_the_heap_when_the_host_is_short) {
+  using vgpu::kChunkSize;
+  FakeHost h;
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  const vgpu::backing::Config c = h.config();
+  {   // an empty pool: whatever earlier tests left in it is taken out and goes to the heap
+    vgpu::backing::Config none = c;
+    none.pool_max_bytes = 0;
+    vgpu::backing::configure(none);
+    std::vector<uint8_t*> held;
+    for (uint64_t n = vgpu::backing::pooled_chunks(); n; --n) held.push_back(vgpu::backing::acquire());
+    for (uint8_t* p : held) vgpu::backing::release(p);
+    VCHECK_EQ(vgpu::backing::pooled_chunks(), uint64_t{0});
+  }
+  vgpu::backing::configure(c);
+  std::vector<uint8_t*> chunks;
+  for (int i = 0; i < 10; ++i) chunks.push_back(vgpu::backing::acquire());
+  for (uint8_t* p : chunks) std::memset(p, 0x33, kChunkSize);
+  for (uint8_t* p : chunks) vgpu::backing::release(p);
+  VCHECK_EQ(vgpu::backing::pooled_chunks(), uint64_t{10});
+  // The host in plenty: a chunk comes from the pool, and the rest stay.
+  uint8_t* one = vgpu::backing::acquire();
+  VCHECK_EQ(vgpu::backing::pooled_chunks(), uint64_t{9});
+  vgpu::backing::release(one);
+  VCHECK_EQ(vgpu::backing::pooled_chunks(), uint64_t{10});
+  // The host short, and no spill directory: the pool is given back, the host is looked at again (still short: the files say so),
+  // and the chunk is refused as before.
+  h.meminfo(16 * kGiB, 100 * kMiB);
+  vgpu::backing::configure(c);   // the next chunk looks afresh
+  const uint64_t before = vgpu::backing::host_guard_samples();
+  VCHECK(VCAPTURE(Error, vgpu::backing::acquire()).code() == Err::OutOfMemory);
+  VCHECK_EQ(vgpu::backing::pooled_chunks(), uint64_t{0});
+  VCHECK_EQ(vgpu::backing::host_guard_samples() - before, uint64_t{2});   // the look, and the look after the pool went back
+  // With the pool empty a shortage is looked at once, as it always was.
+  const uint64_t again = vgpu::backing::host_guard_samples();
+  VCHECK(VCAPTURE(Error, vgpu::backing::acquire()).code() == Err::OutOfMemory);
+  VCHECK_EQ(vgpu::backing::host_guard_samples() - again, uint64_t{1});
+  // The host recovers: the chunks that went back to the system come out zero, though they were written through before.
+  h.meminfo(16 * kGiB, 8 * kGiB);
+  vgpu::backing::configure(c);
+  chunks.clear();
+  for (int i = 0; i < 10; ++i) chunks.push_back(vgpu::backing::acquire());
+  for (uint8_t* p : chunks)
+    for (uint64_t i = 0; i < kChunkSize; ++i)
+      if (p[i]) throw vtest::Failure("a chunk handed out after the pool went back was not zero");
+  for (uint8_t* p : chunks) vgpu::backing::release(p);
+  vgpu::backing::configure({});
+}
+
+// Memory that costs nothing stays free: a card filled with one byte is a table of tags, and the
+// guard speaks only where a real chunk is taken.
+VTEST(host_guard_does_not_touch_chunks_that_cost_nothing) {
+  using vgpu::kChunkSize;
+  FakeHost h;
+  h.meminfo(16 * kGiB, 100 * kMiB);   // the host is short
+  vgpu::backing::configure(h.config());
+  {
+    MemoryManager mm(64 << 20);
+    const uint64_t p = mm.alloc(4 << 20);
+    const uint8_t pattern = 0xAB;
+    mm.fill(p, &pattern, 1, 2 << 20);   // whole chunks of one byte
+    VCHECK_EQ(mm.load_scalar(p + 5, 1), uint64_t{0xAB});
+    VCHECK(VCAPTURE(Error, mm.store_scalar(p + 40 * kChunkSize + 16, 8, 1)).code() == Err::OutOfMemory);
+    std::vector<uint8_t> data(kChunkSize, 3);
+    VCHECK(VCAPTURE(Error, mm.write(p + 50 * kChunkSize, data.data(), data.size())).code() == Err::OutOfMemory);
+    mm.free(p);
+  }
+  vgpu::backing::configure({});
 }

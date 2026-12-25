@@ -34,6 +34,27 @@ expect() {  # expect <name> <expected> <actual>
     echo "FAIL  $1"; echo "      expected: $2"; echo "      actual:   $3"; fail=1; fi
 }
 
+# What a real card replied (tests/e2e/ollama_card_ref.py): sixteen greedy tokens and their log-probabilities,
+# recorded on an RTX 3060 with this Ollama version. Checked only for the model it was recorded for.
+card_check() {  # card_check <profile>: the server on $api against the reply of a real card of the profile's architecture
+  # The profile's own card (an A10G for nvidia/a10g, a T4 for nvidia/t4), else a card of the same compute capability (the T4 for a
+  # Turing profile, the A10G for an sm_86 one), else the RTX 3060's, which is a different architecture for every other profile:
+  # there the check says so, because it then holds the reply and a bound on the log-probabilities, not the architecture's numbers.
+  local out rc cc how ref="$root/nvidia/tests/data/ollama_smollm2_${1#nvidia/}.card.json"
+  how="the profile's own card"
+  if [[ ! -f $ref ]]; then
+    cc=$(VGPU_GPU=$1 "$build/vgpu" smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null)
+    case "$cc" in
+      7.5) ref="$root/nvidia/tests/data/ollama_smollm2_t4.card.json"; how="a Tesla T4, the same compute capability" ;;
+      8.6) ref="$root/nvidia/tests/data/ollama_smollm2_a10g.card.json"; how="an A10G, the same compute capability" ;;
+      *)   ref="$root/nvidia/tests/data/ollama_smollm2_rtx3060.card.json"; how="an RTX 3060 (compute capability 8.6; none of this architecture was recorded)" ;;
+    esac
+  fi
+  out=$(python3 "$root/tests/e2e/ollama_card_ref.py" check --api "$api" --model "$model" --ref "$ref" 2>&1); rc=$?
+  sed "s|^|$1: vs the card ($how): |" <<< "$out"
+  [[ $rc == 0 ]] || fail=1
+}
+
 port=$((20000 + RANDOM % 20000))
 api="http://127.0.0.1:$port"
 # serve <log> [env...]: an ollama server with the given environment, ready.
@@ -77,7 +98,32 @@ echo "      reference (CPU backend): $(printf %q "$reference")"
 
 preload="$shim/libcuda.so.1:$shim/libcudart.so.$major:$shim/libcublas.so.$major:$shim/libcublasLt.so.$major"
 profiles="${VGPU_OLLAMA_PROFILES:-$("$build/vgpu" list-gpus 2>/dev/null | grep -o 'nvidia/[a-z0-9-]*' | sort -u | tr '\n' ' ')}"
+# Profiles Ollama's own discovery rejects, with the reason. Ollama's ggml-cuda is
+# built for an exact list of compute capabilities (v0.21.0's CUDA 13 library has
+# SASS for 7.5 8.0 8.6 8.7 8.9 9.0 10.0 10.3 11.0 12.0 12.1, cuobjdump --list-elf),
+# and when discovery verifies a device (GGML_CUDA_INIT=1) ggml_cuda_init does
+# GGML_ASSERT(ggml_cuda_has_arch(cc)), which compares the device's compute
+# capability with that list for EQUALITY, not "same major, same or newer minor".
+# A Rubin (10.7) is therefore filtered out by Ollama itself, and a real Rubin
+# would be too until a build adds 10.7. It then runs on the CPU. Nothing here is
+# the simulator's: a test below fails the day Ollama finds the GPU, so the entry
+# gets removed. Recheck on every OLLAMA_VERSION bump.
+# The same for a Volta (7.0, nvidia/v100, added 2026-12-08): 7.0 is not in that list either, and CUDA 13 cannot build sm_70. NOT run yet: if CI says Ollama
+# found the V100, take it out of $rejected.
+rejected="nvidia/vr200 nvidia/v100"
 for gpu in $profiles; do
+  if [[ " $rejected " == *" $gpu "* ]]; then
+    name=$(VGPU_GPU=$gpu "$build/vgpu" smi --query-gpu=name --format=csv,noheader 2>/dev/null)
+    log="$tmp/${gpu//\//-}.log"
+    serve "$log" LD_PRELOAD="$preload" LD_LIBRARY_PATH="$shim" VGPU_GPU="$gpu" VGPU_QUIET=1 \
+          VGPU_TELEMETRY_PATH="$tmp/run" VGPU_STATE_DIR="$tmp/state"
+    found=$(grep -o 'msg="inference compute".*library=CUDA.*description="[^"]*"' "$log" | grep -o 'description="[^"]*"')
+    expect "$gpu: ollama rejects the GPU (its ggml-cuda has no build for this compute capability; remove from \$rejected if it now finds it)" "" "$found"
+    reply=$(generate)
+    expect "$gpu: still generates what the CPU backend does" "$reference" "$reply"
+    stop
+    continue
+  fi
   vram_mb=$(VGPU_GPU=$gpu "$build/vgpu" smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null)
   name=$(VGPU_GPU=$gpu "$build/vgpu" smi --query-gpu=name --format=csv,noheader 2>/dev/null)
   log="$tmp/${gpu//\//-}.log"
@@ -91,6 +137,7 @@ for gpu in $profiles; do
   expect "$gpu ($vram_mb MiB): every layer on the GPU, the whole model resident" "yes yes" \
     "$([[ "$layers" =~ offloaded\ ([0-9]+)/([0-9]+) && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && echo yes || echo "no ($layers)") $([[ -n "$size" && "$size" == "$vram" ]] && echo yes || echo "no ($size in, $vram on the GPU)")"
   expect "$gpu: generates what the CPU backend does" "$reference" "$reply"
+  card_check "$gpu"
   stop
 done
 

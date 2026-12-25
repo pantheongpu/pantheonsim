@@ -7,12 +7,14 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <ostream>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -104,6 +106,21 @@ enum class Sreg : uint8_t {
   // The executable graph the kernel runs in, if that graph was instantiated
   // for device launch (cudaGetCurrentGraphExec), and 0 otherwise.
   CurrentGraphExec,
+  // The registers a non-PTX frontend reads (the PTX parser has no names for
+  // them, so no PTX text can reach these). They were added after every PTX
+  // register so that no existing value moves.
+  //   WarpSize       the lanes per warp this launch runs at (LaunchConfig::warp_size
+  //                  or the profile's); what OpenCL's get_max_sub_group_size reads
+  //   GlobalOffsetX/Y/Z  LaunchConfig::global_offset, the NDRange origin (zero by default)
+  //   WorkDim        LaunchConfig::work_dim, 1..3 (3 by default)
+  WarpSize,
+  GlobalOffsetX, GlobalOffsetY, GlobalOffsetZ,
+  WorkDim,
+  // PTX ISA 9.5 (sm_100 and later), after the rest so that no value moves: the locality domain the block's cluster was
+  // launched on, and whether its SM is a supplemental SM of that domain. A simulated device is one locality domain whose
+  // guaranteed set is every SM (as an L4 reports: CU_DEVICE_ATTRIBUTE_LOCALITY_DOMAIN_COUNT 1, and _MULTIPROCESSOR_COUNT
+  // its 58 SMs), so both read 0.
+  LocalityDomainId, LocalityDomainSupplementalSm,
 };
 
 // A virtual register reference. `id` is a dense per-kernel index assigned at
@@ -148,7 +165,16 @@ struct Addr {
   std::string base;
   uint32_t base_id = kNoReg;  // interned when base_kind == Reg
   bool base_wide = false;     // which register file base_id indexes
+  // For base_kind == EntryParam: the parameter's position in the kernel's
+  // parameter list, so a load need not look its name up in a hash table.
+  uint32_t param_index = kNoReg;
   int64_t offset = 0;
+  // For base_kind == Symbol addressed as `var[%reg]`: the element index register (in index_wide's file) and the
+  // element size in bytes. The address is the variable's plus the register's value (signed) times index_scale.
+  uint32_t index_id = kNoReg;
+  bool index_wide = false;
+  uint32_t index_scale = 0;
+  std::string index;
 };
 
 enum class Space { Param, Global, Shared, Local, Generic };
@@ -198,12 +224,13 @@ struct OpCvt {
   Type dst_ty; Type src_ty; Round round = Round::None; Reg dst; Operand src;
   bool sat = false, ftz = false;
   bool relu = false;   // cvt.rn.relu.{f16,bf16}.f32: a negative result to +0, NaN to canonical
+  bool pzo = false;    // .pzo: a -0.0 result is +0.0
 };
 // cvt.{rna,rn,rz}[.satfinite][.relu].tf32.f32 d, a: a rounded to tf32, which
 // keeps f32's layout with the low 13 mantissa bits zero. .rna rounds ties
 // away, on the bits (add 0x1000, clear 13); a NaN is truncated, not rounded
 // (measured on an RTX 3060).
-struct OpCvtTf32 { bool rna = false, rz = false, satfinite = false, relu = false; Reg dst; Operand src; };
+struct OpCvtTf32 { bool rna = false, rz = false, satfinite = false, relu = false, pzo = false; Reg dst; Operand src; };
 struct OpNot { Type ty; Reg dst; Operand src; bool logical = false; };   // bitwise not; cnot when logical (d = a == 0)
 struct OpNeg { Type ty; Reg dst; Operand src; bool ftz = false; };   // arithmetic negate (int/float)
 struct OpAbs { Type ty; Reg dst; Operand src; bool ftz = false; };
@@ -217,7 +244,8 @@ enum class MathOp { Ex2, Lg2, Sin, Cos, Sqrt, Rsqrt, Rcp, Tanh };
 // 32-bit register. The type carries which of f16/bf16 the halves are.
 // round: sqrt/rcp's .rn/.rz/.rm/.rp (the IEEE forms; .approx is left to
 // host precision). ftz: f32 subnormal inputs and results to signed zero.
-struct OpMath { MathOp op; Type ty; bool packed = false; Reg dst; Operand src; FRound round = FRound::Nearest; bool exact = false; bool ftz = false; };
+// two_pi: sin.approx.2pi / cos.approx.2pi (PTX ISA 9.5), the angle in turns rather than radians.
+struct OpMath { MathOp op; Type ty; bool packed = false; Reg dst; Operand src; FRound round = FRound::Nearest; bool exact = false; bool ftz = false; bool two_pi = false; };
 
 // Bitfield extract/insert.
 struct OpBfe { Type ty; Reg dst; Operand a, b, c; };        // b=start, c=len
@@ -256,12 +284,25 @@ struct OpVote { VoteMode mode = VoteMode::All; bool ballot = false; Reg dst; Reg
                 bool has_members = false; Operand members; };  // vote.sync's membermask
 // redux.sync.<op>.<type> d, a, membermask -- reduce a across the participating
 // lanes of the warp and give every one of them the result.
-enum class ReduxOp { Add, Min, Max, And, Or, Xor };
-struct OpRedux { ReduxOp op = ReduxOp::Add; Type ty; Reg dst; Operand src; Operand members; };
+//
+// Extension (patch E7, for a frontend that does not read PTX; the PTX parser still makes only the integer reduce forms):
+//  - ReduxOp::Mul, and float types (f16, f32, f64) for Add, Mul, Min and Max (And/Or/Xor stay integer-only). A float
+//    step is the engine's own float add/mul/min/max (NaN in one operand loses to the other for min/max, the canonical
+//    NaN otherwise), applied in increasing lane order, so a float result does not depend on how the host schedules it.
+//  - `mode`: Reduce (every participating lane gets the reduction of all of them), Inclusive (lane L gets the
+//    reduction of the participating lanes <= L) or Exclusive (the participating lanes < L; the first participating
+//    lane gets the operation's identity).
+//  - `cluster` (Reduce only; 0 = the whole warp): the reduction is over each aligned run of `cluster` lanes
+//    separately (a power of two, at most the warp width).
+// Participation is the executing lanes (the active mask), as for the integer form.
+enum class ReduxOp { Add, Min, Max, And, Or, Xor, Mul };
+enum class ReduxMode { Reduce, Inclusive, Exclusive };
+struct OpRedux { ReduxOp op = ReduxOp::Add; Type ty; Reg dst; Operand src; Operand members;
+                 ReduxMode mode = ReduxMode::Reduce; uint32_t cluster = 0; };
 // cvt.rn.f16x2.f32 d, a, b -- convert two f32 and pack them into one register,
 // a in the high half and b in the low half.
 // cvt.{rn,rz}[.relu][.satfinite].{f16x2,bf16x2}.f32 d, a, b.
-struct OpCvtF16x2 { Reg dst; Operand a, b; bool bf16 = false; bool rz = false, relu = false, satfinite = false; };
+struct OpCvtF16x2 { Reg dst; Operand a, b; bool bf16 = false; bool rz = false, relu = false, satfinite = false, pzo = false; };
 // cvt.pack.sat.<to>.s32[.b32] d, a, b[, c]: a and b saturated to a 16-, 8-,
 // 4- or 2-bit integer type and packed, b in the low field and a above it;
 // for the narrower types the rest of d comes from the low bits of c.
@@ -389,7 +430,7 @@ enum class Tcgen05Kind {
 enum class Tcgen05Shape { S32x32b, S16x64b, S16x128b, S16x256b, S16x32bx2 };
 // tcgen05.mma's .kind: the element family, the exact types coming from the
 // instruction descriptor.
-enum class Tcgen05MmaKind { F16, TF32, F8F6F4, I8, MXF8F6F4, MXF4, MXF4NVF4 };
+enum class Tcgen05MmaKind { F16, TF32, F8F6F4, I8, MXF8F6F4, MXF4, MXF4NVF4, TI16 };
 // tcgen05.cp shapes (9.7.18.9.2): lanes x bits a lane.
 enum class Tcgen05CpShape { S128x256b, S4x256b, S128x128b, S64x128b, S32x128b };
 enum class Tcgen05Collector { Fill, Use, LastUse, Discard };
@@ -448,6 +489,11 @@ struct OpTcgen05 {
   bool red = false, red_max = false, red_abs = false, red_nan = false;
   char red_type = 'f';   // 'f' f32, 'u' u32, 's' s32
   Reg red_dst;
+  // tcgen05.ld.spcompress (sm_107a, PTX ISA 9.4): the loaded f32 columns compressed 2:4 on the
+  // way into `regs` (num / 2 registers), their indices (two bits each) into `sp_mdata`; the rowop
+  // (red_max, red_abs) says which two of each four are kept -- and with .red, what is reduced.
+  bool spcompress = false;
+  std::vector<Reg> sp_mdata;
   bool has_zero_mask = false;
   Operand zero_mask;
   Operand d_tmem, a, b_desc, idesc, enable_d;
@@ -599,12 +645,18 @@ struct OpBulkCopy {
 // tensormap.replace (sm_90a): one field of a 128-byte tensor map in global or
 // shared memory rewritten in place, as CUTLASS's grouped GEMMs retarget a map
 // per group. `ord` picks the dimension for the per-dimension fields.
+// AllocClass is the form with no field (`tensormap.replace.tile.alloc_class`, PTX ISA 9.5), which sets the allocation class
+// alone.
 enum class TmapField {
   GlobalAddress, Rank, BoxDim, GlobalDim, GlobalStride, ElementStride,
-  ElemType, InterleaveLayout, SwizzleMode, SwizzleAtomicity, FillMode,
+  ElemType, InterleaveLayout, SwizzleMode, SwizzleAtomicity, FillMode, AllocClass,
 };
+// The allocation class a replace sets (.alloc_small, .alloc_large, .alloc_same; PTX ISA 9.5). A .global_address replace with
+// none sets Small (the ISA's 9.5 clarification); every other field leaves the class as it is.
+enum class TmapAlloc : uint8_t { Unchanged, Small, Large };
 struct OpTensormapReplace {
   TmapField field = TmapField::GlobalAddress;
+  TmapAlloc alloc = TmapAlloc::Unchanged;
   Space space = Space::Generic;
   Addr addr;
   uint32_t ord = 0;
@@ -613,6 +665,8 @@ struct OpTensormapReplace {
   // parser); bytes from 8.5 on.
   bool stride_in_16b = false;
 };
+// tensormap.query.alloc_class_large{.ss}.b1024 p, [addr] (PTX ISA 9.5): p is true when the map's allocation class is large.
+struct OpTensormapQuery { Space space = Space::Generic; Addr addr; Reg dst; };
 // tensormap.cp_fenceproxy: 128 bytes from shared to global memory, fenced
 // for the tensor-map proxy.
 struct OpTensormapCopy { Addr dst; Addr src; };
@@ -647,6 +701,8 @@ struct OpCvtFp8 {
   bool relu = false;
   bool rz = false, rp = false;   // otherwise .rn
   bool scaled = false;      // .scaled::n2::ue8m0 with a scale-factor operand
+  bool scaled_n1 = false;   // .scaled::n1::ue8m0: one factor (the low byte) divides both inputs
+  bool pzo = false;         // .pzo: a -0.0 result is +0.0
   Reg dst;
   Operand a, b, sf;
 };
@@ -715,7 +771,8 @@ struct OpMadLo {
   bool carry_out = false;
 };
 struct OpMulWide { uint32_t src_bits = 32; bool is_signed = false; Reg dst; Operand a, b; };  // 32x32 -> 64
-struct OpMadWide { bool is_signed = false; Reg dst; Operand a, b, c; };  // 32x32+64 -> 64
+// .wide doubles the type of both the addend and the result, not the multiplicands.
+struct OpMadWide { uint32_t src_bits = 32; bool is_signed = false; Reg dst; Operand a, b, c; };
 // High half of a same-width multiply. Compilers emit these to turn integer
 // division by a constant into a multiply, so they show up in ordinary code.
 struct OpMulHi { Type ty; Reg dst; Operand a, b; };
@@ -735,10 +792,22 @@ struct OpShf { bool left = false; bool wrap = false; Reg dst; Operand a, b, c; }
 // approx: div.approx.f32, documented as a * (1/b) -- the reciprocal the
 // approximate one rcp.approx gives -- for |b| in [2^-126, 2^126], and 0 (NaN
 // for an infinite a) for 2^126 < |b| < 2^128.
-struct OpFloatBin { FRound round = FRound::Nearest; FloatBinOp op = FloatBinOp::Add; bool nan_propagate = false; Type ty; Reg dst; Operand a, b; bool sat = false; bool xorsign_abs = false; bool ftz = false; bool round_explicit = false; bool approx = false; };
+struct OpFloatBin { FRound round = FRound::Nearest; FloatBinOp op = FloatBinOp::Add; bool nan_propagate = false; Type ty; Reg dst; Operand a, b; bool sat = false; bool xorsign_abs = false; bool ftz = false; bool round_explicit = false; bool approx = false;
+  // full: div.full.f32. ptxas makes it a * MUFU.RCP(b) with both operands scaled out of the ranges where the reciprocal would
+  // overflow or flush; the engine follows that while the card's unit is modelled (VGPU_MUFU_EXACT), and divides exactly otherwise.
+  bool full = false;
+  // f64 only (set by mark_nan_order, src/ptx/contract.cpp): the card's choice among two NaN operands follows ptxas's operand order, not the
+  // text's -- the operand defined LATER wins. True when `a` is the later one (the engines' rule is otherwise b's NaN first, then a's).
+  bool nan_a_first = false; };
 // neg_ab / neg_c negate the product / the addend: what a contracted sub
 // becomes (c - a*b is fma(-a, b, c); a*b - c is fma(a, b, -c)).
-struct OpFma { Type ty; Reg dst; Operand a, b, c; FRound round = FRound::Nearest; bool sat = false; bool ftz = false; bool neg_ab = false, neg_c = false; };
+struct OpFma { Type ty; Reg dst; Operand a, b, c; FRound round = FRound::Nearest; bool sat = false; bool ftz = false; bool neg_ab = false, neg_c = false;
+  // f64 only (mark_nan_order): `a` is the later-defined multiplicand, so it is the one ptxas puts first in the card's NaN order (b, c, a) of
+  // the engines' rule; the engines read the multiplicands exchanged.
+  bool nan_swap_ab = false; };
+// min / max of three f32 (PTX ISA 8.8, sm_100): d = min(a, b, c) or max(a, b, c), with .ftz flushing subnormal inputs, .abs taking
+// every input's magnitude first, and .NaN giving the canonical NaN when any input is one (without it a NaN input loses).
+struct OpFloatMinMax3 { bool is_min = false, nan_propagate = false, ftz = false, abs = false; Reg dst; Operand a, b, c; };
 // Packed half2 SIMD: one 32-bit register holds two f16 lanes.
 // Half-precision arithmetic. One node covers four shapes, because they differ
 // only in how many 16-bit values a 32-bit register holds and how those bits
@@ -770,30 +839,26 @@ struct OpF32x2 {
   Operand a, b, c;
 };
 
-// Tensor-core MMA (m16n16k16, f16 inputs, f32 accumulate). A warp-collective
-// operation: the 32 lanes jointly hold the matrices.
+// Tensor-core MMA. A warp-collective operation: the 32 lanes jointly hold the
+// matrices.
 //
-// NOTE: PTX deliberately leaves the mapping of matrix elements to fragment
-// registers UNSPECIFIED. VirtualGPU therefore defines its own self-consistent
-// layout (see interpreter.cpp). Kernels that use wmma as an opaque
-// load->mma->store pipeline, or that fill fragments uniformly, get
-// hardware-matching results; kernels that depend on NVIDIA's exact
-// undocumented element distribution may differ. Documented in ARCHITECTURE.md.
+// PTX leaves the mapping of matrix elements to fragment registers unspecified,
+// but real code reads and writes fragment elements one by one (`frag.x[i]`),
+// and relies on what the hardware does: tiny-cuda-nn masks an accumulator with
+// the elements of an A fragment, CUTLASS epilogues and many hand-written
+// kernels do the same. So the layout here is the one an RTX 3060 (sm_86, the
+// Turing-and-later one) shows for every shape and type (`wmma_hw_slot` below),
+// measured with `nvcuda::wmma::load_matrix_sync` of a matrix whose element
+// (row, col) holds its own index.
 enum class MatLayout { Row, Col };
-// The element type of a WMMA A/B fragment, which decides both the register
-// count and the shape:
-//   f16   m16n16k16, 8 registers -- covers the 16x16 matrix twice, so lanes
-//         16-31 duplicate lanes 0-15
-//   bf16  m16n16k16, 4 registers -- covers it exactly once
-//   tf32  m16n16k8,  4 registers -- A is 16x8 and B is 8x16, so the two
-//         fragments do not even share an index map
+// The element type of the f16, bf16 and tf32 WMMA forms (the register count and the shape follow from it):
+//   f16   m16n16k16, 8 registers -- an f16 A or B fragment lists its elements twice over
+//   bf16  m16n16k16, 4 registers -- covers the matrix exactly once
+//   tf32  m16n16k8,  4 registers
 enum class WmmaElem : uint8_t { F16, BF16, TF32 };
-// Every WMMA element type and shape (PTX ISA 9.7.16.4). The combinations
-// above -- f16/bf16 A and B at m16n16k16 with f32 accumulators, and tf32 at
-// m16n16k8 -- keep the layouts they have always had and the fast path; every
-// other one is `generic`: its fragment holds the logical matrix, elements
-// spread across lanes and registers in order, as many whole copies as the
-// ISA's register count holds, with the load applying the memory layout.
+// Every WMMA element type and shape (PTX ISA 9.7.16.4). Every fragment holds
+// the logical matrix in the hardware's distribution over lanes and registers
+// (`wmma_hw_slot`), the load applying the memory layout.
 enum class WmmaType : uint8_t { F16, BF16, TF32, F32, F64, S8, U8, S4, U4, B1, S32 };
 struct WmmaShape {
   uint32_t m = 16, n = 16, k = 16;
@@ -814,9 +879,15 @@ inline uint32_t wmma_type_bits(WmmaType t) {
 // B, which always take eight .f16x2 registers.
 struct WmmaGeom {
   uint32_t rows = 0, cols = 0, bits = 0, reg_bits = 32, regs = 0;
+  char frag = 'c';                // 'a', 'b' or 'c' ('d' is 'c')
+  WmmaShape shape;
+  WmmaType type = WmmaType::F32;
 };
 inline WmmaGeom wmma_geom(char frag, WmmaShape s, WmmaType t) {
   WmmaGeom g;
+  g.frag = frag == 'd' ? 'c' : frag;
+  g.shape = s;
+  g.type = t;
   g.rows = frag == 'a' ? s.m : frag == 'b' ? s.k : s.m;
   g.cols = frag == 'a' ? s.k : frag == 'b' ? s.n : s.n;
   g.bits = wmma_type_bits(t);
@@ -825,6 +896,89 @@ inline WmmaGeom wmma_geom(char frag, WmmaShape s, WmmaType t) {
   g.regs = static_cast<uint32_t>((total + uint64_t{32} * g.reg_bits - 1) / (uint64_t{32} * g.reg_bits));
   if (t == WmmaType::F16 && (frag == 'a' || frag == 'b')) g.regs = 8;
   return g;
+}
+// Which matrix element (row, column) the j-th element of a lane's fragment is
+// (j counts elements, a register holding reg_bits / bits of them, the first in
+// the low bits): the distribution an RTX 3060 shows for every shape and type,
+// the one of the `mma.sync` fragments the tensor core takes. With g = lane / 4
+// and t = lane % 4:
+//   A, f16/bf16   rows 16*rb + g + 8*h, columns 8*kh + 2*t + e         (e: 0..1)
+//                 listed rb, kh, h, e; m8n32k16 has the rows g only, and an f16
+//                 fragment (8 registers) lists its elements twice over (m16: 8
+//                 distinct, m8: 4, m32: 16)
+//   A, s8/u8      rows 16*rb + g + 8*h, columns 4*t + e                (e: 0..3)
+//   A, tf32       rows g + 8*h, columns 4*kh + t, listed kh, h
+//   A, s4/u4      row g, columns 8*t + e;  b1: row g, columns 32*t + e;  f64: (g, t)
+//   B, f16/bf16   rows 8*kh + 2*t + e, columns g + 8 * (the column block): n8
+//                 one block, n16 listed nh, kh, e, n32 listed nb, kh, nh, e
+//   B, s8/u8      rows 4*t + e, columns 8*nh + g, listed nh, e
+//   B, tf32       rows 4*kh + t, columns 8*nh + g, listed nh, kh
+//   B, s4/u4      rows 8*t + e, column g;  b1: rows 32*t + e, column g;  f64: (t, g)
+//   C and D       m16n16: rows g + 8*h, columns 8*nh + 2*t + e, listed nh, h, e;
+//                 m32n8: rows 8*rh + g, columns 2*t + e;  m8n32: rows 2*t + e,
+//                 columns 8*ch + g;  m8n8: row g, columns 2*t + e
+// (tests: nvidia/tests/e2e/wmma_fragment_layout.cu, which loads a matrix of
+// indices through every one of these and compares with this table's rules.)
+struct WmmaSlot {
+  uint32_t row, col;
+};
+inline WmmaSlot wmma_hw_slot(char frag, WmmaShape s, WmmaType t, uint32_t lane, uint32_t j) {
+  const uint32_t g = lane >> 2, q = lane & 3;
+  const bool half = t == WmmaType::F16 || t == WmmaType::BF16;
+  const bool byte = t == WmmaType::S8 || t == WmmaType::U8;
+  if (frag == 'a') {
+    if (half) {
+      const uint32_t nb = s.m == 8 ? 4 : (s.m / 16) * 8, k = j % nb;
+      if (s.m == 8) return {g, 8 * (k >> 1) + 2 * q + (k & 1)};
+      return {16 * (k >> 3) + g + 8 * ((k >> 1) & 1), 8 * ((k >> 2) & 1) + 2 * q + (k & 1)};
+    }
+    if (byte) {
+      const uint32_t nb = s.m == 8 ? 4 : (s.m / 16) * 8, k = j % nb;
+      if (s.m == 8) return {g, 4 * q + k};
+      return {16 * (k >> 3) + g + 8 * ((k >> 2) & 1), 4 * q + (k & 3)};
+    }
+    if (t == WmmaType::TF32) {
+      const uint32_t k = j & 3;
+      return {g + 8 * (k & 1), 4 * (k >> 1) + q};
+    }
+    if (t == WmmaType::S4 || t == WmmaType::U4) return {g, 8 * q + (j & 7)};
+    if (t == WmmaType::B1) return {g, 32 * q + (j & 31)};
+    return {g, q};   // f64 m8n8k4
+  }
+  if (frag == 'b') {
+    if (half) {
+      if (s.n == 8) {
+        const uint32_t k = j & 3;
+        return {8 * (k >> 1) + 2 * q + (k & 1), g};
+      }
+      if (s.n == 16) {
+        const uint32_t k = j & 7;
+        return {8 * ((k >> 1) & 1) + 2 * q + (k & 1), 8 * (k >> 2) + g};
+      }
+      const uint32_t k = j & 15;
+      return {8 * ((k >> 2) & 1) + 2 * q + (k & 1), 16 * (k >> 3) + 8 * ((k >> 1) & 1) + g};
+    }
+    if (byte) {
+      const uint32_t k = j % (s.n == 8 ? 4u : s.n == 16 ? 8u : 16u);
+      return {4 * q + (k & 3), 8 * (k >> 2) + g};
+    }
+    if (t == WmmaType::TF32) {
+      const uint32_t k = j & 3;
+      return {4 * (k & 1) + q, 8 * (k >> 1) + g};
+    }
+    if (t == WmmaType::S4 || t == WmmaType::U4) return {8 * q + (j & 7), g};
+    if (t == WmmaType::B1) return {32 * q + (j & 31), g};
+    return {q, g};   // f64 m8n8k4
+  }
+  // The accumulator and the result.
+  const uint32_t k = j & (s.m == 8 && s.n == 8 ? 1u : 7u);
+  if (s.m == 8 && s.n == 8) return {g, 2 * q + k};
+  if (s.m == 32) return {8 * (k >> 1) + g, 2 * q + (k & 1)};
+  if (s.n == 32) return {2 * q + (k & 1), 8 * (k >> 1) + g};
+  return {g + 8 * ((k >> 1) & 1), 8 * (k >> 2) + 2 * q + (k & 1)};
+}
+inline WmmaSlot wmma_slot(const WmmaGeom& g, uint32_t lane, uint32_t reg, uint32_t e) {
+  return wmma_hw_slot(g.frag, g.shape, g.type, lane, reg * (g.reg_bits / g.bits) + e);
 }
 struct OpWmmaMma {
   WmmaElem elem = WmmaElem::F16;
@@ -838,13 +992,10 @@ struct OpWmmaMma {
   FRound rnd = FRound::Nearest;  // f64
   bool any_wide = false;       // some fragment register is 64-bit (set by the parser)
 };
-// wmma.load.{a,b,c}.sync.aligned.<layout>.m16n16k16[.space].<type> {d...}, [addr], stride
+// wmma.load.{a,b,c}.sync.aligned.<layout>.<shape>[.space].<type> {d...}, [addr], stride
 //
-// The fragment layout WMMA uses is deliberately unspecified by CUDA -- a
-// fragment is an opaque object, and the only contract is that load, mma and
-// store agree with each other. So this mirrors exactly what exec_wmma_mma
-// already reads rather than trying to reproduce NVIDIA's register assignment,
-// which is not documented and not observable through the API.
+// The fragment holds the logical matrix in the hardware's distribution over lanes and registers (wmma_hw_slot); the load applies
+// the memory layout, so a .col fragment is the same logical matrix as a .row one loaded from the transposed memory.
 struct OpWmmaLoad {
   enum class Which { A, B, C } which = Which::A;
   WmmaElem elem = WmmaElem::F16;
@@ -908,11 +1059,12 @@ struct OpSet {
   Reg c;
   bool negate_c = false;
 };
-struct OpSelp { Type ty; Reg dst; Operand a, b; Reg pred; };
+struct OpSelp { Type ty; Reg dst; Operand a, b; Reg pred; bool pred_negated = false; };
 // and/or/xor.pred. Either source may be an immediate, which nvcc emits for
 // a negation (`xor.pred %p2, %p1, -1`): non-zero is true in every lane.
-struct OpPredBin { PredBinOp op = PredBinOp::And; Reg dst; Reg a, b; int8_t a_imm = -1, b_imm = -1; };
-struct OpNotPred { Reg dst; Reg src; };
+// a_neg / b_neg: the source is written `!%p` (a negated predicate source).
+struct OpPredBin { PredBinOp op = PredBinOp::And; Reg dst; Reg a, b; int8_t a_imm = -1, b_imm = -1; bool a_neg = false, b_neg = false; };
+struct OpNotPred { Reg dst; Reg src; bool src_neg = false; };
 // atom and red are the same instruction; red is the form that discards the
 // old value. nvcc emits it whenever the result of an atomicAdd() is unused,
 // which in a reduction or a histogram is every call, so a kernel full of
@@ -925,6 +1077,16 @@ struct OpAtom {
   bool b128 = false;
   Reg dst_hi;
   Operand b_hi, c_hi;
+  // The vector forms (sm_90, PTX ISA 8.1): .v2/.v4 of .f32 (add), .v2/.v4/.v8
+  // of .f16 or .bf16 and .v2/.v4 of .f16x2 or .bf16x2 (add, min, max). `vec`
+  // is the register count (1 for every other atomic), `dsts` the destination
+  // registers and `srcs` the operand registers, one per element; dst and b are
+  // unused then. `ty` is the element type (a 32-bit word for f16x2/bf16x2, with
+  // packed_half set). Each 32-bit word is updated atomically on its own; the
+  // vector as a whole is not one atomic.
+  uint8_t vec = 1;
+  std::vector<Reg> dsts;
+  std::vector<Operand> srcs;
 };
 // istypep.<texref|samplerref|surfref> p, a: whether a is an opaque variable of
 // that type.
@@ -933,6 +1095,19 @@ struct OpIsTypep { Reg dst; Operand src; };
 // shared memory.
 struct OpStBulk { Addr addr; Operand size; bool shared = false; };
 struct OpBra { size_t target = 0; std::string label; };  // target = instruction index
+// brx.idx{.uni} index, tlist: an indirect branch. `tlist` names a list that
+// a `.branchtargets` directive declared (what nvcc writes for a dense switch),
+// and each lane goes to the entry its own `index` selects, so one warp can
+// leave for several labels at once. `table` is the list's name, `labels` its
+// entries, `targets` their instruction indices once resolved. An index past
+// the end of the list is not defined by the ISA, and the interpreter refuses
+// it by name rather than choosing a behaviour.
+struct OpBrx {
+  Operand a;                          // the index
+  std::string table;
+  std::vector<std::string> labels;
+  std::vector<size_t> targets;
+};
 // bar.sync / barrier.sync / bar.arrive on one of the CTA's sixteen barriers,
 // and bar.warp.sync (`warp`), which only reconverges the warp. With a count,
 // the barrier completes when that many threads -- whole warps -- have
@@ -991,6 +1166,19 @@ struct OpTex {
   // tld4 (texture gather): the component 0..3 (r, g, b, a) whose four
   // bilinear-footprint texels are returned, or -1 for an ordinary fetch.
   int gather = -1;
+  // `d|p`: the destination predicate (set when the texel is resident, which
+  // is always, here: nothing is paged out), or kNoReg.
+  Reg pred_dst;
+  // The optional offset vector `e` (texels, -8..7, applied before the fetch)
+  // and the depth-compare reference `f`.
+  std::vector<Operand> offset;
+  bool has_dref = false;
+  Operand dref;
+  // .grad: dPdx and dPdy, one operand per coordinate.
+  bool grad = false;
+  std::vector<Operand> ddx, ddy;
+  // tex.v2.f16x2: two packed-half destinations instead of four components.
+  bool f16x2 = false;
 };
 // suld/sust's out-of-range policy: fault, clamp to the nearest location, or
 // read zero / drop the store.
@@ -1008,11 +1196,22 @@ struct OpSuld {
 struct OpSust {
   uint32_t dims = 1;
   bool layered = false;
+  bool formatted = false;   // sust.p: srcs are values converted to the surface's format; x is in texels
   uint32_t bytes = 4;
   uint8_t oob = 0;
   Operand obj;
   std::vector<Operand> coords;
   std::vector<Operand> srcs;
+};
+// txq.{width,height,depth}.b32 d, [tex]  /  txq.level.{width,height,depth}.b32 d, [tex], lod
+// The size of a texture object, or of one of its mipmap levels.
+enum class TxqQuery : uint8_t { Width, Height, Depth };
+struct OpTxq {
+  Reg dst;
+  Operand obj;                   // the texture object handle
+  TxqQuery query = TxqQuery::Width;
+  bool level = false;
+  Operand lod;                   // .level: the level, unsigned
 };
 // bar.red.{and,or}.pred d, 0, p  /  bar.red.popc.u32 d, 0, p
 // A barrier that also reduces a predicate across every thread in the block and
@@ -1034,10 +1233,14 @@ struct OpBarRed {
 };
 struct OpRet {};
 // Call-sequence machinery (currently only the vprintf builtin is callable).
-struct OpDeclSlot { std::string name; uint32_t size = 0; };            // ".param .b64 param0;" in body
+// A call slot's name as a small integer, one per distinct name in a module (intern_call_slots), so the interpreter
+// finds a warp's slot without hashing a string. The ids are meaningful only inside the module they were made for:
+// a caller and its callee are always in the same one.
+inline constexpr uint32_t kNoSlot = 0xFFFFFFFFu;
+struct OpDeclSlot { std::string name; uint32_t size = 0; uint32_t id = kNoSlot; };            // ".param .b64 param0;" in body
 // A store into a call slot: one value, or a vector (st.param.v2/.v4) whose
 // elements go to consecutive offsets.
-struct OpStSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Operand> srcs; };
+struct OpStSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Operand> srcs; uint32_t id = kNoSlot; };
 // cp.async.{ca,cg}.shared.global [dst], [src], cp-size{, src-size};
 //
 // A copy from global to shared that the *thread* does not wait on: it is
@@ -1072,7 +1275,7 @@ struct OpCpAsyncGroup {
 };
 
 // A load from a call slot, one register or a vector of them.
-struct OpLdSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Reg> dsts; };
+struct OpLdSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Reg> dsts; uint32_t id = kNoSlot; };
 // A call. `callee` names either a builtin (vprintf, __assertfail, malloc,
 // free) or a device function defined in the same module, in which case
 // `target` points at it. Not owning: a recursive function calls itself, and a
@@ -1080,22 +1283,191 @@ struct OpLdSlot { std::string slot; int64_t offset = 0; Type ty; std::vector<Reg
 // The functions are owned by Module::funcs and by every kernel's
 // module_funcs, so a callee outlives any kernel that can reach it.
 struct EntryFn;
+// A byte the interpreter fills in the first time it needs it, from several host threads at once (every writer stores
+// the same value, so a relaxed atomic is all it takes); it copies like the plain byte it stands for.
+struct LazyByte {
+  mutable std::atomic<uint8_t> v{0};
+  LazyByte() = default;
+  // noexcept (an atomic load and store): without it a vector of Instr or of EntryFn copies its elements when it grows,
+  // for an Instr holds one of these, and the variant and the vector holding it then copy too.
+  LazyByte(const LazyByte& o) noexcept : v(o.v.load(std::memory_order_relaxed)) {}
+  LazyByte& operator=(const LazyByte& o) noexcept {
+    v.store(o.v.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    return *this;
+  }
+  uint8_t get() const { return v.load(std::memory_order_relaxed); }
+  void set(uint8_t x) const { v.store(x, std::memory_order_relaxed); }
+};
 struct OpCall {
   std::string callee;
   std::string retval_slot;
   std::vector<std::string> param_slots;
+  // The ids of retval_slot (kNoSlot when there is none) and of param_slots, by intern_call_slots.
+  uint32_t retval_id = kNoSlot;
+  std::vector<uint32_t> param_ids;
   const EntryFn* target = nullptr;  // null for the builtins
   // An indirect call through a function pointer: the callee is whatever
   // address this register holds, so it is resolved per execution rather than
   // at parse time.
   bool indirect = false;
   Reg target_reg;
+  // Which of the interpreter's builtins `callee` names, worked out on the first execution (0: not yet).
+  LazyByte klass;
 };
 
+// The packed integer forms of PTX ISA 8.0 and 9.2-9.4: add, sub, neg, min, max and set on a
+// register of two 16-bit or four 8-bit lanes, signed or unsigned, each lane on its own.
+// .sat clamps each lane to its range, .relu (min/max.s) clamps a negative result to 0, and set
+// writes all ones to a lane whose comparison holds.
+enum class PackedIntOp : uint8_t { Add, Sub, Neg, Min, Max, Set };
+struct OpPackedInt {
+  PackedIntOp kind = PackedIntOp::Add;
+  uint32_t lane_bits = 8;
+  bool is_signed = false, sat = false, relu = false;
+  CmpOp cmp = CmpOp::Eq;
+  Reg dst;
+  Operand a, b;
+};
+// add, sub, mul and fma on four narrow floating-point values packed in a register (PTX ISA 9.4,
+// "alternate floating point instructions", sm_100a and sm_103a): d = a + c, a - c, a * c or a * b + c,
+// exact, then rounded to nearest-even into e5m2x4 or e4m3x4 (.satfinite clamps, and e4m3 otherwise
+// overflows to NaN). a and b may be any of e5m2x4, e4m3x4, e3m2x4, e2m3x4, e2m1x4 (a 16-bit register
+// of four nibbles), e2m1p4x4 (a nibble in the low half of each byte) and ue8m0x4.
+enum class F8x4Op : uint8_t { Add, Sub, Mul, Fma };
+struct F8x4Src { NarrowFmt fmt = NarrowFmt::E4M3; bool nibbles = false, padded_nibble = false; };
+struct OpF8x4Arith {
+  F8x4Op kind = F8x4Op::Add;
+  NarrowFmt dfmt = NarrowFmt::E4M3;   // e5m2 or e4m3
+  F8x4Src asrc, bsrc;                 // a's type; b's (mul's c, fma's b); add and sub's c is the destination type
+  bool satfinite = false;
+  Reg dst;
+  Operand a, b, c;                    // add/sub: a, c in (a, b); mul: a, c in (a, b); fma: a, b, c
+};
+// spcompress.<elemsize>.<idxsize>.sp::2:4.xN {mdata}, {cdata}, {data}, spdesc
+// (sm_107a): from every group of four elements of the dense `data`, the two the
+// descriptor's selection picks, in index order, into `cdata`, with their
+// indices in `mdata`. spdecompress goes back: each of `src` elements of
+// `cdata` to the position `mdata` gives among `target`, the rest zero.
+struct OpSpCompress {
+  uint32_t elem_bits = 8, idx_bits = 2, num = 1;
+  std::vector<Reg> mdata, cdata;
+  std::vector<Operand> data;
+  Operand spdesc;
+};
+struct OpSpDecompress {
+  uint32_t elem_bits = 8, idx_bits = 2, num = 1, n_src = 2, n_target = 4;
+  std::vector<Reg> data;
+  std::vector<Operand> mdata, cdata;
+};
+
+// Host-library math (patch E6): the OpenCL.std functions computed by the C library. `ty` is the floating-point type
+// of `a` (and `b` where the function takes a second floating-point operand) and of the result, f16, f32 or f64;
+// Ilogb's result is a 32-bit integer; the integer operand of Ldexp and Pown is a 32-bit signed integer in `b`.
+// Semantics and the determinism statement: include/vgpu/exec/libm.hpp. `ftz` (f32): subnormal operands and results
+// to signed zero.
+enum class LibmFn : uint8_t {
+  Acos, Acosh, Asin, Asinh, Atan, Atan2, Atanh, Cbrt, Cos, Cosh, Erf, Erfc, Exp, Exp2, Exp10, Expm1, Fdim, Fmod, Hypot,
+  Ilogb, Ldexp, Lgamma, Log, Log2, Log10, Log1p, Logb, Nextafter, Pow, Pown, Powr, Remainder, Sin, Sinh, Tan, Tanh,
+  Tgamma,
+  Round,   // halfway cases away from zero (OpenCL round); exact, so no libm accuracy is involved
+};
+inline constexpr unsigned kLibmFnCount = static_cast<unsigned>(LibmFn::Round) + 1;
+struct OpLibm { LibmFn fn = LibmFn::Exp; Type ty; bool ftz = false; Reg dst; Operand a; Operand b; };
+
+// Work-group collective (patch E8): every thread of the block contributes `a` and every thread gets the answer. It
+// is a rendezvous like bar.red's: it completes when every live warp of the block has arrived, so it is a barrier too,
+// and all the warps of the block must reach it. The combine is a sequential walk in increasing linear thread id
+// (x fastest) over the threads that contribute, so a float result is the same on every run. Reduce: the reduction
+// of all; InclusiveScan / ExclusiveScan: of the threads <= / < this one (the first thread's exclusive result is the
+// identity of the operation); Broadcast: the value `a` of the thread whose linear id is `b` (the same for all
+// threads; a value no thread contributed reads as zero). `op` and `ty` follow OpRedux (integers and f16/f32/f64).
+enum class WgKind { Reduce, InclusiveScan, ExclusiveScan, Broadcast };
+struct OpWgCollective { WgKind kind = WgKind::Reduce; ReduxOp op = ReduxOp::Add; Type ty; Reg dst; Operand a; Operand b; };
+
+// A cooperative-matrix multiply-add over one warp, for a frontend whose matrices live in the lanes' registers (PantheonZE's
+// SPV_KHR_cooperative_matrix lowering; PantheonSim's own PTX frontends do not make it). D = C + A * B on an M x K, K x N, M x N tile in one
+// instruction instead of M * K sub-group shuffles and M * K * N / W multiply-adds.
+//
+// Where element (r, c) of a rows x cols matrix lives, for a warp of W lanes:
+//   column rule   (cols % W == 0)        lane c % W, register r * (cols / W) + c / W
+//   element rule  (otherwise, rows * cols % W == 0)   lane e % W, register e / W, with e = r * cols + c
+// B, C and D must follow the column rule (N a multiple of W); A follows whichever applies to K. `a`, `b`, `c` and `d` are the registers
+// of those layouts, in register order, one element in the low bits of each (halves and 8-bit integers in the low 16 / 8 bits of a 32-bit
+// register). Every lane of the warp must be active (the instruction is convergent; a partial mask is a fault).
+//
+// The arithmetic is fixed, so the result does not depend on the host: every D element starts from its C element and takes the products in
+// increasing k, one correctly rounded fused multiply-add each in f32 (float inputs: F16 and BF16 widen exactly; an F16 accumulator
+// widens first and is rounded to nearest even once at the end) or one wrapping 32-bit multiply-add (integer inputs). NaN payloads and
+// infinities follow the host's fma, not a card's. A card's tensor unit orders and rounds differently; this is the order of PantheonZE's
+// per-instruction lowering, which this instruction replaces bit for bit.
+enum class CoopElem : uint8_t { F16, BF16, F32, S8, U8, S16, U16, S32, U32 };
+struct OpCoopMma {
+  uint32_t m = 8, n = 16, k = 16;
+  CoopElem a_type = CoopElem::F16, b_type = CoopElem::F16;   // F16, BF16 (the bits of a bfloat16), F32 or an integer type
+  CoopElem c_type = CoopElem::F32;                           // the accumulator and result: F16 or F32 with float inputs, S32 or U32 with integers
+  std::vector<Reg> d, a, b, c;
+};
+#define VGPU_PTX_HAS_COOP_MMA 1
+
 using Op = std::variant<OpLd, OpSt, OpMov, OpMovPack, OpMovUnpack, OpCvta, OpCvt, OpNot, OpNeg, OpAbs, OpMath, OpBfe, OpBfi,
-                        OpBrev, OpPopcClz, OpShfl, OpVote, OpPrmt, OpLop3, OpSlct, OpTestp, OpSad, OpMatch, OpMul24, OpSzext, OpFns, OpMbarrier, OpBfind, OpElect, OpIsSpacep, OpCvtFp8, OpVideo, OpCopysign, OpDp4a, OpBmsk, OpTrap, OpTex, OpSuld, OpSust, OpBarRed, OpMovPred, OpRedux, OpCvtF16x2, OpCvtTf32, OpCvtPack, OpLdMatrix, OpStMatrix, OpMma, OpWgmma, OpTcgen05, OpClc, OpClusterBarrier, OpBulkCopy, OpBulkGroup, OpIntBin, OpMadLo, OpMulWide, OpMadWide, OpMulHi, OpMadHi, OpShf, OpIsTypep, OpStBulk, OpStack,
-                        OpFloatBin, OpFma, OpF16x2Bin, OpF16x2Fma, OpF16x2Neg, OpF32x2, OpWmmaMma, OpWmmaLoad, OpWmmaStore, OpSetp, OpSet, OpSelp, OpPredBin, OpNotPred, OpAtom, OpBra, OpBar,
-                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapCopy>;
+                        OpBrev, OpPopcClz, OpShfl, OpVote, OpPrmt, OpLop3, OpSlct, OpTestp, OpSad, OpMatch, OpMul24, OpSzext, OpFns, OpMbarrier, OpBfind, OpElect, OpIsSpacep, OpCvtFp8, OpVideo, OpCopysign, OpDp4a, OpBmsk, OpTrap, OpTex, OpTxq, OpSuld, OpSust, OpBarRed, OpMovPred, OpRedux, OpCvtF16x2, OpCvtTf32, OpCvtPack, OpLdMatrix, OpStMatrix, OpMma, OpWgmma, OpTcgen05, OpClc, OpClusterBarrier, OpBulkCopy, OpBulkGroup, OpIntBin, OpMadLo, OpMulWide, OpMadWide, OpMulHi, OpMadHi, OpShf, OpIsTypep, OpStBulk, OpStack,
+                        OpFloatBin, OpFloatMinMax3, OpFma, OpF16x2Bin, OpF16x2Fma, OpF16x2Neg, OpF32x2, OpWmmaMma, OpWmmaLoad, OpWmmaStore, OpSetp, OpSet, OpSelp, OpPredBin, OpNotPred, OpAtom, OpBra, OpBrx, OpBar,
+                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapQuery, OpTensormapCopy, OpSpCompress, OpSpDecompress, OpPackedInt, OpF8x4Arith, OpLibm, OpWgCollective, OpCoopMma>;
+
+// An instruction of the commonest, simplest forms, decoded once at parse time
+// for the interpreter's inner loop. The general Instr is ~1 KB of variant and
+// is decoded again at every execution (which alternative, which operand
+// kinds, which modifiers); a MicroOp holds only what the arithmetic needs --
+// register ids and immediates already resolved -- in 24 bytes, so a loop of
+// them stays in cache and runs without any of that. It exists only for the
+// forms the interpreter's fast paths already take (32-bit integer arithmetic
+// and mad.lo, mov, setp, selp, not, shf, f32 arithmetic and fma, all on the narrow register
+// file, no carry, no saturation, no rounding mode (f32 arithmetic may be .ftz, and an fma a contracted sub or .ftz); the 64-bit forms of the address arithmetic around
+// memory accesses: integer arithmetic and setp on 64-bit registers, integer conversions, mul.wide; and
+// 16-bit integer arithmetic, setp and mov (the result cut to 16 bits, as write_reg does), mul.hi, neg/abs, the conversion of a narrow integer to f32 or f64, 32-bit division, the 64-bit mov and the
+// identity cvta; the kernel's start: the thread and block ids, the warp size, ld.param of a scalar, predicate logic;
+// and, from round 9: popc/clz, add/sub/mad.lo with the carry bit (32-bit), shfl.sync and vote.sync, f64 add, sub, mul, div and
+// fma to nearest (constants through EntryFn::micro_consts), mov of a 64-bit constant and of the halves of a 64-bit register,
+// f64 setp, and the conversions of f32/f64 to 32/64-bit integers and between f32 and f64 to nearest);
+// anything else has kind None and runs as it always did. build_micro() decides, and mirrors the
+// conditions of Interpreter::fast_path exactly.
+struct MicroOp {
+  enum Kind : uint8_t { None = 0, Int32, MadLo32, Mov32, Setp32, Fma32, Float32, Selp32, Not32, Shf32, Bra,
+                        Int64, Cvt, MulWide32, Setp64, MulHi32, Sign32, CvtI2F, Mov64, MovSreg, LdParam, PredBin,
+                        NotPred, Int16, Setp16, Mov16, PopcClz32, Shfl32, Vote, CarryAddSub32, CarryMadLo32,
+                        Float64, Fma64, MovImm64, CvtF2I, CvtF2F, Unpack64, Pack64 };
+  enum Flags : uint8_t { kSigned = 1, kFloat = 2, kHasPred = 4, kPredNeg = 8, kLeft = 16, kWrap = 32,
+                         kDstWide = 64, kFtz = 128 };
+  Kind kind = None;
+  uint8_t sub = 0;        // IntBinOp, FloatBinOp or CmpOp, by kind; Cvt, CvtI2F: the source's width in bits;
+                          // Sign32: 1 for neg, 0 for abs; Fma32: bit 0 negates the product, bit 1 the addend;
+                          // MovSreg: the Sreg (255: the warp size); LdParam: the bytes read; PredBin: PredBinOp;
+                          // PopcClz32: 1 for popc, 0 for clz; Shfl32: ShflMode, plus 4 when it writes a predicate
+                          // (its id in `pred`; such a shfl has no guard); Vote: VoteMode, plus 4 for a negated
+                          // source and 8 for ballot; CarryAddSub32, CarryMadLo32: IntBinOp (add, sub) or 0, plus 64 for
+                          // a carry in and 128 for a carry out; Float64: FloatBinOp; Fma64: bit 0 negates the product,
+                          // bit 1 the addend; CvtF2I, CvtF2F: the Round
+  uint8_t flags = 0;
+  // Bit i set (0-2): source i is an immediate in src[i], else a register id. Bit 3 + i set: that register is in the
+  // 64-bit file (Int64, Cvt, Setp64; an immediate there is the 32-bit value in src[i] sign-extended).
+  uint8_t src_imm = 0;
+  uint16_t opcode_id = 0;
+  uint16_t pred = 0;      // the guard predicate's id, if kHasPred
+  uint32_t dst = 0;       // destination register id (a predicate's, for Setp32 and Setp64)
+  uint32_t src[3] = {0, 0, 0};   // Selp32: src[2] is the selecting predicate's id; Bra: src[0] the target;
+                                 // Cvt: src[1] the destination's width in bits; LdParam: src[0] the parameter's
+                                 // position, src[1] the offset in it; PredBin, NotPred: predicate ids (an immediate
+                                 // 0 or 1 where src_imm says), NotPred's in src[0];
+                                 // Shfl32: src[0..2] the value, the lane
+                                 // operand and the clamp/segment operand; Vote: src[0] the source predicate's id;
+                                 // Float64, Fma64, MovImm64: a source is a 64-bit register (src_imm bit 3+i) or, where
+                                 // src_imm bit i says, the index of a constant in EntryFn::micro_consts;
+                                 // CvtF2I, CvtF2F: src[0] the source register (src_imm bit 3: in the 64-bit file),
+                                 // src[1] the destination's width in bits (kSigned: a signed integer; kDstWide);
+                                 // Unpack64: src[0] the 64-bit register, dst and src[1] the low and high halves' registers
+                                 // (kNoReg: unused); Pack64: src[0], src[1] the halves, dst the 64-bit register
+};
+static_assert(sizeof(MicroOp) == 24, "keep MicroOp small");
 
 struct Instr {
   size_t line = 0;                 // source line, for diagnostics
@@ -1117,11 +1489,30 @@ struct Instr {
 uint16_t intern_opcode(const std::string& mnemonic);
 const std::vector<std::string>& opcode_names();
 
+// Decodes fn.body into fn.micro. Pure function of the body.
+struct EntryFn;
+void build_micro(EntryFn& fn);
+// Fills EntryFn::order (see there).
+void build_order(EntryFn& fn);
+
+// Numbers every call slot name of the module (the slots the instructions use and the callees' parameter and return
+// names) and stores the numbers in the instructions and functions. Run once after parsing.
+struct Module;
+void intern_call_slots(Module& m);
+
 struct ParamDecl {
   std::string name;
   Type ty;
   uint32_t size = 0;   // bytes; scalars: ty.bytes(), aggregates: array size
   uint32_t align = 0;  // 0 = natural (size for scalars)
+  // A pointer to work-group memory whose size the launch chooses (a SPIR-V
+  // Workgroup pointer kernel argument, OpenCL's __local). The launch supplies
+  // the argument as the number of bytes wanted, a little-endian integer filling
+  // `size` bytes; before the kernel runs the engine reserves that much shared
+  // memory after the block's static and dynamic bytes (16-byte aligned) and
+  // replaces the argument with the reservation's offset in the block's shared
+  // window, which is what a `.shared` address is. `size` is 4 or 8.
+  bool local_mem = false;
 };
 
 // A function-local .local depot (per-thread stack memory).
@@ -1151,6 +1542,8 @@ struct EntryFn {
   std::vector<std::string> param_slot_names;   // in signature order
   std::vector<uint32_t> param_slot_bytes;      // byte size of each, structs included
   std::string retval_slot_name;                // empty when it returns void
+  std::vector<uint32_t> param_slot_ids;        // param_slot_names and retval_slot_name as intern_call_slots numbers
+  uint32_t retval_slot_id = kNoSlot;
   uint32_t retval_bytes = 0;
   // Every device function in the module, in definition order. An indirect call
   // carries an address, and the address is the index -- see kFuncVaBase.
@@ -1161,6 +1554,16 @@ struct EntryFn {
   std::vector<std::string> module_entry_names;
   std::vector<ParamDecl> params;
   std::vector<Instr> body;
+  // body[i] decoded for the fast paths (see MicroOp); empty, or the same length
+  // as body. Filled at the end of parsing by build_micro().
+  std::vector<MicroOp> micro;
+  // The 64-bit constants the MicroOps of f64 arithmetic and mov name by position.
+  std::vector<uint64_t> micro_consts;
+  // The order paths of a diverged warp run in, when the body's own order is not one that works: lowest pc first only reconverges a warp if
+  // every forward branch goes to a higher pc, and a compiler may put a block that the loop's latch jumps to before the loop (LLVM's NVPTX
+  // does). Then order[pc] is pc's place in a reverse post-order of the control-flow graph, without the back edges. Empty when the body is
+  // already in such an order, which is the usual case.
+  std::vector<uint32_t> order;
   std::map<std::string, Type> reg_decls;      // declared virtual registers
   // Dense register numbering used by the interpreter's flat register file.
   std::map<std::string, uint32_t> reg_ids;
@@ -1179,6 +1582,10 @@ struct EntryFn {
   // is a launch failure on hardware, so both are enforced.
   std::array<uint32_t, 3> max_ntid{0, 0, 0};
   std::array<uint32_t, 3> req_ntid{0, 0, 0};
+  // The number of warps (sub-groups) the block must have, ceil(threads / warp
+  // width): SPIR-V's SubgroupsPerWorkgroup execution mode. Zero: not required.
+  // A launch whose block makes another count is refused, as a .reqntid one is.
+  uint32_t req_subgroups = 0;
   uint32_t min_ctas_per_sm = 0;
   uint32_t max_nreg = 0;   // .maxnreg: a register ceiling ptxas must meet
   // .reqnctapercluster: the cluster shape in CTAs the kernel was compiled for
@@ -1206,7 +1613,25 @@ struct EntryFn {
   // A kernel loaded from a cubin rather than PTX: its SASS, which the launch
   // runs instead of `body` (empty then). See nvidia/docs/sass.md.
   std::shared_ptr<const sass::Module> sass;
+  // What the kernel's loops poll global memory with (vgpu/exec/lockstep.hpp): -1 not yet
+  // looked at, else 0 (nothing), 1 (loads), 2 (atomics) or 3 (both). Memoized here, as the register analysis is, and copyable so that the
+  // function still is.
+  struct PollsFlag {
+    mutable std::atomic<int8_t> v{-1};
+    PollsFlag() = default;
+    PollsFlag(const PollsFlag& o) noexcept : v(o.v.load()) {}
+    PollsFlag& operator=(const PollsFlag& o) noexcept {
+      v.store(o.v.load());
+      return *this;
+    }
+  } polls, polls_reach;   // the body's own loops; and with the functions it calls
+  // Whether a launch of it may run on trial under VGPU_PTX_EXACT (src/exec/interpreter.cpp, plain_for_trial): 0 not yet looked at,
+  // 1 yes, 2 no (atomics, the interpreter's own calls, textures, ...).
+  LazyByte exact_trial;
 };
+// Growing a vector of these moves them (a copy of each would be a copy of a whole function's tables).
+static_assert(std::is_nothrow_move_constructible_v<Instr>, "an Instr must move without throwing");
+static_assert(std::is_nothrow_move_constructible_v<EntryFn>, "an EntryFn must move without throwing");
 
 // A module-scope .global/.const variable, materialized into device memory at
 // module load.
@@ -1219,6 +1644,17 @@ struct GlobalVar {
   // memory like any other global; the runtime, which registers the variable
   // with the host, moves it to memory the host shares (Device::rebind_global).
   bool managed = false;
+  // A .const variable (__constant__): module constant memory, which cudaFuncGetAttributes counts as
+  // constSizeBytes. Everything else is a .global.
+  bool is_const = false;
+  // Declared ".extern .global" (or ".const") and, so far, defined nowhere in the module. A whole-program module has nothing to resolve it
+  // against, and NVIDIA's driver then drops the qualifier and gives it a zero-initialised definition of that size, which
+  // cuModuleGetGlobal returns and the host may write (PoCL's _global_offset_x relies on that). The parser drops this entry when the
+  // module defines the name itself.
+  bool extern_decl = false;
+  // Defined with a linkage qualifier (.visible, .weak or .common) in front, so another module may resolve a reference to it. An .extern
+  // declaration cannot be resolved by one without ('.extern variable cannot be resolved by a .static'), which the parser refuses.
+  bool linkage = false;
   // A pointer-valued global can be initialised with another symbol's address
   // ("= my_array;"), and an array of them with a list ("= {f, g, h};") -- a
   // table of function pointers is exactly that. Addresses are not known until
@@ -1237,6 +1673,9 @@ struct Module {
   uint32_t address_size = 64;
   std::vector<EntryFn> entries;
   std::vector<GlobalVar> globals;
+  // ".extern .global|.const x[];" declarations (no size) of names the module does not define. Whole-program loading refuses them
+  // ('Unresolved extern variable'); linking another module in is what would define them, so the parser only records them.
+  std::vector<std::string> unresolved_externs;
   // Device functions, by definition order. Kept as shared_ptr so a kernel's
   // module_funcs can hold them without caring how the module is copied or moved.
   std::vector<std::shared_ptr<EntryFn>> funcs;

@@ -3,13 +3,15 @@
 # check themselves (print PASS or FAIL). Columns: directory | arguments | the card's
 # result: exit status, then how many times it printed PASS and FAIL (a FAIL the card
 # printed too is the benchmark's own, e.g. crc64 at seed 1).
+# A fourth column is the memory, in GiB, a benchmark of a fixed size needs (its arrays, on the host and
+# on the simulated card): where less is available it is reported as not run, not killed half way.
 # Left out after the first run on the pantheonsim.com runner (4 CPUs): atomicPerf,
 # atomicReduction, babelstream, base64e, fsm and mdh, which match the card but take
 # longer than the nightly's 10 minutes each there, crossEntropy (9.7 minutes), and
 # interval, which built locally but not on the runner (to look into).
 adam-cuda|10000 20 1|rc=0 1 PASS
 asmooth-cuda|512 256 9 1|rc=0 1 PASS
-atomicCost-cuda|1 1|rc=0 1 FAIL 2 PASS
+atomicCost-cuda|1 1|rc=0 1 FAIL 2 PASS|30
 atomicIntrinsics-cuda|20 1|rc=0 2 PASS
 attention-cuda|4096 256 0 1|rc=0 1 PASS
 axpby-cuda|1|rc=0 13 PASS
@@ -29,7 +31,7 @@ bscan-cuda|10|rc=0 6 FAIL
 bspline-vgh-cuda||rc=0 1 PASS
 burger-cuda|256 256 1|rc=0 1 PASS
 bwt-cuda|100000|rc=0 1 PASS
-car-cuda|1|rc=0 1 PASS
+car-cuda|1|rc=0 1 PASS|14
 cbsfil-cuda|512 512 1|rc=0 1 PASS
 ccsd-trpdrv-cuda|16 40 1|rc=0 1 PASS
 chacha20-cuda|1000|rc=0 1 PASS
@@ -71,7 +73,7 @@ ga-cuda|10000 100 11 1|rc=0 1 PASS
 gabor-cuda|512 512 1|rc=0 1 PASS
 gamma-correction-cuda|512 512 256 1|rc=0 1 PASS
 gaussian-cuda|-q -t -s 256|rc=0 1 PASS
-geglu-cuda|1|rc=0 6 PASS
+geglu-cuda|1|rc=0 6 PASS|32
 gelu-cuda|16 256 512 1|rc=0 2 PASS
 glu-cuda|3 64 1|rc=0 7 PASS
 goulash-cuda|1 1|rc=0 1 PASS

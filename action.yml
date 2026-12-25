@@ -39,14 +39,71 @@ inputs:
       the linker resolves their dependencies to the simulator's libraries and
       the link fails.
     default: 'true'
+  prebuilt:
+    description: >
+      `true` uses the prebuilt simulator attached to the release this action
+      is pinned at, when the release has one for this runner and toolkit and
+      its sha256 checks out, and builds from source otherwise. `false` always
+      builds from source.
+    default: 'true'
+  verify-attestation:
+    description: >
+      Whether a prebuilt simulator must also carry a build provenance attestation from this
+      repository's release-binaries workflow (checked with `gh attestation verify`, after the
+      sha256). `true` requires it: no gh, no token, no attestation or a failed check means the
+      tarball is refused and the simulator is built from source. `false` checks the sha256 only.
+      `auto` checks it when gh and a token are available and the assets are not from
+      PANTHEONSIM_PREBUILT_URL; a release older than 0.2.2 (which has no attestations) that has
+      none is used on its sha256 alone; any other failed check refuses the tarball. See
+      docs/verify.md.
+    default: auto
+  huge-pages:
+    description: >
+      `true`, on a GitHub-hosted runner whose transparent huge pages are
+      `madvise` (as they ship), sets them to `always` for the job when sudo
+      works, so the simulated program's own memory gets 2 MiB pages too; the
+      step says what it did and never fails on it. `false` leaves the setting
+      alone. Self-hosted runners are always left alone.
+    default: 'true'
+  build-tests:
+    description: >
+      `false` builds the simulator without the test programs of its own repository
+      (several hundred executables, most of the compile time of a source build; the
+      libraries, `vgpu` and the shims are all built either way). It matters only
+      when the simulator is built from source (`prebuilt: false`, or no prebuilt
+      asset for this runner; a prebuilt simulator is built with the tests, which does no harm).
+      The build cache key ends in `-notests` when this is `false`, so a build with the tests
+      never satisfies a request without them, and a request for the tests never restores a
+      build without them: each is built and cached once under its own key.
+    default: 'true'
 
 outputs:
   build-dir:
     description: Where the simulator was built.
     value: ${{ steps.paths.outputs.build }}
+  source-dir:
+    description: >
+      The simulator's source tree. It holds tests/workloads/run_pantheon_workloads.sh, which
+      builds and runs the pantheon workloads (VGPU_PANTHEON_DIR names a pantheon checkout,
+      VGPU_BUILD_DIR the build-dir above), so a project that has the pantheon workloads can
+      run them without a second checkout of the simulator.
+    value: ${{ steps.paths.outputs.source }}
   shim-dir:
     description: The simulator's CUDA libraries, for LD_LIBRARY_PATH when not using `vgpu run`.
     value: ${{ steps.paths.outputs.shim }}
+  prebuilt:
+    description: "`true` when the simulator came from a release's prebuilt tarball, `false` when it was restored from the cache or built."
+    value: ${{ steps.prebuilt.outputs.used == 'true' }}
+  prebuilt-verified:
+    description: >
+      Which checks the prebuilt tarball passed: `sha256` or `sha256+attestation`; empty when no
+      prebuilt simulator was used.
+    value: ${{ steps.prebuilt.outputs.verified }}
+  prebuilt-asset:
+    description: >
+      The name of the release asset that holds this simulator prebuilt for this runner and toolkit
+      (empty where none is published). The release-binaries workflow publishes the build under it.
+    value: ${{ steps.paths.outputs.asset }}
 
 runs:
   using: composite
@@ -101,8 +158,14 @@ runs:
         # The simulator is C++20 and needs gcc 12 or newer; 22.04's default is 11.
         . /etc/os-release
         [[ "$ID" == ubuntu && "${VERSION_ID%%.*}" -lt 24 ]] && pkgs="$pkgs g++-12"
-        $SUDO apt-get update -qq
-        $SUDO apt-get install -y -qq --no-install-recommends $pkgs
+        [ ! -x "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh" ] || "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh"
+        retry_apt="${GITHUB_ACTION_PATH}/scripts/apt-retry.sh"
+        $retry_apt update -qq
+        # Unpacking the NVIDIA runtime libraries that nvidia-cuda-toolkit pulls in has hung a hosted
+        # runner for the whole 45 minutes, twice running, and the security mirror has answered 503 for
+        # an hour. apt-retry.sh bounds each attempt, finishes whatever dpkg left half-configured, and
+        # moves to another Ubuntu mirror between attempts.
+        APT_TIMEOUT=900 $retry_apt install -y -qq --no-install-recommends $pkgs
 
     - name: Install CUDA ${{ steps.want.outputs.cuda }} from NVIDIA
       if: steps.want.outputs.cuda != 'apt' && steps.want.outputs.cuda != 'none'
@@ -114,21 +177,37 @@ runs:
       run: |
         . /etc/os-release
         repo="https://developer.download.nvidia.com/compute/cuda/repos/ubuntu${VERSION_ID//./}/x86_64"
-        wget -qO "$RUNNER_TEMP/cuda-keyring.deb" "$repo/cuda-keyring_1.1-1_all.deb"
+        # apt against NVIDIA's repository has hung a hosted runner until the job timeout (the same
+        # kind of hang as in "Install build tools"), so every network step here is bounded and retried.
+        retry() {  # three attempts; the caller bounds each one with timeout
+          local attempt
+          for attempt in 1 2 3; do
+            "$@" && return 0
+            echo "::warning::'$*' failed or timed out (attempt $attempt of 3)"
+            $SUDO dpkg --configure -a || true
+          done
+          return 1
+        }
+        retry timeout 120 wget -qO "$RUNNER_TEMP/cuda-keyring.deb" "$repo/cuda-keyring_1.1-1_all.deb" \
+          || { echo "::error::could not download the CUDA keyring from $repo"; exit 1; }
         $SUDO dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
-        $SUDO apt-get update -qq
+        [ ! -x "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh" ] || "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh"
+        "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" update -qq \
+          || { echo "::error::apt-get update with NVIDIA's repository did not finish"; exit 1; }
         v="${TOOLKIT//./-}"
         # CUDA 13 renamed the NVVM package.
         nvvm="cuda-nvvm-$v"; [[ "${TOOLKIT%%.*}" -ge 13 ]] && nvvm="libnvvm-$v"
         # nvcc, plus the headers of every library the simulator stands in for:
-        # it builds each one against the toolkit's own declarations. And
-        # nvJitLink, which the toolkit's cuSPARSE needs to link a program
-        # against it, though NVIDIA's packages do not say so.
-        $SUDO apt-get install -y -qq --no-install-recommends \
+        # it builds each one against the toolkit's own declarations. NVTX, whose
+        # headers projects include to annotate their code (they are no-ops without
+        # a profiler, and a full toolkit install has them). And nvJitLink, which
+        # the toolkit's cuSPARSE needs to link a program against it, though
+        # NVIDIA's packages do not say so.
+        APT_TIMEOUT=900 "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" install -y -qq --no-install-recommends \
           "cuda-nvcc-$v" "cuda-cudart-dev-$v" "cuda-crt-$v" "$nvvm" \
           "cuda-nvml-dev-$v" "cuda-cupti-dev-$v" "cuda-nvrtc-dev-$v" "libcublas-dev-$v" \
           "libcufft-dev-$v" "libcurand-dev-$v" "libcusparse-dev-$v" "libnvjpeg-dev-$v" \
-          "libcusolver-dev-$v" "libnpp-dev-$v" "libnvjitlink-dev-$v" "cuda-profiler-api-$v" \
+          "libcusolver-dev-$v" "libnpp-dev-$v" "libnvjitlink-dev-$v" "cuda-profiler-api-$v" "cuda-nvtx-$v" \
           || { echo "::error::could not install CUDA $TOOLKIT from NVIDIA's repository for Ubuntu $VERSION_ID"; exit 1; }
         echo "/usr/local/cuda-$TOOLKIT/bin" >> "$GITHUB_PATH"
 
@@ -146,14 +225,15 @@ runs:
         . /etc/os-release
         # Ubuntu 24.04 renamed libelf1; 22.04 knows the new name but has no package for it.
         elf=libelf1t64; apt-cache policy libelf1t64 2>/dev/null | grep -q 'Candidate: [0-9]' || elf=libelf1
-        $SUDO apt-get install -y -qq --no-install-recommends libxml2 libnuma1 "$elf"
+        "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" install -y -qq --no-install-recommends libxml2 libnuma1 "$elf"
         $SUDO mkdir -p /etc/apt/keyrings
         wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | $SUDO tee /etc/apt/keyrings/rocm.gpg > /dev/null
         echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/$ROCM $VERSION_CODENAME main" \
           | $SUDO tee /etc/apt/sources.list.d/rocm.list > /dev/null
         # AMD's packages, not Ubuntu's hipcc of the same name.
         printf 'Package: *\nPin: origin repo.radeon.com\nPin-Priority: 1001\n' | $SUDO tee /etc/apt/preferences.d/rocm > /dev/null
-        $SUDO apt-get update -qq
+        [ ! -x "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh" ] || "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh"
+        "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" update -qq
         dir="$RUNNER_TEMP/rocm-debs"; mkdir -p "$dir"
         (cd "$dir" && apt-get download hipcc hip-dev rocm-llvm rocm-device-libs rocm-core hsa-rocr-dev) \
           || { echo "::error::could not download ROCm $ROCM for Ubuntu $VERSION_ID from repo.radeon.com"; exit 1; }
@@ -170,42 +250,144 @@ runs:
       shell: bash
       env:
         SRC: ${{ github.action_path }}
+        BUILD_TESTS: ${{ inputs.build-tests }}
       run: |
         build="$RUNNER_TEMP/pantheonsim-build"
-        # The cache key is the source itself, so a moving ref like @main rebuilds
-        # exactly when the simulator changed -- and the toolkit version, because
-        # the CUDA libraries are built against its headers.
-        src=$(cd "$SRC" && find CMakeLists.txt src include nvidia amd tools scripts -type f -print0 \
-              | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-20)
-        # No nvcc (an AMD job, or cuda-toolkit: none without one) is a
-        # toolkit version of none, not a failed step.
-        nvcc_version=$( { nvcc --version 2>/dev/null || true; } | sed -n 's/.*release \([0-9.]*\).*/\1/p' | head -1)
         {
           echo "build=$build"
+          echo "source=$SRC"
           echo "shim=$build/shim"
-          # The OS release too: a build from 24.04 does not load on 22.04.
-          . /etc/os-release
-          echo "key=pantheonsim-${RUNNER_OS}-${RUNNER_ARCH}-${ID}${VERSION_ID}-${src}-cuda${nvcc_version:-none}"
+          # The cache key and the release asset name are the source itself, so a moving ref like @main
+          # rebuilds exactly when the simulator changed -- and the toolkit version, because the CUDA
+          # libraries are built against its headers, and the OS release, and a -notests suffix when
+          # build-tests is false (a build with the test programs never answers a request without them).
+          "$SRC/scripts/action-build-id.sh" "$SRC"
         } >> "$GITHUB_OUTPUT"
+
+    # A release carries the simulator prebuilt for the runners and toolkits the action sets up
+    # (.github/workflows/release-binaries.yml), which saves the build (8 to 24 minutes of setup on a
+    # cold cache). Any miss -- no such asset, a failed download, a wrong checksum, another build
+    # directory, a build that does not run here -- falls back to the cache and the source build below.
+    - name: Fetch the prebuilt simulator
+      id: prebuilt
+      if: inputs.prebuilt != 'false'
+      shell: bash
+      env:
+        BUILD: ${{ steps.paths.outputs.build }}
+        VERSION: ${{ steps.paths.outputs.version }}
+        ASSET: ${{ steps.paths.outputs.asset }}
+        # Not github.action_repository: through a wrapper action (pantheongpu/setup-pantheonsim) that is the
+        # wrapper's repository, which has no releases, so every prebuilt download was a 404.
+        REPO: pantheongpu/pantheonsim
+        PREBUILT_INPUT: ${{ inputs.prebuilt }}
+        VERIFY: ${{ inputs.verify-attestation }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        [[ "$PREBUILT_INPUT" == true ]] || { echo "::error::prebuilt must be true or false, not '$PREBUILT_INPUT'"; exit 1; }
+        [[ "$VERIFY" =~ ^(auto|true|false)$ ]] || { echo "::error::verify-attestation must be auto, true or false, not '$VERIFY'"; exit 1; }
+        # PANTHEONSIM_REPO names another repository whose releases and attestations to use (a fork, or a test).
+        REPO="${PANTHEONSIM_REPO:-$REPO}"
+        fallback() { echo "::notice::No prebuilt simulator: $1. Building it from source instead."; rm -rf "$BUILD" "$tmp"; exit 0; }
+        refuse() { echo "::warning::Not using the prebuilt simulator: $1. Building it from source instead."; rm -rf "$BUILD" "$tmp"; exit 0; }
+        tmp="$RUNNER_TEMP/pantheonsim-prebuilt"
+        [[ -n "$ASSET" ]] || fallback "none is published for $RUNNER_OS on $RUNNER_ARCH"
+        # PANTHEONSIM_PREBUILT_URL points at another copy of the release's assets (a mirror, or a test).
+        base="${PANTHEONSIM_PREBUILT_URL:-https://github.com/$REPO/releases/download/v$VERSION}"
+        fetch() {
+          if command -v curl > /dev/null; then
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time "$1" -o "$3" "$2"
+          else
+            wget -q --tries=3 --timeout=20 -O "$3" "$2"
+          fi
+        }
+        rm -rf "$tmp"; mkdir -p "$tmp"
+        fetch 60 "$base/$ASSET.sha256" "$tmp/sha256" || fallback "release v$VERSION has no $ASSET"
+        read -r sum name < "$tmp/sha256" || true
+        [[ "$sum" =~ ^[0-9a-f]{64}$ && "$name" == "$ASSET" ]] || fallback "$ASSET.sha256 does not name $ASSET"
+        start=$SECONDS
+        fetch 900 "$base/$ASSET" "$tmp/$ASSET" || fallback "the download of $ASSET failed"
+        echo "$sum  $tmp/$ASSET" | sha256sum -c --status || fallback "$ASSET does not match its sha256"
+        # The sha256 came from the same place as the tarball, so it only catches a damaged download. The
+        # attestation says which repository's release workflow built these exact bytes (docs/verify.md).
+        # From 0.2.2 on every release has one; an older release has none, and `auto` accepts that: only a
+        # 404 from the attestation API (no attestation for this digest) counts as "none", and only for a
+        # version before 0.2.2. Every other failure refuses the tarball in every mode.
+        verified=sha256
+        if [[ "$VERIFY" != false ]]; then
+          skip=
+          if [[ "$VERIFY" == auto ]]; then
+            if [[ -n "${PANTHEONSIM_PREBUILT_URL:-}" ]]; then skip="the assets come from PANTHEONSIM_PREBUILT_URL, not from $REPO"
+            elif ! command -v gh > /dev/null; then skip="gh is not installed"
+            elif [[ -z "${GH_TOKEN:-}" ]]; then skip="there is no token for gh"
+            elif ! gh attestation verify --help > /dev/null 2>&1; then skip="this gh has no attestation command (2.49 or newer has)"
+            fi
+          else
+            command -v gh > /dev/null || refuse "verify-attestation is true and gh is not installed"
+            [[ -n "${GH_TOKEN:-}" ]] || refuse "verify-attestation is true and there is no token for gh"
+            gh attestation verify --help > /dev/null 2>&1 || refuse "verify-attestation is true and this gh has no attestation command (2.49 or newer has)"
+          fi
+          if [[ -n "$skip" ]]; then
+            echo "::notice::Attestation of $ASSET not checked: $skip. It is used on its sha256 alone."
+          elif out=$(gh attestation verify "$tmp/$ASSET" --repo "$REPO" \
+                       --signer-workflow "$REPO/.github/workflows/release-binaries.yml" 2>&1); then
+            verified=sha256+attestation
+          else
+            echo "$out" | head -n 15
+            expected=false
+            [[ "$(printf '%s\n%s\n' 0.2.2 "$VERSION" | sort -V | head -n 1)" == 0.2.2 ]] && expected=true
+            if [[ "$VERIFY" == auto && "$expected" == false ]] && grep -q 'HTTP 404' <<< "$out"; then
+              echo "::notice::Release v$VERSION is unattested (releases before 0.2.2 have no attestations). $ASSET is used on its sha256 alone."
+            else
+              refuse "$ASSET has no valid attestation from $REPO's release-binaries workflow (verify-attestation: $VERIFY)"
+            fi
+          fi
+        fi
+        rm -rf "$BUILD"; mkdir -p "$BUILD"
+        tar -xzf "$tmp/$ASSET" -C "$BUILD" || fallback "$ASSET did not unpack"
+        # Its libraries find each other by the absolute path they were built at (RUNPATH), so it is
+        # used only there: on a hosted runner that is this job's path, in a container job it is not.
+        built_at=$(sed -n 's/^build-dir=//p' "$BUILD/.pantheonsim-prebuilt" 2>/dev/null || true)
+        [[ "$built_at" == "$BUILD" ]] || fallback "$ASSET was built in ${built_at:-an unknown directory}, not $BUILD"
+        "$BUILD/vgpu" list-gpus > /dev/null || fallback "the prebuilt vgpu does not run on this runner"
+        rm -rf "$tmp"
+        echo "Using the prebuilt simulator $ASSET from $base ($((SECONDS - start)) s to fetch and unpack); checks passed: $verified."
+        echo "used=true" >> "$GITHUB_OUTPUT"
+        echo "verified=$verified" >> "$GITHUB_OUTPUT"
 
     - name: Restore a previous build
       id: cache
-      uses: actions/cache@v4
+      if: steps.prebuilt.outputs.used != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.build }}
         key: ${{ steps.paths.outputs.key }}
 
     - name: Build the simulator
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
       shell: bash
       env:
         SRC: ${{ github.action_path }}
         BUILD: ${{ steps.paths.outputs.build }}
+        BUILD_TESTS: ${{ inputs.build-tests }}
       run: |
+        tests=ON; [[ "$BUILD_TESTS" == false ]] && tests=OFF
         cxx=g++
-        [[ "$(g++ -dumpversion | cut -d. -f1)" -lt 12 ]] && cxx=g++-12
-        cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$cxx"
-        cmake --build "$BUILD" -j"$(nproc)"
+        cc=gcc
+        [[ "$(g++ -dumpversion | cut -d. -f1)" -lt 12 ]] && { cxx=g++-12; cc=gcc-12; }
+        # The C compiler matches the C++ one: with link-time optimization the
+        # two must be the same GCC, or the link rejects the C objects' LTO version.
+        cmake -S "$SRC" -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$cxx" -DCMAKE_C_COMPILER="$cc" -DVGPU_BUILD_TESTS="$tests"
+        cmake --build "$BUILD" -j"$("$SRC/ci/jobs.sh" -p release)"
+
+    # Saved here, right after the build, and not by actions/cache's post step: that one runs only when the
+    # whole job succeeds, so a caller's failing test threw the build away and the next run built it again
+    # (8 to 24 minutes). The key is the source itself (and whether it has the tests), so a save on a miss is always the right content.
+    - name: Save the build
+      if: steps.prebuilt.outputs.used != 'true' && steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.paths.outputs.build }}
+        key: ${{ steps.paths.outputs.key }}
 
     - name: Put the simulated GPUs in place
       shell: bash
@@ -273,4 +455,17 @@ runs:
         case "$GPU" in
           amd/*) VGPU_GPU="$GPU" VGPU_DEVICE_COUNT="$COUNT" "$BUILD/bin/rocm-smi" ;;
           *)     VGPU_GPU="$GPU" VGPU_DEVICE_COUNT="$COUNT" "$BUILD/bin/nvidia-smi" -L ;;
+        esac
+
+    - name: Transparent huge pages
+      shell: bash
+      env:
+        SUDO: ${{ steps.want.outputs.sudo }}
+        HUGE_PAGES: ${{ inputs.huge-pages }}
+      run: |
+        # scripts/thp-always.sh says what it did and always exits 0 (#551).
+        case "$HUGE_PAGES" in
+          true) [ ! -x "${GITHUB_ACTION_PATH}/scripts/thp-always.sh" ] || "${GITHUB_ACTION_PATH}/scripts/thp-always.sh" || true ;;
+          false) echo "transparent huge pages: left as they are (huge-pages: false)" ;;
+          *) echo "::error::huge-pages must be true or false, not '$HUGE_PAGES'"; exit 1 ;;
         esac

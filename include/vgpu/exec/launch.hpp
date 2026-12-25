@@ -25,7 +25,13 @@ namespace vgpu::exec {
 struct KernelRef {
   const ptx::EntryFn* fn = nullptr;
   const std::map<std::string, uint64_t>* symbols = nullptr;
+  int arch = 0;   // the module's .target sm_XX (what cudaFuncAttributes::ptxVersion says); 0: unknown
+  uint64_t constant = 0;   // the bytes of constant memory the kernel has (cudaFuncAttributes::constSizeBytes)
 };
+
+namespace devrt {
+struct Services;   // vgpu/exec/devrt.hpp
+}
 using KernelTable = std::map<uint64_t, KernelRef>;
 
 // The values of a CUDA graph's conditional handles, by handle: what a kernel in
@@ -52,6 +58,8 @@ struct DeviceGraphLauncher {
   ~DeviceGraphLauncher() = default;
 };
 
+struct LaunchEnv;   // vgpu/exec/launch_env.hpp
+
 struct LaunchConfig {
   std::array<uint32_t, 3> grid{1, 1, 1};
   std::array<uint32_t, 3> block{1, 1, 1};
@@ -64,6 +72,24 @@ struct LaunchConfig {
   // or __cluster_dims__ compiled into the kernel). All zeros means no explicit
   // cluster, which PTX defines as behaving like 1x1x1.
   std::array<uint32_t, 3> cluster{0, 0, 0};
+  // Lanes per warp for this launch: 8, 16, 32 or 64. Zero runs at the profile's
+  // warp_size, which is what every CUDA and HIP launch does. A frontend whose
+  // programming model picks the sub-group size per kernel (SPIR-V's SubgroupSize
+  // execution mode, Level Zero's required sub-group size) sets it here; launch()
+  // runs the grid on a copy of the profile with that width, so nothing else in
+  // the profile changes. Warp-wide PTX operations keep their 32-bit masks: shuffle,
+  // vote, ballot, activemask, match, redux, elect and the %lanemask registers run
+  // at 8, 16 and 32 (the mask is the low `warp_size` bits) and are refused at 64;
+  // the tensor-core instructions need exactly 32. A SASS kernel runs at 32 only.
+  uint32_t warp_size = 0;
+  // The NDRange origin (OpenCL's global work offset, Level Zero's group-count
+  // offset times the group size), read by %global_offset_x/y/z (Sreg::GlobalOffset*)
+  // and added by nothing: a frontend that wants get_global_id to include it adds
+  // it itself. Zero for every CUDA launch.
+  std::array<uint32_t, 3> global_offset{0, 0, 0};
+  // The number of dimensions the launch was made with, 1 to 3 (get_work_dim);
+  // read by Sreg::WorkDim. The grid and block are 3-D either way.
+  uint32_t work_dim = 3;
   SchedulerKind scheduler = SchedulerKind::Deterministic;
   // Seed for the random and adversarial schedulers; ignored by the
   // deterministic one. The same seed replays the same execution.
@@ -81,6 +107,11 @@ struct LaunchConfig {
   // cg::this_grid().sync() reads it out of %envreg1/%envreg2 and traps when it
   // is null, so this is what makes the barrier reachable rather than a crash.
   uint64_t coop_workspace = 0;
+  // How many blocks of this kernel the device holds at once (the SMs times the blocks each holds, from
+  // the kernel's registers, shared memory and threads), which the runtime fills in for a launch it
+  // dispatches. A kernel whose blocks wait on one another runs that many of its blocks together
+  // (vgpu/exec/lockstep.hpp). Zero: not known, and blocks run one after another as before.
+  uint64_t resident_blocks = 0;
   // Size of the device heap malloc() and free() in a kernel draw from:
   // cudaLimitMallocHeapSize for the device, 8 MiB unless a program set it.
   uint64_t device_heap_bytes = 8ull << 20;
@@ -110,6 +141,13 @@ struct LaunchConfig {
   // Null outside a graph, where such a call faults.
   uint64_t current_graph_exec = 0;
   DeviceGraphLauncher* graph_launcher = nullptr;
+  // What the host's CUDA library answers a kernel's device-runtime queries
+  // with (cudaDeviceGetAttribute, cudaDeviceGetLimit, error strings...). Null
+  // outside the CUDA shims: those queries then return cudaErrorNotSupported.
+  const devrt::Services* devrt = nullptr;
+  // The environment variables a launch reads, found in one pass by the caller (vgpu/exec/launch_env.hpp) and good for this launch
+  // alone; null: the launch reads them itself.
+  const LaunchEnv* env = nullptr;
 };
 
 // Invoked periodically during a launch so long-running kernels can still
@@ -124,9 +162,11 @@ struct KernelResources {
 };
 
 // Computes a kernel's register footprint and its occupancy at `block_threads`
-// on `profile`. Cached per kernel; deterministic.
+// on `profile`. Cached per kernel; deterministic. `for_launch` is set by the launch itself: a PTX-only estimate
+// slightly over the block's register file is then clamped to it (the excess is charged as spill) so the launch goes
+// ahead; a query for attributes or occupancy reports the estimate as it is.
 KernelResources kernel_resources(const ptx::EntryFn& fn, const DeviceProfile& profile,
-                                 uint32_t block_threads, uint32_t dynamic_shared = 0);
+                                 uint32_t block_threads, uint32_t dynamic_shared = 0, bool for_launch = false);
 
 // Counters for a launch. Everything here is counted exactly as it happens
 // rather than sampled, which is the one thing a simulator can offer that
@@ -280,16 +320,25 @@ using SymbolTable = std::map<std::string, uint64_t>;
 //
 // The grid is split across host threads -- CUDA blocks are independent, which
 // is the programming model's central promise -- so a race-free kernel gives the
-// same result every time, exactly as it does on hardware. A kernel that races
-// no longer has one blessed answer, which is also true on hardware; set
-// VGPU_THREADS=1 to get back a single strictly ordered block sequence, which
-// makes even a racy kernel reproducible.
+// same result every time, exactly as it does on hardware. A kernel with no
+// atomics whose blocks race through device memory gives the answer of its
+// blocks run in order, at any VGPU_THREADS: it runs on the threads on trial and
+// in order when the trial finds the race (VGPU_PTX_EXACT, docs/exact-threads.md).
+// A kernel with atomics may give an answer that depends on the order of its
+// blocks, as on hardware; VGPU_THREADS=1 runs every grid's blocks in order.
 //
 // Warp scheduling inside a block stays deterministic regardless.
 LaunchStats launch(const ptx::EntryFn& fn, const LaunchConfig& cfg,
                    const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
                    const DeviceProfile& profile, const SymbolTable* symbols = nullptr,
                    const ProgressFn& progress = nullptr);
+
+// VGPU_PTX_EXACT: launches of this process tried on several threads, and how they ended (for tests and the log); `in_order`
+// counts launches run in order without a trial because an earlier trial of the kernel was stopped, or after a stop.
+struct PtxExactCounts {
+  uint64_t trials = 0, committed = 0, stopped = 0, again = 0, in_order = 0;
+};
+PtxExactCounts ptx_exact_counts();
 
 // The checks a launch makes before anything runs -- grid, block, cluster
 // and launch-bound limits, registers, shared memory -- throwing

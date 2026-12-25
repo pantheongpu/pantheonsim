@@ -14,6 +14,7 @@
 // with the typed level-1 Ex routines whose type handling it shares.
 
 #include "complex_linalg.hpp"
+#include "host_blas2.hpp"
 
 namespace {
 
@@ -31,26 +32,45 @@ template <> inline cuDoubleComplex from_cd<cuDoubleComplex>(cd v) { return make_
 template <> inline float from_cd<float>(cd v) { return static_cast<float>(v.real()); }
 template <> inline double from_cd<double>(cd v) { return v.real(); }
 template <class T> using Real = std::conditional_t<std::is_same_v<T, cuComplex>, float, double>;
+template <class T> constexpr bool kRealType = std::is_same_v<T, float> || std::is_same_v<T, double>;
 
-template <class T> std::vector<cd> load_c(const T* dev, size_t n) {
-  const auto raw = fetch<T>(dev, n);
-  std::vector<cd> out(n);
-  for (size_t i = 0; i < n; ++i) out[i] = to_cd(raw[i]);
+// The elements of a device array as std::complex<double> (a real element has no imaginary part), the first `ext` read from device
+// memory and the rest, up to `total`, zero. (Built element by element into reserved storage: no zero fill of the whole, no copy.)
+template <class T> std::vector<cd> load_c_padded(const T* dev, size_t ext, size_t total) {
+  const auto raw = fetch_raw<T>(dev, ext);
+  std::vector<cd> out;
+  out.reserve(total);
+  for (size_t i = 0; i < ext; ++i) out.emplace_back(to_cd(raw[i]));
+  out.resize(total);
   return out;
 }
-template <class T> void store_c(T* dev, const std::vector<cd>& v) {
-  std::vector<T> raw(v.size());
-  for (size_t i = 0; i < v.size(); ++i) raw[i] = from_cd<T>(v[i]);
-  store(dev, raw);
+template <class T> std::vector<cd> load_c(const T* dev, size_t n) { return load_c_padded(dev, n, n); }
+// Writes v[0 .. count) to device memory, rounded to the type.
+template <class T> void store_c_n(T* dev, const cd* v, size_t count) {
+  RawBuf<T> raw(count);
+  for (size_t i = 0; i < count; ++i) raw[i] = from_cd<T>(v[i]);
+  store_raw(dev, raw.data(), count);
 }
+template <class T> void store_c(T* dev, const std::vector<cd>& v) { store_c_n(dev, v.data(), v.size()); }
 template <class T> CMat load_mat(const T* dev, int ld, int cols, int rows) {
-  CMat m{load_c(dev, extent(ld, cols, rows)), ld};
-  m.v.resize((size_t)ld * std::max(cols, 0));  // room for the padding after the last column
-  return m;
+  // (room for the padding after the last column, zero)
+  return CMat{load_c_padded(dev, extent(ld, cols, rows), static_cast<size_t>(ld) * std::max(cols, 0)), ld};
 }
-template <class T> void store_mat(T* dev, const CMat& m, int cols, int rows) {
-  std::vector<cd> v(m.v.begin(), m.v.begin() + extent(m.ld, cols, rows));
-  store_c(dev, v);
+template <class T> void store_mat(T* dev, const CMat& m, int cols, int rows) { store_c_n(dev, m.v.data(), extent(m.ld, cols, rows)); }
+// The updates of host_blas2.hpp on a fetched matrix of T: the scalar type and the scalars per element.
+template <class T> bool ger_host(bool conj, int m, int n, cd alpha, const std::vector<cd>& x, const std::vector<cd>& y, T* A, int lda) {
+  using vgpu::hostblas2::ger;
+  if constexpr (std::is_same_v<T, float>) return ger<float, 1>(conj, m, n, alpha, x, y, A, lda);
+  else if constexpr (std::is_same_v<T, double>) return ger<double, 1>(conj, m, n, alpha, x, y, A, lda);
+  else if constexpr (std::is_same_v<T, cuComplex>) return ger<float, 2>(conj, m, n, alpha, x, y, reinterpret_cast<float*>(A), lda);
+  else return ger<double, 2>(conj, m, n, alpha, x, y, reinterpret_cast<double*>(A), lda);
+}
+template <class T> bool syr_host(bool hermitian, bool lower, int n, cd alpha, const std::vector<cd>& x, const std::vector<cd>* y, T* A, int lda) {
+  using vgpu::hostblas2::syr;
+  if constexpr (std::is_same_v<T, float>) return syr<float, 1>(hermitian, lower, n, alpha, x, y, A, lda);
+  else if constexpr (std::is_same_v<T, double>) return syr<double, 1>(hermitian, lower, n, alpha, x, y, A, lda);
+  else if constexpr (std::is_same_v<T, cuComplex>) return syr<float, 2>(hermitian, lower, n, alpha, x, y, reinterpret_cast<float*>(A), lda);
+  else return syr<double, 2>(hermitian, lower, n, alpha, x, y, reinterpret_cast<double*>(A), lda);
 }
 template <class T> cd cscalar(cublasHandle_t h, const T* p) { return p ? to_cd(scalar(h, p)) : cd(0); }
 
@@ -60,6 +80,81 @@ vgpu_la::Op to_op(cublasOperation_t t) {
 // element (i, j) of op(A)
 inline cd opel(const CMat& a, vgpu_la::Op op, int i, int j) {
   return op == vgpu_la::Op::N ? a(i, j) : vgpu_la::apply_op(a(j, i), op);
+}
+
+// ---- the sums of products, on the host's vector kernels ----
+//
+// Most of the work of the matrix routines below is one loop shape: for every output (i, j), in std::complex<double>,
+//     s = 0;  for p in 0 .. k-1:  s += x(i, p) * y(p, j);
+// dot_sums() computes all those s with host_gemm.hpp's kernels, each output's chain of products and sums the same
+// (see COps in host_gemm_impl.inc). It does so only when it can be sure the answer is the loops' bit for bit:
+//  * every x and y that goes in is finite. A complex product with an infinity in it can come out NaN in both parts,
+//    which the complex multiply then repairs by __muldc3's rule; the kernels do not have that rule.
+//  * every sum that comes out is finite. With finite operands no product can be NaN unless an earlier one overflowed
+//    to an infinity, and an infinity (or NaN) in a running sum stays one: so if no sum is infinite or NaN, none
+//    of the products or partial sums was, and no repair could have happened.
+// Otherwise it returns false and the caller runs its own loops, which are the reference. For the real routines
+// (Real = true), where the loops carry an imaginary part that is always zero, only the real part is summed: it is
+// the same chain, since a product's real part is x*y - 0*0 and subtracting a zero changes nothing that a sum
+// that starts at +0 can show.
+// tri (as in hostgemm::gemm): 1 asks for the outputs with i >= j only, 2 for i <= j; the others come back zero.
+constexpr uint64_t kDotSumsMin = 8192;   // m*n*k below this: the loops are cheaper than the blocked kernels
+
+// The operands x(i, p) and y(p, j) are read by the kernels a panel at a time through the accessors given (no copy of either
+// is made, as in host_gemm.hpp's loaders); each one that is read is checked for finiteness as it goes. The sums land in s
+// (only those of the outputs wanted; the rest are zero).
+template <bool Real, class FX, class FY>
+bool dot_sums(int m, int n, int k, FX&& x, FY&& y, int tri, std::vector<cd>& s) {
+  if (m <= 0 || n <= 0 || k <= 0) return false;
+  if (static_cast<uint64_t>(m) * static_cast<uint64_t>(n) * static_cast<uint64_t>(k) < kDotSumsMin) return false;
+  const size_t mn = static_cast<size_t>(m) * static_cast<size_t>(n);
+  std::atomic<bool> bad{false};
+  auto wanted = [&](int64_t i, int64_t j) { return tri == 0 || (tri == 1 ? i >= j : i <= j); };
+  s.assign(mn, cd(0));
+  cd* const out = s.data();
+  if constexpr (Real) {
+    auto ldx = [&](int64_t, int64_t i, int64_t p) -> double {
+      const double v = x(static_cast<int>(i), static_cast<int>(p)).real();
+      if (!std::isfinite(v)) bad.store(true, std::memory_order_relaxed);
+      return v;
+    };
+    auto ldy = [&](int64_t, int64_t j, int64_t p) -> double {
+      const double v = y(static_cast<int>(p), static_cast<int>(j)).real();
+      if (!std::isfinite(v)) bad.store(true, std::memory_order_relaxed);
+      return v;
+    };
+    vgpu::hostgemm::gemm_with<double>(
+        false, false, m, n, k, ldx, m, ldy, k,
+        [&](int64_t i, int64_t j, double acc) {
+          if (wanted(i, j)) out[static_cast<size_t>(i) + static_cast<size_t>(j) * m] = cd(acc, 0.0);
+        },
+        vgpu::hostgemm::Isa::Auto, 0, tri);
+  } else {
+    auto ldx = [&](int64_t i, int64_t p) -> vgpu::hostgemm::CPair {
+      const cd v = x(static_cast<int>(i), static_cast<int>(p));
+      if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) bad.store(true, std::memory_order_relaxed);
+      return {v.real(), v.imag()};
+    };
+    auto ldy = [&](int64_t j, int64_t p) -> vgpu::hostgemm::CPair {
+      const cd v = y(static_cast<int>(p), static_cast<int>(j));
+      if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) bad.store(true, std::memory_order_relaxed);
+      return {v.real(), v.imag()};
+    };
+    vgpu::hostgemm::cgemm_with(
+        m, n, k, ldx, ldy,
+        [&](int64_t i, int64_t j, double re, double im) {
+          if (wanted(i, j)) out[static_cast<size_t>(i) + static_cast<size_t>(j) * m] = cd(re, im);
+        },
+        tri);
+  }
+  if (bad.load()) return false;
+  for (int j = 0; j < n; ++j)
+    for (int i = 0; i < m; ++i) {
+      if (!wanted(i, j)) continue;
+      const cd v = out[static_cast<size_t>(i) + static_cast<size_t>(j) * m];
+      if (!std::isfinite(v.real()) || !std::isfinite(v.imag())) return false;
+    }
+  return true;
 }
 
 // Runs `body` now, or records it when the handle's stream is capturing. The
@@ -97,10 +192,14 @@ template <class T> void store_vec(T* x, int n, int inc, const std::vector<cd>& v
 // back as it was; its old values are then never used.
 void cgemm_mat(vgpu_la::Op oa, vgpu_la::Op ob, int m, int n, int k, cd alpha, const CMat& a, const CMat& b, cd beta,
                CMat& c) {
+  std::vector<cd> sums;
+  const bool fast = dot_sums<false>(
+      m, n, k, [&](int i, int p) { return opel(a, oa, i, p); }, [&](int p, int j) { return opel(b, ob, p, j); }, 0, sums);
   for (int j = 0; j < n; ++j)
     for (int i = 0; i < m; ++i) {
       cd s = 0;
-      for (int p = 0; p < k; ++p) s += opel(a, oa, i, p) * opel(b, ob, p, j);
+      if (fast) s = sums[static_cast<size_t>(i) + static_cast<size_t>(j) * m];
+      else for (int p = 0; p < k; ++p) s += opel(a, oa, i, p) * opel(b, ob, p, j);
       c(i, j) = beta == cd(0) ? alpha * s : alpha * s + beta * c(i, j);
     }
 }
@@ -114,9 +213,63 @@ cublasStatus_t cgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t t
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
     const auto oa = to_op(ta), ob = to_op(tb);
-    const CMat a = load_mat(A, lda, oa == vgpu_la::Op::N ? k : m, oa == vgpu_la::Op::N ? m : k);
-    const CMat b = load_mat(B, ldb, ob == vgpu_la::Op::N ? n : k, ob == vgpu_la::Op::N ? k : n);
+    CMat a = load_mat(A, lda, oa == vgpu_la::Op::N ? k : m, oa == vgpu_la::Op::N ? m : k);
+    CMat b = load_mat(B, ldb, ob == vgpu_la::Op::N ? n : k, ob == vgpu_la::Op::N ? k : n);
     CMat c = load_mat(C, ldc, n, m);
+    if constexpr (std::is_same_v<T, cuComplex>) {
+      // Tensor-core inputs (see gemm_input_rounding.hpp): both parts of every element of A and B.
+      const auto kind = gemm_round_kind(reinterpret_cast<const Handle*>(h), m, n, k);
+      if (kind != vgpu::gemmround::Kind::None)
+        for (CMat* x : {&a, &b})
+          for (auto& e : x->v)
+            e = cd(vgpu::gemmround::round_to(static_cast<float>(e.real()), kind),
+                   vgpu::gemmround::round_to(static_cast<float>(e.imag()), kind));
+    }
+    if constexpr (std::is_same_v<T, cuDoubleComplex>) {
+      // Fixed-point emulation (see "fixed-point emulation" in cublas_api.cpp):
+      // four real products of the real and imaginary planes, combined in
+      // double precision. Derived from the real routine, not measured: only
+      // that cuBLAS emulates Zgemm under the same conditions was.
+      const Handle* hh = reinterpret_cast<const Handle*>(h);
+      if (m > 0 && n > 0 && fixed_point_active(hh)) {
+        std::vector<double> ar((size_t)m * (size_t)k), ai(ar.size()), br((size_t)k * (size_t)n), bi(br.size());
+        for (int p = 0; p < k; ++p)
+          for (int i = 0; i < m; ++i) {
+            const cd v = opel(a, oa, i, p);
+            ar[(size_t)i + (size_t)p * m] = v.real();
+            ai[(size_t)i + (size_t)p * m] = v.imag();
+          }
+        for (int j = 0; j < n; ++j)
+          for (int p = 0; p < k; ++p) {
+            const cd v = opel(b, ob, p, j);
+            br[(size_t)p + (size_t)j * k] = v.real();
+            bi[(size_t)p + (size_t)j * k] = v.imag();
+          }
+        const auto opts = fixed_point_options(hh);
+        std::vector<double> rr, ii, ri, ir;
+        const auto first = vgpu::fpemu::multiply(false, false, m, n, k, ar.data(), m, br.data(), k, opts, &rr);
+        bool formed = first.formed;
+        int bits = first.bits;
+        for (auto step : {0, 1, 2}) {
+          if (!formed) break;
+          const auto got = step == 0   ? vgpu::fpemu::multiply(false, false, m, n, k, ai.data(), m, bi.data(), k, opts, &ii)
+                           : step == 1 ? vgpu::fpemu::multiply(false, false, m, n, k, ar.data(), m, bi.data(), k, opts, &ri)
+                                       : vgpu::fpemu::multiply(false, false, m, n, k, ai.data(), m, br.data(), k, opts, &ir);
+          formed = got.formed;
+        }
+        if (bits >= 0) report_mantissa_bits(hh, bits);
+        if (formed) {
+          for (int j = 0; j < n; ++j)
+            for (int i = 0; i < m; ++i) {
+              const size_t q = (size_t)i + (size_t)j * m;
+              const cd prod(rr[q] - ii[q], ri[q] + ir[q]);
+              c(i, j) = b_ == cd(0) ? a_ * prod : a_ * prod + b_ * c(i, j);
+            }
+          store_mat(C, c, n, m);
+          return CUBLAS_STATUS_SUCCESS;
+        }
+      }
+    }
     cgemm_mat(oa, ob, m, n, k, a_, a, b, b_, c);
     store_mat(C, c, n, m);
     return CUBLAS_STATUS_SUCCESS;
@@ -126,20 +279,28 @@ cublasStatus_t cgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t t
 template <class T>
 cublasStatus_t cgemv(cublasHandle_t h, cublasOperation_t t, int m, int n, const T* alpha, const T* A, int lda,
                      const T* x, int incx, const T* beta, T* y, int incy) {
-  if (m < 0 || n < 0 || incx == 0 || incy == 0) return CUBLAS_STATUS_INVALID_VALUE;
+  // As an RTX 3060's cuBLAS 13.0 (and the real gemv): a negative size is an empty product, then a short lda is
+  // refused, silently; a zero increment is a stride of zero (with incy = 0, y[0] keeps row 0's result). OP_CONJG
+  // is conj(A), not transposed, and an operation the card does not know is a transpose.
+  if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
+  if (m <= 0 || n <= 0) return CUBLAS_STATUS_SUCCESS;
+  if (lda < m) return CUBLAS_STATUS_INVALID_VALUE;
+  const bool conj_only = static_cast<int>(t) == 3;
+  if (t != CUBLAS_OP_N && t != CUBLAS_OP_C && !conj_only) t = CUBLAS_OP_T;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
-    const auto op = to_op(t);
+    const auto op = conj_only ? vgpu_la::Op::N : to_op(t);
     const int rows = op == vgpu_la::Op::N ? m : n, cols = op == vgpu_la::Op::N ? n : m;
     const CMat a = load_mat(A, lda, n, m);
     const auto xv = load_vec(x, cols, incx);
     auto yv = b_ == cd(0) ? std::vector<cd>(rows, 0) : load_vec(y, rows, incy);
-    for (int i = 0; i < rows; ++i) {
+    for (int i = 0; i < (incy == 0 ? 1 : rows); ++i) {
       cd s = 0;
-      for (int j = 0; j < cols; ++j) s += opel(a, op, i, j) * xv[j];
+      for (int j = 0; j < cols; ++j) s += (conj_only ? std::conj(a(i, j)) : opel(a, op, i, j)) * xv[j];
       yv[i] = b_ == cd(0) ? a_ * s : a_ * s + b_ * yv[i];
     }
-    store_vec(y, rows, incy, yv);
+    if (incy == 0) store_vec(y, 1, 1, std::vector<cd>{yv[0]});
+    else store_vec(y, rows, incy, yv);
     return CUBLAS_STATUS_SUCCESS;
   });
 }
@@ -149,13 +310,30 @@ template <class T>
 cublasStatus_t cger(cublasHandle_t h, bool conj, int m, int n, const T* alpha, const T* x, int incx, const T* y,
                     int incy, T* A, int lda) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (m < 0 || n < 0 || incx == 0 || incy == 0 || lda < std::max(1, m)) return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = m < 0 ? 1 : n < 0 ? 2 : incx == 0 ? 5 : incy == 0 ? 7 : lda < std::max(1, m) ? 9 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), kRealType<T> ? "GER  " : conj ? "GERC " : "GERU ", bad);
+  }
   return run_c(h, alpha, nullptr, sizeof(T), [=](const void* al, const void*) {
     const cd a_ = cscalar(h, static_cast<const T*>(al));
     const auto xv = load_vec(x, m, incx), yv = load_vec(y, n, incy);
+    if (m > 0 && n > 0) {
+      // On the elements as they are, when the result is certain to be the loops' (host_blas2.hpp); otherwise the loops below.
+      auto raw = fetch_raw<T>(A, extent(lda, n, m));
+      if (ger_host<T>(conj, m, n, a_, xv, yv, raw.data(), lda)) {
+        store_raw(A, raw.data(), raw.size());
+        return CUBLAS_STATUS_SUCCESS;
+      }
+    }
     CMat a = load_mat(A, lda, n, m);
-    for (int j = 0; j < n; ++j)
-      for (int i = 0; i < m; ++i) a(i, j) += a_ * xv[i] * (conj ? std::conj(yv[j]) : yv[j]);
+    // (a_ * xv[i] is the same product for every column: formed once. The expression is  (a_ * x_i) * y_j,  as it was.)
+    std::vector<cd> ax(static_cast<size_t>(m));
+    for (int i = 0; i < m; ++i) ax[i] = a_ * xv[i];
+    for (int j = 0; j < n; ++j) {
+      const cd yj = conj ? std::conj(yv[j]) : yv[j];
+      cd* const col = &a.v[static_cast<size_t>(j) * a.ld];
+      for (int i = 0; i < m; ++i) col[i] += ax[i] * yj;
+    }
     store_mat(A, a, n, m);
     return CUBLAS_STATUS_SUCCESS;
   });
@@ -191,10 +369,16 @@ cublasStatus_t chemm(cublasHandle_t h, bool hermitian, cublasSideMode_t side, cu
     // C is read even when beta is 0, so the padding between its columns is
     // written back as it was; its old values are then never used.
     CMat c = load_mat(C, ldc, n, m);
+    std::vector<cd> sums;
+    const bool fast = left ? dot_sums<kRealType<T>>(
+                                 m, n, m, [&](int i, int p) { return a(i, p); }, [&](int p, int j) { return b(p, j); }, 0, sums)
+                           : dot_sums<kRealType<T>>(
+                                 m, n, n, [&](int i, int p) { return b(i, p); }, [&](int p, int j) { return a(p, j); }, 0, sums);
     for (int j = 0; j < n; ++j)
       for (int i = 0; i < m; ++i) {
         cd s = 0;
-        if (left) for (int p = 0; p < m; ++p) s += a(i, p) * b(p, j);
+        if (fast) s = sums[static_cast<size_t>(i) + static_cast<size_t>(j) * m];
+        else if (left) for (int p = 0; p < m; ++p) s += a(i, p) * b(p, j);
         else for (int p = 0; p < n; ++p) s += b(i, p) * a(p, j);
         c(i, j) = b_ == cd(0) ? a_ * s : a_ * s + b_ * c(i, j);
       }
@@ -230,15 +414,18 @@ cublasStatus_t chemv(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, in
 // alpha op(A) op(A)^T + beta C (syrk). Only C's `uplo` triangle is written.
 // Any operation but N reads A transposed: herk takes T as C, syrk C as T, as
 // the card does.
-void cherk_mat(bool hermitian, bool lower, bool trans, int n, int k, cd alpha, const CMat& a, cd beta, CMat& c) {
+void cherk_mat(bool hermitian, bool lower, bool trans, int n, int k, cd alpha, const CMat& a, cd beta, CMat& c,
+               bool real = false) {
+  auto xf = [&](int i, int p) -> cd { return trans ? (hermitian ? std::conj(a(p, i)) : a(p, i)) : a(i, p); };
+  auto yf = [&](int p, int j) -> cd { return trans ? a(p, j) : (hermitian ? std::conj(a(j, p)) : a(j, p)); };
+  std::vector<cd> sums;
+  const bool fast = real ? dot_sums<true>(n, n, k, xf, yf, lower ? 1 : 2, sums)
+                         : dot_sums<false>(n, n, k, xf, yf, lower ? 1 : 2, sums);
   for (int j = 0; j < n; ++j)
     for (int i = lower ? j : 0; i < (lower ? n : j + 1); ++i) {
       cd s = 0;
-      for (int p = 0; p < k; ++p) {
-        const cd x = trans ? (hermitian ? std::conj(a(p, i)) : a(p, i)) : a(i, p);
-        const cd y = trans ? a(p, j) : (hermitian ? std::conj(a(j, p)) : a(j, p));
-        s += x * y;
-      }
+      if (fast) s = sums[static_cast<size_t>(i) + static_cast<size_t>(j) * n];
+      else for (int p = 0; p < k; ++p) s += xf(i, p) * yf(p, j);
       c(i, j) = beta == cd(0) ? alpha * s : alpha * s + beta * c(i, j);
       if (hermitian && i == j) c(i, j) = c(i, j).real();
     }
@@ -264,7 +451,7 @@ cublasStatus_t cherk(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, cu
     const bool trans = t != CUBLAS_OP_N;
     const CMat a = load_mat(A, lda, trans ? n : k, trans ? k : n);
     CMat c = load_mat(C, ldc, n, n);
-    cherk_mat(hermitian, uplo == CUBLAS_FILL_MODE_LOWER, trans, n, k, sc(al), a, sc(be), c);
+    cherk_mat(hermitian, uplo == CUBLAS_FILL_MODE_LOWER, trans, n, k, sc(al), a, sc(be), c, kRealType<T>);
     store_mat(C, c, n, n);
     return CUBLAS_STATUS_SUCCESS;
   });
@@ -278,8 +465,11 @@ template <class T, class S>
 cublasStatus_t csyr(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int n, const S* alpha, const T* x,
                     int incx, const T* y, int incy, T* A, int lda) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_fill(uplo) || n < 0 || incx == 0 || (y && incy == 0) || lda < std::max(1, n))
-    return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_fill(uplo) ? 1 : n < 0 ? 2 : incx == 0 ? 5 : y && incy == 0 ? 7
+                  : lda < std::max(1, n) ? (y ? 9 : 7) : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), y ? (hermitian ? "HER2  " : "SYR2  ") : (hermitian ? "HER  " : "SYR  "), bad);
+  }
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   return run_c(h, alpha, nullptr, sizeof(S), [=](const void* al, const void*) {
     cd a_;
@@ -287,13 +477,29 @@ cublasStatus_t csyr(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int
     else a_ = scalar(h, static_cast<const S*>(al));
     const auto xv = load_vec(x, n, incx), yv = y ? load_vec(y, n, incy) : xv;
     auto op = [&](cd v) { return hermitian ? std::conj(v) : v; };
-    CMat a = load_mat(A, lda, n, n);
     const bool lower = uplo == CUBLAS_FILL_MODE_LOWER;
-    for (int j = 0; j < n; ++j)
+    {
+      // On the elements as they are, when the result is certain to be the loops' (host_blas2.hpp); otherwise the loops below.
+      auto raw = fetch_raw<T>(A, extent(lda, n, n));
+      if (syr_host<T>(hermitian, lower, n, a_, xv, y ? &yv : nullptr, raw.data(), lda)) {
+        store_raw(A, raw.data(), raw.size());
+        return CUBLAS_STATUS_SUCCESS;
+      }
+    }
+    CMat a = load_mat(A, lda, n, n);
+    // (The products that depend on i alone, formed once:  a_ * x_i  and  op(a_) * y_i.)
+    std::vector<cd> ax(static_cast<size_t>(n)), oay(y ? static_cast<size_t>(n) : 0);
+    for (int i = 0; i < n; ++i) {
+      ax[i] = a_ * xv[i];
+      if (y) oay[i] = op(a_) * yv[i];
+    }
+    for (int j = 0; j < n; ++j) {
+      const cd oyj = op(yv[j]), oxj = op(xv[j]);
       for (int i = lower ? j : 0; i < (lower ? n : j + 1); ++i) {
-        a(i, j) += y ? a_ * xv[i] * op(yv[j]) + op(a_) * yv[i] * op(xv[j]) : a_ * xv[i] * op(xv[j]);
+        a(i, j) += y ? ax[i] * oyj + oay[i] * oxj : ax[i] * oxj;
         if (hermitian && i == j) a(i, j) = a(i, j).real();
       }
+    }
     store_mat(A, a, n, n);
     return CUBLAS_STATUS_SUCCESS;
   });
@@ -321,17 +527,26 @@ cublasStatus_t csyr2k(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, c
     auto op = [&](cd v) { return hermitian ? std::conj(v) : v; };
     auto el = [&](const CMat& m, int i, int p) { return trans ? m(p, i) : m(i, p); };   // op(M)(i, p)
     CMat c = load_mat(C, ldc, n, n);
+    // With OP_C (her2k) the first factor is the conjugated one.
+    const bool cfirst = trans && hermitian;
+    auto x1 = [&](int i, int p) -> cd { return cfirst ? std::conj(el(a, i, p)) : el(a, i, p); };
+    auto y1 = [&](int p, int j) -> cd { return cfirst ? el(b, j, p) : op(el(b, j, p)); };
+    auto x2 = [&](int i, int p) -> cd { return cfirst ? std::conj(el(b, i, p)) : el(b, i, p); };
+    auto y2 = [&](int p, int j) -> cd { return cfirst ? el(a, j, p) : op(el(a, j, p)); };
+    std::vector<cd> sums1, sums2;
+    const int tri = lower ? 1 : 2;
+    const bool fast = kRealType<T> ? (dot_sums<true>(n, n, k, x1, y1, tri, sums1) && dot_sums<true>(n, n, k, x2, y2, tri, sums2))
+                                   : (dot_sums<false>(n, n, k, x1, y1, tri, sums1) && dot_sums<false>(n, n, k, x2, y2, tri, sums2));
     for (int j = 0; j < n; ++j)
       for (int i = lower ? j : 0; i < (lower ? n : j + 1); ++i) {
         cd s1 = 0, s2 = 0;
-        for (int p = 0; p < k; ++p) {
-          // With OP_C (her2k) the first factor is the conjugated one.
-          if (trans && hermitian) {
-            s1 += std::conj(el(a, i, p)) * el(b, j, p);
-            s2 += std::conj(el(b, i, p)) * el(a, j, p);
-          } else {
-            s1 += el(a, i, p) * op(el(b, j, p));
-            s2 += el(b, i, p) * op(el(a, j, p));
+        if (fast) {
+          s1 = sums1[static_cast<size_t>(i) + static_cast<size_t>(j) * n];
+          s2 = sums2[static_cast<size_t>(i) + static_cast<size_t>(j) * n];
+        } else {
+          for (int p = 0; p < k; ++p) {
+            s1 += x1(i, p) * y1(p, j);
+            s2 += x2(i, p) * y2(p, j);
           }
         }
         const cd v = a_ * s1 + op(a_) * s2;
@@ -404,10 +619,16 @@ cublasStatus_t ctrmm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t u
       return vgpu_la::apply_op(a(r, c), op);
     };
     CMat c = load_mat(C, ldc, n, m);  // for the padding between columns
+    std::vector<cd> sums;
+    const bool fast = left ? dot_sums<kRealType<T>>(
+                                 m, n, m, [&](int i, int p) { return tri(i, p); }, [&](int p, int j) { return b(p, j); }, 0, sums)
+                           : dot_sums<kRealType<T>>(
+                                 m, n, n, [&](int i, int p) { return b(i, p); }, [&](int p, int j) { return tri(p, j); }, 0, sums);
     for (int j = 0; j < n; ++j)
       for (int i = 0; i < m; ++i) {
         cd s = 0;
-        if (left) for (int p = 0; p < m; ++p) s += tri(i, p) * b(p, j);
+        if (fast) s = sums[static_cast<size_t>(i) + static_cast<size_t>(j) * m];
+        else if (left) for (int p = 0; p < m; ++p) s += tri(i, p) * b(p, j);
         else for (int p = 0; p < n; ++p) s += b(i, p) * tri(p, j);
         c(i, j) = a_ * s;
       }
@@ -421,8 +642,11 @@ template <class T>
 cublasStatus_t ctrmv(cublasHandle_t h, bool solve, cublasFillMode_t uplo, cublasOperation_t t, cublasDiagType_t diag,
                      int n, const T* A, int lda, T* x, int incx) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_fill(uplo) || !known_op(t) || !known_diag(diag) || n < 0 || lda < std::max(1, n) || incx == 0)
-    return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_fill(uplo) ? 1 : !known_op(t) ? 2 : !known_diag(diag) ? 3 : n < 0 ? 4
+                  : lda < std::max(1, n) ? 6 : incx == 0 ? 8 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), solve ? "TRSV " : "TRMV ", bad);
+  }
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {
     const CMat a = load_mat(A, lda, n, n);
@@ -487,10 +711,14 @@ cublasStatus_t cgetrs_batched(cublasHandle_t h, cublasOperation_t t, int n, int 
   });
 }
 
-// A reduction's result goes where the pointer mode says: host or device.
+// A reduction's result goes where the pointer mode says: host or device. A device
+// pointer in host mode is stored to as well, as the card does for the dot products
+// (device_result_in_host_mode in cublas_api.cpp).
 template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
   if (!result) return;
-  if (reinterpret_cast<Handle*>(h)->pointer_mode == CUBLAS_POINTER_MODE_DEVICE) store(result, std::vector<T>{from_cd<T>(v)});
+  if (reinterpret_cast<Handle*>(h)->pointer_mode == CUBLAS_POINTER_MODE_DEVICE ||
+      vgpu::is_device_va(reinterpret_cast<uint64_t>(result)))
+    store(result, std::vector<T>{from_cd<T>(v)});
   else *result = from_cd<T>(v);
 }
 
@@ -500,12 +728,15 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
   VGPU_EXPORT cublasStatus_t cublas##P##gemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,     \
                                                 int m, int n, int k, const T* alpha, const T* A, int lda,         \
                                                 const T* B, int ldb, const T* beta, T* C, int ldc) {              \
+    if (valid(h))                                                                                                 \
+      if (const int bad = gemm_bad_arg(ta, tb, m, n, k, lda, ldb, ldc)) return illegal_arg(#P[0], "GEMM ", bad);  \
     return cgemm<T>(h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);                                     \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##gemmStridedBatched(                                                       \
       cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, const T* alpha,          \
       const T* A, int lda, long long sA, const T* B, int ldb, long long sB, const T* beta, T* C, int ldc,         \
       long long sC, int batch) {                                                                                  \
+    VGPU_XERBLA(#P[0], "gemmStridedBatched", gemm_batch_bad_arg(ta, tb, m, n, k, lda, ldb, ldc, batch));          \
     if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;                                                          \
     if (!gemm_args_ok(ta, tb, m, n, k, lda, ldb, ldc) || batch < 0) return CUBLAS_STATUS_INVALID_VALUE;           \
     for (int i = 0; i < batch; ++i) {                                                                             \
@@ -519,6 +750,7 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
                                                     int m, int n, int k, const T* alpha, const T* const A[],      \
                                                     int lda, const T* const B[], int ldb, const T* beta,          \
                                                     T* const C[], int ldc, int batch) {                           \
+    VGPU_XERBLA(#P[0], "gemmBatched", gemm_batch_bad_arg(ta, tb, m, n, k, lda, ldb, ldc, batch));                 \
     if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;                                                          \
     if (!gemm_args_ok(ta, tb, m, n, k, lda, ldb, ldc) || batch < 0) return CUBLAS_STATUS_INVALID_VALUE;           \
     if (batch == 0) return CUBLAS_STATUS_SUCCESS;                                                                 \
@@ -550,11 +782,13 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
   VGPU_EXPORT cublasStatus_t cublas##P##hemm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u, int m,  \
                                                 int n, const T* alpha, const T* A, int lda, const T* B, int ldb,  \
                                                 const T* beta, T* C, int ldc) {                                   \
+    VGPU_XERBLA(#P[0], "HEMM ", symm_bad_arg(s, u, m, n, lda, ldb, ldc));                                         \
     return chemm<T>(h, true, s, u, m, n, alpha, A, lda, B, ldb, beta, C, ldc);                                    \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##symm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u, int m,  \
                                                 int n, const T* alpha, const T* A, int lda, const T* B, int ldb,  \
                                                 const T* beta, T* C, int ldc) {                                   \
+    VGPU_XERBLA(#P[0], "SYMM ", symm_bad_arg(s, u, m, n, lda, ldb, ldc));                                         \
     return chemm<T>(h, false, s, u, m, n, alpha, A, lda, B, ldb, beta, C, ldc);                                   \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##hemv_v2(cublasHandle_t h, cublasFillMode_t u, int n, const T* alpha,      \
@@ -570,28 +804,33 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
   VGPU_EXPORT cublasStatus_t cublas##P##herk_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t, int n, \
                                                 int k, const R* alpha, const T* A, int lda, const R* beta, T* C,  \
                                                 int ldc) {                                                        \
+    VGPU_XERBLA(#P[0], "HERK ", herk_bad_arg(u, t, n, k, lda, false, 0, ldc));                                    \
     return cherk<T, R>(h, true, u, t, n, k, alpha, A, lda, beta, C, ldc);                                         \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##syrk_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t, int n, \
                                                 int k, const T* alpha, const T* A, int lda, const T* beta, T* C,  \
                                                 int ldc) {                                                        \
+    VGPU_XERBLA(#P[0], "SYRK ", herk_bad_arg(u, t, n, k, lda, false, 0, ldc));                                    \
     return cherk<T, T>(h, false, u, t, n, k, alpha, A, lda, beta, C, ldc);                                        \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##trsm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u,         \
                                                 cublasOperation_t t, cublasDiagType_t d, int m, int n,            \
                                                 const T* alpha, const T* A, int lda, T* B, int ldb) {             \
+    VGPU_XERBLA(#P[0], "TRSM ", tri3_bad_arg(s, u, t, d, m, n, lda, ldb));                                        \
     return ctrsm<T>(h, s, u, t, d, m, n, alpha, A, lda, B, ldb);                                                  \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##trsmBatched(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u,     \
                                                     cublasOperation_t t, cublasDiagType_t d, int m, int n,        \
                                                     const T* alpha, const T* const A[], int lda, T* const B[],    \
                                                     int ldb, int batch) {                                         \
+    VGPU_XERBLA(#P[0], "BATCHED TRSM ", trsm_batch_bad_arg(s, u, t, d, m, n, lda, ldb, batch));                   \
     return ctrsm_batched<T>(h, s, u, t, d, m, n, alpha, A, lda, B, ldb, batch);                                   \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##trmm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u,         \
                                                 cublasOperation_t t, cublasDiagType_t d, int m, int n,            \
                                                 const T* alpha, const T* A, int lda, const T* B, int ldb, T* C,   \
                                                 int ldc) {                                                        \
+    VGPU_XERBLA(#P[0], trmm_field(#P[0]), trmm_bad_arg(s, u, t, d, m, n, lda, ldb, ldc));                         \
     return ctrmm<T>(h, s, u, t, d, m, n, alpha, A, lda, B, ldb, C, ldc);                                          \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##trmv_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,        \
@@ -622,6 +861,7 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
   VGPU_EXPORT cublasStatus_t cublas##P##her2k_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,       \
                                                  int n, int k, const T* alpha, const T* A, int lda, const T* B,   \
                                                  int ldb, const R* beta, T* C, int ldc) {                         \
+    VGPU_XERBLA(#P[0], "HER2K", herk_bad_arg(u, t, n, k, lda, true, ldb, ldc));                                   \
     return csyr2k<T, R>(h, true, u, t, n, k, alpha, A, lda, B, ldb, beta, C, ldc);                                \
   }                                                                                                               \
   /* level 1 */                                                                                                   \
@@ -671,6 +911,7 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
                                                 int incy, T* result) {                                            \
     if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;                                                          \
     if (host_result_under_capture(h)) return CUBLAS_STATUS_NOT_SUPPORTED;                                         \
+    if (n <= 0 && device_result_in_host_mode(h, result)) return refuse_device_result("?dotu");                    \
     return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {                                          \
       const auto xv = load_vec(x, n, incx), yv = load_vec(y, n, incy);                                            \
       cd s = 0;                                                                                                   \
@@ -683,6 +924,7 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
                                                 int incy, T* result) {                                            \
     if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;                                                          \
     if (host_result_under_capture(h)) return CUBLAS_STATUS_NOT_SUPPORTED;                                         \
+    if (n <= 0 && device_result_in_host_mode(h, result)) return refuse_device_result("?dotc");                    \
     return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {                                          \
       const auto xv = load_vec(x, n, incx), yv = load_vec(y, n, incy);                                            \
       cd s = 0;                                                                                                   \
@@ -708,6 +950,7 @@ VGPU_COMPLEX_BLAS(Z, cuDoubleComplex, double)
   VGPU_EXPORT cublasStatus_t cublas##P##syr2k_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,       \
                                                  int n, int k, const T* alpha, const T* A, int lda, const T* B,   \
                                                  int ldb, const T* beta, T* C, int ldc) {                         \
+    VGPU_XERBLA(#P[0], "SYR2K", herk_bad_arg(u, t, n, k, lda, true, ldb, ldc));                                   \
     return csyr2k<T, T>(h, false, u, t, n, k, alpha, A, lda, B, ldb, beta, C, ldc);                               \
   }
 VGPU_SYR(S, float)
@@ -742,17 +985,20 @@ VGPU_SYR(Z, cuDoubleComplex)
   VGPU_EXPORT cublasStatus_t cublas##P##symm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u, int m,  \
                                                 int n, const T* alpha, const T* A, int lda, const T* B, int ldb,  \
                                                 const T* beta, T* C, int ldc) {                                   \
+    VGPU_XERBLA(#P[0], "SYMM ", symm_bad_arg(s, u, m, n, lda, ldb, ldc));                                         \
     return chemm<T>(h, false, s, u, m, n, alpha, A, lda, B, ldb, beta, C, ldc);                                   \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##syrk_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t, int n, \
                                                 int k, const T* alpha, const T* A, int lda, const T* beta, T* C,  \
                                                 int ldc) {                                                        \
+    VGPU_XERBLA(#P[0], "SYRK ", herk_bad_arg(u, t, n, k, lda, false, 0, ldc));                                    \
     return cherk<T, T>(h, false, u, t, n, k, alpha, A, lda, beta, C, ldc);                                        \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##trmm_v2(cublasHandle_t h, cublasSideMode_t s, cublasFillMode_t u,         \
                                                 cublasOperation_t t, cublasDiagType_t d, int m, int n,            \
                                                 const T* alpha, const T* A, int lda, const T* B, int ldb, T* C,   \
                                                 int ldc) {                                                        \
+    VGPU_XERBLA(#P[0], trmm_field(#P[0]), trmm_bad_arg(s, u, t, d, m, n, lda, ldb, ldc));                         \
     return ctrmm<T>(h, s, u, t, d, m, n, alpha, A, lda, B, ldb, C, ldc);                                          \
   }
 VGPU_REAL_BLAS(S, float)
@@ -910,6 +1156,7 @@ bool fits_int64(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
   VGPU_EXPORT cublasStatus_t cublas##P##geam(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,  \
                                              int n, const T* alpha, const T* A, int lda, const T* beta,          \
                                              const T* B, int ldb, T* C, int ldc) {                                \
+    VGPU_XERBLA(#P[0], "GEAM ", geam_bad_arg(ta, tb, m, n, lda, ldb, ldc));                                       \
     return geam<T>(h, ta, tb, m, n, alpha, A, lda, beta, B, ldb, C, ldc);                                         \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##geam_64(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,      \
@@ -917,6 +1164,7 @@ bool fits_int64(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
                                                 const T* beta, const T* B, int64_t ldb, T* C, int64_t ldc) {      \
     if (!fits_int64(m) || !fits_int64(n) || !fits_int64(lda) || !fits_int64(ldb) || !fits_int64(ldc))            \
       return CUBLAS_STATUS_NOT_SUPPORTED;                                                                         \
+    VGPU_XERBLA(#P[0], "GEAM ", geam_bad_arg(ta, tb, (int)m, (int)n, (int)lda, (int)ldb, (int)ldc));              \
     return geam<T>(h, ta, tb, (int)m, (int)n, alpha, A, (int)lda, beta, B, (int)ldb, C, (int)ldc);                \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##gelsBatched(cublasHandle_t h, cublasOperation_t trans, int m, int n,       \

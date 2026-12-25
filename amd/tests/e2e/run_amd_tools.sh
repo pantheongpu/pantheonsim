@@ -144,6 +144,19 @@ else
   else
     echo "skip  ROCm's rocm_agent_enumerator: no ROCm here"
   fi
+  # LLVM's offload-arch (amdgpu-arch), which OpenMP offload and CMake's
+  # HIP language use to find the GPUs, reads the driver's own directory,
+  # /sys/devices/virtual/kfd/kfd, and not the class.
+  arch=$(ls /opt/rocm/lib/llvm/bin/offload-arch "$HOME"/.local/share/rocm-*/opt/rocm-*/lib/llvm/bin/offload-arch 2>/dev/null | sort -V | tail -1)
+  if [[ -n "$arch" ]]; then
+    for g in amd/mi300x amd/rx7900xtx amd/mi250x; do
+      want=$(sess "$g" -c 'rocm_agent_enumerator -t GPU' | sort -u)
+      expect "ROCm's offload-arch, unmodified, finds the GPUs ($g)" "$want $want" \
+        "$(isolated "$g" -c "'$arch' --only=amdgpu" | paste -sd' ')"
+    done
+  else
+    echo "skip  ROCm's offload-arch: no ROCm LLVM here"
+  fi
 fi
 
 # --- ROCm's own rocm-smi, on the simulator's librocm_smi64 ---
@@ -172,7 +185,7 @@ else
     "$(isolated amd/mi300x -c 'cat /sys/module/amdgpu/initstate')"
   expect "the session's other kernel modules are still there" "yes" \
     "$(isolated amd/mi300x -c '[ $(ls /sys/module | wc -l) -gt 1 ] && echo yes')"
-  for g in amd/mi300x amd/rx7900xtx amd/rx6900xt; do
+  for g in amd/mi300x amd/rx7900xtx amd/rx6900xt amd/rx6800 amd/rx6700xt; do
     out=$(isolated "$g" -c "python3 '$rsmi' --showproductname --showmeminfo vram --showclocks; echo ====; rocm-smi --showproductname --showmeminfo vram --showclocks")
     theirs=$(sed '/^====$/,$d' <<<"$out" | readings)
     mine=$(sed '1,/^====$/d' <<<"$out" | readings)
@@ -206,8 +219,8 @@ if [[ -x "$ours" ]]; then
   fi
   # ROCm's rocminfo stops before HSA without the amdgpu kernel module, except
   # under WSL; there it describes the host, not the simulator.
-  if [[ -n "$real" && ! -e /sys/module/amdgpu/initstate && ! -e /dev/dxg ]]; then
-    echo "skip  ROCm's rocminfo: no amdgpu kernel module here, which it asks for before HSA"
+  if [[ -n "$real" && ! -e /dev/dxg ]] && ! [[ -e /sys/module/amdgpu/initstate && -r /dev/kfd && -w /dev/kfd ]]; then
+    echo "skip  ROCm's rocminfo: no amdgpu kernel module here, or no access to /dev/kfd, which it asks for before HSA"
   elif [[ -n "$real" ]] && objdump -p "$build/shim/libhsa-runtime64.so.1" 2>/dev/null | grep -q 'NEEDED.*lib[at]san'; then
     echo "skip  ROCm's rocminfo: a sanitizer build, and ROCm's binary is not built with one"
   elif [[ -n "$real" ]]; then

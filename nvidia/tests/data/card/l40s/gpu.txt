@@ -1,0 +1,4 @@
+NVIDIA L40S, 595.112.13, 8.9
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+2026-12-16

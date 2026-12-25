@@ -1,0 +1,2 @@
+# Names a ROCm release exports that the shim does not define yet (measured by check_release_exports.sh on the nightly).
+# One name per line. A name is removed when the shim defines it.

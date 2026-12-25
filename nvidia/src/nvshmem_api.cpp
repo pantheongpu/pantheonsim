@@ -27,8 +27,10 @@
 // stores and loads, quiet and fence are fences, barriers and signals are
 // stores and polling.
 //
-// Not here: the MPI and OpenSHMEM bootstraps (refused by name; use the unique
-// ID), PEs on more than one node, NVLink SHARP multicast (nvshmemx_mc_ptr is
+// MPI, OpenSHMEM and PMIx also give the job (the application's own MPI or
+// OpenSHMEM library, or libpmix, see "bootstraps through a launcher" below).
+//
+// Not here: the PMI-1 and PMI-2 bootstraps through libpmi, PEs on more than one node, NVLink SHARP multicast (nvshmemx_mc_ptr is
 // NULL, as on hardware without it), and host-side reductions. Device-side
 // atomics between PEs are atomic within a process but not across the PE
 // processes; nvidia/docs/libraries.md says so.
@@ -57,6 +59,15 @@
 #include <thread>
 #include <vector>
 
+#if defined(__has_include)
+#if __has_include(<pmix.h>)
+#include <pmix.h>
+#define VGPU_NVSHMEM_HAVE_PMIX 1
+#endif
+#endif
+#include <strings.h>
+
+#include "driver_symbol.hpp"
 #include "nvshmem_abi.hpp"
 #include "vgpu/runtime/capture.hpp"
 #include "vgpu/runtime/shim_memory.hpp"
@@ -134,6 +145,14 @@ struct Segment {
   // The result of the latest split of each parent team.
   std::atomic<uint64_t> split_seq[kMaxTeamsCap];
   std::atomic<int32_t> split_index[kMaxTeamsCap];
+  // nvshmemx_team_init: the teams being made from a unique ID, by that ID.
+  struct UidSlot {
+    std::atomic<uint64_t> uid;       // 0: free
+    std::atomic<int32_t> index;      // the team index plus one, once the first member took it
+    std::atomic<uint32_t> arrived;   // members that have called
+    std::atomic<uint32_t> departed;  // members that have left the call
+    std::atomic<int32_t> member[kMaxPes];  // world PE plus one, by index in the team
+  } uid_slot[16];
   struct Pe {
     std::atomic<uint32_t> ready;
     int32_t pid;
@@ -198,6 +217,8 @@ struct State {
   unsigned long long* dev_wait_any = nullptr;
   int* dev_exit = nullptr;  // request state, then code
   std::vector<void*> state_targets;  // device-library copies of nvshmemi_device_state_d
+  bool bootstrapped_by_launcher = false;  // MPI, OpenSHMEM or PMI(x): the status after nvshmem_finalize
+  void (*close_bootstrap)() = nullptr;    // what finalize undoes of it (PMIx_Finalize)
 };
 
 State& st() {
@@ -539,6 +560,8 @@ void write_device_state(State& s, void* target) {
 struct Bootstrap {
   int rank = 0, nranks = 1;
   std::string id;
+  bool launcher = false;  // MPI, OpenSHMEM or PMI(x): not a unique ID
+  void (*close)() = nullptr;
 };
 
 std::string random_token() {
@@ -557,15 +580,293 @@ struct UidPayload {
   char token[48];
 };
 
+// ---- bootstraps through a launcher's library ---------------------------------
+//
+// NVSHMEM's MPI, OpenSHMEM and PMIx bootstraps are plugins that call those
+// libraries. The PEs here need only their rank, the size of the job and one
+// token to name the rendezvous file, so the calls are made through the
+// application's own MPI or OpenSHMEM (found by name in the process, as the
+// plugins link against it), or the system's libpmix. Measured against NVIDIA's
+// NVSHMEM 3.8 on two RTX 3060s: NVSHMEMX_INIT_WITH_MPI_COMM and
+// NVSHMEM_BOOTSTRAP=MPI take the job from a communicator (MPI_COMM_WORLD for the
+// variable), likewise NVSHMEMX_INIT_WITH_SHMEM and =SHMEM from the OpenSHMEM job,
+// NVSHMEM_BOOTSTRAP=PMI with NVSHMEM_BOOTSTRAP_PMI=PMIX from PMIx; PMI and PMI-2
+// are libpmi.so and libpmi2.so, which a machine without them answers with a job of
+// one PE; the variable also names a plugin library (=plugin with
+// NVSHMEM_BOOTSTRAP_PLUGIN) and the init flags say which bootstrap a call uses.
+
+constexpr size_t kTokenBytes = 64;
+
+// MPI: Open MPI's handles are the addresses of its predefined objects; the
+// MPICH family's are integer constants.
+struct MpiApi {
+  int (*initialized)(int*) = nullptr;
+  int (*rank)(uintptr_t, int*) = nullptr;
+  int (*size)(uintptr_t, int*) = nullptr;
+  int (*bcast)(void*, int, uintptr_t, int, uintptr_t) = nullptr;
+  uintptr_t byte = 0, world = 0;
+  bool wide = false;  // 8-byte handles (Open MPI)
+};
+
+bool load_mpi(MpiApi& m) {
+  m.initialized = reinterpret_cast<int (*)(int*)>(dlsym(RTLD_DEFAULT, "MPI_Initialized"));
+  m.rank = reinterpret_cast<int (*)(uintptr_t, int*)>(dlsym(RTLD_DEFAULT, "MPI_Comm_rank"));
+  m.size = reinterpret_cast<int (*)(uintptr_t, int*)>(dlsym(RTLD_DEFAULT, "MPI_Comm_size"));
+  m.bcast = reinterpret_cast<int (*)(void*, int, uintptr_t, int, uintptr_t)>(dlsym(RTLD_DEFAULT, "MPI_Bcast"));
+  if (!m.initialized || !m.rank || !m.size || !m.bcast) return false;
+  if (void* w = dlsym(RTLD_DEFAULT, "ompi_mpi_comm_world")) {
+    m.world = reinterpret_cast<uintptr_t>(w);
+    m.byte = reinterpret_cast<uintptr_t>(dlsym(RTLD_DEFAULT, "ompi_mpi_byte"));
+    m.wide = true;
+    return m.byte != 0;
+  }
+  m.world = 0x44000000u;  // MPI_COMM_WORLD of MPICH and its relatives
+  m.byte = 0x4c00010du;   // MPI_BYTE
+  return true;
+}
+
+// A communicator, however it is in memory: `comm` points to an MPI_Comm.
+int mpi_bootstrap(const void* comm_ptr, bool world, Bootstrap* b, const char* why) {
+  MpiApi m;
+  if (!load_mpi(m)) {
+    say("%s needs the MPI library the program is linked with, and none is loaded in this process", why);
+    return 1;
+  }
+  int up = 0;
+  m.initialized(&up);
+  if (!up) {
+    say("%s: MPI is not initialized; call MPI_Init first", why);
+    return 1;
+  }
+  uintptr_t comm = m.world;  // no communicator in the attributes (measured): MPI_COMM_WORLD
+  if (!world && comm_ptr) {
+    if (m.wide) {
+      std::memcpy(&comm, comm_ptr, sizeof comm);
+    } else {
+      int c = 0;
+      std::memcpy(&c, comm_ptr, sizeof c);
+      comm = uintptr_t(unsigned(c));
+    }
+  }
+  int rank = 0, size = 1;
+  if (m.rank(comm, &rank) || m.size(comm, &size) || size < 1 || size > kMaxPes) {
+    say("the MPI communicator is not usable (at most %d PEs)", kMaxPes);
+    return 1;
+  }
+  char token[kTokenBytes] = {0};
+  if (rank == 0) std::snprintf(token, sizeof token, "%s", random_token().c_str());
+  if (m.bcast(token, int(sizeof token), m.byte, 0, comm)) {
+    say("MPI_Bcast failed in the MPI bootstrap");
+    return 1;
+  }
+  b->rank = rank;
+  b->nranks = size;
+  b->id = token;
+  b->launcher = true;
+  return 0;
+}
+
+// OpenSHMEM: the token travels in a symmetric buffer.
+int shmem_bootstrap(Bootstrap* b) {
+  auto my_pe = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "shmem_my_pe"));
+  auto n_pes = reinterpret_cast<int (*)()>(dlsym(RTLD_DEFAULT, "shmem_n_pes"));
+  auto malloc_ = reinterpret_cast<void* (*)(size_t)>(dlsym(RTLD_DEFAULT, "shmem_malloc"));
+  auto free_ = reinterpret_cast<void (*)(void*)>(dlsym(RTLD_DEFAULT, "shmem_free"));
+  auto getmem = reinterpret_cast<void (*)(void*, const void*, size_t, int)>(dlsym(RTLD_DEFAULT, "shmem_getmem"));
+  auto barrier = reinterpret_cast<void (*)()>(dlsym(RTLD_DEFAULT, "shmem_barrier_all"));
+  if (!my_pe || !n_pes || !malloc_ || !free_ || !getmem || !barrier) {
+    say("the OpenSHMEM bootstrap needs the OpenSHMEM library the program is linked with, and none is loaded in this process");
+    return 1;
+  }
+  const int rank = my_pe(), size = n_pes();
+  if (size < 1 || size > kMaxPes) {
+    say("the OpenSHMEM job has %d PEs (at most %d)", size, kMaxPes);
+    return 1;
+  }
+  char* buf = static_cast<char*>(malloc_(kTokenBytes));
+  if (!buf) {
+    say("shmem_malloc failed in the OpenSHMEM bootstrap");
+    return 1;
+  }
+  std::memset(buf, 0, kTokenBytes);
+  if (rank == 0) std::snprintf(buf, kTokenBytes, "%s", random_token().c_str());
+  barrier();
+  if (rank != 0) getmem(buf, buf, kTokenBytes, 0);
+  barrier();
+  b->id.assign(buf, strnlen(buf, kTokenBytes));
+  free_(buf);
+  b->rank = rank;
+  b->nranks = size;
+  b->launcher = true;
+  return 0;
+}
+
+#ifdef VGPU_NVSHMEM_HAVE_PMIX
+struct PmixApi {
+  pmix_status_t (*init)(pmix_proc_t*, pmix_info_t[], size_t) = nullptr;
+  pmix_status_t (*fin)(const pmix_info_t[], size_t) = nullptr;
+  pmix_status_t (*put)(pmix_scope_t, const pmix_key_t, pmix_value_t*) = nullptr;
+  pmix_status_t (*commit)() = nullptr;
+  pmix_status_t (*fence)(const pmix_proc_t[], size_t, const pmix_info_t[], size_t) = nullptr;
+  pmix_status_t (*get)(const pmix_proc_t*, const pmix_key_t, const pmix_info_t[], size_t, pmix_value_t**) = nullptr;
+  void (*value_free)(pmix_value_t*, size_t) = nullptr;
+};
+PmixApi g_pmix;
+bool g_pmix_up = false;
+
+void pmix_close() {
+  if (g_pmix_up && g_pmix.fin) g_pmix.fin(nullptr, 0);
+  g_pmix_up = false;
+}
+
+int pmix_bootstrap(Bootstrap* b) {
+  static void* lib = nullptr;
+  if (!lib) {
+    for (const char* name : {"libpmix.so.2", "libpmix.so"})
+      if ((lib = dlopen(name, RTLD_NOW | RTLD_GLOBAL))) break;
+  }
+  if (!lib) {
+    say("the PMIx bootstrap needs libpmix.so.2");
+    return 1;
+  }
+  auto sym = [&](const char* n) { return dlsym(lib, n); };
+  g_pmix.init = reinterpret_cast<decltype(g_pmix.init)>(sym("PMIx_Init"));
+  g_pmix.fin = reinterpret_cast<decltype(g_pmix.fin)>(sym("PMIx_Finalize"));
+  g_pmix.put = reinterpret_cast<decltype(g_pmix.put)>(sym("PMIx_Put"));
+  g_pmix.commit = reinterpret_cast<decltype(g_pmix.commit)>(sym("PMIx_Commit"));
+  g_pmix.fence = reinterpret_cast<decltype(g_pmix.fence)>(sym("PMIx_Fence"));
+  g_pmix.get = reinterpret_cast<decltype(g_pmix.get)>(sym("PMIx_Get"));
+  g_pmix.value_free = reinterpret_cast<decltype(g_pmix.value_free)>(sym("PMIx_Value_free"));
+  if (!g_pmix.init || !g_pmix.fin || !g_pmix.put || !g_pmix.commit || !g_pmix.fence || !g_pmix.get) {
+    say("libpmix.so.2 lacks the PMIx client calls");
+    return 1;
+  }
+  pmix_proc_t me;
+  std::memset(&me, 0, sizeof me);
+  if (g_pmix.init(&me, nullptr, 0) != PMIX_SUCCESS) {
+    say("PMIx_Init failed: this process was not started by a PMIx launcher (mpirun, srun, prterun)");
+    return 1;
+  }
+  g_pmix_up = true;
+  pmix_proc_t wild, root;
+  std::memset(&wild, 0, sizeof wild);
+  std::memcpy(wild.nspace, me.nspace, sizeof wild.nspace);
+  wild.rank = PMIX_RANK_WILDCARD;
+  root = wild;
+  root.rank = 0;
+  pmix_value_t* v = nullptr;
+  uint32_t size = 0;
+  if (g_pmix.get(&wild, PMIX_JOB_SIZE, nullptr, 0, &v) != PMIX_SUCCESS || !v) {
+    say("PMIx cannot tell the size of the job");
+    pmix_close();
+    return 1;
+  }
+  size = v->data.uint32;
+  if (g_pmix.value_free) g_pmix.value_free(v, 1);
+  else std::free(v);
+  if (size < 1 || size > unsigned(kMaxPes)) {
+    say("the PMIx job has %u PEs (at most %d)", size, kMaxPes);
+    pmix_close();
+    return 1;
+  }
+  const char* key = "vgpu.nvshmem.token";
+  std::string token = random_token();
+  if (me.rank == 0) {
+    pmix_value_t val;
+    std::memset(&val, 0, sizeof val);
+    val.type = PMIX_STRING;
+    val.data.string = const_cast<char*>(token.c_str());
+    if (g_pmix.put(PMIX_GLOBAL, key, &val) != PMIX_SUCCESS || g_pmix.commit() != PMIX_SUCCESS) {
+      say("PMIx_Put failed in the PMIx bootstrap");
+      pmix_close();
+      return 1;
+    }
+  }
+  pmix_info_t collect;
+  std::memset(&collect, 0, sizeof collect);
+  std::snprintf(collect.key, sizeof collect.key, "%s", PMIX_COLLECT_DATA);
+  collect.value.type = PMIX_BOOL;
+  collect.value.data.flag = true;
+  if (g_pmix.fence(&wild, 1, &collect, 1) != PMIX_SUCCESS) {
+    say("PMIx_Fence failed in the PMIx bootstrap");
+    pmix_close();
+    return 1;
+  }
+  if (me.rank != 0) {
+    pmix_value_t* t = nullptr;
+    if (g_pmix.get(&root, key, nullptr, 0, &t) != PMIX_SUCCESS || !t || t->type != PMIX_STRING || !t->data.string) {
+      say("PMIx_Get of the job's token failed in the PMIx bootstrap");
+      pmix_close();
+      return 1;
+    }
+    token = t->data.string;
+    if (g_pmix.value_free) g_pmix.value_free(t, 1);
+  }
+  b->rank = int(me.rank);
+  b->nranks = int(size);
+  b->id = token;
+  b->launcher = true;
+  b->close = pmix_close;
+  return 0;
+}
+#else
+int pmix_bootstrap(Bootstrap*) {
+  say("this build of VirtualGPU's NVSHMEM has no PMIx support (pmix.h was not found at build time)");
+  return 1;
+}
+#endif
+
+// NVSHMEM_BOOTSTRAP and what it names (the documented values), for a call without init flags.
+int env_bootstrap(Bootstrap* b) {
+  const char* mode = std::getenv("NVSHMEM_BOOTSTRAP");
+  std::string name = mode && *mode ? mode : "PMI";
+  if (!strcasecmp(name.c_str(), "plugin")) {
+    const char* plugin = std::getenv("NVSHMEM_BOOTSTRAP_PLUGIN");
+    if (!plugin || !*plugin) {
+      say("Plugin bootstrap requires NVSHMEM_BOOTSTRAP_PLUGIN to be set");
+      return 1;
+    }
+    std::string file = plugin;
+    const size_t slash = file.rfind('/');
+    if (slash != std::string::npos) file = file.substr(slash + 1);
+    // NVSHMEM's own plugins by their file names; the plugin interface itself is NVIDIA's and not implemented.
+    if (file.rfind("nvshmem_bootstrap_mpi.so", 0) == 0) name = "MPI";
+    else if (file.rfind("nvshmem_bootstrap_shmem.so", 0) == 0) name = "SHMEM";
+    else if (file.rfind("nvshmem_bootstrap_pmix.so", 0) == 0) { name = "PMI"; setenv("NVSHMEM_BOOTSTRAP_PMI", "PMIX", 1); }
+    else if (file.rfind("nvshmem_bootstrap_pmi2.so", 0) == 0) { name = "PMI"; setenv("NVSHMEM_BOOTSTRAP_PMI", "PMI-2", 1); }
+    else if (file.rfind("nvshmem_bootstrap_pmi.so", 0) == 0) { name = "PMI"; setenv("NVSHMEM_BOOTSTRAP_PMI", "PMI", 1); }
+    else if (::access(plugin, R_OK) != 0 && file.find('/') == std::string::npos && file.rfind("nvshmem_bootstrap_", 0) != 0) {
+      say("Bootstrap library dlopen failed for %s", plugin);
+      return 1;
+    } else {
+      say("the bootstrap plugin %s is not one of NVSHMEM's (mpi, shmem, pmi, pmi2, pmix); other plugins are not supported", plugin);
+      return 1;
+    }
+  }
+  if (!strcasecmp(name.c_str(), "MPI")) return mpi_bootstrap(nullptr, true, b, "NVSHMEM_BOOTSTRAP=MPI");
+  if (!strcasecmp(name.c_str(), "SHMEM")) return shmem_bootstrap(b);
+  if (!strcasecmp(name.c_str(), "PMI")) {
+    const char* pmi = std::getenv("NVSHMEM_BOOTSTRAP_PMI");
+    std::string kind = pmi && *pmi ? pmi : "PMI";
+    if (!strcasecmp(kind.c_str(), "PMIX")) return pmix_bootstrap(b);
+    if (strcasecmp(kind.c_str(), "PMI") && strcasecmp(kind.c_str(), "PMI-2")) {
+      say("bootstrap_pmi_init invalid PMI bootstrap '%s'", kind.c_str());
+      return 1;
+    }
+    // libpmi.so and libpmi2.so (of Slurm, MPICH, ...) are not used here: without them NVIDIA's library makes a job of one PE.
+    b->rank = 0;
+    b->nranks = 1;
+    b->id = random_token();
+    b->launcher = true;
+    return 0;
+  }
+  say("Missing init flags for bootstrap %s. Retry with nvshmemx_init_attr and non-zero flags", name.c_str());
+  return 1;
+}
+
 int choose_bootstrap(unsigned flags, nvshmemx_init_attr_t* attr, Bootstrap* b) {
-  if (flags & NVSHMEMX_INIT_WITH_MPI_COMM) {
-    say("the MPI bootstrap is not available in VirtualGPU; use NVSHMEMX_INIT_WITH_UNIQUEID");
-    return 1;
-  }
-  if (flags & NVSHMEMX_INIT_WITH_SHMEM) {
-    say("the OpenSHMEM bootstrap is not available in VirtualGPU; use NVSHMEMX_INIT_WITH_UNIQUEID");
-    return 1;
-  }
+  if (flags & NVSHMEMX_INIT_WITH_MPI_COMM) return mpi_bootstrap(attr ? attr->mpi_comm : nullptr, false, b, "NVSHMEMX_INIT_WITH_MPI_COMM");
+  if (flags & NVSHMEMX_INIT_WITH_SHMEM) return shmem_bootstrap(b);
   if (flags & NVSHMEMX_INIT_WITH_UNIQUEID) {
     if (!attr || !attr->args.uid_args.id) {
       say("NVSHMEMX_INIT_WITH_UNIQUEID without a unique ID in the attributes");
@@ -596,10 +897,7 @@ int choose_bootstrap(unsigned flags, nvshmemx_init_attr_t* attr, Bootstrap* b) {
     }
     return 0;
   }
-  b->rank = 0;
-  b->nranks = 1;
-  b->id = random_token();
-  return 0;
+  return env_bootstrap(b);
 }
 
 bool attach_segment(State& s, const Bootstrap& b) {
@@ -654,6 +952,8 @@ int init(unsigned flags, nvshmemx_init_attr_t* attr) {
   }
   s.mype = b.rank;
   s.npes = b.nranks;
+  s.bootstrapped_by_launcher = b.launcher;
+  s.close_bootstrap = b.close;
   if (!attach_segment(s, b)) return 1;
   s.status = NVSHMEM_STATUS_IS_BOOTSTRAPPED;
 
@@ -731,6 +1031,15 @@ int init(unsigned flags, nvshmemx_init_attr_t* attr) {
     // PE's kernels reach it once peer access to that device is enabled.
     const int pd = s.seg->pe[pe].device;
     if (pd != s.device) {
+      // NVIDIA's NVSHMEM starts no job whose PEs sit on two GPUs that cannot reach each other: "Peer GPU 1 is not
+      // accessible", NVSHMEMX_ERROR_NOT_SUPPORTED (3) (measured on two RTX 3060s, which have no peer path; the
+      // launcher's program then ends with status 255).
+      int can = 0;
+      if (cudaDeviceCanAccessPeer(&can, s.device, pd) != cudaSuccess || !can) {
+        cudaGetLastError();
+        say("Peer GPU %d is not accessible", pd);
+        return 3;
+      }
       const cudaError_t e = cudaDeviceEnablePeerAccess(pd, 0);
       if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
         say("cannot enable peer access from device %d to device %d", s.device, pd);
@@ -768,7 +1077,12 @@ int init(unsigned flags, nvshmemx_init_attr_t* attr) {
   make_team(s, NVSHMEMI_TEAM_SAME_GPU, {s.mype}, s.mype, 1);  // a GPU each
   make_team(s, NVSHMEMI_TEAM_GPU_LEADERS, world, 0, 1);       // each PE leads its GPU
   build_device_state(s);
-  s.status = NVSHMEM_STATUS_IS_INITIALIZED;
+  // PEs on one GPU (the same device index; here every PE has a GPU of its own, so this is the index): the multiple
+  // processes per GPU mode of NVSHMEM, as measured on the card (status 3, nvshmem_malloc and nvshmem_ptr still work).
+  bool shares_gpu = false;
+  for (int pe = 0; pe < s.npes; ++pe)
+    if (pe != s.mype && s.seg->pe[pe].device == s.device) shares_gpu = true;
+  s.status = shares_gpu ? NVSHMEM_STATUS_LIMITED_MPG : NVSHMEM_STATUS_IS_INITIALIZED;
   team_barrier(s, NVSHMEM_TEAM_WORLD);
   // Every PE has mapped every heap: the files' names are no longer needed,
   // and without them a PE that dies leaves nothing behind.
@@ -804,7 +1118,10 @@ void finalize() {
   s.heap = nullptr;
   s.peer.clear();
   s.state_targets.clear();
-  s.status = NVSHMEM_STATUS_NOT_INITIALIZED;
+  if (s.close_bootstrap) s.close_bootstrap();
+  s.close_bootstrap = nullptr;
+  // MPI, OpenSHMEM and PMI bootstraps stay bootstrapped after the finalize (measured); a unique ID's does not.
+  s.status = s.bootstrapped_by_launcher ? NVSHMEM_STATUS_IS_BOOTSTRAPPED : NVSHMEM_STATUS_NOT_INITIALIZED;
 }
 
 // Collectives on the host: synchronized, then plain puts.
@@ -917,6 +1234,9 @@ int split_strided(nvshmem_team_t parent, int start, int stride, int size, const 
   return 0;
 }
 
+// Atomics, reductions and the arithmetic of the typed API.
+#include "nvshmem_typed_impl.inc"
+
 }  // namespace
 
 #define NVSHMEM_EXPORT __attribute__((visibility("default")))
@@ -1018,15 +1338,19 @@ NVSHMEM_EXPORT int nvshmemx_set_attr_uniqueid_args(const int myrank, const int n
   return 0;
 }
 
-NVSHMEM_EXPORT int nvshmemx_set_attr_mpi_comm_args(void*, nvshmemx_init_attr_t*) {
-  say("the MPI bootstrap is not available in VirtualGPU; use nvshmemx_set_attr_uniqueid_args");
-  return 1;
+NVSHMEM_EXPORT int nvshmemx_set_attr_mpi_comm_args(void* mpi_comm, nvshmemx_init_attr_t* nvshmem_attr) {
+  if (!nvshmem_attr) return 1;
+  nvshmem_attr->version = NVSHMEM_INIT_ATTR_V2_IDENTIFIER;
+  nvshmem_attr->args.version = NVSHMEM_INIT_ARGS_V2_IDENTIFIER;
+  nvshmem_attr->mpi_comm = mpi_comm;
+  return 0;
 }
 
-// A module loaded with the driver API carries its own nvshmemi_device_state_d.
+// A module loaded with the driver API carries its own nvshmemi_device_state_d. The driver is found wherever it is, a private one
+// under `vgpu run --preload` too (driver_symbol.hpp).
 NVSHMEM_EXPORT int nvshmemx_cumodule_init(CUmodule module) {
   using GetGlobal = CUresult (*)(CUdeviceptr*, size_t*, CUmodule, const char*);
-  auto fn = reinterpret_cast<GetGlobal>(dlsym(RTLD_DEFAULT, "cuModuleGetGlobal_v2"));
+  auto fn = reinterpret_cast<GetGlobal>(vgpu_driver_symbol("cuModuleGetGlobal_v2"));
   State& s = st();
   if (!fn || !initialized(s)) return 1;
   CUdeviceptr p = 0;
@@ -1037,6 +1361,118 @@ NVSHMEM_EXPORT int nvshmemx_cumodule_init(CUmodule module) {
   return 0;
 }
 NVSHMEM_EXPORT int nvshmemx_cumodule_finalize(CUmodule) { return 0; }
+
+// The same for a library loaded with the driver's cuLibrary calls.
+NVSHMEM_EXPORT int nvshmemx_culibrary_init(CUlibrary library) {
+  using GetGlobal = CUresult (*)(CUdeviceptr*, size_t*, CUlibrary, const char*);
+  auto fn = reinterpret_cast<GetGlobal>(vgpu_driver_symbol("cuLibraryGetGlobal"));
+  State& s = st();
+  if (!fn || !initialized(s)) return 1;
+  CUdeviceptr p = 0;
+  size_t n = 0;
+  if (fn(&p, &n, library, "nvshmemi_device_state_d") != CUDA_SUCCESS || n < sizeof(abi::DeviceState)) return 1;
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  write_device_state(s, reinterpret_cast<void*>(p));
+  return 0;
+}
+NVSHMEM_EXPORT int nvshmemx_culibrary_finalize(CUlibrary) { return 0; }
+
+// Regions (hints for batching RMA), queue pairs (IBGDA) and externally mapped
+// symmetric buffers belong to transports and drivers this library does not have.
+NVSHMEM_EXPORT int nvshmemx_region_start(void*, const void*) {
+  say("nvshmemx_region_start: regions are not available in VirtualGPU");
+  return 1;
+}
+NVSHMEM_EXPORT int nvshmemx_region_stop(uint64_t) {
+  say("nvshmemx_region_stop: regions are not available in VirtualGPU");
+  return 1;
+}
+NVSHMEM_EXPORT int nvshmemx_region_is_active(uint32_t, int* active) {
+  if (active) *active = 0;
+  return 0;
+}
+NVSHMEM_EXPORT int nvshmemx_qp_create(int, void**) {
+  say("nvshmemx_qp_create: there are no queue pairs: every PE is a peer");
+  return 1;
+}
+NVSHMEM_EXPORT void* nvshmemx_buffer_register_symmetric(void*, size_t, int) {
+  say("nvshmemx_buffer_register_symmetric: external buffers cannot join the symmetric heap");
+  return nullptr;
+}
+NVSHMEM_EXPORT void* nvshmemx_buffer_register_symmetric_at_preferred_address(void*, size_t, void*, int) {
+  say("nvshmemx_buffer_register_symmetric_at_preferred_address: external buffers cannot join the symmetric heap");
+  return nullptr;
+}
+NVSHMEM_EXPORT int nvshmemx_buffer_unregister_symmetric(void*, size_t) { return 1; }
+
+// A team from a unique ID: one PE asks for the ID, the others get it from it
+// out of band, and every member calls nvshmemx_team_init with it, the team's
+// size and its own index. Derived from the documentation.
+NVSHMEM_EXPORT int nvshmemx_team_get_uniqueid(nvshmemx_team_uniqueid_t* uniqueid) {
+  if (!uniqueid) return 1;
+  uint64_t r = 0;
+  if (::getrandom(&r, sizeof r, 0) != sizeof r) r = uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+  *uniqueid = (r & ~(1ull << 63)) | 1ull;  // not 0 (free slot) and not ~0 (no ID)
+  return 0;
+}
+NVSHMEM_EXPORT int nvshmemx_team_init(nvshmem_team_t* team, nvshmem_team_config_t* config, long config_mask, int npes,
+                                      int pe_idx_in_team) {
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  if (!team) return 1;
+  *team = NVSHMEM_TEAM_INVALID;
+  if (!initialized(s)) return say("nvshmemx_team_init before nvshmem_init"), 1;
+  if (!config || !(config_mask & NVSHMEM_TEAM_CONFIG_MASK_UNIQUEID) || config->uniqueid == 0 ||
+      config->uniqueid == ~0ull)
+    return say("nvshmemx_team_init needs a unique ID from nvshmemx_team_get_uniqueid in the configuration"), 1;
+  if (npes < 1 || npes > s.npes || pe_idx_in_team < 0 || pe_idx_in_team >= npes)
+    return say("nvshmemx_team_init: team index %d of %d PEs in a job of %d", pe_idx_in_team, npes, s.npes), 1;
+  const uint64_t uid = config->uniqueid;
+  Segment::UidSlot* slot = nullptr;
+  for (auto& u : s.seg->uid_slot) {
+    uint64_t cur = u.uid.load(std::memory_order_acquire);
+    if (cur == uid) { slot = &u; break; }
+  }
+  while (!slot) {
+    for (auto& u : s.seg->uid_slot) {
+      uint64_t free_slot = 0;
+      if (u.uid.compare_exchange_strong(free_slot, uid) || free_slot == uid) { slot = &u; break; }
+    }
+    if (!slot) std::this_thread::yield();
+  }
+  if (slot->arrived.fetch_add(1, std::memory_order_acq_rel) == 0) {
+    int idx = -1;
+    if (!take_team_index(s, &idx)) idx = -1;
+    slot->index.store(idx >= 0 ? idx + 1 : -1, std::memory_order_release);  // 0 means "not yet"
+  }
+  slot->member[pe_idx_in_team].store(s.mype + 1, std::memory_order_release);
+  wait_for([&] { return slot->index.load(std::memory_order_acquire) != 0; }, "the team's first member");
+  const int stored = slot->index.load(std::memory_order_acquire);
+  const int idx = stored > 0 ? stored - 1 : -1;
+  std::vector<int> members(size_t(npes), -1);
+  for (int i = 0; i < npes; ++i) {
+    wait_for([&] { return slot->member[i].load(std::memory_order_acquire) != 0; }, "the members of a team");
+    members[size_t(i)] = slot->member[i].load(std::memory_order_acquire) - 1;
+  }
+  if (idx < 0) {
+    say("nvshmemx_team_init: no team index left (NVSHMEM_MAX_TEAMS=%d)", s.max_teams);
+  } else {
+    make_team(s, idx, members, members[0], members.size() > 1 ? members[1] - members[0] : 1);
+    s.teams[idx].config.uniqueid = uid;
+    if (config_mask & NVSHMEM_TEAM_CONFIG_MASK_NUM_CONTEXTS) s.teams[idx].config.num_contexts = config->num_contexts;
+    *team = idx;
+    team_barrier(s, idx);  // the team exists on every member before any of them uses it
+  }
+  // The last member out frees the slot for the next team made with this ID.
+  if (slot->departed.fetch_add(1, std::memory_order_acq_rel) + 1 == uint32_t(npes)) {
+    for (auto& m : slot->member) m.store(0, std::memory_order_relaxed);
+    slot->index.store(0, std::memory_order_relaxed);
+    slot->arrived.store(0, std::memory_order_relaxed);
+    slot->departed.store(0, std::memory_order_relaxed);
+    slot->uid.store(0, std::memory_order_release);
+  }
+  return *team == NVSHMEM_TEAM_INVALID ? 1 : 0;
+}
 
 // ============================================================================
 // Who and where
@@ -1203,7 +1639,6 @@ VGPU_SIZED(128)
     in_stream_order(s, [=] { put(d, &v, sizeof(TYPE), pe, "nvshmemx_" #NAME "_p_on_stream"); });             \
   }
 VGPU_NVSHMEM_FOR_TYPES(VGPU_TYPED)
-#undef VGPU_TYPED
 
 NVSHMEM_EXPORT void nvshmemx_putmem_signal_on_stream(void* dest, const void* source, size_t bytes,
                                                      uint64_t* sig_addr, uint64_t signal, int sig_op, int pe,
@@ -1250,6 +1685,14 @@ NVSHMEM_EXPORT void nvshmem_quiet() {
 }
 NVSHMEM_EXPORT void nvshmem_fence() {}
 NVSHMEM_EXPORT void nvshmemx_quiet_on_stream(cudaStream_t s) { in_stream_order(s, [] {}); }
+// Host-side puts are finished when they return, so a flush has nothing to wait for.
+NVSHMEM_EXPORT void nvshmemx_flush() {}
+NVSHMEM_EXPORT void nvshmemx_flush_on_stream(cudaStream_t s) { in_stream_order(s, [] {}); }
+// A counted signal is a plain word that the host resets to zero.
+NVSHMEM_EXPORT void nvshmemx_signal_counted_reset(uint64_t* signal_addr) {
+  const uint64_t zero = 0;
+  copy(signal_addr, &zero, sizeof zero, "nvshmemx_signal_counted_reset");
+}
 
 // Equivalent to the on-stream form on the default stream, then a wait for it.
 NVSHMEM_EXPORT void nvshmem_barrier_all() {
@@ -1410,6 +1853,14 @@ NVSHMEM_EXPORT int nvshmemx_alltoallmem_on_stream(nvshmem_team_t team, void* des
 }
 
 // ============================================================================
+// The typed API: every type, nonblocking and stream-ordered forms, collectives,
+// reductions, atomics
+// ============================================================================
+
+#include "nvshmem_typed_api.inc"
+#undef VGPU_TYPED
+
+// ============================================================================
 // Kernels that use the device API
 // ============================================================================
 
@@ -1420,6 +1871,30 @@ NVSHMEM_EXPORT int nvshmemx_collective_launch(const void* func, dim3 gridDims, d
   const cudaError_t e = cudaLaunchCooperativeKernel(func, gridDims, blockDims, args, sharedMem, stream);
   if (e != cudaSuccess) {
     say("nvshmemx_collective_launch: %s", cudaGetErrorString(e));
+    return 1;
+  }
+  return 0;
+}
+// The attribute form: a cudaLaunchConfig_t, made cooperative unless the caller
+// said otherwise. Derived from the header's description.
+NVSHMEM_EXPORT int nvshmemx_collective_launch_attr(const nvshmemx_collective_launch_attr_t* attr, const void* func, void** args) {
+  if (!attr || !func) return 1;
+  cudaLaunchConfig_t cfg = attr->cuda_config;
+  std::vector<cudaLaunchAttribute> attrs(cfg.attrs, cfg.attrs + (cfg.attrs ? cfg.numAttrs : 0));
+  bool has_coop = false;
+  for (const auto& a : attrs) has_coop = has_coop || a.id == cudaLaunchAttributeCooperative;
+  if (!has_coop) {
+    cudaLaunchAttribute c{};
+    c.id = cudaLaunchAttributeCooperative;
+    c.val.cooperative = 1;
+    attrs.push_back(c);
+  }
+  cfg.attrs = attrs.data();
+  cfg.numAttrs = static_cast<unsigned>(attrs.size());
+  const cudaError_t e = cudaLaunchKernelExC(&cfg, func, args);
+  if (e != cudaSuccess) {
+    say("nvshmemx_collective_launch_attr: %s", cudaGetErrorString(e));
+    cudaGetLastError();
     return 1;
   }
   return 0;

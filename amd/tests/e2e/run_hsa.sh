@@ -43,18 +43,18 @@ run() {   # run <label> <extra cflags...>
   status=$?
   echo "$out" | grep -E '^(ok|FAIL) ' | sed 's/^/      /'
   local passed; passed=$(grep -c '^ok ' <<< "$out")
-  if [[ $status != 0 ]] || grep -q '^FAIL' <<< "$out" || [[ $passed != 20 ]]; then
-    echo "FAIL  an HSA program built against $label runs: $passed of 20 (exit $status)"
+  if [[ $status != 0 ]] || grep -q '^FAIL' <<< "$out" || [[ $passed != 23 ]]; then
+    echo "FAIL  an HSA program built against $label runs: $passed of 23 (exit $status)"
     echo "$out" | grep -v '^ok ' | tail -5 | sed 's/^/      /'
     fail=1
   else
-    echo "ok    an HSA program built against $label runs: 20 of 20"
+    echo "ok    an HSA program built against $label runs: 23 of 23"
   fi
 }
 
 # The images extension (amd/tests/hsa/hsa_images.c): every check on a
-# Radeon profile, which has texture units, and the refusals on an MI300X,
-# which has none.
+# Radeon profile or an MI250X, which have texture units, and the refusals on
+# an MI300X, which has none.
 run_images() {   # run_images <label> <extra cflags...>
   local label=$1; shift
   if ! "$cc" -std=c11 -O1 -Wall -Werror "${sanitize[@]}" "$@" "$root/amd/tests/hsa/hsa_images.c" -o "$tmp/hsa_images" \
@@ -62,7 +62,7 @@ run_images() {   # run_images <label> <extra cflags...>
     echo "FAIL  hsa_images.c builds against $label"; sed 's/^/      /' "$tmp/cc.log" | head -20; fail=1; return
   fi
   local gpu want out status passed
-  for run in "rx7900xtx 10" "rx9070xt 10" "rx6900xt 10" "mi300x 3"; do
+  for run in "rx7900xtx 10" "rx9070xt 10" "rx6900xt 10" "rx6800 10" "rx6700xt 10" "mi250x 10" "mi300x 3"; do
     set -- $run
     gpu=$1 want=$2
     out=$(VGPU_QUIET=1 VGPU_GPU=amd/$gpu timeout 120 "$tmp/hsa_images" 2>&1)
@@ -89,16 +89,37 @@ run_vmem() {   # run_vmem <label> <extra cflags...>
   out=$(VGPU_QUIET=1 VGPU_GPU=amd/mi300x timeout 120 "$tmp/hsa_vmem" 2>&1)
   status=$?
   passed=$(grep -c '^ok ' <<< "$out")
-  if [[ $status != 0 ]] || grep -q '^FAIL' <<< "$out" || [[ $passed != 10 ]]; then
-    echo "FAIL  virtual memory and IPC, built against $label: $passed of 10 (exit $status)"
+  if [[ $status != 0 ]] || grep -q '^FAIL' <<< "$out" || [[ $passed != 11 ]]; then
+    echo "FAIL  virtual memory and IPC, built against $label: $passed of 11 (exit $status)"
     echo "$out" | grep -v '^ok ' | tail -5 | sed 's/^/      /'
     fail=1
   else
-    echo "ok    virtual memory and IPC, built against $label: 10 of 10"
+    echo "ok    virtual memory and IPC, built against $label: 11 of 11"
+  fi
+}
+
+# Caches, wavefronts, ISA compatibility and signal groups (amd/tests/hsa/hsa_caches.c).
+run_caches() {   # run_caches <label> <extra cflags...>
+  local label=$1; shift
+  if ! "$cc" -std=c11 -O1 -Wall -Werror "${sanitize[@]}" "$@" -pthread "$root/amd/tests/hsa/hsa_caches.c" -o "$tmp/hsa_caches" \
+       -L"$shim" -l:libhsa-runtime64.so.1 -Wl,-rpath,"$(cd "$shim" && pwd)" 2> "$tmp/cc.log"; then
+    echo "FAIL  hsa_caches.c builds against $label"; sed 's/^/      /' "$tmp/cc.log" | head -20; fail=1; return
+  fi
+  local out status passed
+  out=$(VGPU_QUIET=1 VGPU_GPU=amd/mi300x VGPU_DEVICE_COUNT=2 timeout 120 "$tmp/hsa_caches" 2>&1)
+  status=$?
+  passed=$(grep -c '^ok ' <<< "$out")
+  if [[ $status != 0 ]] || grep -q '^FAIL' <<< "$out" || [[ $passed != 11 ]]; then
+    echo "FAIL  caches, wavefronts and signal groups, built against $label: $passed of 11 (exit $status)"
+    echo "$out" | grep -v '^ok ' | tail -5 | sed 's/^/      /'
+    fail=1
+  else
+    echo "ok    caches, wavefronts and signal groups, built against $label: 11 of 11"
   fi
 }
 
 run "VirtualGPU's HSA header" -I"$root/amd/include"
+run_caches "VirtualGPU's HSA header" -I"$root/amd/include"
 run_images "VirtualGPU's HSA header" -I"$root/amd/include"
 run_vmem "VirtualGPU's HSA header" -I"$root/amd/include"
 rocm_include="${VGPU_ROCM_INCLUDE:-}"
@@ -109,6 +130,7 @@ if [[ -z "$rocm_include" ]]; then
 fi
 if [[ -n "$rocm_include" ]]; then
   run "ROCm's HSA headers" -DVGPU_REAL_HSA -D__HIP_PLATFORM_AMD__ -I"$rocm_include"
+  run_caches "ROCm's HSA headers" -DVGPU_REAL_HSA -D__HIP_PLATFORM_AMD__ -I"$rocm_include"
   run_images "ROCm's HSA headers" -DVGPU_REAL_HSA -D__HIP_PLATFORM_AMD__ -I"$rocm_include"
   run_vmem "ROCm's HSA headers" -DVGPU_REAL_HSA -D__HIP_PLATFORM_AMD__ -I"$rocm_include"
 else
@@ -126,8 +148,8 @@ fi
 # module to ask. So on a Linux machine with no AMD GPU it tests the host, not
 # the simulator, and is not run (vgpu-rocminfo prints the same in its place;
 # amd_tools compares the two where both run).
-if [[ -n "$rocminfo" && ! -e /sys/module/amdgpu/initstate && ! -e /dev/dxg ]]; then
-  echo "skip  ROCm's rocminfo: no amdgpu kernel module here, which it asks for before HSA"
+if [[ -n "$rocminfo" && ! -e /dev/dxg ]] && ! [[ -e /sys/module/amdgpu/initstate && -r /dev/kfd && -w /dev/kfd ]]; then
+  echo "skip  ROCm's rocminfo: no amdgpu kernel module here, or no access to /dev/kfd, which it asks for before HSA"
 elif [[ -n "$rocminfo" && -z "${sanitize[*]}" ]]; then
   info=$(VGPU_GPU=amd/mi300x VGPU_DEVICE_COUNT=2 LD_LIBRARY_PATH="$(cd "$shim" && pwd)" timeout 120 "$rocminfo" 2>&1)
   status=$?

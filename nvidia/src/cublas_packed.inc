@@ -62,18 +62,70 @@ CMat packed_full(const std::vector<cd>& ap, int n, bool lower, bool mirror, bool
   return f;
 }
 
-// y = alpha op(M) x + beta y over a dense host copy of M (rows x cols before
-// the operation). beta 0 leaves y unread, so NaN in it stays out.
-template <class T>
-void mv_into(cublasHandle_t h, const CMat& M, vgpu_la::Op op, int rows, int cols, cd alpha, const T* x, int incx,
+// A band or packed matrix read where it is stored, as band_full() and packed_full() would lay it out: el(i, j) is the
+// element (i, j) of the full matrix, zero outside the stored band. The matrix-vector routines below loop over these
+// elements and never build the full n x n copy: tbmv on a vector of 1500 made a 34 MiB matrix on every call, which
+// glibc maps and unmaps each time (8,000 page faults a call, and the O(n^2) loop over it; #551).
+struct BandView {
+  const std::vector<cd>* band;
+  int lda, n, k;   // k < 0: a packed triangle
+  bool lower, mirror, hermitian;
+  // Whether (i, j) is in the stored triangle, and its element there.
+  bool stored(int i, int j) const {
+    if (lower ? i < j : i > j) return false;
+    return k < 0 || (lower ? i - j : j - i) <= k;
+  }
+  cd at(int i, int j) const {
+    return k < 0 ? (*band)[packed_at(lower, n, i, j)] : (*band)[(size_t)j * lda + (lower ? i - j : k + i - j)];
+  }
+  cd operator()(int i, int j) const {
+    if (stored(i, j)) {
+      const cd v = at(i, j);
+      return hermitian && i == j ? cd(v.real()) : v;
+    }
+    if (mirror && stored(j, i)) {
+      const cd v = at(j, i);
+      return hermitian ? std::conj(v) : v;
+    }
+    return 0;
+  }
+  // The columns [lo, hi] of row i of op(M) that can be other than zero.
+  void cols(vgpu_la::Op op, int i, int* lo, int* hi) const {
+    const int w = k < 0 ? n : k;
+    const bool low = mirror ? false : (lower == (op == vgpu_la::Op::N));   // op(M) lower triangular
+    *lo = mirror || low ? std::max(0, i - w) : i;
+    *hi = mirror || !low ? std::min(n - 1, i + w) : i;
+  }
+};
+inline cd opel(const BandView& a, vgpu_la::Op op, int i, int j) {
+  return op == vgpu_la::Op::N ? a(i, j) : vgpu_la::apply_op(a(j, i), op);
+}
+
+// Whether every element is finite. Over a finite x the products the band leaves out are zeros, and adding a zero to
+// a running sum that started at +0 changes no bit (no such sum is ever -0), so summing the band alone gives the full
+// loop's answer exactly. An infinity or NaN in x would turn a left-out zero product into a NaN, so then the loops run
+// over every column as they always did.
+inline bool all_finite(const std::vector<cd>& v) {
+  for (const cd& e : v)
+    if (!std::isfinite(e.real()) || !std::isfinite(e.imag())) return false;
+  return true;
+}
+
+// y = alpha op(M) x + beta y, M (rows x cols before the operation) read through `el` (el(op, i, j) is op(M)(i, j));
+// cols(i, &lo, &hi) bounds the columns of row i of op(M) that can be other than zero. beta 0 leaves y unread, so
+// NaN in it stays out.
+template <class T, class El, class Cols>
+void mv_into(const El& el, const Cols& cols, vgpu_la::Op op, int rows, int ncols, cd alpha, const T* x, int incx,
              cd beta, T* y, int incy) {
-  const int ylen = op == vgpu_la::Op::N ? rows : cols, xlen = op == vgpu_la::Op::N ? cols : rows;
-  (void)h;
+  const int ylen = op == vgpu_la::Op::N ? rows : ncols, xlen = op == vgpu_la::Op::N ? ncols : rows;
   const auto xv = load_vec(x, xlen, incx);
+  const bool band = all_finite(xv);
   auto yv = beta == cd(0) ? std::vector<cd>(ylen, 0) : load_vec(y, ylen, incy);
   for (int i = 0; i < ylen; ++i) {
+    int lo = 0, hi = xlen - 1;
+    if (band) cols(i, &lo, &hi);
     cd s = 0;
-    for (int j = 0; j < xlen; ++j) s += opel(M, op, i, j) * xv[j];
+    for (int j = lo; j <= hi; ++j) s += el(i, j) * xv[j];
     yv[i] = beta == cd(0) ? alpha * s : alpha * s + beta * yv[i];
   }
   store_vec(y, ylen, incy, yv);
@@ -84,17 +136,25 @@ template <class T>
 cublasStatus_t gbmv(cublasHandle_t h, cublasOperation_t t, int m, int n, int kl, int ku, const T* alpha, const T* A,
                     int lda, const T* x, int incx, const T* beta, T* y, int incy) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_op(t) || m < 0 || n < 0 || kl < 0 || ku < 0 || lda < kl + ku + 1 || incx == 0 || incy == 0)
-    return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_op(t) ? 1 : m < 0 ? 2 : n < 0 ? 3 : kl < 0 ? 4 : ku < 0 ? 5 : lda < kl + ku + 1 ? 8
+                  : incx == 0 ? 10 : incy == 0 ? 13 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), "GBMV ", bad);
+  }
   if (m == 0 || n == 0) return CUBLAS_STATUS_SUCCESS;
   if (!alpha || !beta) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
     const auto band = load_c(A, extent(lda, n, kl + ku + 1));
-    CMat M{std::vector<cd>((size_t)m * n, 0), m};
-    for (int j = 0; j < n; ++j)
-      for (int i = std::max(0, j - ku); i <= std::min(m - 1, j + kl); ++i) M(i, j) = band[(size_t)j * lda + ku + i - j];
-    mv_into(h, M, to_op(t), m, n, a_, x, incx, b_, y, incy);
+    const auto op = to_op(t);
+    // A(i, j) is stored for j - ku <= i <= j + kl.
+    auto M = [&](int i, int j) { return i >= j - ku && i <= j + kl ? band[(size_t)j * lda + ku + i - j] : cd(0); };
+    auto el = [&](int i, int j) { return op == vgpu_la::Op::N ? M(i, j) : vgpu_la::apply_op(M(j, i), op); };
+    auto cols = [&](int i, int* lo, int* hi) {
+      if (op == vgpu_la::Op::N) *lo = std::max(0, i - kl), *hi = std::min(n - 1, i + ku);
+      else *lo = std::max(0, i - ku), *hi = std::min(m - 1, i + kl);
+    };
+    mv_into(el, cols, op, m, n, a_, x, incx, b_, y, incy);
     return CUBLAS_STATUS_SUCCESS;
   });
 }
@@ -105,14 +165,18 @@ template <class T>
 cublasStatus_t sbmv(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int n, int k, const T* alpha, const T* A,
                     int lda, const T* x, int incx, const T* beta, T* y, int incy) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_fill(uplo) || n < 0 || k < 0 || lda < k + 1 || incx == 0 || incy == 0) return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_fill(uplo) ? 1 : n < 0 ? 2 : k < 0 ? 3 : lda < k + 1 ? 6 : incx == 0 ? 8 : incy == 0 ? 11 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), hermitian ? "HBMV " : "SBMV ", bad);
+  }
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   if (!alpha || !beta) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
-    const CMat M = band_full(load_c(A, extent(lda, n, k + 1)), lda, n, k, uplo == CUBLAS_FILL_MODE_LOWER, true,
-                             hermitian);
-    mv_into(h, M, vgpu_la::Op::N, n, n, a_, x, incx, b_, y, incy);
+    const auto band = load_c(A, extent(lda, n, k + 1));
+    const BandView M{&band, lda, n, k, uplo == CUBLAS_FILL_MODE_LOWER, true, hermitian};
+    mv_into(M, [&](int i, int* lo, int* hi) { M.cols(vgpu_la::Op::N, i, lo, hi); }, vgpu_la::Op::N, n, n, a_, x, incx,
+            b_, y, incy);
     return CUBLAS_STATUS_SUCCESS;
   });
 }
@@ -122,13 +186,18 @@ template <class T>
 cublasStatus_t spmv(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int n, const T* alpha, const T* AP,
                     const T* x, int incx, const T* beta, T* y, int incy) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_fill(uplo) || n < 0 || incx == 0 || incy == 0) return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_fill(uplo) ? 1 : n < 0 ? 2 : incx == 0 ? 6 : incy == 0 ? 9 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), hermitian ? "HPMV " : "SPMV ", bad);
+  }
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   if (!alpha || !beta) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
-    const CMat M = packed_full(load_c(AP, packed_len(n)), n, uplo == CUBLAS_FILL_MODE_LOWER, true, hermitian);
-    mv_into(h, M, vgpu_la::Op::N, n, n, a_, x, incx, b_, y, incy);
+    const auto ap = load_c(AP, packed_len(n));
+    const BandView M{&ap, 0, n, -1, uplo == CUBLAS_FILL_MODE_LOWER, true, hermitian};
+    mv_into(M, [&](int i, int* lo, int* hi) { M.cols(vgpu_la::Op::N, i, lo, hi); }, vgpu_la::Op::N, n, n, a_, x, incx,
+            b_, y, incy);
     return CUBLAS_STATUS_SUCCESS;
   });
 }
@@ -140,7 +209,10 @@ template <class T, class S>
 cublasStatus_t spr(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int n, const S* alpha, const T* x,
                    int incx, const T* y, int incy, T* AP) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  if (!known_fill(uplo) || n < 0 || incx == 0 || (y && incy == 0)) return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    const int bad = !known_fill(uplo) ? 1 : n < 0 ? 2 : incx == 0 ? 5 : y && incy == 0 ? 7 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), y ? (hermitian ? "HPR2  " : "SPR2  ") : (hermitian ? "HPR  " : "SPR  "), bad);
+  }
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   if (!alpha) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, alpha, nullptr, sizeof(S), [=](const void* al, const void*) {
@@ -166,26 +238,37 @@ cublasStatus_t spr(cublasHandle_t h, bool hermitian, cublasFillMode_t uplo, int 
 // x = op(A) x (multiply) or op(A) x = b, x over b (solve), A triangular:
 // banded with k off-diagonals (tbmv, tbsv) or packed (tpmv, tpsv, k < 0).
 template <class T>
-cublasStatus_t tri_band(cublasHandle_t h, bool solve, cublasFillMode_t uplo, cublasOperation_t t,
+cublasStatus_t tri_band(cublasHandle_t h, bool solve, bool packed, cublasFillMode_t uplo, cublasOperation_t t,
                         cublasDiagType_t diag, int n, int k, const T* A, int lda, T* x, int incx) {
   if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
-  const bool packed = k < 0;
-  if (!known_fill(uplo) || !known_op(t) || !known_diag(diag) || n < 0 || incx == 0 ||
-      (!packed && lda < k + 1))
-    return CUBLAS_STATUS_INVALID_VALUE;
+  {
+    // Reference BLAS's positions: uplo 1, trans 2, diag 3, n 4, then k 5, lda 7, incx 9 (band) or incx 7 (packed).
+    const int bad = !known_fill(uplo) ? 1 : !known_op(t) ? 2 : !known_diag(diag) ? 3 : n < 0 ? 4
+                  : packed ? (incx == 0 ? 7 : 0)
+                  : k < 0 ? 5 : lda < k + 1 ? 7 : incx == 0 ? 9 : 0;
+    if (bad) return illegal_arg(blas_letter<T>(), packed ? (solve ? "TPSV " : "TPMV ") : (solve ? "TBSV " : "TBMV "), bad);
+  }
+  if (packed) k = -1;
   if (n == 0) return CUBLAS_STATUS_SUCCESS;
   return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {
     const bool lower = uplo == CUBLAS_FILL_MODE_LOWER, unit = diag == CUBLAS_DIAG_UNIT;
-    const CMat a = packed ? packed_full(load_c(A, packed_len(n)), n, lower, false, false)
-                          : band_full(load_c(A, extent(lda, n, k + 1)), lda, n, k, lower, false, false);
     auto xv = load_vec(x, n, incx);
     const auto op = to_op(t);
     if (solve) {
+      const CMat a = packed ? packed_full(load_c(A, packed_len(n)), n, lower, false, false)
+                            : band_full(load_c(A, extent(lda, n, k + 1)), lda, n, k, lower, false, false);
       vgpu_la::tri_solve(a, n, lower, op, unit, xv.data(), 1);
     } else {
+      // Over the band only, read where it is stored (see BandView and all_finite).
+      const auto stored = packed ? load_c(A, packed_len(n)) : load_c(A, extent(lda, n, k + 1));
+      const BandView a{&stored, lda, n, packed ? -1 : k, lower, false, false};
+      const bool band = all_finite(xv);
       std::vector<cd> out(n, 0);
-      for (int i = 0; i < n; ++i)
-        for (int j = 0; j < n; ++j) out[i] += (i == j && unit) ? xv[j] : opel(a, op, i, j) * xv[j];
+      for (int i = 0; i < n; ++i) {
+        int lo = 0, hi = n - 1;
+        if (band) a.cols(op, i, &lo, &hi);
+        for (int j = lo; j <= hi; ++j) out[i] += (i == j && unit) ? xv[j] : opel(a, op, i, j) * xv[j];
+      }
       xv = out;
     }
     store_vec(x, n, incx, xv);
@@ -230,22 +313,20 @@ cublasStatus_t tpttr(cublasHandle_t h, bool to_full, cublasFillMode_t uplo, int 
   VGPU_EXPORT cublasStatus_t cublas##P##tbmv_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,        \
                                                 cublasDiagType_t d, int n, int k, const T* A, int lda, T* x,      \
                                                 int incx) {                                                       \
-    if (k < 0 && valid(h)) return CUBLAS_STATUS_INVALID_VALUE;                                                    \
-    return tri_band<T>(h, false, u, t, d, n, k, A, lda, x, incx);                                                 \
+    return tri_band<T>(h, false, false, u, t, d, n, k, A, lda, x, incx);                                          \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##tbsv_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,        \
                                                 cublasDiagType_t d, int n, int k, const T* A, int lda, T* x,      \
                                                 int incx) {                                                       \
-    if (k < 0 && valid(h)) return CUBLAS_STATUS_INVALID_VALUE;                                                    \
-    return tri_band<T>(h, true, u, t, d, n, k, A, lda, x, incx);                                                  \
+    return tri_band<T>(h, true, false, u, t, d, n, k, A, lda, x, incx);                                           \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##tpmv_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,        \
                                                 cublasDiagType_t d, int n, const T* AP, T* x, int incx) {         \
-    return tri_band<T>(h, false, u, t, d, n, -1, AP, 0, x, incx);                                                 \
+    return tri_band<T>(h, false, true, u, t, d, n, -1, AP, 0, x, incx);                                           \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##tpsv_v2(cublasHandle_t h, cublasFillMode_t u, cublasOperation_t t,        \
                                                 cublasDiagType_t d, int n, const T* AP, T* x, int incx) {         \
-    return tri_band<T>(h, true, u, t, d, n, -1, AP, 0, x, incx);                                                  \
+    return tri_band<T>(h, true, true, u, t, d, n, -1, AP, 0, x, incx);                                            \
   }                                                                                                               \
   VGPU_EXPORT cublasStatus_t cublas##P##tpttr(cublasHandle_t h, cublasFillMode_t u, int n, const T* AP, T* A,     \
                                               int lda) {                                                          \

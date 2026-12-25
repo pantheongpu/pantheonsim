@@ -51,6 +51,10 @@ struct Register {
   std::string source;          // where the offset comes from, when it is not a standard's
   std::string measured;        // what a real card read, where one has been checked
   std::string capability;      // pm, msi, pcie or aer: found through the capability chain
+  // MMIO only: the architectures (or dies) whose published headers define the
+  // register, e.g. turing, ampere, hopper, ada, blackwell, gb100, gb20x. Empty:
+  // every GPU of the vendor has it. On any other GPU the offset is unmapped.
+  std::vector<std::string> arch;
 };
 
 // A space's registers, ordered by offset. Throws on a malformed database,
@@ -182,7 +186,11 @@ Link link(RegisterSpace& cs);
 // into `dir`, for a device `d` read with its faults applied.
 void write_sysfs_files(const telemetry::DeviceSample& d, const std::string& dir);
 // The file names write_sysfs_files writes, for a session to link to.
-extern const char* const kSysfsFiles[12];
+// Internal linkage: libcuda and libcudart each link regs.cpp, and a shared global is an ODR violation under AddressSanitizer.
+static constexpr const char* const kSysfsFiles[12] = {"config", "resource", "vendor", "device", "class",
+                                                      "subsystem_vendor", "subsystem_device", "revision",
+                                                      "current_link_speed", "current_link_width", "max_link_speed",
+                                                      "max_link_width"};
 
 // The newest accesses to one of a device's register spaces, oldest first.
 std::vector<LogEntry> access_log(const std::string& uuid, Space s = Space::Config);

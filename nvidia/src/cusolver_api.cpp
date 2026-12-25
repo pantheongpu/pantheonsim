@@ -27,17 +27,27 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <set>
 #include <vector>
 
 #include <cuda_runtime.h>
 
+#include "capture_defer.hpp"
 #include "complex_linalg.hpp"
+#include "host_dense.hpp"
+#include "host_jacobi.hpp"
+
+// Every read and write of device memory below is the commit point of a call made on a capturing stream
+// (capture_defer.hpp).
+#define cudaMemcpy ::vgpu_capture::memcpy_commit
+#define cudaMemset ::vgpu_capture::memset_commit
 
 namespace {
 
@@ -50,11 +60,14 @@ struct Handle {
   int emulation = 0;  // CUDA_EMULATION_STRATEGY_DEFAULT
 };
 
-std::mutex g_mu;
-std::set<const void*> g_live;
-template <class T> T* track(T* p) { std::lock_guard<std::mutex> l(g_mu); g_live.insert(p); return p; }
-bool known(const void* p) { std::lock_guard<std::mutex> l(g_mu); return p && g_live.count(p); }
-void untrack(const void* p) { std::lock_guard<std::mutex> l(g_mu); g_live.erase(p); }
+// The handles and parameter objects this library hands out, with how to copy each: a call made while
+// its stream captures keeps copies (capture_defer.hpp).
+vgpu_capture::Registry g_reg;
+template <class T> T* track(T* p) { return g_reg.track(p); }
+bool known(const void* p) { return g_reg.known(p); }
+void untrack(const void* p) { g_reg.untrack(p); }
+// The stream a call on `h` is on; null for a handle that is not one.
+cudaStream_t stream_of(const void* h) { return known(h) ? static_cast<const Handle*>(h)->stream : nullptr; }
 
 // Column-major access into a host copy that keeps the caller's leading dimension.
 struct Mat {
@@ -84,27 +97,64 @@ void set_info(int* dev_info, int value) {
   if (dev_info) cudaMemcpy(dev_info, &value, sizeof(int), cudaMemcpyHostToDevice);
 }
 
+// LAPACK-style argument checking, as an RTX 3060's cuSOLVER does it for potrf, potrs, syevd and gesvd: the first
+// argument that is wrong is named in info as minus its position, and the call is an invalid value.
+struct BadArg {
+  bool bad;
+  int position;
+};
+cusolverStatus_t refuse(int* dev_info, std::initializer_list<BadArg> checks) {
+  for (const BadArg& c : checks)
+    if (c.bad) {
+      set_info(dev_info, c.position);
+      return CUSOLVER_STATUS_INVALID_VALUE;
+    }
+  return CUSOLVER_STATUS_SUCCESS;
+}
+bool known_uplo(cublasFillMode_t u) { return u == CUBLAS_FILL_MODE_LOWER || u == CUBLAS_FILL_MODE_UPPER; }
+
 /* ---- factorizations, all column-major and all in double ---- */
 
+// The factorizations and solves are host_dense.hpp's: the same chains of products and sums per element, in the same
+// order, with the loops arranged to run down columns.
+
 // Cholesky. Returns 0, or the 1-based index of the leading minor that failed.
-int potrf(Mat& A, int n, bool lower) {
-  for (int j = 0; j < n; ++j) {
-    double d = A(j, j);
-    for (int k = 0; k < j; ++k) {
-      const double v = lower ? A(j, k) : A(k, j);
-      d -= v * v;
+int potrf(Mat& A, int n, bool lower) { return vgpu::hostdense::potrf(A.v.data(), A.ld, n, lower); }
+
+// potrf as an RTX 3060's cuSOLVER 13.0 (cusolverDn?potrf, cusolverDnXpotrf) leaves a matrix that is not positive
+// definite, failing at leading minor j: the columns before j factored, NaN at A(j,j), and then
+//   - from the lower triangle, the factorization goes on as if column j were 0 (its entries below the diagonal are
+//     set to 0, and a later failing column is the same);
+//   - from the upper triangle, every entry of rows j.. of the triangle is NaN.
+// Measured for n up to 32 (float and double); the card factors larger matrices in blocks, which changes what it
+// leaves after the failing column. The columns before it and info are the card's at every size measured.
+int potrf_as_card(Mat& A, int n, bool lower) {
+  const int rc = potrf(A, n, lower);
+  if (rc == 0) return 0;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  auto el = [&](int i, int j) -> double& { return lower ? A(i, j) : A(j, i); };   // the factor's (i, j), i >= j
+  for (int j = rc - 1; j < n; ++j) {
+    double d = el(j, j);
+    for (int k = 0; k < j; ++k) d -= el(j, k) * el(j, k);
+    if (!(d > 0.0)) {
+      if (!lower) {
+        for (int r = j; r < n; ++r)
+          for (int c = r; c < n; ++c) el(c, r) = nan;
+        break;
+      }
+      el(j, j) = nan;
+      for (int i = j + 1; i < n; ++i) el(i, j) = 0.0;
+      continue;
     }
-    if (!(d > 0.0)) return j + 1;
     d = std::sqrt(d);
-    (lower ? A(j, j) : A(j, j)) = d;
+    el(j, j) = d;
     for (int i = j + 1; i < n; ++i) {
-      double s = lower ? A(i, j) : A(j, i);
-      for (int k = 0; k < j; ++k)
-        s -= (lower ? A(i, k) : A(k, i)) * (lower ? A(j, k) : A(k, j));
-      (lower ? A(i, j) : A(j, i)) = s / d;
+      double t = el(i, j);
+      for (int k = 0; k < j; ++k) t -= el(i, k) * el(j, k);
+      el(i, j) = t / d;
     }
   }
-  return 0;
+  return rc;
 }
 
 // LU with partial pivoting. ipiv is LAPACK's: 1-based row that row i was
@@ -112,26 +162,7 @@ int potrf(Mat& A, int n, bool lower) {
 int getrf(Mat& A, int m, int n, std::vector<int>* ipiv) {
   const int k = std::min(m, n);
   if (ipiv) ipiv->assign(k, 0);
-  int info = 0;
-  for (int j = 0; j < k; ++j) {
-    int p = j;
-    if (ipiv) {
-      double best = std::fabs(A(j, j));
-      for (int i = j + 1; i < m; ++i)
-        if (std::fabs(A(i, j)) > best) { best = std::fabs(A(i, j)); p = i; }
-      (*ipiv)[j] = p + 1;
-      if (p != j)
-        for (int c = 0; c < n; ++c) std::swap(A(j, c), A(p, c));
-    }
-    const double piv = A(j, j);
-    if (piv == 0.0) { if (!info) info = j + 1; continue; }
-    for (int i = j + 1; i < m; ++i) {
-      A(i, j) /= piv;
-      const double f = A(i, j);
-      for (int c = j + 1; c < n; ++c) A(i, c) -= f * A(j, c);
-    }
-  }
-  return info;
+  return vgpu::hostdense::getrf(A.v.data(), A.ld, m, n, ipiv ? ipiv->data() : nullptr);
 }
 
 void apply_pivots(Mat& B, int n, int nrhs, const std::vector<int>& ipiv, bool forward) {
@@ -146,115 +177,30 @@ void apply_pivots(Mat& B, int n, int nrhs, const std::vector<int>& ipiv, bool fo
 
 // Triangular solves. `unit` means an implicit unit diagonal (LU's L).
 void trsm_lower(const Mat& A, Mat& B, int n, int nrhs, bool unit, bool trans) {
-  for (int c = 0; c < nrhs; ++c) {
-    if (!trans) {
-      for (int i = 0; i < n; ++i) {
-        double s = B(i, c);
-        for (int k = 0; k < i; ++k) s -= A(i, k) * B(k, c);
-        B(i, c) = unit ? s : s / A(i, i);
-      }
-    } else {
-      for (int i = n - 1; i >= 0; --i) {
-        double s = B(i, c);
-        for (int k = i + 1; k < n; ++k) s -= A(k, i) * B(k, c);
-        B(i, c) = unit ? s : s / A(i, i);
-      }
-    }
-  }
+  vgpu::hostdense::trsm_lower(A.v.data(), A.ld, B.v.data(), B.ld, n, nrhs, unit, trans);
 }
 
 void trsm_upper(const Mat& A, Mat& B, int n, int nrhs, bool unit, bool trans) {
-  for (int c = 0; c < nrhs; ++c) {
-    if (!trans) {
-      for (int i = n - 1; i >= 0; --i) {
-        double s = B(i, c);
-        for (int k = i + 1; k < n; ++k) s -= A(i, k) * B(k, c);
-        B(i, c) = unit ? s : s / A(i, i);
-      }
-    } else {
-      for (int i = 0; i < n; ++i) {
-        double s = B(i, c);
-        for (int k = 0; k < i; ++k) s -= A(k, i) * B(k, c);
-        B(i, c) = unit ? s : s / A(i, i);
-      }
-    }
-  }
+  vgpu::hostdense::trsm_upper(A.v.data(), A.ld, B.v.data(), B.ld, n, nrhs, unit, trans);
 }
 
 // Householder QR, LAPACK's dgeqrf/dlarfg convention: beta carries the opposite
 // sign to the leading element, v[0] is an implicit 1, and the rest of v
 // overwrites the column below the diagonal.
 void geqrf(Mat& A, int m, int n, std::vector<double>* tau) {
-  const int k = std::min(m, n);
-  tau->assign(k, 0.0);
-  std::vector<double> v((size_t)m);
-  for (int j = 0; j < k; ++j) {
-    double norm = 0.0;
-    for (int i = j; i < m; ++i) norm += A(i, j) * A(i, j);
-    norm = std::sqrt(norm);
-    if (norm == 0.0) { (*tau)[j] = 0.0; continue; }
-    const double alpha = A(j, j);
-    const double beta = alpha >= 0.0 ? -norm : norm;
-    const double t = (beta - alpha) / beta;
-    (*tau)[j] = t;
-    const double scale = alpha - beta;
-    v[j] = 1.0;
-    for (int i = j + 1; i < m; ++i) { A(i, j) /= scale; v[i] = A(i, j); }
-    A(j, j) = beta;
-    for (int c = j + 1; c < n; ++c) {
-      double dot = 0.0;
-      for (int i = j; i < m; ++i) dot += v[i] * A(i, c);
-      dot *= t;
-      for (int i = j; i < m; ++i) A(i, c) -= dot * v[i];
-    }
-  }
+  tau->assign(std::min(m, n), 0.0);
+  vgpu::hostdense::geqrf(A.v.data(), A.ld, m, n, tau->data());
 }
 
 // Overwrite the first n columns of A with the corresponding columns of Q.
 void orgqr(Mat& A, int m, int n, int k, const std::vector<double>& tau) {
-  std::vector<double> q((size_t)m * n, 0.0);
-  auto Q = [&](int r, int c) -> double& { return q[(size_t)c * m + r]; };
-  for (int c = 0; c < n; ++c) Q(c, c) = 1.0;
-  std::vector<double> v((size_t)m);
-  for (int j = k - 1; j >= 0; --j) {
-    v[j] = 1.0;
-    for (int i = j + 1; i < m; ++i) v[i] = A(i, j);
-    for (int c = 0; c < n; ++c) {
-      double dot = 0.0;
-      for (int i = j; i < m; ++i) dot += v[i] * Q(i, c);
-      dot *= tau[j];
-      for (int i = j; i < m; ++i) Q(i, c) -= dot * v[i];
-    }
-  }
-  for (int c = 0; c < n; ++c)
-    for (int r = 0; r < m; ++r) A(r, c) = Q(r, c);
+  vgpu::hostdense::orgqr(A.v.data(), A.ld, m, n, k, tau.data());
 }
 
 // C := op(Q) C  (left) or C op(Q)  (right), Q given by the reflectors in A.
 void ormqr(const Mat& A, Mat& C, int m, int n, int k, const std::vector<double>& tau, bool left,
            bool trans) {
-  const int rows = left ? m : n;  // length of each reflector's active span
-  std::vector<double> v((size_t)rows);
-  // Q = H(0) H(1) ... H(k-1); Q^T applies them in order, Q in reverse.
-  for (int s = 0; s < k; ++s) {
-    const int j = (left != trans) ? k - 1 - s : s;
-    for (int i = 0; i < rows; ++i) v[i] = i < j ? 0.0 : (i == j ? 1.0 : A(i, j));
-    if (left) {
-      for (int c = 0; c < n; ++c) {
-        double dot = 0.0;
-        for (int i = j; i < m; ++i) dot += v[i] * C(i, c);
-        dot *= tau[j];
-        for (int i = j; i < m; ++i) C(i, c) -= dot * v[i];
-      }
-    } else {
-      for (int r = 0; r < m; ++r) {
-        double dot = 0.0;
-        for (int i = j; i < n; ++i) dot += v[i] * C(r, i);
-        dot *= tau[j];
-        for (int i = j; i < n; ++i) C(r, i) -= dot * v[i];
-      }
-    }
-  }
+  vgpu::hostdense::ormqr(A.v.data(), A.ld, C.v.data(), C.ld, m, n, k, tau.data(), left, trans);
 }
 
 // What the last Jacobi solve on this thread did, for cusolverDnXsyevjGetSweeps
@@ -264,48 +210,24 @@ thread_local int tl_sweeps = 0;
 thread_local double tl_residual = 0;
 
 // Cyclic Jacobi for the symmetric eigenproblem. Eigenvalues come back ascending
-// with their vectors, matching LAPACK's syevd.
-void syev(std::vector<double>& a, int n, std::vector<double>* w, std::vector<double>* vecs) {
+// with their vectors, matching LAPACK's syevd. The sweeps are host_jacobi.hpp's
+// (the plain loops, or the same arithmetic in the same order on vector lanes).
+void syev(std::vector<double>& a, int n, std::vector<double>* w, std::vector<double>* vecs, bool vectors = true) {
   auto A = [&](int r, int c) -> double& { return a[(size_t)c * n + r]; };
-  vecs->assign((size_t)n * n, 0.0);
+  // The rotations of A do not depend on the vectors: without them (eigenvalues only) they are not accumulated.
+  vecs->assign(vectors ? (size_t)n * n : 0, 0.0);
   auto V = [&](int r, int c) -> double& { return (*vecs)[(size_t)c * n + r]; };
-  for (int i = 0; i < n; ++i) V(i, i) = 1.0;
-  tl_sweeps = 0;
-  for (int sweep = 0; sweep < 100; ++sweep) {
-    double off = 0.0;
-    for (int p = 0; p < n; ++p)
-      for (int q = p + 1; q < n; ++q) off += A(p, q) * A(p, q);
-    tl_residual = std::sqrt(2 * off);
-    if (off <= 1e-30) break;
-    ++tl_sweeps;
-    for (int p = 0; p < n; ++p)
-      for (int q = p + 1; q < n; ++q) {
-        if (std::fabs(A(p, q)) < 1e-300) continue;
-        const double theta = (A(q, q) - A(p, p)) / (2.0 * A(p, q));
-        const double t = (theta >= 0 ? 1.0 : -1.0) /
-                         (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
-        const double c = 1.0 / std::sqrt(t * t + 1.0), s = t * c;
-        for (int i = 0; i < n; ++i) {
-          const double aip = A(i, p), aiq = A(i, q);
-          A(i, p) = c * aip - s * aiq;
-          A(i, q) = s * aip + c * aiq;
-        }
-        for (int i = 0; i < n; ++i) {
-          const double api = A(p, i), aqi = A(q, i);
-          A(p, i) = c * api - s * aqi;
-          A(q, i) = s * api + c * aqi;
-        }
-        for (int i = 0; i < n; ++i) {
-          const double vip = V(i, p), viq = V(i, q);
-          V(i, p) = c * vip - s * viq;
-          V(i, q) = s * vip + c * viq;
-        }
-      }
-  }
+  if (vectors)
+    for (int i = 0; i < n; ++i) V(i, i) = 1.0;
+  tl_sweeps = vgpu::hostjac::syev_sweeps(a.data(), vecs->data(), n, &tl_residual, vgpu::hostjac::Isa::Auto, vectors);
   std::vector<int> order(n);
   for (int i = 0; i < n; ++i) order[i] = i;
   std::sort(order.begin(), order.end(), [&](int x, int y) { return A(x, x) < A(y, y); });
   w->resize(n);
+  if (!vectors) {
+    for (int i = 0; i < n; ++i) (*w)[i] = A(order[i], order[i]);
+    return;
+  }
   std::vector<double> sorted((size_t)n * n);
   for (int i = 0; i < n; ++i) {
     (*w)[i] = A(order[i], order[i]);
@@ -316,46 +238,14 @@ void syev(std::vector<double>& a, int n, std::vector<double>* w, std::vector<dou
 
 // One-sided Jacobi SVD of an m-by-n matrix with m >= n. Columns of `a` become
 // U*S; `vt` accumulates V, and is transposed by the caller.
-void svd(std::vector<double>& a, int m, int n, std::vector<double>* s, std::vector<double>* v) {
+// Without want_v (the right vectors are not asked for) they are not accumulated and v comes back empty.
+void svd(std::vector<double>& a, int m, int n, std::vector<double>* s, std::vector<double>* v, bool want_v = true) {
   auto A = [&](int r, int c) -> double& { return a[(size_t)c * m + r]; };
-  v->assign((size_t)n * n, 0.0);
+  v->assign(want_v ? (size_t)n * n : 0, 0.0);
   auto V = [&](int r, int c) -> double& { return (*v)[(size_t)c * n + r]; };
-  for (int i = 0; i < n; ++i) V(i, i) = 1.0;
-  tl_sweeps = 0;
-  tl_residual = 0;
-  for (int sweep = 0; sweep < 60; ++sweep) {
-    double worst = 0.0, off = 0.0;
-    ++tl_sweeps;
-    for (int p = 0; p < n; ++p)
-      for (int q = p + 1; q < n; ++q) {
-        double app = 0, aqq = 0, apq = 0;
-        for (int i = 0; i < m; ++i) {
-          app += A(i, p) * A(i, p);
-          aqq += A(i, q) * A(i, q);
-          apq += A(i, p) * A(i, q);
-        }
-        if (app == 0.0 || aqq == 0.0) continue;
-        worst = std::max(worst, std::fabs(apq) / std::sqrt(app * aqq));
-        off += apq * apq;
-        if (std::fabs(apq) <= 1e-15 * std::sqrt(app * aqq)) continue;
-        const double theta = (aqq - app) / (2.0 * apq);
-        const double t = (theta >= 0 ? 1.0 : -1.0) /
-                         (std::fabs(theta) + std::sqrt(theta * theta + 1.0));
-        const double c = 1.0 / std::sqrt(t * t + 1.0), sn = t * c;
-        for (int i = 0; i < m; ++i) {
-          const double aip = A(i, p), aiq = A(i, q);
-          A(i, p) = c * aip - sn * aiq;
-          A(i, q) = sn * aip + c * aiq;
-        }
-        for (int i = 0; i < n; ++i) {
-          const double vip = V(i, p), viq = V(i, q);
-          V(i, p) = c * vip - sn * viq;
-          V(i, q) = sn * vip + c * viq;
-        }
-      }
-    tl_residual = std::sqrt(2 * off);
-    if (worst < 1e-14) break;
-  }
+  if (want_v)
+    for (int i = 0; i < n; ++i) V(i, i) = 1.0;
+  tl_sweeps = vgpu::hostjac::svd_sweeps(a.data(), v->data(), m, n, &tl_residual, vgpu::hostjac::Isa::Auto, want_v);
   s->assign(n, 0.0);
   for (int c = 0; c < n; ++c) {
     double norm = 0.0;
@@ -366,7 +256,7 @@ void svd(std::vector<double>& a, int m, int n, std::vector<double>* s, std::vect
   std::vector<int> order(n);
   for (int i = 0; i < n; ++i) order[i] = i;
   std::sort(order.begin(), order.end(), [&](int x, int y) { return (*s)[x] > (*s)[y]; });
-  std::vector<double> a2((size_t)m * n), v2((size_t)n * n), s2(n);
+  std::vector<double> a2((size_t)m * n), v2(want_v ? (size_t)n * n : 0), s2(n);
   for (int c = 0; c < n; ++c) {
     const int o = order[c];
     s2[c] = (*s)[o];
@@ -377,10 +267,11 @@ void svd(std::vector<double>& a, int m, int n, std::vector<double>* s, std::vect
     for (int i = 0; i < m; ++i)
       if (std::fabs(A(i, o)) > 1e-12) { sign = A(i, o) < 0 ? -1.0 : 1.0; break; }
     for (int i = 0; i < m; ++i) a2[(size_t)c * m + i] = sign * A(i, o);
-    for (int i = 0; i < n; ++i) v2[(size_t)c * n + i] = sign * V(i, o);
+    if (want_v)
+      for (int i = 0; i < n; ++i) v2[(size_t)c * n + i] = sign * V(i, o);
   }
   a = std::move(a2);
-  *v = std::move(v2);
+  if (want_v) *v = std::move(v2);
   *s = std::move(s2);
 }
 
@@ -440,20 +331,32 @@ VGPU_EXPORT cusolverStatus_t cusolverGetVersion(int* v) {
     return CUSOLVER_STATUS_SUCCESS;                                                            \
   }                                                                                            \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrf(cusolverDnHandle_t h, cublasFillMode_t uplo,\
-                                                    int n, T* A, int lda, T*, int, int* info) { \
+                                                    int n, T* A, int lda, T* unused5, int unused6, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrf, h, uplo, n, A, lda, unused5, unused6, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                     \
-    if (n < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                   \
+    if (const cusolverStatus_t bad = refuse(info, {{!known_uplo(uplo), -1}, {n < 0, -2},       \
+                                                   {lda < std::max(1, n), -4}}))               \
+      return uplo == CUBLAS_FILL_MODE_FULL ? CUSOLVER_STATUS_EXECUTION_FAILED : bad;            \
     Mat a;                                                                                     \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;        \
-    const int rc = potrf(a, n, uplo == CUBLAS_FILL_MODE_LOWER);                                \
+    const int rc = potrf_as_card(a, n, uplo == CUBLAS_FILL_MODE_LOWER);                        \
     set_info(info, rc);                                                                        \
-    if (rc == 0 && !save<T>(A, a.v)) return CUSOLVER_STATUS_EXECUTION_FAILED;                  \
+    if (!save<T>(A, a.v)) return CUSOLVER_STATUS_EXECUTION_FAILED;                             \
     return CUSOLVER_STATUS_SUCCESS;                                                            \
   }                                                                                            \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrs(cusolverDnHandle_t h, cublasFillMode_t uplo,\
                                                     int n, int nrhs, const T* A, int lda, T* B, \
-                                                    int ldb, int* info) {                       \
+                                                    int ldb, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrs, h, uplo, n, nrhs, A, lda, B, ldb, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                     \
+    if (const cusolverStatus_t bad = refuse(info, {{!known_uplo(uplo), -1}, {n < 0, -2}, {nrhs < 0, -3}, \
+                                                   {lda < std::max(1, n), -5},                 \
+                                                   {ldb < std::max(1, n), -7}}))               \
+      return bad;                                                                              \
+    if (n == 0 || nrhs == 0) {                                                                 \
+      set_info(info, 0);                                                                       \
+      return CUSOLVER_STATUS_SUCCESS;                                                          \
+    }                                                                                          \
     Mat a, b;                                                                                  \
     if (!load<T>(A, (size_t)lda * n, &a, lda) || !load<T>(B, (size_t)ldb * nrhs, &b, ldb))     \
       return CUSOLVER_STATUS_EXECUTION_FAILED;                                                 \
@@ -480,9 +383,15 @@ VGPU_POTRF(D, double)
     return CUSOLVER_STATUS_SUCCESS;                                                             \
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##getrf(cusolverDnHandle_t h, int m, int n, T* A,   \
-                                                    int lda, T*, int* devIpiv, int* info) {     \
+                                                    int lda, T* unused5, int* devIpiv, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##getrf, h, m, n, A, lda, unused5, devIpiv, info);     \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
-    if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;           \
+    if (m < 0 || n < 0) return CUSOLVER_STATUS_INVALID_VALUE;                                   \
+    /* A short lda is LAPACK's argument 4 in info, and the call succeeds (an RTX 3060). */     \
+    if (lda < std::max(1, m)) {                                                                 \
+      set_info(info, -4);                                                                       \
+      return CUSOLVER_STATUS_SUCCESS;                                                           \
+    }                                                                                           \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<int> ipiv;                                                                      \
@@ -496,8 +405,14 @@ VGPU_POTRF(D, double)
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##getrs(                                            \
       cusolverDnHandle_t h, cublasOperation_t trans, int n, int nrhs, const T* A, int lda,      \
-      const int* devIpiv, T* B, int ldb, int* info) {                                           \
+      const int* devIpiv, T* B, int ldb, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##getrs, h, trans, n, nrhs, A, lda, devIpiv, B, ldb, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
+    /* Refused without touching info, as an RTX 3060's cuSOLVER does; nothing to solve is a success. */ \
+    if ((trans != CUBLAS_OP_N && trans != CUBLAS_OP_T && trans != CUBLAS_OP_C) || n < 0 ||      \
+        nrhs < 0 || lda < std::max(1, n) || ldb < std::max(1, n))                               \
+      return CUSOLVER_STATUS_INVALID_VALUE;                                                     \
+    if (n == 0 || nrhs == 0) return CUSOLVER_STATUS_SUCCESS;                                    \
     Mat a, b;                                                                                   \
     if (!load<T>(A, (size_t)lda * n, &a, lda) || !load<T>(B, (size_t)ldb * nrhs, &b, ldb))      \
       return CUSOLVER_STATUS_EXECUTION_FAILED;                                                  \
@@ -533,7 +448,8 @@ VGPU_GETRF(D, double)
     return CUSOLVER_STATUS_SUCCESS;                                                             \
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##geqrf(cusolverDnHandle_t h, int m, int n, T* A,   \
-                                                    int lda, T* tau, T*, int, int* info) {      \
+                                                    int lda, T* tau, T* unused6, int unused7, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##geqrf, h, m, n, A, lda, tau, unused6, unused7, info);      \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;           \
     Mat a;                                                                                      \
@@ -551,8 +467,9 @@ VGPU_GETRF(D, double)
     return CUSOLVER_STATUS_SUCCESS;                                                             \
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##orgqr(cusolverDnHandle_t h, int m, int n, int k,  \
-                                                    T* A, int lda, const T* tau, T*, int,       \
-                                                    int* info) {                                \
+                                                    T* A, int lda, const T* tau, T* unused7, int unused8,       \
+                                                    int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##orgqr, h, m, n, k, A, lda, tau, unused7, unused8, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
@@ -571,7 +488,8 @@ VGPU_GETRF(D, double)
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##ormqr(                                            \
       cusolverDnHandle_t h, cublasSideMode_t side, cublasOperation_t trans, int m, int n, int k, \
-      const T* A, int lda, const T* tau, T* C, int ldc, T*, int, int* info) {                   \
+      const T* A, int lda, const T* tau, T* C, int ldc, T* unused11, int unused12, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##ormqr, h, side, trans, m, n, k, A, lda, tau, C, ldc, unused11, unused12, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
     const int arows = side == CUBLAS_SIDE_LEFT ? m : n;                                         \
     Mat a, c, t;                                                                                \
@@ -598,9 +516,14 @@ VGPU_GEQRF(D, double)
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##syevd(                                            \
       cusolverDnHandle_t h, cusolverEigMode_t jobz, cublasFillMode_t uplo, int n, T* A, int lda, \
-      T* W, T*, int, int* info) {                                                               \
+      T* W, T* unused7, int unused8, int* info) { \
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##syevd, h, jobz, uplo, n, A, lda, W, unused7, unused8, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
-    if (n < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                    \
+    if (const cusolverStatus_t bad = refuse(info, {{jobz != CUSOLVER_EIG_MODE_NOVECTOR &&       \
+                                                        jobz != CUSOLVER_EIG_MODE_VECTOR, -1}, \
+                                                   {!known_uplo(uplo), -2}, {n < 0, -3},       \
+                                                   {lda < std::max(1, n), -5}}))               \
+      return bad;                                                                               \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     /* Only one triangle is meaningful; mirror it so the solver sees a full     \
@@ -612,7 +535,7 @@ VGPU_GEQRF(D, double)
         full[(size_t)c * n + r] = take ? a(r, c) : a(c, r);                                     \
       }                                                                                         \
     std::vector<double> w, v;                                                                   \
-    syev(full, n, &w, &v);                                                                      \
+    syev(full, n, &w, &v, jobz == CUSOLVER_EIG_MODE_VECTOR);                                    \
     set_info(info, 0);                                                                          \
     if (!save<T>(W, w)) return CUSOLVER_STATUS_EXECUTION_FAILED;                                \
     if (jobz == CUSOLVER_EIG_MODE_VECTOR) {                                                     \
@@ -636,21 +559,44 @@ VGPU_SYEVD(D, double)
   }                                                                                             \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##gesvd(                                            \
       cusolverDnHandle_t h, signed char jobu, signed char jobvt, int m, int n, T* A, int lda,   \
-      T* S, T* U, int ldu, T* VT, int ldvt, T*, int, T*, int* info) {                           \
+      T* S, T* U, int ldu, T* VT, int ldvt, T* unused12, int unused13, T* unused14, int* info) { \
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##gesvd, h, jobu, jobvt, m, n, A, lda, S, U, ldu, VT, ldvt, unused12, unused13, unused14, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
-    /* Hardware's gesvd requires m >= n; say so rather than inventing an answer. */             \
-    if (m < n) return CUSOLVER_STATUS_NOT_SUPPORTED;                                            \
-    if (jobu == 'O' || jobvt == 'O') return CUSOLVER_STATUS_NOT_SUPPORTED;                      \
+    /* LAPACK's jobs, upper case only, and not both 'O' (an RTX 3060: info -1 or -2). */        \
+    const auto job = [](signed char j) { return j == 'A' || j == 'S' || j == 'O' || j == 'N'; }; \
+    if (const cusolverStatus_t bad = refuse(info, {{!job(jobu), -1},                            \
+                                                   {!job(jobvt) || (jobu == 'O' && jobvt == 'O'), -2}})) \
+      return bad;                                                                               \
+    /* cuSOLVER's gesvd requires m >= n: an invalid value, with info 0, as on an RTX 3060. */   \
+    if (m < n) {                                                                                \
+      set_info(info, 0);                                                                        \
+      return CUSOLVER_STATUS_INVALID_VALUE;                                                     \
+    }                                                                                           \
+    if (const cusolverStatus_t bad = refuse(info, {{n < 0, -4}, {lda < std::max(1, m), -6}}))   \
+      return bad;                                                                               \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<double> packed((size_t)m * n);                                                  \
     for (int c = 0; c < n; ++c)                                                                 \
       for (int r = 0; r < m; ++r) packed[(size_t)c * m + r] = a(r, c);                          \
     std::vector<double> s, v;                                                                   \
-    svd(packed, m, n, &s, &v);                                                                  \
+    svd(packed, m, n, &s, &v, jobvt == 'O' || (VT && jobvt != 'N'));                            \
     set_info(info, 0);                                                                          \
     if (!save<T>(S, s)) return CUSOLVER_STATUS_EXECUTION_FAILED;                                \
-    if (U && jobu != 'N') {                                                                     \
+    /* jobu 'O': the n left vectors overwrite A's columns; jobvt 'O': V^T overwrites A's first \
+       n rows. Nothing else of A is defined afterwards, as LAPACK says. */                      \
+    if (jobu == 'O' || jobvt == 'O') {                                                          \
+      Mat out;                                                                                  \
+      out.v.assign((size_t)lda * n, 0.0);                                                       \
+      for (int c = 0; c < n; ++c) {                                                             \
+        const double sc = s[c] > 0 ? 1.0 / s[c] : 0.0;                                          \
+        for (int r = 0; r < m; ++r)                                                             \
+          out.v[(size_t)c * lda + r] = jobu == 'O' ? packed[(size_t)c * m + r] * sc             \
+                                                   : r < n ? v[(size_t)r * n + c] : 0.0;        \
+      }                                                                                         \
+      if (!save<T>(A, out.v)) return CUSOLVER_STATUS_EXECUTION_FAILED;                          \
+    }                                                                                           \
+    if (U && jobu != 'N' && jobu != 'O') {                                                      \
       const int ucols = jobu == 'A' ? m : n;                                                    \
       std::vector<double> u((size_t)ldu * ucols, 0.0);                                          \
       for (int c = 0; c < std::min(n, ucols); ++c) {                                            \
@@ -659,7 +605,7 @@ VGPU_SYEVD(D, double)
       }                                                                                         \
       if (!save<T>(U, u)) return CUSOLVER_STATUS_EXECUTION_FAILED;                              \
     }                                                                                           \
-    if (VT && jobvt != 'N') {                                                                   \
+    if (VT && jobvt != 'N' && jobvt != 'O') {                                                   \
       const int vrows = jobvt == 'A' ? n : n;                                                   \
       std::vector<double> vt((size_t)ldvt * n, 0.0);                                            \
       for (int c = 0; c < n; ++c)                                                               \
@@ -739,14 +685,22 @@ void complete_basis(std::vector<double>& Q, int m, int k) {
 // values, descending), U (m x ucols) and V (n x vcols), each column-major and
 // packed, with ucols/vcols = k (economy) or m/n (full). A zero singular value's
 // vector, and every column past k, completes an orthonormal basis.
+// With vectors false only S is made (and U and V come back empty): the rotations do not depend on the vectors, and the basis
+// completion is only for them.
 void svd_any(const Mat& a, int m, int n, bool full, std::vector<double>* S, std::vector<double>* U,
-             std::vector<double>* V) {
+             std::vector<double>* V, bool vectors = true) {
   const bool wide = m < n;
   const int r = wide ? n : m, c = wide ? m : n;   // factor the tall one: r >= c
   std::vector<double> t((size_t)r * c), s, v;
   for (int j = 0; j < c; ++j)
     for (int i = 0; i < r; ++i) t[(size_t)j * r + i] = wide ? a(j, i) : a(i, j);
-  svd(t, r, c, &s, &v);   // t becomes (left vectors x s), v is c x c
+  svd(t, r, c, &s, &v, vectors);   // t becomes (left vectors x s), v is c x c
+  if (!vectors) {
+    S->assign(s.begin(), s.begin() + c);
+    U->clear();
+    V->clear();
+    return;
+  }
   std::vector<double> L((size_t)r * r, 0.0), R((size_t)c * c, 0.0);
   int good = 0;
   for (int j = 0; j < c; ++j) {
@@ -802,7 +756,7 @@ cusolverStatus_t eig_into(void* A, int64_t n, int64_t lda, void* W, cusolverEigM
   Mat a;
   if (!load<T>(A, (size_t)lda * n, &a, (int)lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;
   std::vector<double> full = symmetric(a, (int)n, uplo), w, v;
-  syev(full, (int)n, &w, &v);
+  syev(full, (int)n, &w, &v, jobz == CUSOLVER_EIG_MODE_VECTOR);
   set_info(info, 0);
   if (!save<T>(W, w)) return CUSOLVER_STATUS_EXECUTION_FAILED;
   if (jobz == CUSOLVER_EIG_MODE_VECTOR) {
@@ -819,7 +773,7 @@ cusolverStatus_t svd_into(cusolverEigMode_t jobz, bool full, int m, int n, const
   Mat a;
   if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;
   std::vector<double> s, u, v;
-  svd_any(a, m, n, full, &s, &u, &v);
+  svd_any(a, m, n, full, &s, &u, &v, jobz == CUSOLVER_EIG_MODE_VECTOR);
   set_info(info, 0);
   if (!save<T>(S, s)) return CUSOLVER_STATUS_EXECUTION_FAILED;
   if (jobz == CUSOLVER_EIG_MODE_VECTOR) {
@@ -852,9 +806,14 @@ VGPU_EXPORT cusolverStatus_t cusolverDnDestroyParams(cusolverDnParams_t p) {
   delete reinterpret_cast<Params*>(p);
   return CUSOLVER_STATUS_SUCCESS;
 }
-// One algorithm each here, so the choice has nothing to select.
-VGPU_EXPORT cusolverStatus_t cusolverDnSetAdvOptions(cusolverDnParams_t p, cusolverDnFunction_t, cusolverAlgMode_t) {
-  return known(p) ? CUSOLVER_STATUS_SUCCESS : CUSOLVER_STATUS_INVALID_VALUE;
+// One algorithm each here, so the choice has nothing to select. The functions are GETRF and POTRF and the algorithms
+// ALG_0..ALG_2; anything else is an invalid value (an RTX 3060's cuSOLVER 13.0).
+VGPU_EXPORT cusolverStatus_t cusolverDnSetAdvOptions(cusolverDnParams_t p, cusolverDnFunction_t fn, cusolverAlgMode_t alg) {
+  if (!known(p)) return CUSOLVER_STATUS_INVALID_VALUE;
+  if ((fn != CUSOLVERDN_GETRF && fn != CUSOLVERDN_POTRF) ||
+      (alg != CUSOLVER_ALG_0 && alg != CUSOLVER_ALG_1 && alg != CUSOLVER_ALG_2))
+    return CUSOLVER_STATUS_INVALID_VALUE;
+  return CUSOLVER_STATUS_SUCCESS;
 }
 
 static size_t x_workspace(int64_t n) { return (size_t)std::max<int64_t>(1, n) * 64 * sizeof(double); }
@@ -867,9 +826,10 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf_bufferSize(cusolverDnHandle_t h, c
   if (host) *host = 0;
   return CUSOLVER_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf(cusolverDnHandle_t h, cusolverDnParams_t, cublasFillMode_t uplo,
-                                              int64_t n, cudaDataType type, void* A, int64_t lda, cudaDataType, void*,
-                                              size_t, void*, size_t, int* info) {
+VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf(cusolverDnHandle_t h, cusolverDnParams_t unused1, cublasFillMode_t uplo,
+                                              int64_t n, cudaDataType type, void* A, int64_t lda, cudaDataType unused7, void* unused8,
+                                              size_t unused9, void* unused10, size_t unused11, int* info) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXpotrf, h, unused1, uplo, n, type, A, lda, unused7, unused8, unused9, unused10, unused11, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (n < 0 || lda < std::max<int64_t>(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;
   if (is_complex(type))
@@ -880,15 +840,16 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf(cusolverDnHandle_t h, cusolverDnPa
     using T = decltype(t);
     Mat a;
     if (!load<T>(A, (size_t)lda * n, &a, (int)lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;
-    const int rc = potrf(a, (int)n, uplo == CUBLAS_FILL_MODE_LOWER);
+    const int rc = potrf_as_card(a, (int)n, uplo == CUBLAS_FILL_MODE_LOWER);
     set_info(info, rc);
-    if (rc == 0 && !save<T>(A, a.v)) return CUSOLVER_STATUS_EXECUTION_FAILED;
+    if (!save<T>(A, a.v)) return CUSOLVER_STATUS_EXECUTION_FAILED;
     return CUSOLVER_STATUS_SUCCESS;
   });
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXpotrs(cusolverDnHandle_t h, cusolverDnParams_t, cublasFillMode_t uplo,
+VGPU_EXPORT cusolverStatus_t cusolverDnXpotrs(cusolverDnHandle_t h, cusolverDnParams_t unused1, cublasFillMode_t uplo,
                                               int64_t n, int64_t nrhs, cudaDataType ta, const void* A, int64_t lda,
                                               cudaDataType tb, void* B, int64_t ldb, int* info) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXpotrs, h, unused1, uplo, n, nrhs, ta, A, lda, tb, B, ldb, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (ta != tb) return CUSOLVER_STATUS_NOT_SUPPORTED;
   if (is_complex(ta))
@@ -920,9 +881,10 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgeqrf_bufferSize(cusolverDnHandle_t h, c
   if (host) *host = 0;
   return CUSOLVER_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXgeqrf(cusolverDnHandle_t h, cusolverDnParams_t, int64_t m, int64_t n,
+VGPU_EXPORT cusolverStatus_t cusolverDnXgeqrf(cusolverDnHandle_t h, cusolverDnParams_t unused1, int64_t m, int64_t n,
                                               cudaDataType ta, void* A, int64_t lda, cudaDataType ttau, void* tau,
-                                              cudaDataType, void*, size_t, void*, size_t, int* info) {
+                                              cudaDataType unused9, void* unused10, size_t unused11, void* unused12, size_t unused13, int* info) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXgeqrf, h, unused1, m, n, ta, A, lda, ttau, tau, unused9, unused10, unused11, unused12, unused13, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (m < 0 || n < 0 || lda < std::max<int64_t>(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;
   if (ta != ttau) return CUSOLVER_STATUS_NOT_SUPPORTED;
@@ -949,10 +911,11 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevd_bufferSize(cusolverDnHandle_t h, c
   if (host) *host = 0;
   return CUSOLVER_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXsyevd(cusolverDnHandle_t h, cusolverDnParams_t, cusolverEigMode_t jobz,
+VGPU_EXPORT cusolverStatus_t cusolverDnXsyevd(cusolverDnHandle_t h, cusolverDnParams_t unused1, cusolverEigMode_t jobz,
                                               cublasFillMode_t uplo, int64_t n, cudaDataType ta, void* A, int64_t lda,
-                                              cudaDataType tw, void* W, cudaDataType, void*, size_t, void*, size_t,
+                                              cudaDataType tw, void* W, cudaDataType unused10, void* unused11, size_t unused12, void* unused13, size_t unused14,
                                               int* info) {
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDnXsyevd, h, unused1, jobz, uplo, n, ta, A, lda, tw, W, unused10, unused11, unused12, unused13, unused14, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (n < 0 || lda < std::max<int64_t>(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;
   // A complex (Hermitian) matrix has real eigenvalues, of its precision.
@@ -1002,8 +965,9 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
     return CUSOLVER_STATUS_SUCCESS;                                                                                  \
   }                                                                                                                  \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##gesvdj(cusolverDnHandle_t h, cusolverEigMode_t jobz, int econ, int m,  \
-                                                     int n, T* A, int lda, T* S, T* U, int ldu, T* V, int ldv, T*,   \
-                                                     int, int* info, gesvdjInfo_t jp) {                              \
+                                                     int n, T* A, int lda, T* S, T* U, int ldu, T* V, int ldv, T* unused12,   \
+                                                     int unused13, int* info, gesvdjInfo_t jp) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##gesvdj, h, jobz, econ, m, n, A, lda, S, U, ldu, V, ldv, unused12, unused13, info, jp); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                                \
     const cusolverStatus_t st = svd_into<T>(jobz, !econ, m, n, A, lda, S, U, ldu, V, ldv, info);                     \
@@ -1020,7 +984,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   /* Each matrix at A + b * lda * n; full U (m x m) and V (n x n) per matrix, as the batched form computes. */     \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##gesvdjBatched(cusolverDnHandle_t h, cusolverEigMode_t jobz, int m,     \
                                                             int n, T* A, int lda, T* S, T* U, int ldu, T* V, int ldv, \
-                                                            T*, int, int* info, gesvdjInfo_t jp, int batch) {        \
+                                                            T* unused11, int unused12, int* info, gesvdjInfo_t jp, int batch) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##gesvdjBatched, h, jobz, m, n, A, lda, S, U, ldu, V, ldv, unused11, unused12, info, jp, batch);        \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < 0 || n < 0 || batch < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                   \
     jacobi_note(jp, true);                                                                                           \
@@ -1044,15 +1009,16 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
      decomposition here is not approximate. */                                                                      \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##gesvdaStridedBatched(                                                  \
       cusolverDnHandle_t h, cusolverEigMode_t jobz, int rank, int m, int n, const T* A, int lda, long long sA, T* S, \
-      long long sS, T* U, int ldu, long long sU, T* V, int ldv, long long sV, T*, int, int* info, double* nrm,       \
-      int batch) {                                                                                                   \
+      long long sS, T* U, int ldu, long long sU, T* V, int ldv, long long sV, T* unused16, int unused17, int* info, double* nrm,       \
+      int batch) { \
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##gesvdaStridedBatched, h, jobz, rank, m, n, A, lda, sA, S, sS, U, ldu, sU, V, ldv, sV, unused16, unused17, info, nrm, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < n || rank < 1 || rank > n) return CUSOLVER_STATUS_INVALID_VALUE;                                         \
     for (int b = 0; b < batch; ++b) {                                                                                \
       Mat a;                                                                                                         \
       if (!load<T>(A + b * sA, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;                   \
       std::vector<double> s, u, v;                                                                                   \
-      svd_any(a, m, n, false, &s, &u, &v);                                                                           \
+      svd_any(a, m, n, false, &s, &u, &v, jobz == CUSOLVER_EIG_MODE_VECTOR);                                         \
       s.resize(rank);                                                                                                \
       if (!save<T>(S + b * sS, s)) return CUSOLVER_STATUS_EXECUTION_FAILED;                                          \
       if (jobz == CUSOLVER_EIG_MODE_VECTOR) {                                                                        \
@@ -1072,8 +1038,9 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
     return CUSOLVER_STATUS_SUCCESS;                                                                                  \
   }                                                                                                                  \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##syevj(cusolverDnHandle_t h, cusolverEigMode_t jobz,                    \
-                                                    cublasFillMode_t uplo, int n, T* A, int lda, T* W, T*, int,      \
-                                                    int* info, syevjInfo_t jp) {                                     \
+                                                    cublasFillMode_t uplo, int n, T* A, int lda, T* W, T* unused7, int unused8,      \
+                                                    int* info, syevjInfo_t jp) { \
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##syevj, h, jobz, uplo, n, A, lda, W, unused7, unused8, info, jp); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (n < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                                         \
     const cusolverStatus_t st = eig_into<T>(A, n, lda, W, jobz, uplo, info);                                         \
@@ -1088,8 +1055,9 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
     return CUSOLVER_STATUS_SUCCESS;                                                                                  \
   }                                                                                                                  \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##syevjBatched(cusolverDnHandle_t h, cusolverEigMode_t jobz,             \
-                                                           cublasFillMode_t uplo, int n, T* A, int lda, T* W, T*,    \
-                                                           int, int* info, syevjInfo_t jp, int batch) {              \
+                                                           cublasFillMode_t uplo, int n, T* A, int lda, T* W, T* unused7,    \
+                                                           int unused8, int* info, syevjInfo_t jp, int batch) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##syevjBatched, h, jobz, uplo, n, A, lda, W, unused7, unused8, info, jp, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (n < 0 || batch < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                            \
     jacobi_note(jp, true);                                                                                           \
@@ -1102,7 +1070,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   }                                                                                                                  \
   /* Batched Cholesky: arrays of device pointers, one matrix each. */                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrfBatched(cusolverDnHandle_t h, cublasFillMode_t uplo, int n,       \
-                                                           T* Aarray[], int lda, int* infos, int batch) {            \
+                                                           T* Aarray[], int lda, int* infos, int batch) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrfBatched, h, uplo, n, Aarray, lda, infos, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (n < 0 || batch < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                            \
     const auto ptrs = pointers<T>(Aarray, batch);                                                                    \
@@ -1117,7 +1086,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   }                                                                                                                  \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrsBatched(cusolverDnHandle_t h, cublasFillMode_t uplo, int n,       \
                                                            int nrhs, T* Aarray[], int lda, T* Barray[], int ldb,     \
-                                                           int* info, int batch) {                                   \
+                                                           int* info, int batch) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrsBatched, h, uplo, n, nrhs, Aarray, lda, Barray, ldb, info, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (nrhs != 1) return CUSOLVER_STATUS_INVALID_VALUE; /* cuSOLVER supports one right-hand side here */           \
     const auto pa = pointers<T>(Aarray, batch), pb = pointers<T>(Barray, batch);                                     \
@@ -1169,10 +1139,11 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched_bufferSize(cusolverDnHandle_
   if (host) *host = 0;
   return CUSOLVER_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched(cusolverDnHandle_t h, cusolverDnParams_t, cusolverEigMode_t jobz,
+VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched(cusolverDnHandle_t h, cusolverDnParams_t unused1, cusolverEigMode_t jobz,
                                                     cublasFillMode_t uplo, int64_t n, cudaDataType ta, void* A,
-                                                    int64_t lda, cudaDataType tw, void* W, cudaDataType, void*,
-                                                    size_t, void*, size_t, int* info, int64_t batch) {
+                                                    int64_t lda, cudaDataType tw, void* W, cudaDataType unused10, void* unused11,
+                                                    size_t unused12, void* unused13, size_t unused14, int* info, int64_t batch) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXsyevBatched, h, unused1, jobz, uplo, n, ta, A, lda, tw, W, unused10, unused11, unused12, unused13, unused14, info, batch);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (n < 0 || batch < 0 || lda < std::max<int64_t>(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;
   if (is_complex(ta)) {
@@ -1609,11 +1580,12 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgeev_bufferSize(cusolverDnHandle_t h, cu
   if (host) *host = x_workspace(n);
   return CUSOLVER_STATUS_SUCCESS;
 }
-VGPU_EXPORT cusolverStatus_t cusolverDnXgeev(cusolverDnHandle_t h, cusolverDnParams_t, cusolverEigMode_t jobvl,
+VGPU_EXPORT cusolverStatus_t cusolverDnXgeev(cusolverDnHandle_t h, cusolverDnParams_t unused1, cusolverEigMode_t jobvl,
                                              cusolverEigMode_t jobvr, int64_t n, cudaDataType ta, void* A, int64_t lda,
-                                             cudaDataType tw, void* W, cudaDataType tvl, void*, int64_t ldvl,
-                                             cudaDataType tvr, void* VR, int64_t ldvr, cudaDataType tc, void*, size_t,
-                                             void*, size_t, int* info) {
+                                             cudaDataType tw, void* W, cudaDataType tvl, void* unused11, int64_t ldvl,
+                                             cudaDataType tvr, void* VR, int64_t ldvr, cudaDataType tc, void* unused17, size_t unused18,
+                                             void* unused19, size_t unused20, int* info) {
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDnXgeev, h, unused1, jobvl, jobvr, n, ta, A, lda, tw, W, tvl, unused11, ldvl, tvr, VR, ldvr, tc, unused17, unused18, unused19, unused20, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (!geev_types_ok(ta, tw, tvl, tvr, tc)) return CUSOLVER_STATUS_INVALID_VALUE;
   // A bad size, or left vectors, which NVIDIA's computes none of: INTERNAL_ERROR, info untouched.
@@ -1832,7 +1804,8 @@ template <class T> cusolverStatus_t laswp(cusolverDnHandle_t h, int n, T* A, int
     return CUSOLVER_STATUS_SUCCESS;                                                                               \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##sytrf(cusolverDnHandle_t h, cublasFillMode_t uplo, int n, T* A,     \
-                                                    int lda, int* ipiv, T*, int, int* info) {                    \
+                                                    int lda, int* ipiv, T* unused6, int unused7, int* info) { \
+  VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##sytrf, h, uplo, n, A, lda, ipiv, unused6, unused7, info); \
     return sytrf<T>(h, uplo, n, A, lda, ipiv, info);                                                              \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##sytri_bufferSize(cusolverDnHandle_t h, cublasFillMode_t uplo, int n, \
@@ -1843,11 +1816,13 @@ template <class T> cusolverStatus_t laswp(cusolverDnHandle_t h, int n, T* A, int
     return CUSOLVER_STATUS_SUCCESS;                                                                               \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##sytri(cusolverDnHandle_t h, cublasFillMode_t uplo, int n, T* A,     \
-                                                    int lda, const int* ipiv, T*, int, int* info) {              \
+                                                    int lda, const int* ipiv, T* unused6, int unused7, int* info) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##sytri, h, uplo, n, A, lda, ipiv, unused6, unused7, info); \
     return sytri<T>(h, uplo, n, A, lda, ipiv, info);                                                              \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##laswp(cusolverDnHandle_t h, int n, T* A, int lda, int k1, int k2,   \
-                                                    const int* ipiv, int incx) {                                 \
+                                                    const int* ipiv, int incx) { \
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##laswp, h, n, A, lda, k1, k2, ipiv, incx); \
     return laswp<T>(h, n, A, lda, k1, k2, ipiv, incx);                                                            \
   }
 VGPU_SYTRF(S, float)
@@ -1869,8 +1844,9 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsytrs_bufferSize(cusolverDnHandle_t h, c
 }
 VGPU_EXPORT cusolverStatus_t cusolverDnXsytrs(cusolverDnHandle_t h, cublasFillMode_t uplo, int64_t n, int64_t nrhs,
                                               cudaDataType ta, const void* A, int64_t lda, const int64_t* ipiv,
-                                              cudaDataType tb, void* B, int64_t ldb, void*, size_t, void*, size_t,
+                                              cudaDataType tb, void* B, int64_t ldb, void* unused11, size_t unused12, void* unused13, size_t unused14,
                                               int* info) {
+  VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXsytrs, h, uplo, n, nrhs, ta, A, lda, ipiv, tb, B, ldb, unused11, unused12, unused13, unused14, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (!uplo_ok(uplo) || n < 0 || nrhs < 0 || lda < std::max<int64_t>(1, n) || ldb < std::max<int64_t>(1, n) ||
       n > INT32_MAX || lda > INT32_MAX || ldb > INT32_MAX || nrhs > INT32_MAX)

@@ -45,14 +45,117 @@ defaults:
   run:
     shell: bash
 
+env:
+  # CUDA 13 packages from NVIDIA's repository: the compiler and the headers
+  # of every library the simulator stands in for.
+  CUDA13_PACKAGES: >-
+    cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0
+    cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0
+    libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0
+
 jobs:
   # The toolchain images (.github/ci-image), found by ci-image-ref.yml.
   image:
     uses: ./.github/workflows/ci-image-ref.yml
 
+  # The simulator, once per CUDA version, for every machine of that version below. Until 2026-12 each of the
+  # eighteen machines built it itself: 14 minutes at the median of a 19-minute job, the same build eighteen times
+  # (2026-12-09..13, docs/ci/ci-review.md). Built without the repository's tests (VGPU_BUILD_TESTS=OFF: the libraries, the
+  # shims and vgpu, all the workloads use) and packed with the paths it was built at, which are the same in every job
+  # of the same image.
+  build:
+    name: build the simulator, CUDA ${{ matrix.cuda }}
+    needs: image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.cuda == '12.0' && needs.image.outputs.cuda12_0 || needs.image.outputs.cuda13_0 }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        cuda: ['12.0', '13.0']
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: pantheonsim
+      - uses: ./pantheonsim/.github/actions/pr-guard
+
+      - name: Install CUDA ${{ matrix.cuda }}
+        if: ${{ !job.container.id }}
+        # From the checkout, where scripts/ is (the job checks out into pantheonsim/).
+        working-directory: pantheonsim
+        env:
+          CUDA: ${{ matrix.cuda }}
+        run: |
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
+          if [[ "$CUDA" == 12.0 ]]; then
+            # Ubuntu's own toolkit. Its nvcc rejects GCC 13's headers, so it
+            # compiles with GCC 12.
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
+            echo "NVCC_PREPEND_FLAGS=-ccbin g++-12" >> "$GITHUB_ENV"
+          else
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
+            wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+            sudo dpkg -i /tmp/keyring.deb
+            [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+            scripts/apt-retry.sh update -qq
+            read -ra packages <<<"$CUDA13_PACKAGES"
+            scripts/apt-retry.sh install -y -qq --no-install-recommends "${packages[@]}"
+            echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
+            echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
+          fi
+
+      # Compile cache (.github/actions/ccache): the library's objects from main's last build with this toolchain
+      # (ci.yml's keys: cuda12-release for 12.0, cuda13-release for 13.0, the same flags).
+      - name: Compile cache
+        id: ccache
+        uses: ./pantheonsim/.github/actions/ccache
+        with:
+          key: ${{ matrix.cuda == '12.0' && 'cuda12-release' || 'cuda13-release' }}
+
+      - name: Build VirtualGPU
+        working-directory: pantheonsim
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+        run: |
+          nvcc --version | tail -2
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVGPU_BUILD_TESTS=OFF
+          cmake --build build -j"$(ci/jobs.sh -p release)"
+          ls build/shim/libcudart.so.*
+
+      # Read-only: ci.yml's full builds (with the tests) write these keys; a build without the tests would leave
+      # the next pull request's SASS and workloads jobs to compile every test again.
+      - name: Compile cache statistics
+        if: always()
+        uses: ./pantheonsim/.github/actions/ccache-save
+        with:
+          key: ${{ matrix.cuda == '12.0' && 'cuda12-release' || 'cuda13-release' }}
+          save: 'false'
+
+      # One tar, so the shims' symbolic links and modes survive (an artifact keeps neither). The object files are
+      # what the build was made from, not what the workloads load. In the workspace, not the runner's temp directory:
+      # the runner.temp expression names the host's path, which a step in the container does not see.
+      - name: Pack the build
+        run: |
+          tar -C "$GITHUB_WORKSPACE/pantheonsim" -cf "$GITHUB_WORKSPACE/sim-build.tar" \
+            --exclude='build/CMakeFiles' --exclude='*.o' build
+          ls -lh "$GITHUB_WORKSPACE/sim-build.tar"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sim-build-cuda${{ matrix.cuda }}
+          path: sim-build.tar
+          retention-days: 1
+          if-no-files-found: error
+
   machine:
     name: ${{ matrix.count }} x ${{ matrix.gpu }}, CUDA ${{ matrix.cuda }}
-    needs: image
+    needs: [image, build]
     runs-on: ubuntu-24.04
     # The CUDA version's toolchain image, or (empty) the runner itself with
     # the install step below.
@@ -68,15 +171,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every NVIDIA profile the simulator carries (the coverage job below
-        # fails when one is added without a row here). The Makefile builds for
-        # the architecture nvidia-smi reports, and profiles that share an
-        # architecture still differ in memory, device identity and what
-        # nvidia-smi and NVML report. CUDA 12.0 and 13.0 alternate across each
-        # architecture, and counts above one take all_reduce and p2p_thrasher
-        # down their real multi-GPU paths.
+        # One machine per compute capability, on the CUDA versions and GPU counts that
+        # take different code paths, not one per profile. The Makefile builds for the
+        # architecture nvidia-smi reports, so cards that share one build and run the
+        # same code; what differs between them (memory, device identity, what
+        # nvidia-smi and NVML report) is data, which the unit and e2e tests check on
+        # EVERY profile (e2e_device_attributes, memory_totals) in minutes, not in
+        # a twenty-minute workload run each. CUDA 12.0 and 13.0 alternate across the
+        # architectures that both can build, and counts above one take all_reduce and
+        # p2p_thrasher down their real multi-GPU paths. The coverage job below fails
+        # when a compute capability has no row. A profile no toolchain here can build
+        # for is listed in a "# not-run nvidia/<name>: reason" line instead; the
+        # coverage job accepts exactly those, and the summary counts the rows.
         include:
           - { key: t4-x1-cuda12.0,    gpu: nvidia/t4,          count: 1, cuda: '12.0' }  # Turing 7.5
+          - { key: v100-x1-cuda12.0,  gpu: nvidia/v100,        count: 1, cuda: '12.0' }  # Volta 7.0; CUDA 13 cannot build for sm_70
           - { key: a100-x1-cuda12.0,  gpu: nvidia/a100,        count: 1, cuda: '12.0' }  # Ampere 8.0
           - { key: a10-x2-cuda12.0,   gpu: nvidia/a10,         count: 2, cuda: '12.0' }  # Ampere 8.6
           - { key: l4-x1-cuda13.0,    gpu: nvidia/l4,          count: 1, cuda: '13.0' }  # Ada 8.9
@@ -84,25 +193,25 @@ jobs:
           - { key: gh200-x1-cuda13.0, gpu: nvidia/gh200-480gb, count: 1, cuda: '13.0' }  # Grace Hopper
           - { key: b200-x2-cuda13.0,  gpu: nvidia/b200,        count: 2, cuda: '13.0' }  # Blackwell 10.0, CUDA 12.8+
           - { key: l40s-x1-cuda12.0,  gpu: nvidia/l40s,        count: 1, cuda: '12.0' }  # Ada 8.9
-          - { key: rtx3060-x1-cuda12.0, gpu: nvidia/rtx3060,   count: 1, cuda: '12.0' }  # Ampere 8.6, consumer
           - { key: rtx3080ti-x1-cuda13.0, gpu: nvidia/rtx3080ti, count: 1, cuda: '13.0' }  # Ampere 8.6, the measured card
-          - { key: a10g-x1-cuda13.0,  gpu: nvidia/a10g,        count: 1, cuda: '13.0' }  # Ampere 8.6
           - { key: a100-40gb-x2-cuda13.0, gpu: nvidia/a100-sxm4-40gb, count: 2, cuda: '13.0' }  # Ampere 8.0
-          - { key: h100-pcie-x1-cuda12.0, gpu: nvidia/h100-pcie, count: 1, cuda: '12.0' }  # Hopper 9.0 on CUDA 12
           - { key: h200-x4-cuda13.0,  gpu: nvidia/h200,        count: 4, cuda: '13.0' }  # Hopper 9.0
           - { key: rtx5090-x1-cuda13.0, gpu: nvidia/rtx5090,   count: 1, cuda: '13.0' }  # Blackwell 12.0, consumer; CUDA 12.8+
           - { key: b300-x1-cuda13.0,  gpu: nvidia/b300,        count: 1, cuda: '13.0' }  # Blackwell Ultra 10.3; CUDA 12.9+
-    env:
-      # CUDA 13 packages from NVIDIA's repository: the compiler and the headers
-      # of every library the simulator stands in for.
-      CUDA13_PACKAGES: >-
-        cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-nvml-dev-13-0 cuda-cupti-dev-13-0
-        cuda-nvrtc-dev-13-0 libcublas-dev-13-0 libcufft-dev-13-0 libcurand-dev-13-0
-        libcusparse-dev-13-0 libnvjpeg-dev-13-0 libcusolver-dev-13-0 libnpp-dev-13-0
+          - { key: rtx2080ti-x1-cuda13.0, gpu: nvidia/rtx2080ti, count: 1, cuda: '13.0' }  # Turing 7.5, consumer
+          - { key: h100-nvl-x2-cuda12.0, gpu: nvidia/h100-nvl, count: 2, cuda: '12.0' }  # Hopper 9.0, two NVLink-bridged cards
+          - { key: gb10-x1-cuda13.0, gpu: nvidia/gb10, count: 1, cuda: '13.0' }  # Blackwell 12.1, unified memory; CUDA 12.9+
+          - { key: thor-x1-cuda13.0, gpu: nvidia/thor, count: 1, cuda: '13.0' }  # Blackwell 11.0, Jetson Thor; CUDA 13.0+
+          # not-run nvidia/vr200: Rubin is compute capability 10.7, which needs CUDA 13.4 (the
+          # profile cites its release notes); the CUDA 13.0 toolchain image cannot compile
+          # for sm_107, so every workload fails to build. Give it a row, on a 13.4 image,
+          # and delete this line when the toolchain image moves to 13.4 or later.
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
         with:
           path: pantheonsim
+      - uses: ./pantheonsim/.github/actions/pr-guard
 
       - uses: actions/checkout@v4
         with:
@@ -112,33 +221,40 @@ jobs:
 
       - name: Install CUDA ${{ matrix.cuda }}
         if: ${{ !job.container.id }}
+        # From the checkout, where scripts/ is (the job checks out into pantheonsim/).
+        working-directory: pantheonsim
         env:
           CUDA: ${{ matrix.cuda }}
         run: |
-          sudo apt-get update -qq
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          scripts/apt-retry.sh update -qq
           if [[ "$CUDA" == 12.0 ]]; then
             # Ubuntu's own toolkit. Its nvcc rejects GCC 13's headers, so it
             # compiles with GCC 12.
-            sudo apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build g++-12 nvidia-cuda-toolkit
             echo "NVCC_PREPEND_FLAGS=-ccbin g++-12" >> "$GITHUB_ENV"
           else
-            sudo apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
+            scripts/apt-retry.sh install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
             wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
             sudo dpkg -i /tmp/keyring.deb
-            sudo apt-get update -qq
+            [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+            scripts/apt-retry.sh update -qq
             read -ra packages <<<"$CUDA13_PACKAGES"
-            sudo apt-get install -y -qq --no-install-recommends "${packages[@]}"
+            scripts/apt-retry.sh install -y -qq --no-install-recommends "${packages[@]}"
             echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
             echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
           fi
 
-      - name: Build VirtualGPU
-        working-directory: pantheonsim
+      # The simulator, built once for this CUDA version by the build job above, unpacked where that job built it.
+      - uses: actions/download-artifact@v4
+        with:
+          name: sim-build-cuda${{ matrix.cuda }}
+          path: sim-build
+      - name: Unpack the simulator
         run: |
-          nvcc --version | tail -2
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)"
-          ls build/shim/libcudart.so.*
+          tar -xf "$GITHUB_WORKSPACE/sim-build/sim-build.tar" -C "$GITHUB_WORKSPACE/pantheonsim"
+          rm -rf "$GITHUB_WORKSPACE/sim-build"
+          ls pantheonsim/build/shim/libcudart.so.*
 
       - name: Run every workload
         working-directory: pantheonsim
@@ -151,6 +267,9 @@ jobs:
           VGPU_WORKLOAD_SECONDS: '5'
           VGPU_WORKLOAD_ARGS: --kernel_loops 2 --warmup_iters 1 --grid_size 4
           VGPU_WORKLOAD_TIMEOUT: '300'
+          # mma_virus and omni_virus run a cuBLASLt GEMM, which the simulator computes
+          # on the host; the default 4096 cubed does not finish in the timeout.
+          VGPU_WORKLOAD_GEMM_SIZE: '256'
           KEY: ${{ matrix.key }}
         # Paths from $GITHUB_WORKSPACE: the github.workspace and runner.temp
         # expressions name the runner's paths even inside a container.
@@ -172,10 +291,12 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # A profile added to the simulator without a row in the matrix would go
-  # untested without anyone noticing; this says so on the pull request.
+  # A compute capability added to the simulator without a row in the matrix would
+  # go untested without anyone noticing; this says so on the pull request. Cards
+  # that share a capability are covered by the row for it, and each profile's own
+  # data (memory, identity, NVML) by the tests that run on every profile.
   coverage:
-    name: every profile is in the matrix
+    name: every architecture is in the matrix
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -185,17 +306,29 @@ jobs:
             nvidia/profiles
       - name: Compare the matrix with nvidia/profiles
         run: |
+          cc() { sed -nE 's/^compute_capability: *"?([0-9.]+)"?.*/\1/p' "nvidia/profiles/$1.yaml" | head -1; }
           have=$(grep -oE 'gpu: nvidia/[a-z0-9-]+' .github/workflows/workloads.yml | sed 's#gpu: nvidia/##' | sort -u)
+          skip=$(grep -oE '^ *# not-run nvidia/[a-z0-9-]+:' .github/workflows/workloads.yml | sed -E 's#^ *\# not-run nvidia/##; s#:$##' | sort -u)
           want=$(find nvidia/profiles -name '*.yaml' -printf '%f\n' | sed 's/[.]yaml$//' | sort -u)
-          missing=$(comm -13 <(printf '%s\n' "$have") <(printf '%s\n' "$want") | tr '\n' ' ')
-          stale=$(comm -23 <(printf '%s\n' "$have") <(printf '%s\n' "$want") | tr '\n' ' ')
-          echo "matrix: $(printf '%s\n' "$have" | wc -l) profiles; nvidia/profiles: $(printf '%s\n' "$want" | wc -l)"
-          [ -z "${missing// }" ] || { echo "::error::not in the workloads matrix: $missing"; exit 1; }
+          # A matrix row or a not-run line must name a real profile, and no profile is both.
+          stale=$(comm -23 <(printf '%s\n' "$have" "$skip" | sort -u) <(printf '%s\n' "$want") | tr '\n' ' ')
+          both=$(comm -12 <(printf '%s\n' "$have") <(printf '%s\n' "$skip") | tr '\n' ' ')
+          # Every compute capability the profiles carry has a row, or all of its profiles are not-run.
+          covered=$(for g in $have; do cc "$g"; done | sort -u)
+          missing=""
+          for p in $want; do
+            c=$(cc "$p")
+            [ -n "$c" ] || { echo "::error::nvidia/profiles/$p.yaml has no compute_capability"; exit 1; }
+            printf '%s\n' "$covered" | grep -qx "$c" || printf '%s\n' "$skip" | grep -qx "$p" || missing="$missing $p(sm_${c/./})"
+          done
+          echo "matrix: $(printf '%s\n' "$have" | wc -l) machines covering $(printf '%s\n' "$covered" | wc -l) compute capabilities; not run: $(printf '%s\n' "$skip" | grep -c .); nvidia/profiles: $(printf '%s\n' "$want" | wc -l)"
+          [ -z "${missing// }" ] || { echo "::error::no matrix row for the compute capability of:$missing. Add a row ({ key: <name>-x1-cuda13.0, gpu: nvidia/<name>, count: 1, cuda: '13.0' }) or a line '# not-run nvidia/<name>: <reason>'."; exit 1; }
           [ -z "${stale// }" ] || { echo "::error::in the matrix but not a profile: $stale"; exit 1; }
+          [ -z "${both// }" ] || { echo "::error::both in the matrix and marked not-run: $both"; exit 1; }
 
   summary:
     name: every machine
-    needs: machine
+    needs: [build, machine]
     if: always()
     runs-on: ubuntu-24.04
     permissions:
@@ -205,6 +338,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           sparse-checkout: |
+            .github/workflows
+            ci
             tests/workloads
             nvidia/profiles
 
@@ -215,31 +350,21 @@ jobs:
 
       - name: One table
         run: |
-          # One machine per NVIDIA profile (the coverage job holds the matrix to
-          # that), so a machine that wrote nothing is reported as missing.
-          python3 tests/workloads/workload_matrix.py results "$(find nvidia/profiles -name '*.yaml' | wc -l)" > matrix.md
+          # One result directory per matrix row, so a machine that wrote nothing is
+          # reported as missing.
+          rows=$(grep -cE '^ +- \{ key: ' .github/workflows/workloads.yml)
+          python3 tests/workloads/workload_matrix.py results "$rows" .github/workflows/workloads.yml > matrix.md
           cat matrix.md >> "$GITHUB_STEP_SUMMARY"
 
       # While main is broken there is one open issue saying where, updated by
       # each run and closed by the first run that passes. A red scheduled run
-      # nobody opens is the failure this is here to prevent.
+      # nobody opens is the failure this is here to prevent. A run a later push
+      # cancelled says nothing about main, so the script leaves the issue alone.
       - name: Track failures in an issue
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ needs.machine.result }}
+          # A build a newer push cancelled leaves the machines skipped: that says nothing about main either.
+          RESULT: ${{ needs.build.result == 'cancelled' && 'cancelled' || needs.machine.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          label=workloads-failing
-          gh label create "$label" --color B60205 --description "The nightly pantheon workloads run is failing" --force >/dev/null
-          open=$(gh issue list --label "$label" --state open --json number --jq '.[0].number // empty')
-          if [[ "$RESULT" == success ]]; then
-            [[ -n "$open" ]] && gh issue close "$open" --comment "Passing again on every machine: $RUN_URL"
-            exit 0
-          fi
-          { echo "Workloads are failing on main ($GITHUB_EVENT_NAME, ${GITHUB_SHA::7}): $RUN_URL"; echo; cat matrix.md; } > body.md
-          if [[ -n "$open" ]]; then
-            gh issue comment "$open" --body-file body.md
-          else
-            gh issue create --title "Pantheon workloads failing on main" --label "$label" --body-file body.md
-          fi
+        run: ci/track-workloads-issue.sh

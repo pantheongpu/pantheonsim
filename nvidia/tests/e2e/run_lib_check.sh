@@ -32,6 +32,13 @@ links=()
 cudart=shared
 for lib in "$@"; do
   [[ "$lib" == cuda ]] && cudart=none
+  # cudss1: the cuDSS 1.0 shim (libcudss.so.1), beside the 0.8 one that "cudss" names. nvcc links
+  # the way SCS's run_tests_cudss does against NVIDIA's 1.0 and the binary needs libcudss.so.1.
+  if [[ "$lib" == cudss1 ]]; then
+    [[ -e "$shim/libcudss.so.1" ]] || { echo "SKIP: the cuDSS 1.0 shim is not built (CUDA ABI headers absent at build time)"; exit 0; }
+    links+=("-L$shim" "-l:libcudss.so.1")
+    continue
+  fi
   shopt -s nullglob
   have=("$shim"/lib"$lib".so.[0-9]*)
   shopt -u nullglob
@@ -41,11 +48,14 @@ for lib in "$@"; do
   # cuStateVec, cuDSS, cuSPARSELt, cuTENSOR, cuTensorNet, cuDNN, nvCOMP and NVSHMEM are not
   # part of the toolkit, and cuFile is not part of CUDA 12.0's, so nvcc has no
   # copy to link against: link against the shim's, which follows NVIDIA's ABI.
-  # cuDNN's headers are vendored; the others' are the simulator's own
+  # cuDNN's headers are fetched at configure time; the others' are the simulator's own
   # (nvidia/include/vgpu_*.h).
   [[ "$lib" == custatevec || "$lib" == cudss || "$lib" == cusparseLt || "$lib" == cutensor || "$lib" == cutensornet || "$lib" == cudnn ||
-     "$lib" == cufile || "$lib" == nvcomp || "$lib" == nvshmem_host ]] && links+=("-L$shim")
-  [[ "$lib" == cudnn ]] && links+=("-I$root/nvidia/third_party/cudnn_include")
+     "$lib" == cufile || "$lib" == nvcomp || "$lib" == nvcomp_cpu || "$lib" == nvshmem_host ]] && links+=("-L$shim")
+  if [[ "$lib" == cudnn ]]; then
+    cudnn_inc="$(cudnn_include_dir)" || { echo "SKIP: no cuDNN headers (see scripts/fetch-cudnn-headers.py)"; exit 0; }
+    links+=("-I$cudnn_inc")
+  fi
   links+=("-l$lib")
 done
 # A graph-API test built on NVIDIA's cudnn-frontend (header-only) gets it
@@ -72,10 +82,23 @@ if grep -q cudnn_dlhandle "$src"; then
     if [[ "$rt" =~ \.so\.[0-9]+$ ]]; then export CUDNN_FRONTEND_CUDART_LIB_NAME="$rt"; fi
   done
 fi
+# A program that takes driver functions from the runtime (cudaGetDriverEntryPoint) loads libcuda beside libcudart:
+# both_shims_env is what a sanitizer build needs for that.
+if grep -qE 'cudaGetDriverEntryPoint|dlopen\("libcuda\.so\.1"' "$src"; then
+  both="$(both_shims_env "$shim")"
+  [[ -n "$both" ]] && export "$both"
+fi
 status=0
-result="$(VGPU_GPU=nvidia/a100 VGPU_E2E_DATA="$root/nvidia/tests/data" LD_LIBRARY_PATH="$shim" "$out" 2>&1)" || status=$?
+# VGPU_E2E_GPU picks another profile (the FP8 and block-scaled checks need a GPU that has them).
+# VGPU_E2E_ARGS is the program's command line (nvshmem_host peerless).
+result="$(VGPU_GPU="${VGPU_E2E_GPU:-nvidia/a100}" VGPU_E2E_DATA="$root/nvidia/tests/data" LD_LIBRARY_PATH="$shim" "$out" ${VGPU_E2E_ARGS:-} 2>&1)" || status=$?
 echo "$result" | grep -v '^\[vgpu\] .* plan created' || true
-if grep -qE 'VirtualGPU error \[|is not implemented by VirtualGPU' <<< "$result"; then
+# A program that tests the error paths on purpose (invalid arguments, a kernel that must fault) gets the
+# library's "VirtualGPU error [...]" lines on stderr: it says VGPU_E2E_EXPECTS_REFUSALS in its source, and
+# only a call into a stub still fails it. Its own checks decide whether each refusal was the right one.
+refused='VirtualGPU error \[|is not implemented by VirtualGPU'
+if grep -q 'VGPU_E2E_EXPECTS_REFUSALS' "$src"; then refused='is not implemented by VirtualGPU'; fi
+if grep -qE "$refused" <<< "$result"; then
   echo "FAIL: the program reached an unimplemented entry point or a refused kernel"; exit 1
 fi
 [[ $status == 0 && "$(tail -1 <<< "$result")" == PASS* ]]

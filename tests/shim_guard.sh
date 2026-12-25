@@ -21,7 +21,7 @@ require_shim_libs() {
     case "$need" in
       libcudart.so.*|libcublas.so.*|libcublasLt.so.*|libnccl.so.*|libcuda.so.*|libcudnn.so.*|\
       libcufft.so.*|libcusolver.so.*|libcusolverMg.so.*|libcusparse.so.*|libcurand.so.*|libcustatevec.so.*|\
-      libcudss.so.*|libnvJitLink.so.*|libnvfatbin.so.*|libcufile.so.*|libnvcomp.so.*|libnvshmem_host.so.*|libcutensor.so.*|libcutensornet.so.*|libcusparseLt.so.*)
+      libcudss.so.*|libnvJitLink.so.*|libnvfatbin.so.*|libcufile.so.*|libnvcomp.so.*|libnvcomp_cpu.so.*|libnvcuvid.so.*|libnvshmem_host.so.*|libcutensor.so.*|libcutensornet.so.*|libcusparseLt.so.*)
         if [[ ! -e "$shim/$need" ]]; then
           echo "SKIP: app needs $need, which $shim does not provide" \
                "(nvcc's toolkit major differs from this build's)"
@@ -73,6 +73,22 @@ shim_sanitizer_nvcc_flags() {
   esac
 }
 
+# both_shims_env <shim_dir>
+# The environment (NAME=value words, for `env`) a program needs to load the
+# driver shim and the runtime shim together -- libcuda and libcudart -- under
+# a sanitizer build. Each library links its own copy of the simulator's core,
+# so the process has every core global twice, defined identically.
+# AddressSanitizer's default ODR check (detect_odr_violation=2) reports each
+# such pair and aborts; level 1 still reports two definitions of one name
+# with different sizes, which is the ODR violation that is a bug. Nothing is
+# needed for ThreadSanitizer or an uninstrumented build.
+both_shims_env() {
+  case "$(shim_sanitizer "$1")" in
+    asan) printf 'ASAN_OPTIONS=%s' "${ASAN_OPTIONS:+$ASAN_OPTIONS:}detect_odr_violation=1" ;;
+    *) printf '' ;;
+  esac
+}
+
 # pick_nvcc_for_shim <shim_dir>
 # Echoes the path of an nvcc whose toolkit major matches this shim's, or nothing.
 #
@@ -94,6 +110,19 @@ pick_nvcc_for_shim() {
     [[ "$major" == "$want" ]] && { printf '%s' "$cand"; return 0; }
   done
   return 0
+}
+
+# cudnn_include_dir
+# The directory with cuDNN's API headers, which are NVIDIA's and are not kept in
+# this tree: CUDNN_HEADER_DIR when it names one, otherwise the copy the CMake
+# configure fetched into the build directory (scripts/fetch-cudnn-headers.py).
+# Prints it and returns 0, or returns 1 when there are none.
+cudnn_include_dir() {
+  local d
+  for d in "${CUDNN_HEADER_DIR:-}" "${VGPU_BUILD_DIR:-$root/build}/cudnn_include"; do
+    if [[ -n "$d" && -e "$d/cudnn.h" ]]; then echo "$d"; return 0; fi
+  done
+  return 1
 }
 
 # nvcc_host_compiler_fix

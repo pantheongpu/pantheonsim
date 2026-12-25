@@ -27,9 +27,10 @@
 // breaking, rounding); nvidia/docs/libraries.md says where the arithmetic
 // order makes results differ in the last bits.
 //
-// Compiled against the real cuDNN headers (nvidia/third_party/cudnn_include) so the
+// Compiled against the real cuDNN headers (fetched at configure time by scripts/fetch-cudnn-headers.py) so the
 // ABI is the vendor's, not a guess.
 #include "cudnn_common.hpp"
+#include "capture_defer.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -39,6 +40,8 @@
 #include <initializer_list>
 #include <memory>
 #include <vector>
+
+#include "host_parallel.hpp"
 
 using namespace vgpu_cudnn;
 
@@ -195,25 +198,8 @@ bool blend_any(const Layout& l, int v, void* dev, const std::vector<double>& r, 
   return cudaMemcpy(dev, raw.data(), raw.size(), cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
-// cudnnReorderFilterAndBias's permutation of an INT8x32 filter, measured on
-// the RTX 3060 by reordering filters whose bytes count their own positions
-// (K 4 to 96, C 32 and 64, 1x1 to 3x3): the filter is a [K][L] byte matrix
-// (L = C/32 * R * S * 32) cut into 32-byte column chunks; the output holds
-// chunk 0 of every row first, then chunk 1, ..., each as groups of 8 rows,
-// and within a group output vector j (0..7), lane l takes row
-// 8g + j/4 + 2((l%16)/4), byte (j%4)*8 + (l/16)*4 + l%4 of the chunk. Rows
-// past K (K not a multiple of 8) come out as zeros. Calls f(output byte,
-// source byte or -1).
-template <class F>
-void x32_filter_map(int64_t K, int64_t L, size_t bytes, F&& f) {
-  const int64_t G = (K + 7) / 8;
-  for (size_t d = 0; d < bytes; ++d) {
-    const int64_t l = static_cast<int64_t>(d % 32), t = static_cast<int64_t>(d / 32);
-    const int64_t j = t % 8, g = (t / 8) % G, c = t / 8 / G;
-    const int64_t row = g * 8 + j / 4 + 2 * ((l % 16) / 4), col = c * 32 + (j % 4) * 8 + (l / 16) * 4 + l % 4;
-    f(d, row < K && col < L ? row * L + col : -1);
-  }
-}
+// (cudnnReorderFilterAndBias's permutation of an INT8x32 filter, x32_filter_map, is in cudnn_common.hpp: the graph API's
+// reordered filter tensors use it too.)
 // And of its bias (one float per output channel), measured the same way:
 // within each block of 32, output j takes (g%4)*8 + (g/4)*4 + j%4 of the
 // block (g = (j%32)/4), zero where that is past K.
@@ -234,17 +220,55 @@ bool broadcastable(const Layout& a, const Layout& c) {
 // a broadcast onto it.
 std::vector<size_t> broadcast_index(const Layout& a, const Layout& c) {
   std::vector<size_t> idx(c.count());
-  int64_t at[kMaxRank] = {};
-  for (size_t i = 0; i < idx.size(); ++i) {
-    size_t j = 0;
-    for (int d = 0; d < c.rank; ++d) j = j * a.dims[d] + (a.dims[d] == 1 ? 0 : at[d]);
-    idx[i] = j;
+  if (a.same_dims(c)) {   // nothing to broadcast: element i is element i
+    vgpu::hostpar::for_range(idx.size(), 1, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) idx[i] = i; });
+    return idx;
+  }
+  // In pieces over the host's threads: each starts from the multi-index of its first element.
+  vgpu::hostpar::for_range(idx.size(), static_cast<uint64_t>(c.rank) * 3 + 4, [&](size_t b, size_t e) {
+    int64_t at[kMaxRank] = {};
+    size_t rest = b;
     for (int d = c.rank; d-- > 0;) {
+      at[d] = static_cast<int64_t>(rest % static_cast<size_t>(c.dims[d]));
+      rest /= static_cast<size_t>(c.dims[d]);
+    }
+    for (size_t i = b; i < e; ++i) {
+      size_t j = 0;
+      for (int d = 0; d < c.rank; ++d) j = j * a.dims[d] + (a.dims[d] == 1 ? 0 : at[d]);
+      idx[i] = j;
+      for (int d = c.rank; d-- > 0;) {
+        if (++at[d] < c.dims[d]) break;
+        at[d] = 0;
+      }
+    }
+  });
+  return idx;
+}
+
+// out[0 .. n) = elements b .. b + n - 1 of C's broadcast of A's data (broadcast_index()'s mapping, one block): A's dimensions are C's or 1.
+void broadcast_block(const Layout& a, const Layout& c, const double* data, double* out, size_t b, size_t n) {
+  int64_t at[kMaxRank] = {}, astride[kMaxRank] = {};
+  size_t rest = b;
+  for (int d = c.rank; d-- > 0;) {
+    at[d] = static_cast<int64_t>(rest % static_cast<size_t>(c.dims[d]));
+    rest /= static_cast<size_t>(c.dims[d]);
+  }
+  int64_t s = 1;   // the stride of A's dimension d in A's packed order; 0 for a dimension A broadcasts
+  for (int d = c.rank; d-- > 0;) {
+    astride[d] = a.dims[d] == 1 ? 0 : s;
+    s *= a.dims[d];
+  }
+  int64_t j = 0;
+  for (int d = 0; d < c.rank; ++d) j += at[d] * astride[d];
+  for (size_t i = 0; i < n; ++i) {
+    out[i] = data[j];
+    for (int d = c.rank; d-- > 0;) {
+      j += astride[d];
       if (++at[d] < c.dims[d]) break;
+      j -= astride[d] * c.dims[d];
       at[d] = 0;
     }
   }
-  return idx;
 }
 
 // The scaling factors' type for an operation writing `out`.
@@ -764,6 +788,7 @@ struct ConvCall {
   const Layout *x = nullptr, *w = nullptr, *y = nullptr;
   cudnnDataType_t scale_type = CUDNN_DATA_FLOAT;
   int xv = 0, wv = 0, yv = 0;  // vector lanes of an NCHW_VECT_C operand
+  bool tf32 = false;           // FP32 operands, a card with TF32 tensor cores and a math type that allows them: the operands are read as TF32
   unsigned algos = ~0u;        // the forward algorithms this configuration runs, by bit
   bool unreorder = false;      // an INT8x32 filter (and bias) cudnnReorderFilterAndBias already permuted
 };
@@ -860,6 +885,9 @@ cudnnStatus_t conv_check(const char* fn, ConvDir dir, const void* xd, const void
     case CUDNN_DATA_FLOAT:     // FLOAT_CONFIG
       if (ct != CUDNN_DATA_FLOAT) return UNSUPPORTED(fn, config());
       call->acc = Accum::Exact;
+      // CUDNN_DEFAULT_MATH lets a card with TF32 tensor cores read FP32 operands as TF32 (CUDNN_FMA_MATH does not): PyTorch's
+      // torch.backends.cudnn.allow_tf32 = True, its default, is the default math type (issue #739).
+      call->tf32 = xt == CUDNN_DATA_FLOAT && c->math != CUDNN_FMA_MATH && conv_tf32_eligible(call->g);
       return CUDNN_STATUS_SUCCESS;
     case CUDNN_DATA_DOUBLE:  // DOUBLE_CONFIG
       if (ct != CUDNN_DATA_DOUBLE) return UNSUPPORTED(fn, config());
@@ -967,6 +995,10 @@ cudnnStatus_t run_conv(const char* fn, ConvDir dir, cudnnHandle_t h, int algo, c
     const Layout* lb = dir == ConvDir::Filter ? call.x : call.w;
     if (!read(*la, a, &va) || !read(*lb, b, &vb)) return CUDNN_STATUS_EXECUTION_FAILED;
   }
+  if (call.tf32) {
+    for (double& v : va) v = tf32_round(v);
+    for (double& v : vb) v = tf32_round(v);
+  }
   convolve(call.g, dir, va, vb, &r, call.acc);
   const Layout* lo = dir == ConvDir::Forward ? call.y : dir == ConvDir::Data ? call.x : call.w;
   const double al = scale_of(alpha, call.scale_type), be = scale_of(beta, call.scale_type);
@@ -986,6 +1018,7 @@ cudnnStatus_t run_conv(const char* fn, ConvDir dir, cudnnHandle_t h, int algo, c
 VGPU_EXPORT cudnnStatus_t cudnnReorderFilterAndBias(cudnnHandle_t h, const cudnnFilterDescriptor_t wd,
                                                     cudnnReorderType_t type, const void* w, void* rw, int reorder_bias,
                                                     const void* b, void* rb) {
+  VGPU_DEFER(h, cudnnReorderFilterAndBias, h, wd, type, w, rw, reorder_bias, b, rb);
   static const char* fn = "cudnnReorderFilterAndBias";
   const FilterDesc* W = fdesc(wd);
   if (!known(h) || !W || !w || !rw) return BAD(fn, "invalid handle, filter descriptor or pointer");
@@ -1026,6 +1059,7 @@ VGPU_EXPORT cudnnStatus_t cudnnReorderFilterAndBias(cudnnHandle_t h, const cudnn
 VGPU_EXPORT cudnnStatus_t cudnnIm2Col(cudnnHandle_t h, const cudnnTensorDescriptor_t xd, const void* x,
                                       const cudnnFilterDescriptor_t wd, const cudnnConvolutionDescriptor_t cd,
                                       void* col) {
+  VGPU_DEFER(h, cudnnIm2Col, h, xd, x, wd, cd, col);
   static const char* fn = "cudnnIm2Col";
   const TensorDesc* X = tdesc(xd);
   const FilterDesc* W = fdesc(wd);
@@ -1105,6 +1139,16 @@ cudnnStatus_t enumerate(const char* fn, ConvDir dir, cudnnHandle_t h, const void
   ConvCall call;
   cudnnStatus_t s = conv_check(fn, dir, xd, wd, cd, yd, &call);
   if (s == CUDNN_STATUS_BAD_PARAM) return s;
+  // The Find calls run and time kernels, which a capture cannot have (measured on an RTX 3060): the Ex forms answer
+  // as usual and invalidate the capture; the others allocate memory too, which the global capture mode refuses
+  // (CUDNN_STATUS_INTERNAL_ERROR_DEVICE_ALLOCATION_FAILED, 4004, the capture invalidated).
+  cudaStream_t capturing = nullptr;
+  if (timed && cudnnGetStream(h, &capturing) == CUDNN_STATUS_SUCCESS && ::vgpu_capture::stream_capturing(capturing)) {
+    const size_t len = std::strlen(fn);
+    const bool ex = len > 2 && std::strcmp(fn + len - 2, "Ex") == 0;
+    if (!ex && ::vgpu_capture::unsafe_allocation(capturing)) return static_cast<cudnnStatus_t>(4004);
+    ::vgpu_capture::refuse_capture(capturing, fn);
+  }
   const int* order = dir == ConvDir::Forward ? kFwdAlgos : dir == ConvDir::Data ? kDataAlgos : kFilterAlgos;
   const int count = dir == ConvDir::Forward ? kFwdCount : dir == ConvDir::Data ? kDataCount : kFilterCount;
   list_algos(dir, order, count, requested, returned, perf, s == CUDNN_STATUS_SUCCESS,
@@ -1219,8 +1263,10 @@ VGPU_EXPORT cudnnStatus_t cudnnGetConvolutionBackwardFilterWorkspaceSize(
 VGPU_EXPORT cudnnStatus_t cudnnConvolutionForward(cudnnHandle_t h, const void* alpha, const cudnnTensorDescriptor_t xd,
                                                   const void* x, const cudnnFilterDescriptor_t wd, const void* w,
                                                   const cudnnConvolutionDescriptor_t cd, cudnnConvolutionFwdAlgo_t algo,
-                                                  void*, size_t, const void* beta, const cudnnTensorDescriptor_t yd,
+                                                  void* unused8, size_t unused9, const void* beta, const cudnnTensorDescriptor_t yd,
                                                   void* y) {
+  VGPU_DEFER(h, cudnnConvolutionForward, h, scalar(alpha, yd), xd, x, wd, w, cd, algo, unused8, unused9,
+      scalar(beta, yd), yd, y);
   static const char* fn = "cudnnConvolutionForward";
   if (!known(h)) return BAD(fn, "invalid handle");
   ConvCall call;
@@ -1233,8 +1279,10 @@ VGPU_EXPORT cudnnStatus_t cudnnConvolutionBackwardData(cudnnHandle_t h, const vo
                                                        const cudnnFilterDescriptor_t wd, const void* w,
                                                        const cudnnTensorDescriptor_t dyd, const void* dy,
                                                        const cudnnConvolutionDescriptor_t cd,
-                                                       cudnnConvolutionBwdDataAlgo_t algo, void*, size_t,
+                                                       cudnnConvolutionBwdDataAlgo_t algo, void* unused8, size_t unused9,
                                                        const void* beta, const cudnnTensorDescriptor_t dxd, void* dx) {
+  VGPU_DEFER(h, cudnnConvolutionBackwardData, h, scalar(alpha, dxd), wd, w, dyd, dy, cd, algo, unused8, unused9,
+      scalar(beta, dxd), dxd, dx);
   static const char* fn = "cudnnConvolutionBackwardData";
   if (!known(h)) return BAD(fn, "invalid handle");
   ConvCall call;
@@ -1247,9 +1295,11 @@ VGPU_EXPORT cudnnStatus_t cudnnConvolutionBackwardFilter(cudnnHandle_t h, const 
                                                          const cudnnTensorDescriptor_t xd, const void* x,
                                                          const cudnnTensorDescriptor_t dyd, const void* dy,
                                                          const cudnnConvolutionDescriptor_t cd,
-                                                         cudnnConvolutionBwdFilterAlgo_t algo, void*, size_t,
+                                                         cudnnConvolutionBwdFilterAlgo_t algo, void* unused8, size_t unused9,
                                                          const void* beta, const cudnnFilterDescriptor_t dwd,
                                                          void* dw) {
+  VGPU_DEFER(h, cudnnConvolutionBackwardFilter, h, scalar(alpha, dwd), xd, x, dyd, dy, cd, algo, unused8, unused9,
+      scalar(beta, dwd), dwd, dw);
   static const char* fn = "cudnnConvolutionBackwardFilter";
   if (!known(h)) return BAD(fn, "invalid handle");
   ConvCall call;
@@ -1262,6 +1312,7 @@ VGPU_EXPORT cudnnStatus_t cudnnConvolutionBackwardFilter(cudnnHandle_t h, const 
 VGPU_EXPORT cudnnStatus_t cudnnConvolutionBackwardBias(cudnnHandle_t h, const void* alpha,
                                                        const cudnnTensorDescriptor_t dyd, const void* dy,
                                                        const void* beta, const cudnnTensorDescriptor_t dbd, void* db) {
+  VGPU_DEFER(h, cudnnConvolutionBackwardBias, h, scalar(alpha, dbd), dyd, dy, scalar(beta, dbd), dbd, db);
   static const char* fn = "cudnnConvolutionBackwardBias";
   const TensorDesc* Y = tdesc(dyd);
   const TensorDesc* B = tdesc(dbd);
@@ -1326,18 +1377,64 @@ VGPU_EXPORT cudnnStatus_t cudnnGetActivationDescriptorSwishBeta(cudnnActivationD
 namespace {
 double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
 
-// The activation itself; false for a mode with no forward function here.
+// The activation itself, one definition per mode (coef is the ELU alpha and the CLIPPED_RELU ceiling; plain RELU ignores it).
+template <cudnnActivationMode_t M>
+inline double act_one(const ActDesc& a, double v) {
+  if constexpr (M == CUDNN_ACTIVATION_SIGMOID) return sigmoid(v);
+  else if constexpr (M == CUDNN_ACTIVATION_RELU) return v > 0.0 ? v : 0.0;
+  else if constexpr (M == CUDNN_ACTIVATION_TANH) return std::tanh(v);
+  else if constexpr (M == CUDNN_ACTIVATION_CLIPPED_RELU) return std::min(std::max(v, 0.0), a.coef);
+  else if constexpr (M == CUDNN_ACTIVATION_ELU) return v > 0.0 ? v : a.coef * (std::exp(v) - 1.0);
+  else if constexpr (M == CUDNN_ACTIVATION_SWISH) return v * sigmoid(a.swish_beta * v);
+  else return v;  // IDENTITY
+}
+
+// The activation; false for a mode with no forward function here.
 bool activate(const ActDesc& a, double v, double* r) {
   switch (a.mode) {
-    case CUDNN_ACTIVATION_SIGMOID: *r = sigmoid(v); return true;
-    // coef is the ELU alpha and the CLIPPED_RELU ceiling; plain RELU ignores it.
-    case CUDNN_ACTIVATION_RELU: *r = v > 0.0 ? v : 0.0; return true;
-    case CUDNN_ACTIVATION_TANH: *r = std::tanh(v); return true;
-    case CUDNN_ACTIVATION_CLIPPED_RELU: *r = std::min(std::max(v, 0.0), a.coef); return true;
-    case CUDNN_ACTIVATION_ELU: *r = v > 0.0 ? v : a.coef * (std::exp(v) - 1.0); return true;
-    case CUDNN_ACTIVATION_SWISH: *r = v * sigmoid(a.swish_beta * v); return true;
-    case CUDNN_ACTIVATION_IDENTITY: *r = v; return true;
+    case CUDNN_ACTIVATION_SIGMOID: *r = act_one<CUDNN_ACTIVATION_SIGMOID>(a, v); return true;
+    case CUDNN_ACTIVATION_RELU: *r = act_one<CUDNN_ACTIVATION_RELU>(a, v); return true;
+    case CUDNN_ACTIVATION_TANH: *r = act_one<CUDNN_ACTIVATION_TANH>(a, v); return true;
+    case CUDNN_ACTIVATION_CLIPPED_RELU: *r = act_one<CUDNN_ACTIVATION_CLIPPED_RELU>(a, v); return true;
+    case CUDNN_ACTIVATION_ELU: *r = act_one<CUDNN_ACTIVATION_ELU>(a, v); return true;
+    case CUDNN_ACTIVATION_SWISH: *r = act_one<CUDNN_ACTIVATION_SWISH>(a, v); return true;
+    case CUDNN_ACTIVATION_IDENTITY: *r = act_one<CUDNN_ACTIVATION_IDENTITY>(a, v); return true;
     default: return false;
+  }
+}
+
+template <cudnnActivationMode_t M>
+void act_span(const ActDesc& a, double* d, size_t n) {
+  for (size_t i = 0; i < n; ++i) d[i] = act_one<M>(a, d[i]);
+}
+// d[i] = act(d[i]) for i < n, the mode chosen once.
+void activate_span(const ActDesc& a, double* d, size_t n) {
+  switch (a.mode) {
+    case CUDNN_ACTIVATION_SIGMOID: act_span<CUDNN_ACTIVATION_SIGMOID>(a, d, n); break;
+    case CUDNN_ACTIVATION_RELU: act_span<CUDNN_ACTIVATION_RELU>(a, d, n); break;
+    case CUDNN_ACTIVATION_TANH: act_span<CUDNN_ACTIVATION_TANH>(a, d, n); break;
+    case CUDNN_ACTIVATION_CLIPPED_RELU: act_span<CUDNN_ACTIVATION_CLIPPED_RELU>(a, d, n); break;
+    case CUDNN_ACTIVATION_ELU: act_span<CUDNN_ACTIVATION_ELU>(a, d, n); break;
+    case CUDNN_ACTIVATION_SWISH: act_span<CUDNN_ACTIVATION_SWISH>(a, d, n); break;
+    default: break;
+  }
+}
+
+// v[i] = act(v[i]) for all i, the mode chosen once and the elements spread over the host's threads (they are independent).
+void activate_all(const ActDesc& a, std::vector<double>& v) {
+  auto run = [&](auto mode_tag, uint64_t cost) {
+    constexpr cudnnActivationMode_t M = decltype(mode_tag)::value;
+    double* d = v.data();
+    vgpu::hostpar::for_range(v.size(), cost, [&](size_t b, size_t e) { act_span<M>(a, d + b, e - b); });
+  };
+  switch (a.mode) {
+    case CUDNN_ACTIVATION_SIGMOID: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_SIGMOID>{}, 30); break;
+    case CUDNN_ACTIVATION_RELU: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_RELU>{}, 2); break;
+    case CUDNN_ACTIVATION_TANH: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_TANH>{}, 40); break;
+    case CUDNN_ACTIVATION_CLIPPED_RELU: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_CLIPPED_RELU>{}, 3); break;
+    case CUDNN_ACTIVATION_ELU: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_ELU>{}, 30); break;
+    case CUDNN_ACTIVATION_SWISH: run(std::integral_constant<cudnnActivationMode_t, CUDNN_ACTIVATION_SWISH>{}, 35); break;
+    default: break;
   }
 }
 }  // namespace
@@ -1345,6 +1442,7 @@ bool activate(const ActDesc& a, double v, double* r) {
 VGPU_EXPORT cudnnStatus_t cudnnActivationForward(cudnnHandle_t h, cudnnActivationDescriptor_t ad, const void* alpha,
                                                  const cudnnTensorDescriptor_t xd, const void* x, const void* beta,
                                                  const cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnActivationForward, h, ad, scalar(alpha, yd), xd, x, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnActivationForward";
   const TensorDesc* X = tdesc(xd);
   const TensorDesc* Y = tdesc(yd);
@@ -1370,11 +1468,39 @@ VGPU_EXPORT cudnnStatus_t cudnnActivationForward(cudnnHandle_t h, cudnnActivatio
   double r;
   if (!activate(A, 0.0, &r)) return UNSUPPORTED(fn, "activation mode " + std::to_string(A.mode));
   sync_handle(h);
+  if (floating(X->l.type) && floating(Y->l.type)) {
+    // Blocks that stay in cache, decoded, activated, blended and encoded one after another (cudnn_common.hpp's map_packed).
+    const Layout* ins[1] = {&X->l};
+    const void* devs[1] = {x};
+    const MapResult mr = map_packed(ins, devs, 1, Y->l, y, sc(alpha, Y->l), sc(beta, Y->l),
+                                    [&](double* const* v, size_t n) { activate_span(A, v[0], n); });
+    if (mr == MapResult::Done) return CUDNN_STATUS_SUCCESS;
+    if (mr == MapResult::Failed) return CUDNN_STATUS_EXECUTION_FAILED;
+  }
   std::vector<double> v;
   if (!read(X->l, x, &v)) return CUDNN_STATUS_EXECUTION_FAILED;
-  for (double& e : v) activate(A, e, &e);
+  activate_all(A, v);
   return blend_write(Y->l, y, v, sc(alpha, Y->l), sc(beta, Y->l)) ? CUDNN_STATUS_SUCCESS
                                                                    : CUDNN_STATUS_EXECUTION_FAILED;
+}
+
+// g[i] = g[i] * f'(v[i]) for i < n (g is dy on the way in), the mode chosen once. Which of x and y the gradient reads is the
+// caller's choice (below); each mode's expression is the one the loops in cudnnActivationBackward made.
+void activation_grad_span(const ActDesc& A, double* g, const double* v, size_t n) {
+  switch (A.mode) {
+    case CUDNN_ACTIVATION_RELU: for (size_t i = 0; i < n; ++i) g[i] = v[i] > 0.0 ? g[i] : 0.0; break;
+    case CUDNN_ACTIVATION_CLIPPED_RELU: for (size_t i = 0; i < n; ++i) g[i] = v[i] > 0.0 && v[i] <= A.coef ? g[i] : 0.0; break;
+    case CUDNN_ACTIVATION_SWISH:
+      for (size_t i = 0; i < n; ++i) {
+        const double s = sigmoid(A.swish_beta * v[i]);
+        g[i] *= s + A.swish_beta * v[i] * s * (1.0 - s);
+      }
+      break;
+    case CUDNN_ACTIVATION_SIGMOID: for (size_t i = 0; i < n; ++i) g[i] *= v[i] * (1.0 - v[i]); break;
+    case CUDNN_ACTIVATION_TANH: for (size_t i = 0; i < n; ++i) g[i] *= 1.0 - v[i] * v[i]; break;
+    case CUDNN_ACTIVATION_ELU: for (size_t i = 0; i < n; ++i) g[i] = v[i] >= 0.0 ? g[i] : g[i] * (v[i] + A.coef); break;
+    default: break;
+  }
 }
 
 // dx = alpha * f'(x) dy + beta * dx. Which of x and y each mode's gradient
@@ -1387,6 +1513,8 @@ VGPU_EXPORT cudnnStatus_t cudnnActivationBackward(cudnnHandle_t h, cudnnActivati
                                                   const cudnnTensorDescriptor_t dyd, const void* dy,
                                                   const cudnnTensorDescriptor_t xd, const void* x, const void* beta,
                                                   const cudnnTensorDescriptor_t dxd, void* dx) {
+  VGPU_DEFER(h, cudnnActivationBackward, h, ad, scalar(alpha, dxd), yd, y, dyd, dy, xd, x, scalar(beta, dxd), dxd,
+      dx);
   static const char* fn = "cudnnActivationBackward";
   const TensorDesc *Y = tdesc(yd), *DY = tdesc(dyd), *X = tdesc(xd), *DX = tdesc(dxd);
   if (!known(h) || !known(ad) || !Y || !DY || !X || !DX || !alpha || !beta || !dy || !dx)
@@ -1404,23 +1532,21 @@ VGPU_EXPORT cudnnStatus_t cudnnActivationBackward(cudnnHandle_t h, cudnnActivati
   if (!reads_x && !reads_y) return UNSUPPORTED(fn, "activation mode " + std::to_string(A.mode));
   if ((reads_x && !x) || (reads_y && !y)) return BAD(fn, "the operand this mode's gradient reads is null");
   sync_handle(h);
+  {
+    // Blocks that stay in cache (cudnn_common.hpp's map_packed): g = dy * f'(v) with v read from x or y.
+    const Layout* ins[2] = {&DY->l, reads_x ? &X->l : &Y->l};
+    const void* devs[2] = {dy, reads_x ? x : y};
+    const MapResult mr = map_packed(ins, devs, 2, DX->l, dx, sc(alpha, DX->l), sc(beta, DX->l),
+                                    [&](double* const* v, size_t n) { activation_grad_span(A, v[0], v[1], n); });
+    if (mr == MapResult::Done) return CUDNN_STATUS_SUCCESS;
+    if (mr == MapResult::Failed) return CUDNN_STATUS_EXECUTION_FAILED;
+  }
   std::vector<double> vin, g;
   if (!read(reads_x ? X->l : Y->l, reads_x ? x : y, &vin) || !read(DY->l, dy, &g)) return CUDNN_STATUS_EXECUTION_FAILED;
-  for (size_t i = 0; i < g.size(); ++i) {
-    const double v = vin[i];
-    switch (A.mode) {
-      case CUDNN_ACTIVATION_RELU: g[i] = v > 0.0 ? g[i] : 0.0; break;
-      case CUDNN_ACTIVATION_CLIPPED_RELU: g[i] = v > 0.0 && v <= A.coef ? g[i] : 0.0; break;
-      case CUDNN_ACTIVATION_SWISH: {
-        const double s = sigmoid(A.swish_beta * v);
-        g[i] *= s + A.swish_beta * v * s * (1.0 - s);
-        break;
-      }
-      case CUDNN_ACTIVATION_SIGMOID: g[i] *= v * (1.0 - v); break;
-      case CUDNN_ACTIVATION_TANH: g[i] *= 1.0 - v * v; break;
-      case CUDNN_ACTIVATION_ELU: g[i] = v >= 0.0 ? g[i] : g[i] * (v + A.coef); break;
-      default: break;
-    }
+  {
+    // g[i] = dy[i] * f'(v[i]) with the mode chosen once and the elements over the host's threads.
+    const uint64_t cost = A.mode == CUDNN_ACTIVATION_SWISH ? 35 : (A.mode == CUDNN_ACTIVATION_RELU ? 2 : 3);
+    vgpu::hostpar::for_range(g.size(), cost, [&](size_t b, size_t e) { activation_grad_span(A, g.data() + b, vin.data() + b, e - b); });
   }
   return blend_write(DX->l, dx, g, sc(alpha, DX->l), sc(beta, DX->l)) ? CUDNN_STATUS_SUCCESS
                                                                       : CUDNN_STATUS_EXECUTION_FAILED;
@@ -1431,9 +1557,11 @@ VGPU_EXPORT cudnnStatus_t cudnnActivationBackward(cudnnHandle_t h, cudnnActivati
 VGPU_EXPORT cudnnStatus_t cudnnConvolutionBiasActivationForward(
     cudnnHandle_t h, const void* alpha1, const cudnnTensorDescriptor_t xd, const void* x,
     const cudnnFilterDescriptor_t wd, const void* w, const cudnnConvolutionDescriptor_t cd,
-    cudnnConvolutionFwdAlgo_t algo, void*, size_t, const void* alpha2, const cudnnTensorDescriptor_t zd, const void* z,
+    cudnnConvolutionFwdAlgo_t algo, void* unused8, size_t unused9, const void* alpha2, const cudnnTensorDescriptor_t zd, const void* z,
     const cudnnTensorDescriptor_t bd, const void* bias, const cudnnActivationDescriptor_t ad,
     const cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnConvolutionBiasActivationForward, h, scalar(alpha1, yd), xd, x, wd, w, cd, algo, unused8,
+      unused9, scalar(alpha2, yd), zd, z, bd, bias, ad, yd, y);
   static const char* fn = "cudnnConvolutionBiasActivationForward";
   if (!known(h) || !known(ad)) return BAD(fn, "invalid handle or activation descriptor");
   ConvCall call;
@@ -1466,6 +1594,10 @@ VGPU_EXPORT cudnnStatus_t cudnnConvolutionBiasActivationForward(
       if (src >= 0) logical[static_cast<size_t>(src)] = vb[static_cast<size_t>(j)];
     }
     vb.swap(logical);
+  }
+  if (call.tf32) {
+    for (double& v : vx) v = tf32_round(v);
+    for (double& v : vw) v = tf32_round(v);
   }
   convolve(call.g, ConvDir::Forward, vx, vw, &r, call.acc);
   const double a1 = scale_of(alpha1, call.scale_type), a2 = scale_of(alpha2, call.scale_type);
@@ -1619,6 +1751,7 @@ cudnnStatus_t pool_geometry(const char* fn, const PoolDesc& p, const Layout& x, 
 VGPU_EXPORT cudnnStatus_t cudnnPoolingForward(cudnnHandle_t h, const cudnnPoolingDescriptor_t pd, const void* alpha,
                                               const cudnnTensorDescriptor_t xd, const void* x, const void* beta,
                                               const cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnPoolingForward, h, pd, scalar(alpha, yd), xd, x, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnPoolingForward";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !known(pd) || !X || !Y || !alpha || !beta || !x || !y)
@@ -1641,7 +1774,9 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingForward(cudnnHandle_t h, const cudnnPoolin
   if (!read_any(X->l, X->vect, x, &vx)) return CUDNN_STATUS_EXECUTION_FAILED;
   std::vector<double> r(static_cast<size_t>(g.NC * g.osz()));
   const bool is_max = P.mode == CUDNN_POOLING_MAX || P.mode == CUDNN_POOLING_MAX_DETERMINISTIC;
-  for (int64_t nc = 0; nc < g.NC; ++nc) {
+  // Each plane (an n, c pair) is independent of the others: they are spread over the host's threads.
+  vgpu::hostpar::for_range(static_cast<size_t>(g.NC), static_cast<uint64_t>(g.osz()) * static_cast<uint64_t>(g.taps()) * 3 + 8, [&](size_t nb, size_t ne) {
+   for (int64_t nc = static_cast<int64_t>(nb); nc < static_cast<int64_t>(ne); ++nc) {
     const double* plane = vx.data() + nc * g.isz();
     for (int64_t o = 0; o < g.osz(); ++o) {
       double best = -INFINITY, sum = 0.0;
@@ -1653,7 +1788,8 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingForward(cudnnHandle_t h, const cudnnPoolin
       else v = count ? sum / static_cast<double>(count) : 0.0;
       r[static_cast<size_t>(nc * g.osz() + o)] = v;
     }
-  }
+   }
+  });
   return blend_any(Y->l, Y->vect, y, r, sc(alpha, Y->l), sc(beta, Y->l)) ? CUDNN_STATUS_SUCCESS
                                                                    : CUDNN_STATUS_EXECUTION_FAILED;
 }
@@ -1668,6 +1804,7 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingBackward(cudnnHandle_t h, const cudnnPooli
                                                const cudnnTensorDescriptor_t dyd, const void* dy,
                                                const cudnnTensorDescriptor_t xd, const void* x, const void* beta,
                                                const cudnnTensorDescriptor_t dxd, void* dx) {
+  VGPU_DEFER(h, cudnnPoolingBackward, h, pd, scalar(alpha, dxd), yd, y, dyd, dy, xd, x, scalar(beta, dxd), dxd, dx);
   static const char* fn = "cudnnPoolingBackward";
   const TensorDesc *Y = tdesc(yd), *DY = tdesc(dyd), *X = tdesc(xd), *DX = tdesc(dxd);
   if (!known(h) || !known(pd) || !Y || !DY || !X || !DX || !alpha || !beta || !dy || !dx)
@@ -1688,7 +1825,8 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingBackward(cudnnHandle_t h, const cudnnPooli
   if (is_max && !read(X->l, x, &vx)) return CUDNN_STATUS_EXECUTION_FAILED;
   if (P.mode == CUDNN_POOLING_MAX_DETERMINISTIC && !read(Y->l, y, &vy)) return CUDNN_STATUS_EXECUTION_FAILED;
   std::vector<double> r(static_cast<size_t>(g.NC * g.isz()), 0.0);
-  for (int64_t nc = 0; nc < g.NC; ++nc) {
+  vgpu::hostpar::for_range(static_cast<size_t>(g.NC), static_cast<uint64_t>(g.osz()) * static_cast<uint64_t>(g.taps()) * 3 + 8, [&](size_t nb, size_t ne) {
+   for (int64_t nc = static_cast<int64_t>(nb); nc < static_cast<int64_t>(ne); ++nc) {
     double* out = r.data() + nc * g.isz();
     for (int64_t o = 0; o < g.osz(); ++o) {
       const size_t yo = static_cast<size_t>(nc * g.osz() + o);
@@ -1711,7 +1849,8 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingBackward(cudnnHandle_t h, const cudnnPooli
         if (count) g.window(o, [&](int64_t at) { out[at] += grad / div; });
       }
     }
-  }
+   }
+  });
   return blend_write(DX->l, dx, r, sc(alpha, DX->l), sc(beta, DX->l)) ? CUDNN_STATUS_SUCCESS
                                                                       : CUDNN_STATUS_EXECUTION_FAILED;
 }
@@ -1719,26 +1858,26 @@ VGPU_EXPORT cudnnStatus_t cudnnPoolingBackward(cudnnHandle_t h, const cudnnPooli
 /* ---- softmax ---- */
 
 namespace {
-// The groups softmax normalizes over, as lists of logical indexes: per n
-// (INSTANCE) or per (n, spatial position) over C (CHANNEL).
+// The groups softmax normalizes over: per n (INSTANCE) or per (n, spatial position) over C (CHANNEL). A group is its elements'
+// logical indexes base, base + stride, ... (count of them); f(base, stride, count) handles one group, in the order
+// of the elements, and the groups (independent) are spread over the host's threads.
 template <class F>
 void softmax_groups(const Layout& t, cudnnSoftmaxMode_t mode, F&& f) {
   int64_t N, C, S;
   ncs(t, &N, &C, &S);
-  std::vector<size_t> idx;
   if (mode == CUDNN_SOFTMAX_MODE_INSTANCE) {
-    for (int64_t n = 0; n < N; ++n) {
-      idx.clear();
-      for (int64_t i = 0; i < C * S; ++i) idx.push_back(static_cast<size_t>(n * C * S + i));
-      f(idx);
-    }
+    const size_t count = static_cast<size_t>(C * S);
+    vgpu::hostpar::for_range(static_cast<size_t>(N), static_cast<uint64_t>(count) * 40 + 8, [&](size_t b, size_t e) {
+      for (size_t n = b; n < e; ++n) f(n * count, static_cast<size_t>(1), count);
+    });
   } else {
-    for (int64_t n = 0; n < N; ++n)
-      for (int64_t s = 0; s < S; ++s) {
-        idx.clear();
-        for (int64_t c = 0; c < C; ++c) idx.push_back(static_cast<size_t>((n * C + c) * S + s));
-        f(idx);
+    const size_t groups = static_cast<size_t>(N * S);
+    vgpu::hostpar::for_range(groups, static_cast<uint64_t>(C) * 40 + 8, [&](size_t b, size_t e) {
+      for (size_t g = b; g < e; ++g) {
+        const size_t n = g / static_cast<size_t>(S), sp = g % static_cast<size_t>(S);
+        f(static_cast<size_t>(n * C * S) + sp, static_cast<size_t>(S), static_cast<size_t>(C));
       }
+    });
   }
 }
 }  // namespace
@@ -1746,6 +1885,7 @@ void softmax_groups(const Layout& t, cudnnSoftmaxMode_t mode, F&& f) {
 VGPU_EXPORT cudnnStatus_t cudnnSoftmaxForward(cudnnHandle_t h, cudnnSoftmaxAlgorithm_t algo, cudnnSoftmaxMode_t mode,
                                               const void* alpha, const cudnnTensorDescriptor_t xd, const void* x,
                                               const void* beta, const cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnSoftmaxForward, h, algo, mode, scalar(alpha, yd), xd, x, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnSoftmaxForward";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !X || !Y || !alpha || !beta || !x || !y) return BAD(fn, "invalid handle, descriptor or pointer");
@@ -1757,11 +1897,14 @@ VGPU_EXPORT cudnnStatus_t cudnnSoftmaxForward(cudnnHandle_t h, cudnnSoftmaxAlgor
   std::vector<double> v;
   if (!read(X->l, x, &v)) return CUDNN_STATUS_EXECUTION_FAILED;
   std::vector<double> r(v.size());
-  softmax_groups(X->l, mode, [&](const std::vector<size_t>& idx) {
+  softmax_groups(X->l, mode, [&](size_t base, size_t stride, size_t count) {
     double mx = -INFINITY, sum = 0.0;
-    for (size_t i : idx) mx = std::max(mx, v[i]);
-    for (size_t i : idx) sum += std::exp(v[i] - mx);
-    for (size_t i : idx) r[i] = algo == CUDNN_SOFTMAX_LOG ? v[i] - mx - std::log(sum) : std::exp(v[i] - mx) / sum;
+    for (size_t j = 0; j < count; ++j) mx = std::max(mx, v[base + j * stride]);
+    for (size_t j = 0; j < count; ++j) sum += std::exp(v[base + j * stride] - mx);
+    for (size_t j = 0; j < count; ++j) {
+      const size_t i = base + j * stride;
+      r[i] = algo == CUDNN_SOFTMAX_LOG ? v[i] - mx - std::log(sum) : std::exp(v[i] - mx) / sum;
+    }
   });
   return blend_write(Y->l, y, r, sc(alpha, Y->l), sc(beta, Y->l)) ? CUDNN_STATUS_SUCCESS
                                                                    : CUDNN_STATUS_EXECUTION_FAILED;
@@ -1772,6 +1915,7 @@ VGPU_EXPORT cudnnStatus_t cudnnSoftmaxBackward(cudnnHandle_t h, cudnnSoftmaxAlgo
                                                const void* alpha, const cudnnTensorDescriptor_t yd, const void* y,
                                                const cudnnTensorDescriptor_t dyd, const void* dy, const void* beta,
                                                const cudnnTensorDescriptor_t dxd, void* dx) {
+  VGPU_DEFER(h, cudnnSoftmaxBackward, h, algo, mode, scalar(alpha, dxd), yd, y, dyd, dy, scalar(beta, dxd), dxd, dx);
   static const char* fn = "cudnnSoftmaxBackward";
   const TensorDesc *Y = tdesc(yd), *DY = tdesc(dyd), *DX = tdesc(dxd);
   if (!known(h) || !Y || !DY || !DX || !alpha || !beta || !y || !dy || !dx)
@@ -1785,14 +1929,14 @@ VGPU_EXPORT cudnnStatus_t cudnnSoftmaxBackward(cudnnHandle_t h, cudnnSoftmaxAlgo
   std::vector<double> vy, vdy;
   if (!read(Y->l, y, &vy) || !read(DY->l, dy, &vdy)) return CUDNN_STATUS_EXECUTION_FAILED;
   std::vector<double> r(vy.size());
-  softmax_groups(Y->l, mode, [&](const std::vector<size_t>& idx) {
+  softmax_groups(Y->l, mode, [&](size_t base, size_t stride, size_t count) {
     double sum = 0.0;
     if (algo == CUDNN_SOFTMAX_LOG) {
-      for (size_t i : idx) sum += vdy[i];
-      for (size_t i : idx) r[i] = vdy[i] - std::exp(vy[i]) * sum;
+      for (size_t j = 0; j < count; ++j) sum += vdy[base + j * stride];
+      for (size_t j = 0; j < count; ++j) { const size_t i = base + j * stride; r[i] = vdy[i] - std::exp(vy[i]) * sum; }
     } else {
-      for (size_t i : idx) sum += vy[i] * vdy[i];
-      for (size_t i : idx) r[i] = vy[i] * (vdy[i] - sum);
+      for (size_t j = 0; j < count; ++j) { const size_t i = base + j * stride; sum += vy[i] * vdy[i]; }
+      for (size_t j = 0; j < count; ++j) { const size_t i = base + j * stride; r[i] = vy[i] * (vdy[i] - sum); }
     }
   });
   return blend_write(DX->l, dx, r, sc(alpha, DX->l), sc(beta, DX->l)) ? CUDNN_STATUS_SUCCESS
@@ -1865,6 +2009,7 @@ VGPU_EXPORT cudnnStatus_t cudnnLRNCrossChannelForward(cudnnHandle_t h, cudnnLRND
                                                       const void* alpha, const cudnnTensorDescriptor_t xd,
                                                       const void* x, const void* beta,
                                                       const cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnLRNCrossChannelForward, h, ld, mode, scalar(alpha, yd), xd, x, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnLRNCrossChannelForward";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !known(ld) || !X || !Y || !alpha || !beta || !x || !y)
@@ -1889,6 +2034,8 @@ VGPU_EXPORT cudnnStatus_t cudnnLRNCrossChannelBackward(cudnnHandle_t h, cudnnLRN
                                                        const void* y, const cudnnTensorDescriptor_t dyd,
                                                        const void* dy, const cudnnTensorDescriptor_t xd, const void* x,
                                                        const void* beta, const cudnnTensorDescriptor_t dxd, void* dx) {
+  VGPU_DEFER(h, cudnnLRNCrossChannelBackward, h, ld, mode, scalar(alpha, dxd), yd, y, dyd, dy, xd, x, scalar(beta,
+      dxd), dxd, dx);
   static const char* fn = "cudnnLRNCrossChannelBackward";
   const TensorDesc *Y = tdesc(yd), *DY = tdesc(dyd), *X = tdesc(xd), *DX = tdesc(dxd);
   if (!known(h) || !known(ld) || !Y || !DY || !X || !DX || !alpha || !beta || !y || !dy || !x || !dx)
@@ -2005,11 +2152,13 @@ std::vector<double> divnorm_base(const LrnDesc& L, const DivNormCall& c, const s
 }  // namespace
 
 VGPU_EXPORT cudnnStatus_t cudnnDivisiveNormalizationForward(cudnnHandle_t h, cudnnLRNDescriptor_t ld,
-                                                            cudnnDivNormMode_t, const void* alpha,
+                                                            cudnnDivNormMode_t unused2, const void* alpha,
                                                             const cudnnTensorDescriptor_t xd, const void* x,
                                                             const void* means, void* temp, void* temp2,
                                                             const void* beta, const cudnnTensorDescriptor_t yd,
                                                             void* y) {
+  VGPU_DEFER(h, cudnnDivisiveNormalizationForward, h, ld, unused2, scalar(alpha, yd), xd, x, means, temp, temp2,
+      scalar(beta, yd), yd, y);
   static const char* fn = "cudnnDivisiveNormalizationForward";
   DivNormCall c;
   // The mode is not checked (measured: an undefined mode runs as
@@ -2034,12 +2183,14 @@ VGPU_EXPORT cudnnStatus_t cudnnDivisiveNormalizationForward(cudnnHandle_t h, cud
 // rather than over the windows that contain it (they differ only when the
 // window is not symmetric); matched.
 VGPU_EXPORT cudnnStatus_t cudnnDivisiveNormalizationBackward(cudnnHandle_t h, cudnnLRNDescriptor_t ld,
-                                                             cudnnDivNormMode_t, const void* alpha,
+                                                             cudnnDivNormMode_t unused2, const void* alpha,
                                                              const cudnnTensorDescriptor_t xd, const void* x,
                                                              const void* means, const void* dy, void* temp,
                                                              void* temp2, const void* beta,
                                                              const cudnnTensorDescriptor_t dxd, void* dx,
                                                              void* dmeans) {
+  VGPU_DEFER(h, cudnnDivisiveNormalizationBackward, h, ld, unused2, scalar(alpha, dxd), xd, x, means, dy, temp,
+      temp2, scalar(beta, dxd), dxd, dx, dmeans);
   static const char* fn = "cudnnDivisiveNormalizationBackward";
   DivNormCall c;
   if (cudnnStatus_t s = divnorm_check(fn, h, ld, alpha, beta, tdesc(xd), tdesc(dxd), {x, dy, dx, temp, temp2}, &c);
@@ -2078,6 +2229,7 @@ VGPU_EXPORT cudnnStatus_t cudnnDivisiveNormalizationBackward(cudnnHandle_t h, cu
 // extent 1 -- the usual bias add has A shaped [1, C, 1, 1].
 VGPU_EXPORT cudnnStatus_t cudnnAddTensor(cudnnHandle_t h, const void* alpha, const cudnnTensorDescriptor_t ad,
                                          const void* A, const void* beta, const cudnnTensorDescriptor_t cd, void* C) {
+  VGPU_DEFER(h, cudnnAddTensor, h, scalar(alpha, cd), ad, A, scalar(beta, cd), cd, C);
   static const char* fn = "cudnnAddTensor";
   const TensorDesc *Ad = tdesc(ad), *Cd = tdesc(cd);
   if (!known(h) || !Ad || !Cd || !alpha || !beta || !A || !C) return BAD(fn, "invalid handle, descriptor or pointer");
@@ -2086,9 +2238,19 @@ VGPU_EXPORT cudnnStatus_t cudnnAddTensor(cudnnHandle_t h, const void* alpha, con
   sync_handle(h);
   std::vector<double> va;
   if (!read(Ad->l, A, &va)) return CUDNN_STATUS_EXECUTION_FAILED;
+  {
+    // The broadcast A, a block of C at a time in cache (cudnn_common.hpp's map_packed): element i of C is element j of A, j found by
+    // an odometer over C's dimensions that starts from the block's first element.
+    const Layout& a = Ad->l;
+    const Layout& c = Cd->l;
+    const MapResult mr = map_packed(nullptr, nullptr, 0, c, C, sc(alpha, c), sc(beta, c),
+                                    [&](double* const* v, size_t n, size_t b) { broadcast_block(a, c, va.data(), v[0], b, n); });
+    if (mr == MapResult::Done) return CUDNN_STATUS_SUCCESS;
+    if (mr == MapResult::Failed) return CUDNN_STATUS_EXECUTION_FAILED;
+  }
   const std::vector<size_t> bi = broadcast_index(Ad->l, Cd->l);
   std::vector<double> r(bi.size());
-  for (size_t i = 0; i < r.size(); ++i) r[i] = va[bi[i]];
+  vgpu::hostpar::for_range(r.size(), 2, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) r[i] = va[bi[i]]; });
   return blend_write(Cd->l, C, r, sc(alpha, Cd->l), sc(beta, Cd->l)) ? CUDNN_STATUS_SUCCESS
                                                                      : CUDNN_STATUS_EXECUTION_FAILED;
 }
@@ -2127,6 +2289,7 @@ VGPU_EXPORT cudnnStatus_t cudnnOpTensor(cudnnHandle_t h, const cudnnOpTensorDesc
                                         const cudnnTensorDescriptor_t ad, const void* A, const void* alpha2,
                                         const cudnnTensorDescriptor_t bd, const void* Bp, const void* beta,
                                         const cudnnTensorDescriptor_t cd, void* C) {
+  VGPU_DEFER(h, cudnnOpTensor, h, od, scalar(alpha1, cd), ad, A, scalar(alpha2, cd), bd, Bp, scalar(beta, cd), cd, C);
   static const char* fn = "cudnnOpTensor";
   const TensorDesc *Ad = tdesc(ad), *Bd = tdesc(bd), *Cd = tdesc(cd);
   if (!known(h) || !known(od) || !Ad || !Bd || !Cd || !alpha1 || !alpha2 || !beta || !A || !Bp || !C)
@@ -2145,15 +2308,20 @@ VGPU_EXPORT cudnnStatus_t cudnnOpTensor(cudnnHandle_t h, const cudnnOpTensorDesc
   if (!read(Ad->l, A, &va) || !read(Bd->l, Bp, &vb)) return CUDNN_STATUS_EXECUTION_FAILED;
   const std::vector<size_t> bi = broadcast_index(Bd->l, Cd->l);
   std::vector<double> r(va.size());
-  for (size_t i = 0; i < r.size(); ++i) {
-    const double av = a1 * va[i], bv = a2 * vb[bi[i]];
+  {
+    // The operation chosen once; elements are independent and spread over the host's threads.
+    auto go = [&](auto f) {
+      vgpu::hostpar::for_range(r.size(), 4, [&](size_t b, size_t e) {
+        for (size_t i = b; i < e; ++i) r[i] = f(a1 * va[i], a2 * vb[bi[i]]);
+      });
+    };
     switch (O.op) {
-      case CUDNN_OP_TENSOR_ADD: r[i] = av + bv; break;
-      case CUDNN_OP_TENSOR_MUL: r[i] = av * bv; break;
-      case CUDNN_OP_TENSOR_MIN: r[i] = std::min(av, bv); break;
-      case CUDNN_OP_TENSOR_MAX: r[i] = std::max(av, bv); break;
-      case CUDNN_OP_TENSOR_SQRT: r[i] = std::sqrt(av); break;  // unary: B is not read
-      case CUDNN_OP_TENSOR_NOT: r[i] = 1.0 - av; break;
+      case CUDNN_OP_TENSOR_ADD: go([](double av, double bv) { return av + bv; }); break;
+      case CUDNN_OP_TENSOR_MUL: go([](double av, double bv) { return av * bv; }); break;
+      case CUDNN_OP_TENSOR_MIN: go([](double av, double bv) { return std::min(av, bv); }); break;
+      case CUDNN_OP_TENSOR_MAX: go([](double av, double bv) { return std::max(av, bv); }); break;
+      case CUDNN_OP_TENSOR_SQRT: go([](double av, double) { return std::sqrt(av); }); break;  // unary: B is not read
+      case CUDNN_OP_TENSOR_NOT: go([](double av, double) { return 1.0 - av; }); break;
       default: return UNSUPPORTED(fn, "op " + std::to_string(O.op));
     }
   }
@@ -2236,9 +2404,11 @@ VGPU_EXPORT cudnnStatus_t cudnnGetReductionWorkspaceSize(cudnnHandle_t h, const 
 // MIN, MAX and AMAX can also give each result's index: its position among the
 // elements reduced, row-major over the reduced dimensions, first one on a tie.
 VGPU_EXPORT cudnnStatus_t cudnnReduceTensor(cudnnHandle_t h, const cudnnReduceTensorDescriptor_t rd, void* indices,
-                                            size_t indices_bytes, void*, size_t, const void* alpha,
+                                            size_t indices_bytes, void* unused4, size_t unused5, const void* alpha,
                                             const cudnnTensorDescriptor_t ad, const void* A, const void* beta,
                                             const cudnnTensorDescriptor_t cd, void* C) {
+  VGPU_DEFER(h, cudnnReduceTensor, h, rd, indices, indices_bytes, unused4, unused5, scalar(alpha, cd), ad, A,
+      scalar(beta, cd), cd, C);
   static const char* fn = "cudnnReduceTensor";
   const TensorDesc *Ad = tdesc(ad), *Cd = tdesc(cd);
   if (!known(h) || !alpha || !beta || !A || !C) return BAD(fn, "invalid handle or pointer");
@@ -2330,6 +2500,7 @@ cudnnStatus_t vect_transform_check(const char* fn, const TensorDesc* X, const Te
 VGPU_EXPORT cudnnStatus_t cudnnTransformTensor(cudnnHandle_t h, const void* alpha, const cudnnTensorDescriptor_t xd,
                                                const void* x, const void* beta, const cudnnTensorDescriptor_t yd,
                                                void* y) {
+  VGPU_DEFER(h, cudnnTransformTensor, h, scalar(alpha, yd), xd, x, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnTransformTensor";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !X || !Y || !alpha || !beta || !x || !y) return BAD(fn, "invalid handle, descriptor or pointer");
@@ -2562,6 +2733,7 @@ VGPU_EXPORT cudnnStatus_t cudnnInitTransformDest(const cudnnTensorTransformDescr
 VGPU_EXPORT cudnnStatus_t cudnnTransformTensorEx(cudnnHandle_t h, const cudnnTensorTransformDescriptor_t td,
                                                  const void* alpha, const cudnnTensorDescriptor_t sd, const void* src,
                                                  const void* beta, const cudnnTensorDescriptor_t dd, void* dst) {
+  VGPU_DEFER(h, cudnnTransformTensorEx, h, td, scalar(alpha, dd), sd, src, scalar(beta, dd), dd, dst);
   static const char* fn = "cudnnTransformTensorEx";
   const TransDesc* t = trdesc(td);
   const TensorDesc *S = tdesc(sd), *D = tdesc(dd);
@@ -2576,6 +2748,7 @@ VGPU_EXPORT cudnnStatus_t cudnnTransformTensorEx(cudnnHandle_t h, const cudnnTen
 VGPU_EXPORT cudnnStatus_t cudnnTransformFilter(cudnnHandle_t h, const cudnnTensorTransformDescriptor_t td,
                                                const void* alpha, const cudnnFilterDescriptor_t sd, const void* src,
                                                const void* beta, const cudnnFilterDescriptor_t dd, void* dst) {
+  VGPU_DEFER(h, cudnnTransformFilter, h, td, scalar(alpha, dd), sd, src, scalar(beta, dd), dd, dst);
   static const char* fn = "cudnnTransformFilter";
   const TransDesc* t = trdesc(td);
   const FilterDesc *S = fdesc(sd), *D = fdesc(dd);
@@ -2590,6 +2763,7 @@ VGPU_EXPORT cudnnStatus_t cudnnTransformFilter(cudnnHandle_t h, const cudnnTenso
 // double for double ones; integer tensors are NOT_SUPPORTED.
 VGPU_EXPORT cudnnStatus_t cudnnSetTensor(cudnnHandle_t h, const cudnnTensorDescriptor_t yd, void* y,
                                          const void* value) {
+  VGPU_DEFER(h, cudnnSetTensor, h, yd, y, scalar(value, yd));
   static const char* fn = "cudnnSetTensor";
   const TensorDesc* Y = tdesc(yd);
   if (!known(h) || !Y || !y || !value) return BAD(fn, "invalid handle, descriptor or pointer");
@@ -2600,6 +2774,7 @@ VGPU_EXPORT cudnnStatus_t cudnnSetTensor(cudnnHandle_t h, const cudnnTensorDescr
 }
 VGPU_EXPORT cudnnStatus_t cudnnScaleTensor(cudnnHandle_t h, const cudnnTensorDescriptor_t yd, void* y,
                                            const void* alpha) {
+  VGPU_DEFER(h, cudnnScaleTensor, h, yd, y, scalar(alpha, yd));
   static const char* fn = "cudnnScaleTensor";
   const TensorDesc* Y = tdesc(yd);
   if (!known(h) || !Y || !y || !alpha) return BAD(fn, "invalid handle, descriptor or pointer");
@@ -2625,6 +2800,38 @@ struct BnGeom {
   bool spatial = true;
   size_t params() const { return static_cast<size_t>(spatial ? C : C * S); }
   size_t slot(int64_t c, int64_t s) const { return static_cast<size_t>(spatial ? c : c * S + s); }
+  // The elements of slot p, in the order the loops over n, c, i met them (n outermost): visit(at) for each element's
+  // offset in the packed tensor. A slot's chain is the sum over exactly these, so it stays one item for a thread.
+  template <class V>
+  void each_of_slot(size_t p, V&& visit) const {
+    if (spatial) {
+      const int64_t c = static_cast<int64_t>(p);
+      for (int64_t n = 0; n < N; ++n)
+        for (int64_t i = 0; i < S; ++i) visit(static_cast<size_t>((n * C + c) * S + i));
+    } else {
+      const int64_t c = static_cast<int64_t>(p) / S, i = static_cast<int64_t>(p) % S;
+      for (int64_t n = 0; n < N; ++n) visit(static_cast<size_t>((n * C + c) * S + i));
+    }
+  }
+  // Elements per slot, as the loops counted them one by one.
+  double count_of_slot() const { return static_cast<double>(spatial ? N * S : N); }
+  // fn(at, p) for every element, the rows (n, c) of S elements spread over the host's threads.
+  template <class F>
+  void for_elements(F&& fn) const {
+    vgpu::hostpar::for_range(static_cast<size_t>(N * C), static_cast<uint64_t>(S) * 12 + 4, [&](size_t b, size_t e) {
+      for (size_t row = b; row < e; ++row) {
+        const int64_t c = static_cast<int64_t>(row) % C;
+        for (int64_t i = 0; i < S; ++i) fn(row * static_cast<size_t>(S) + static_cast<size_t>(i), slot(c, i));
+      }
+    });
+  }
+  // visit_slot(p) for every slot, spread over the host's threads.
+  template <class F>
+  void for_slots(F&& visit_slot) const {
+    vgpu::hostpar::for_range(params(), static_cast<uint64_t>(spatial ? N * S : N) * 6 + 4, [&](size_t b, size_t e) {
+      for (size_t p = b; p < e; ++p) visit_slot(p);
+    });
+  }
 };
 cudnnStatus_t bn_check(const char* fn, cudnnBatchNormMode_t mode, const TensorDesc* X, const TensorDesc* B,
                        BnGeom* g) {
@@ -2727,13 +2934,14 @@ cudnnStatus_t bn_forward_training(const char* fn, cudnnHandle_t h, cudnnBatchNor
   if (fuse.add && !read(fuse.Z->l, fuse.z, &vz)) return CUDNN_STATUS_EXECUTION_FAILED;
   const size_t np = g.params();
   std::vector<double> sum(np, 0.0), sq(np, 0.0), cnt(np, 0.0);
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) {
-        const size_t p = g.slot(c, i);
-        const double v = vx[static_cast<size_t>((n * g.C + c) * g.S + i)];
-        sum[p] += v, sq[p] += v * v, cnt[p] += 1;
-      }
+  g.for_slots([&](size_t p) {
+    double s0 = 0.0, s1 = 0.0, c0 = 0.0;
+    g.each_of_slot(p, [&](size_t at) {
+      const double v = vx[at];
+      s0 += v, s1 += v * v, c0 += 1;
+    });
+    sum[p] = s0, sq[p] = s1, cnt[p] = c0;
+  });
   std::vector<double> mean(np), var(np), inv(np);
   for (size_t p = 0; p < np; ++p) {
     mean[p] = cnt[p] ? sum[p] / cnt[p] : 0.0;
@@ -2742,15 +2950,12 @@ cudnnStatus_t bn_forward_training(const char* fn, cudnnHandle_t h, cudnnBatchNor
   }
   std::vector<double> r(vx.size());
   std::vector<float> pre(fuse.act ? vx.size() : 0);
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) {
-        const size_t p = g.slot(c, i), at = static_cast<size_t>((n * g.C + c) * g.S + i);
-        double t = hs[p] * (vx[at] - mean[p]) * inv[p] + hb[p];
-        if (fuse.add) t += vz[at];
-        if (fuse.act) pre[at] = static_cast<float>(t), t = fused_act(*fuse.act, t);
-        r[at] = t;
-      }
+  g.for_elements([&](size_t at, size_t p) {
+    double t = hs[p] * (vx[at] - mean[p]) * inv[p] + hb[p];
+    if (fuse.add) t += vz[at];
+    if (fuse.act) pre[at] = static_cast<float>(t), t = fused_act(*fuse.act, t);
+    r[at] = t;
+  });
   if (!blend_write(Y->l, y, r, sc(alpha, Y->l), sc(beta, Y->l))) return CUDNN_STATUS_EXECUTION_FAILED;
   if (fuse.reserve && cudaMemcpy(fuse.reserve, pre.data(), pre.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
     return CUDNN_STATUS_EXECUTION_FAILED;
@@ -2815,26 +3020,24 @@ cudnnStatus_t bn_backward(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t 
     } else if (!read(Y->l, y, &t)) {  // RELU: y > 0 exactly where the pre-activation was
       return CUDNN_STATUS_EXECUTION_FAILED;
     }
-    for (size_t i = 0; i < vdy.size(); ++i) vdy[i] *= fused_act_grad(*fuse.act, t[i]);
+    vgpu::hostpar::for_range(vdy.size(), 30, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) vdy[i] *= fused_act_grad(*fuse.act, t[i]); });
     if (fuse.add && !blend_write(DZ->l, dz, vdy, ad, bd)) return CUDNN_STATUS_EXECUTION_FAILED;
   }
   (void)bias;  // the gradient does not depend on it
   const size_t np = g.params();
-  std::vector<double> mean(np, 0.0), inv(np, 0.0), cnt(np, 0.0);
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) cnt[g.slot(c, i)] += 1;
+  std::vector<double> mean(np, 0.0), inv(np, 0.0), cnt(np, g.count_of_slot());   // (a slot's elements, counted one by one, add up to exactly this)
   if (saved_mean && saved_inv) {
     if (!read(B->l, saved_mean, &mean) || !read(B->l, saved_inv, &inv)) return CUDNN_STATUS_EXECUTION_FAILED;
   } else {
     std::vector<double> sum(np, 0.0), sq(np, 0.0);
-    for (int64_t n = 0; n < g.N; ++n)
-      for (int64_t c = 0; c < g.C; ++c)
-        for (int64_t i = 0; i < g.S; ++i) {
-          const size_t p = g.slot(c, i);
-          const double v = vx[static_cast<size_t>((n * g.C + c) * g.S + i)];
-          sum[p] += v, sq[p] += v * v;
-        }
+    g.for_slots([&](size_t p) {
+      double s0 = 0.0, s1 = 0.0;
+      g.each_of_slot(p, [&](size_t at) {
+        const double v = vx[at];
+        s0 += v, s1 += v * v;
+      });
+      sum[p] = s0, sq[p] = s1;
+    });
     for (size_t p = 0; p < np; ++p) {
       mean[p] = cnt[p] ? sum[p] / cnt[p] : 0.0;
       const double var = cnt[p] ? std::max(0.0, sq[p] / cnt[p] - mean[p] * mean[p]) : 0.0;
@@ -2842,21 +3045,19 @@ cudnnStatus_t bn_backward(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t 
     }
   }
   std::vector<double> dbias(np, 0.0), dscale(np, 0.0);
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) {
-        const size_t p = g.slot(c, i), at = static_cast<size_t>((n * g.C + c) * g.S + i);
-        dbias[p] += vdy[at];
-        dscale[p] += vdy[at] * (vx[at] - mean[p]) * inv[p];
-      }
+  g.for_slots([&](size_t p) {
+    double db = 0.0, ds = 0.0;
+    g.each_of_slot(p, [&](size_t at) {
+      db += vdy[at];
+      ds += vdy[at] * (vx[at] - mean[p]) * inv[p];
+    });
+    dbias[p] = db, dscale[p] = ds;
+  });
   std::vector<double> r(vx.size());
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) {
-        const size_t p = g.slot(c, i), at = static_cast<size_t>((n * g.C + c) * g.S + i);
-        const double xhat = (vx[at] - mean[p]) * inv[p];
-        r[at] = hs[p] * inv[p] / cnt[p] * (cnt[p] * vdy[at] - dbias[p] - xhat * dscale[p]);
-      }
+  g.for_elements([&](size_t at, size_t p) {
+    const double xhat = (vx[at] - mean[p]) * inv[p];
+    r[at] = hs[p] * inv[p] / cnt[p] * (cnt[p] * vdy[at] - dbias[p] - xhat * dscale[p]);
+  });
   if (!blend_write(DX->l, dx, r, ad, bd)) return CUDNN_STATUS_EXECUTION_FAILED;
   if (dscale_out && !blend_write(B->l, dscale_out, dscale, ap, bp)) return CUDNN_STATUS_EXECUTION_FAILED;
   if (dbias_out && !blend_write(B->l, dbias_out, dbias, ap, bp)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -2884,14 +3085,11 @@ cudnnStatus_t bn_inference(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t
       !read(M->l, var, &hv))
     return CUDNN_STATUS_EXECUTION_FAILED;
   if (fuse.add && !read(fuse.Z->l, fuse.z, &vz)) return CUDNN_STATUS_EXECUTION_FAILED;
-  for (int64_t n = 0; n < g.N; ++n)
-    for (int64_t c = 0; c < g.C; ++c)
-      for (int64_t i = 0; i < g.S; ++i) {
-        const size_t p = g.slot(c, i), at = static_cast<size_t>((n * g.C + c) * g.S + i);
-        double t = hs[p] * (vx[at] - hm[p]) / std::sqrt(eps + hv[p]) + hb[p];
-        if (fuse.add) t += vz[at];
-        vx[at] = fuse.act ? fused_act(*fuse.act, t) : t;
-      }
+  g.for_elements([&](size_t at, size_t p) {
+    double t = hs[p] * (vx[at] - hm[p]) / std::sqrt(eps + hv[p]) + hb[p];
+    if (fuse.add) t += vz[at];
+    vx[at] = fuse.act ? fused_act(*fuse.act, t) : t;
+  });
   return blend_write(Y->l, y, vx, sc(alpha, Y->l), sc(beta, Y->l)) ? CUDNN_STATUS_SUCCESS
                                                                     : CUDNN_STATUS_EXECUTION_FAILED;
 }
@@ -2901,6 +3099,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBatchNormalizationForwardInference(
     cudnnHandle_t h, cudnnBatchNormMode_t mode, const void* alpha, const void* beta, const cudnnTensorDescriptor_t xd,
     const void* x, const cudnnTensorDescriptor_t yd, void* y, const cudnnTensorDescriptor_t bnd, const void* scale,
     const void* bias, const void* mean, const void* var, double eps) {
+  VGPU_DEFER(h, cudnnBatchNormalizationForwardInference, h, mode, scalar(alpha, yd), scalar(beta, yd), xd, x, yd,
+      y, bnd, scale, bias, mean, var, eps);
   return bn_inference("cudnnBatchNormalizationForwardInference", h, mode, alpha, beta, xd, x, yd, y, bnd, scale, bias,
                       bnd, mean, var, eps, BnFusion{});
 }
@@ -2910,6 +3110,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBatchNormalizationForwardTraining(
     const void* x, const cudnnTensorDescriptor_t yd, void* y, const cudnnTensorDescriptor_t bnd, const void* scale,
     const void* bias, double exp_avg_factor, void* running_mean, void* running_var, double eps, void* save_mean,
     void* save_inv_var) {
+  VGPU_DEFER(h, cudnnBatchNormalizationForwardTraining, h, mode, scalar(alpha, yd), scalar(beta, yd), xd, x, yd, y,
+      bnd, scale, bias, exp_avg_factor, running_mean, running_var, eps, save_mean, save_inv_var);
   return bn_forward_training("cudnnBatchNormalizationForwardTraining", h, mode, alpha, beta, xd, x, yd, y, bnd, scale,
                              bias, exp_avg_factor, running_mean, running_var, eps, save_mean, save_inv_var, BnFusion{});
 }
@@ -2944,7 +3146,10 @@ VGPU_EXPORT cudnnStatus_t cudnnBatchNormalizationForwardTrainingEx(
     const cudnnTensorDescriptor_t xd, const void* x, const cudnnTensorDescriptor_t zd, const void* z,
     const cudnnTensorDescriptor_t yd, void* y, const cudnnTensorDescriptor_t bnd, const void* scale, const void* bias,
     double factor, void* running_mean, void* running_var, double eps, void* save_mean, void* save_inv_var,
-    cudnnActivationDescriptor_t ad, void*, size_t, void* reserve, size_t reserve_bytes) {
+    cudnnActivationDescriptor_t ad, void* unused21, size_t unused22, void* reserve, size_t reserve_bytes) {
+  VGPU_DEFER(h, cudnnBatchNormalizationForwardTrainingEx, h, mode, ops, scalar(alpha, yd), scalar(beta, yd), xd, x,
+      zd, z, yd, y, bnd, scale, bias, factor, running_mean, running_var, eps, save_mean, save_inv_var, ad, unused21,
+      unused22, reserve, reserve_bytes);
   static const char* fn = "cudnnBatchNormalizationForwardTrainingEx";
   const TensorDesc* X = tdesc(xd);
   if (!X) return BAD(fn, "x's descriptor is null, destroyed or never set");
@@ -2960,6 +3165,9 @@ VGPU_EXPORT cudnnStatus_t cudnnBatchNormalizationBackward(
     const void* beta_param, const cudnnTensorDescriptor_t xd, const void* x, const cudnnTensorDescriptor_t dyd,
     const void* dy, const cudnnTensorDescriptor_t dxd, void* dx, const cudnnTensorDescriptor_t bnd, const void* scale,
     void* dscale_out, void* dbias_out, double eps, const void* saved_mean, const void* saved_inv) {
+  VGPU_DEFER(h, cudnnBatchNormalizationBackward, h, mode, scalar(alpha_data, dxd), scalar(beta_data, dxd),
+      scalar(alpha_param, bnd), scalar(beta_param, bnd), xd, x, dyd, dy, dxd, dx, bnd, scale, dscale_out, dbias_out, eps,
+      saved_mean, saved_inv);
   return bn_backward("cudnnBatchNormalizationBackward", h, mode, alpha_data, beta_data, alpha_param, beta_param, xd, x,
                      nullptr, nullptr, dyd, dy, nullptr, nullptr, dxd, dx, bnd, scale, nullptr, dscale_out, dbias_out,
                      eps, saved_mean, saved_inv, BnFusion{});
@@ -2971,8 +3179,11 @@ VGPU_EXPORT cudnnStatus_t cudnnBatchNormalizationBackwardEx(
     const cudnnTensorDescriptor_t yd, const void* y, const cudnnTensorDescriptor_t dyd, const void* dy,
     const cudnnTensorDescriptor_t dzd, void* dz, const cudnnTensorDescriptor_t dxd, void* dx,
     const cudnnTensorDescriptor_t bnd, const void* scale, const void* bias, void* dscale, void* dbias, double eps,
-    const void* saved_mean, const void* saved_inv, cudnnActivationDescriptor_t ad, void*, size_t, void* reserve,
+    const void* saved_mean, const void* saved_inv, cudnnActivationDescriptor_t ad, void* unused26, size_t unused27, void* reserve,
     size_t reserve_bytes) {
+  VGPU_DEFER(h, cudnnBatchNormalizationBackwardEx, h, mode, ops, scalar(alpha_data, dxd), scalar(beta_data, dxd),
+      scalar(alpha_param, bnd), scalar(beta_param, bnd), xd, x, yd, y, dyd, dy, dzd, dz, dxd, dx, bnd, scale, bias,
+      dscale, dbias, eps, saved_mean, saved_inv, ad, unused26, unused27, reserve, reserve_bytes);
   static const char* fn = "cudnnBatchNormalizationBackwardEx";
   const TensorDesc* X = tdesc(xd);
   if (!X) return BAD(fn, "x's descriptor is null, destroyed or never set");
@@ -3002,7 +3213,7 @@ VGPU_EXPORT cudnnStatus_t cudnnDeriveNormTensorDescriptor(cudnnTensorDescriptor_
                                                           cudnnTensorDescriptor_t mean_var,
                                                           const cudnnTensorDescriptor_t xd, cudnnNormMode_t mode,
                                                           int groups) {
-  cudnnBatchNormMode_t bn;
+  cudnnBatchNormMode_t bn = CUDNN_BATCHNORM_PER_ACTIVATION;
   cudnnStatus_t s = norm_mode("cudnnDeriveNormTensorDescriptor", mode, groups, &bn);
   if (s != CUDNN_STATUS_SUCCESS) return s;
   if ((s = cudnnDeriveBNTensorDescriptor(scale_bias, xd, bn)) != CUDNN_STATUS_SUCCESS) return s;
@@ -3010,11 +3221,13 @@ VGPU_EXPORT cudnnStatus_t cudnnDeriveNormTensorDescriptor(cudnnTensorDescriptor_
 }
 
 VGPU_EXPORT cudnnStatus_t cudnnNormalizationForwardInference(
-    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t, const void* alpha, const void* beta,
+    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t unused3, const void* alpha, const void* beta,
     const cudnnTensorDescriptor_t xd, const void* x, const cudnnTensorDescriptor_t sbd, const void* scale,
     const void* bias, const cudnnTensorDescriptor_t mvd, const void* mean, const void* var,
     const cudnnTensorDescriptor_t zd, const void* z, cudnnActivationDescriptor_t ad, const cudnnTensorDescriptor_t yd,
     void* y, double eps, int groups) {
+  VGPU_DEFER(h, cudnnNormalizationForwardInference, h, mode, ops, unused3, scalar(alpha, yd), scalar(beta, yd), xd,
+      x, sbd, scale, bias, mvd, mean, var, zd, z, ad, yd, y, eps, groups);
   static const char* fn = "cudnnNormalizationForwardInference";
   cudnnBatchNormMode_t bn;
   cudnnStatus_t s = norm_mode(fn, mode, groups, &bn);
@@ -3057,12 +3270,15 @@ VGPU_EXPORT cudnnStatus_t cudnnGetNormalizationTrainingReserveSpaceSize(cudnnHan
 }
 
 VGPU_EXPORT cudnnStatus_t cudnnNormalizationForwardTraining(
-    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t, const void* alpha, const void* beta,
+    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t unused3, const void* alpha, const void* beta,
     const cudnnTensorDescriptor_t xd, const void* x, const cudnnTensorDescriptor_t sbd, const void* scale,
     const void* bias, double factor, const cudnnTensorDescriptor_t mvd, void* running_mean, void* running_var,
     double eps, void* save_mean, void* save_inv_var, cudnnActivationDescriptor_t ad, const cudnnTensorDescriptor_t zd,
-    const void* z, const cudnnTensorDescriptor_t yd, void* y, void*, size_t, void* reserve, size_t reserve_bytes,
+    const void* z, const cudnnTensorDescriptor_t yd, void* y, void* unused23, size_t unused24, void* reserve, size_t reserve_bytes,
     int groups) {
+  VGPU_DEFER(h, cudnnNormalizationForwardTraining, h, mode, ops, unused3, scalar(alpha, yd), scalar(beta, yd), xd,
+      x, sbd, scale, bias, factor, mvd, running_mean, running_var, eps, save_mean, save_inv_var, ad, zd, z, yd, y,
+      unused23, unused24, reserve, reserve_bytes, groups);
   static const char* fn = "cudnnNormalizationForwardTraining";
   cudnnBatchNormMode_t bn;
   cudnnStatus_t s = norm_mode(fn, mode, groups, &bn);
@@ -3080,13 +3296,16 @@ VGPU_EXPORT cudnnStatus_t cudnnNormalizationForwardTraining(
 }
 
 VGPU_EXPORT cudnnStatus_t cudnnNormalizationBackward(
-    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t, const void* alpha_data,
+    cudnnHandle_t h, cudnnNormMode_t mode, cudnnNormOps_t ops, cudnnNormAlgo_t unused3, const void* alpha_data,
     const void* beta_data, const void* alpha_param, const void* beta_param, const cudnnTensorDescriptor_t xd,
     const void* x, const cudnnTensorDescriptor_t yd, const void* y, const cudnnTensorDescriptor_t dyd, const void* dy,
     const cudnnTensorDescriptor_t dzd, void* dz, const cudnnTensorDescriptor_t dxd, void* dx,
     const cudnnTensorDescriptor_t sbd, const void* scale, const void* bias, void* dscale, void* dbias, double eps,
     const cudnnTensorDescriptor_t mvd, const void* saved_mean, const void* saved_inv, cudnnActivationDescriptor_t ad,
-    void*, size_t, void* reserve, size_t reserve_bytes, int groups) {
+    void* unused28, size_t unused29, void* reserve, size_t reserve_bytes, int groups) {
+  VGPU_DEFER(h, cudnnNormalizationBackward, h, mode, ops, unused3, scalar(alpha_data, dxd), scalar(beta_data, dxd),
+      scalar(alpha_param, sbd), scalar(beta_param, sbd), xd, x, yd, y, dyd, dy, dzd, dz, dxd, dx, sbd, scale, bias,
+      dscale, dbias, eps, mvd, saved_mean, saved_inv, ad, unused28, unused29, reserve, reserve_bytes, groups);
   static const char* fn = "cudnnNormalizationBackward";
   cudnnBatchNormMode_t bn;
   cudnnStatus_t s = norm_mode(fn, mode, groups, &bn);
@@ -3156,6 +3375,7 @@ VGPU_EXPORT cudnnStatus_t cudnnSetSpatialTransformerNdDescriptor(cudnnSpatialTra
 VGPU_EXPORT cudnnStatus_t cudnnSpatialTfGridGeneratorForward(cudnnHandle_t h,
                                                              const cudnnSpatialTransformerDescriptor_t d,
                                                              const void* theta, void* grid) {
+  VGPU_DEFER(h, cudnnSpatialTfGridGeneratorForward, h, d, theta, grid);
   if (!known(h) || !known(d) || !theta || !grid || !as<const StDesc>(d)->set) return CUDNN_STATUS_BAD_PARAM;
   const StDesc& D = *as<const StDesc>(d);
   const Layout tl = st_array(D, {D.n, 2, 3}), gl = st_array(D, {D.n, D.h, D.w, 2});
@@ -3177,6 +3397,7 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfGridGeneratorForward(cudnnHandle_t h,
 VGPU_EXPORT cudnnStatus_t cudnnSpatialTfGridGeneratorBackward(cudnnHandle_t h,
                                                               const cudnnSpatialTransformerDescriptor_t d,
                                                               const void* dgrid, void* dtheta) {
+  VGPU_DEFER(h, cudnnSpatialTfGridGeneratorBackward, h, d, dgrid, dtheta);
   if (!known(h) || !known(d) || !dgrid || !dtheta || !as<const StDesc>(d)->set) return CUDNN_STATUS_BAD_PARAM;
   const StDesc& D = *as<const StDesc>(d);
   const Layout tl = st_array(D, {D.n, 2, 3}), gl = st_array(D, {D.n, D.h, D.w, 2});
@@ -3221,6 +3442,7 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfSamplerForward(cudnnHandle_t h, cudnnSpa
                                                        const void* alpha, const cudnnTensorDescriptor_t xd,
                                                        const void* x, const void* grid, const void* beta,
                                                        cudnnTensorDescriptor_t yd, void* y) {
+  VGPU_DEFER(h, cudnnSpatialTfSamplerForward, h, d, scalar(alpha, yd), xd, x, grid, scalar(beta, yd), yd, y);
   static const char* fn = "cudnnSpatialTfSamplerForward";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !known(d) || !X || !Y || !alpha || !beta || !x || !grid || !y)
@@ -3261,6 +3483,8 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfSamplerBackward(cudnnHandle_t h, cudnnSp
                                                         const void* alpha_grid, const cudnnTensorDescriptor_t dyd,
                                                         const void* dy, const void* grid, const void* beta_grid,
                                                         void* dgrid) {
+  VGPU_DEFER(h, cudnnSpatialTfSamplerBackward, h, d, scalar(alpha, dxd), xd, x, scalar(beta, dxd), dxd, dx,
+      scalar(alpha_grid, dyd), dyd, dy, grid, scalar(beta_grid, dyd), dgrid);
   static const char* fn = "cudnnSpatialTfSamplerBackward";
   const TensorDesc *X = tdesc(xd), *DX = tdesc(dxd), *DY = tdesc(dyd);
   if (!known(h) || !known(d) || !X || !DX || !DY || !alpha || !beta || !alpha_grid || !beta_grid || !x || !dx ||
@@ -3514,7 +3738,21 @@ VGPU_EXPORT cudnnStatus_t cudnnGetCTCLossWorkspaceSize_v8(cudnnHandle_t h, cudnn
 VGPU_EXPORT cudnnStatus_t cudnnCTCLoss(cudnnHandle_t h, const cudnnTensorDescriptor_t pd, const void* probs,
                                        const int labels[], const int label_len[], const int input_len[], void* costs,
                                        const cudnnTensorDescriptor_t gd, void* grads, cudnnCTCLossAlgo_t algo,
-                                       cudnnCTCLossDescriptor_t d, void*, size_t) {
+                                       cudnnCTCLossDescriptor_t d, void* workspace, size_t workspace_bytes) {
+  // The labels and lengths are host arrays read when the call is made, so a graph keeps copies.
+  const auto sequences = [pd] {
+    const TensorDesc* P = tdesc(pd);
+    return P ? static_cast<size_t>(P->l.dims[1]) : size_t(0);
+  };
+  const auto labels_total = [=] {
+    size_t total = 0;
+    for (size_t i = 0, n = sequences(); i < n; ++i) total += label_len[i] > 0 ? static_cast<size_t>(label_len[i]) : 0;
+    return total;
+  };
+  VGPU_DEFER(h, cudnnCTCLoss, h, pd, probs, Host{labels, [=] { return labels_total() * sizeof(int); }},
+             Host{label_len, [=] { return sequences() * sizeof(int); }},
+             Host{input_len, [=] { return sequences() * sizeof(int); }}, costs, gd, grads, algo, d, workspace,
+             workspace_bytes);
   static const char* fn = "cudnnCTCLoss";
   const TensorDesc* P = tdesc(pd);
   if (!known(d) || !P || P->l.rank != 3 || !labels || !label_len || !input_len) return BAD(fn, "invalid descriptor or pointer");
@@ -3531,7 +3769,9 @@ VGPU_EXPORT cudnnStatus_t cudnnCTCLoss(cudnnHandle_t h, const cudnnTensorDescrip
 VGPU_EXPORT cudnnStatus_t cudnnCTCLoss_v8(cudnnHandle_t h, cudnnCTCLossAlgo_t algo, cudnnCTCLossDescriptor_t d,
                                           const cudnnTensorDescriptor_t pd, const void* probs, const int labels[],
                                           const int label_len[], const int input_len[], void* costs,
-                                          const cudnnTensorDescriptor_t gd, void* grads, size_t, void*) {
+                                          const cudnnTensorDescriptor_t gd, void* grads, size_t unused11, void* unused12) {
+  VGPU_DEFER(h, cudnnCTCLoss_v8, h, algo, d, pd, probs, labels, label_len, input_len, costs, gd, grads, unused11,
+      unused12);
   static const char* fn = "cudnnCTCLoss_v8";
   const TensorDesc* P = tdesc(pd);
   if (!known(h) || !known(d) || !P || P->l.rank != 3 || !labels || !label_len || !input_len)
@@ -3552,6 +3792,14 @@ namespace {
 // One bit per element, least significant first, 1 for kept; the size rounded
 // up to whole 32-bit words (measured on the hardware: 10000 elements, 1252 bytes).
 size_t dropout_reserve(size_t elements) { return (elements + 31) / 32 * 4; }
+// Float, half and double (measured on an RTX 3060: bfloat16 and the integers are NOT_SUPPORTED).
+bool dropout_type(cudnnDataType_t t) { return t == CUDNN_DATA_FLOAT || t == CUDNN_DATA_HALF || t == CUDNN_DATA_DOUBLE; }
+// What a kept element is multiplied by: 1 / (1 - p) in float for float and half
+// data, in double for double (measured bit for bit).
+double dropout_scaled(cudnnDataType_t t, double v, float p) {
+  if (t == CUDNN_DATA_DOUBLE) return v * (1.0 / (1.0 - static_cast<double>(p)));
+  return static_cast<double>(static_cast<float>(v) * (1.0f / (1.0f - p)));
+}
 }  // namespace
 
 VGPU_EXPORT cudnnStatus_t cudnnCreateDropoutDescriptor(cudnnDropoutDescriptor_t* d) {
@@ -3566,7 +3814,7 @@ VGPU_EXPORT cudnnStatus_t cudnnDestroyDropoutDescriptor(cudnnDropoutDescriptor_t
 }
 VGPU_EXPORT cudnnStatus_t cudnnDropoutGetStatesSize(cudnnHandle_t h, size_t* size) {
   if (!known(h) || !size) return CUDNN_STATUS_BAD_PARAM;
-  *size = 256;
+  *size = dropout_states_bytes();
   return CUDNN_STATUS_SUCCESS;
 }
 VGPU_EXPORT cudnnStatus_t cudnnDropoutGetReserveSpaceSize(cudnnTensorDescriptor_t xd, size_t* size) {
@@ -3575,27 +3823,36 @@ VGPU_EXPORT cudnnStatus_t cudnnDropoutGetReserveSpaceSize(cudnnTensorDescriptor_
   *size = dropout_reserve(X->l.count());
   return CUDNN_STATUS_SUCCESS;
 }
-// Starts the generator over from the seed, in the states buffer if one is given.
+// Starts the generators over from the seed, in the states buffer if one is
+// given. Measured on an RTX 3060: a buffer smaller than cudnnDropoutGetStatesSize
+// says (even 0 bytes) is BAD_PARAM, a null buffer is accepted whatever its size
+// (it leaves the buffer the descriptor had; a descriptor that never had one is
+// BAD_PARAM in a forward pass), a larger one is fine,
+// and a probability outside [0, 1] is accepted (below 0 everything is kept, above 1
+// nothing is).
 VGPU_EXPORT cudnnStatus_t cudnnSetDropoutDescriptor(cudnnDropoutDescriptor_t d, cudnnHandle_t h, float p,
                                                     void* states, size_t bytes, unsigned long long seed) {
-  if (!known(d) || !(p >= 0.0f && p <= 1.0f)) return CUDNN_STATUS_BAD_PARAM;
-  if (states && bytes < sizeof(DropoutState))
+  if (!known(d)) return CUDNN_STATUS_BAD_PARAM;
+  if (states && bytes < dropout_states_bytes())
     return BAD("cudnnSetDropoutDescriptor", "the states buffer is smaller than cudnnDropoutGetStatesSize says");
   auto* D = as<DropoutDesc>(d);
-  D->p = p, D->states = states, D->state_bytes = bytes, D->seed = seed, D->drawn = 0;
-  if (states) {
-    if (known(h)) sync_handle(h);
-    const DropoutState st{seed, 0};
-    if (cudaMemcpy(states, &st, sizeof st, cudaMemcpyHostToDevice) != cudaSuccess) return CUDNN_STATUS_EXECUTION_FAILED;
-  }
-  return CUDNN_STATUS_SUCCESS;
+  D->p = p, D->seed = seed, D->threads = dropout_threads();
+  if (!states) return CUDNN_STATUS_SUCCESS;  // measured: the buffer the descriptor had stays, and is not reseeded
+  D->states = states, D->state_bytes = bytes;
+  D->local.clear();
+  if (h && known(h)) sync_handle(h);
+  return dropout_seed(D) ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_EXECUTION_FAILED;
 }
-// Picks up the generator wherever the states buffer says it is.
+// Picks up the generators wherever the states buffer says they are (measured:
+// the buffer is not touched).
 VGPU_EXPORT cudnnStatus_t cudnnRestoreDropoutDescriptor(cudnnDropoutDescriptor_t d, cudnnHandle_t, float p,
                                                         void* states, size_t bytes, unsigned long long seed) {
-  if (!known(d) || !(p >= 0.0f && p <= 1.0f)) return CUDNN_STATUS_BAD_PARAM;
+  if (!known(d)) return CUDNN_STATUS_BAD_PARAM;
+  if (states && bytes < dropout_states_bytes())
+    return BAD("cudnnRestoreDropoutDescriptor", "the states buffer is smaller than cudnnDropoutGetStatesSize says");
   auto* D = as<DropoutDesc>(d);
-  D->p = p, D->states = states, D->state_bytes = bytes, D->seed = seed, D->drawn = 0;
+  D->p = p, D->seed = seed, D->threads = dropout_threads();
+  if (states) D->states = states, D->state_bytes = bytes, D->local.clear();
   return CUDNN_STATUS_SUCCESS;
 }
 VGPU_EXPORT cudnnStatus_t cudnnGetDropoutDescriptor(cudnnDropoutDescriptor_t d, cudnnHandle_t, float* p,
@@ -3614,23 +3871,26 @@ VGPU_EXPORT cudnnStatus_t cudnnDropoutForward(cudnnHandle_t h, const cudnnDropou
                                               const cudnnTensorDescriptor_t xd, const void* x,
                                               const cudnnTensorDescriptor_t yd, void* y, void* reserve,
                                               size_t reserve_bytes) {
+  VGPU_DEFER(h, cudnnDropoutForward, h, dd, xd, x, yd, y, reserve, reserve_bytes);
   static const char* fn = "cudnnDropoutForward";
   const TensorDesc *X = tdesc(xd), *Y = tdesc(yd);
   if (!known(h) || !known(dd) || !X || !Y || !x || !y || !reserve) return BAD(fn, "invalid handle, descriptor or pointer");
   if (!X->l.same_dims(Y->l)) return BAD(fn, "x and y differ in shape");
-  if (!floating(X->l.type) || !floating(Y->l.type)) return UNSUPPORTED(fn, "non-floating-point data");
+  if (!dropout_type(X->l.type) || !dropout_type(Y->l.type)) return UNSUPPORTED(fn, "this data type");
   const size_t n = X->l.count();
   if (reserve_bytes < dropout_reserve(n)) return BAD(fn, "the reserve space is smaller than cudnnDropoutGetReserveSpaceSize says");
   auto* D = as<DropoutDesc>(dd);
+  if (!D->states) return BAD(fn, "the dropout descriptor was set without a states buffer");
   sync_handle(h);
   std::vector<double> v;
   std::vector<uint8_t> keep;
   if (!read(X->l, x, &v) || !dropout_draw(D, n, &keep)) return CUDNN_STATUS_EXECUTION_FAILED;
   std::vector<uint8_t> mask(dropout_reserve(n), 0);
-  const double p = D->p;
+  // y = x * (1 / (1 - p)), in float (measured: bit for bit on the card,
+  // where x / (1 - p) and a double scale are not), rounded to y's type.
   for (size_t i = 0; i < n; ++i) {
     if (keep[i]) mask[i / 8] |= static_cast<uint8_t>(1u << (i % 8));
-    v[i] = keep[i] ? v[i] * (1.0 / (1.0 - p)) : 0.0;
+    v[i] = keep[i] ? dropout_scaled(X->l.type, v[i], D->p) : 0.0;
   }
   if (cudaMemcpy(reserve, mask.data(), mask.size(), cudaMemcpyHostToDevice) != cudaSuccess)
     return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3642,22 +3902,23 @@ VGPU_EXPORT cudnnStatus_t cudnnDropoutBackward(cudnnHandle_t h, const cudnnDropo
                                                const cudnnTensorDescriptor_t dyd, const void* dy,
                                                const cudnnTensorDescriptor_t dxd, void* dx, void* reserve,
                                                size_t reserve_bytes) {
+  VGPU_DEFER(h, cudnnDropoutBackward, h, dd, dyd, dy, dxd, dx, reserve, reserve_bytes);
   static const char* fn = "cudnnDropoutBackward";
   const TensorDesc *DY = tdesc(dyd), *DX = tdesc(dxd);
   if (!known(h) || !known(dd) || !DY || !DX || !dy || !dx || !reserve)
     return BAD(fn, "invalid handle, descriptor or pointer");
   if (!DY->l.same_dims(DX->l)) return BAD(fn, "dy and dx differ in shape");
-  if (!floating(DY->l.type) || !floating(DX->l.type)) return UNSUPPORTED(fn, "non-floating-point data");
+  if (!dropout_type(DY->l.type) || !dropout_type(DX->l.type)) return UNSUPPORTED(fn, "this data type");
   const size_t n = DY->l.count();
   if (reserve_bytes < dropout_reserve(n)) return BAD(fn, "the reserve space is smaller than the forward pass's");
-  const double p = as<const DropoutDesc>(dd)->p;
+  const float drop_p = as<const DropoutDesc>(dd)->p;
   sync_handle(h);
   std::vector<uint8_t> mask(dropout_reserve(n));
   std::vector<double> v;
   if (cudaMemcpy(mask.data(), reserve, mask.size(), cudaMemcpyDeviceToHost) != cudaSuccess || !read(DY->l, dy, &v))
     return CUDNN_STATUS_EXECUTION_FAILED;
   for (size_t i = 0; i < n; ++i)
-    v[i] = (mask[i / 8] >> (i % 8)) & 1 ? v[i] * (1.0 / (1.0 - p)) : 0.0;
+    v[i] = (mask[i / 8] >> (i % 8)) & 1 ? dropout_scaled(DY->l.type, v[i], drop_p) : 0.0;
   return write(DX->l, dx, v) ? CUDNN_STATUS_SUCCESS : CUDNN_STATUS_EXECUTION_FAILED;
 }
 
@@ -3758,10 +4019,11 @@ VGPU_EXPORT cudnnStatus_t cudnnGetFoldedConvBackwardDataDescriptors(
 //     or NCHW x is NOT_SUPPORTED): y = conv(act(x * eqScale + eqBias)) with
 //     the affine result rounded to half, and per-channel sums of y and y^2.
 //   - BN_FINALIZE_STATISTICS_TRAINING and _INFERENCE run.
-//   - SCALE_BIAS_ACTIVATION_WGRAD and CONV_SCALE_BIAS_ADD_ACTIVATION are
-//     NOT_SUPPORTED from cudnnMakeFusedOpsPlan on this card; the two
-//     undocumented ones (GEN_BITMASK, DACTIVATION_FORK_DBATCHNORM) are
-//     NOT_SUPPORTED here.
+//   - SCALE_BIAS_ACTIVATION_WGRAD runs (half or float; see its plan below for
+//     the configurations): dw = wgrad(activation(x * eqScale + eqBias), dy).
+//   - CONV_SCALE_BIAS_ADD_ACTIVATION is NOT_SUPPORTED from cudnnMakeFusedOpsPlan
+//     on this card, and cudnn_cnn.h marks it, GEN_BITMASK and
+//     DACTIVATION_FORK_DBATCHNORM "reserved for future use": NOT_SUPPORTED here.
 //   - Each op's packs take the labels its documentation lists (a label from
 //     another op's table is BAD_PARAM; CONV_SCALE_BIAS_ADD_ACTIVATION's const
 //     pack took none on the card); a descriptor label stores a copy of the
@@ -4019,7 +4281,13 @@ VGPU_EXPORT cudnnStatus_t cudnnCreateFusedOpsPlan(cudnnFusedOpsPlan_t* plan, cud
   if (!plan || !valid_fused_op(op)) return CUDNN_STATUS_BAD_PARAM;
   auto* p = new FusedPlan();
   p->op = op;
-  *plan = reinterpret_cast<cudnnFusedOpsPlan_t>(track(p));
+  *plan = reinterpret_cast<cudnnFusedOpsPlan_t>(track(p, [](const void* q, Snapshot&) -> void* {
+    const auto* from = static_cast<const FusedPlan*>(q);
+    auto* c = new FusedPlan();
+    c->op = from->op, c->made = from->made;
+    if (from->c) c->c = std::make_unique<FusedConst>(*from->c);
+    return c;
+  }));
   return CUDNN_STATUS_SUCCESS;
 }
 VGPU_EXPORT cudnnStatus_t cudnnDestroyFusedOpsPlan(cudnnFusedOpsPlan_t plan) {
@@ -4056,11 +4324,52 @@ VGPU_EXPORT cudnnStatus_t cudnnMakeFusedOpsPlan(cudnnHandle_t h, cudnnFusedOpsPl
         return BAD(fn, why.empty() ? "the convolution's groups do not fit" : why);
       break;
     }
-    case CUDNN_FUSED_SCALE_BIAS_ACTIVATION_WGRAD:
-      if (!c->tensor(CUDNN_PARAM_XDESC) || !c->has[CUDNN_PARAM_CONV_DESC] || !c->has[CUDNN_PARAM_DWDESC] ||
-          !c->tensor(CUDNN_PARAM_DYDESC))
+    case CUDNN_FUSED_SCALE_BIAS_ACTIVATION_WGRAD: {
+      const TensorDesc *x = c->tensor(CUDNN_PARAM_XDESC), *dy = c->tensor(CUDNN_PARAM_DYDESC);
+      if (!x || !c->has[CUDNN_PARAM_CONV_DESC] || !c->has[CUDNN_PARAM_DWDESC] || !dy)
         return BAD(fn, "x, the convolution, dw and dy are required");
-      return UNSUPPORTED(fn, "SCALE_BIAS_ACTIVATION_WGRAD (NOT_SUPPORTED on the hardware measured, an sm_86 card)");
+      const FilterDesc& dw = c->f[CUDNN_PARAM_DWDESC];
+      if (x->l.rank != 4 || dy->l.rank != 4 || dw.l.rank != 4 || c->conv.nsp != 2)
+        return UNSUPPORTED(fn, "two-dimensional convolution only");
+      // The configurations an RTX 3060 (cuDNN 9.27) makes a plan for, measured:
+      // x, dy and dw all half or all float (a mix, bfloat16 and double are
+      // NOT_SUPPORTED); a float compute type; RELU or IDENTITY or no
+      // activation; per-channel scale and bias in half or float, either
+      // optional; any of NCHW and NHWC for x and dw, and dy NHWC unless dw is
+      // NCHW too (dy NCHW with dw NHWC is NOT_SUPPORTED); groups, strides,
+      // dilation and padding as the convolution has them.
+      if ((x->l.type != CUDNN_DATA_HALF && x->l.type != CUDNN_DATA_FLOAT) || dy->l.type != x->l.type || dw.l.type != x->l.type)
+        return UNSUPPORTED(fn, "x, dy and dw must be all half or all float");
+      if (c->conv.type != CUDNN_DATA_FLOAT) return UNSUPPORTED(fn, "the compute type must be float");
+      if (!dy->channels_last && dw.format == CUDNN_TENSOR_NHWC)
+        return UNSUPPORTED(fn, "dy in NCHW needs dw in NCHW");
+      if (c->has[CUDNN_PARAM_ACTIVATION_DESC] && c->act.mode != CUDNN_ACTIVATION_RELU && c->act.mode != CUDNN_ACTIVATION_IDENTITY)
+        return UNSUPPORTED(fn, "only RELU and IDENTITY activations");
+      // With nothing to fuse (no scale, no bias, no activation) it is a plain
+      // weight gradient, which the card plans only when the three layouts agree
+      // (and for x and dw in NCHW with dy in NHWC).
+      {
+        const bool scale = c->ph[CUDNN_PARAM_BN_EQSCALE_PLACEHOLDER] != CUDNN_PTR_NULL;
+        const bool bias = c->ph[CUDNN_PARAM_BN_EQBIAS_PLACEHOLDER] != CUDNN_PTR_NULL;
+        const bool xl = x->channels_last, yl = dy->channels_last, wl = dw.format == CUDNN_TENSOR_NHWC;
+        if (!scale && !bias && !c->has[CUDNN_PARAM_ACTIVATION_DESC] && !((xl == yl && yl == wl) || (!xl && yl && !wl)))
+          return UNSUPPORTED(fn, "nothing to fuse, and the layouts of x, dy and dw differ");
+      }
+      if (const TensorDesc* sb = c->tensor(CUDNN_PARAM_BN_EQSCALEBIAS_DESC)) {
+        // The card checks the scale/bias descriptor against x for spatial mode.
+        if (sb->l.rank != 4 || sb->l.dims[0] != 1 || sb->l.dims[1] != x->l.dims[1] || sb->l.dims[2] != 1 || sb->l.dims[3] != 1)
+          return BAD(fn, "the equivalent scale/bias descriptor must be [1, C, 1, 1]");
+        if (sb->l.type != CUDNN_DATA_HALF && sb->l.type != CUDNN_DATA_FLOAT)
+          return UNSUPPORTED(fn, "the equivalent scale and bias are half or float");
+      }
+      if (c->bn_mode != CUDNN_BATCHNORM_SPATIAL) return UNSUPPORTED(fn, "only spatial batch normalization mode");
+      ConvGeom g;
+      std::string why;
+      if (!conv_geometry(x->l, dw.l, dy->l, 2, c->conv.pad, c->conv.str, c->conv.dil, c->conv.mode == CUDNN_CONVOLUTION,
+                         &g, &why) || g.G != c->conv.groups)
+        return BAD(fn, why.empty() ? "the convolution's groups do not fit" : why);
+      break;
+    }
     case CUDNN_FUSED_BN_FINALIZE_STATISTICS_TRAINING:
       if (!c->tensor(CUDNN_PARAM_YSTATS_DESC) || c->ph[CUDNN_PARAM_YSUM_PLACEHOLDER] == CUDNN_PTR_NULL ||
           c->ph[CUDNN_PARAM_YSQSUM_PLACEHOLDER] == CUDNN_PTR_NULL)
@@ -4071,7 +4380,7 @@ VGPU_EXPORT cudnnStatus_t cudnnMakeFusedOpsPlan(cudnnHandle_t h, cudnnFusedOpsPl
       if (!c->tensor(CUDNN_PARAM_BN_SCALEBIAS_MEANVAR_DESC)) return BAD(fn, "the scale/bias/mean/var descriptor is required");
       break;
     case CUDNN_FUSED_CONV_SCALE_BIAS_ADD_ACTIVATION:
-      return UNSUPPORTED(fn, "CONV_SCALE_BIAS_ADD_ACTIVATION (NOT_SUPPORTED on the hardware measured, an sm_86 card)");
+      return UNSUPPORTED(fn, "CONV_SCALE_BIAS_ADD_ACTIVATION (reserved for future use in cuDNN, NOT_SUPPORTED on the card measured)");
     default:
       return UNSUPPORTED(fn, "this fused op is undocumented and not implemented");
   }
@@ -4083,6 +4392,7 @@ VGPU_EXPORT cudnnStatus_t cudnnMakeFusedOpsPlan(cudnnHandle_t h, cudnnFusedOpsPl
 
 VGPU_EXPORT cudnnStatus_t cudnnFusedOpsExecute(cudnnHandle_t h, const cudnnFusedOpsPlan_t plan,
                                                cudnnFusedOpsVariantParamPack_t pack) {
+  VGPU_DEFER(h, cudnnFusedOpsExecute, h, plan, pack);
   static const char* fn = "cudnnFusedOpsExecute";
   if (!known(h) || !known(plan) || !known(pack)) return BAD(fn, "invalid handle, plan or pack");
   const auto* p = as<const FusedPlan>(plan);
@@ -4140,6 +4450,41 @@ VGPU_EXPORT cudnnStatus_t cudnnFusedOpsExecute(cudnnHandle_t h, const cudnnFused
             }
         if ((sum && !write(ST->l, sum, s1)) || (sq && !write(ST->l, sq, s2))) return CUDNN_STATUS_EXECUTION_FAILED;
       }
+      return CUDNN_STATUS_SUCCESS;
+    }
+    case CUDNN_FUSED_SCALE_BIAS_ACTIVATION_WGRAD: {
+      // dw = the weight gradient of conv(a), a = activation(round(x * eqScale
+      // + eqBias)) with the affine result rounded to the data type, as
+      // BNSTATS does; the sum is exact and rounded once to dw's type
+      // (measured on an RTX 3060: half and float, errors within one rounding).
+      const TensorDesc *X = c.tensor(CUDNN_PARAM_XDESC), *DY = c.tensor(CUDNN_PARAM_DYDESC);
+      const TensorDesc* SB = c.tensor(CUDNN_PARAM_BN_EQSCALEBIAS_DESC);
+      const FilterDesc& DW = c.f[CUDNN_PARAM_DWDESC];
+      void *x = v->p[CUDNN_PTR_XDATA], *dyp = v->p[CUDNN_PTR_DYDATA], *dwp = v->p[CUDNN_PTR_DWDATA];
+      if (!x || !dyp || !dwp) return BAD(fn, "x, dy and dw pointers are required");
+      std::vector<double> vx, vdy, vs, vb, r;
+      if (!read(X->l, x, &vx) || !read(DY->l, dyp, &vdy)) return CUDNN_STATUS_EXECUTION_FAILED;
+      const void* sp = ptr(CUDNN_PTR_BN_EQSCALE, CUDNN_PARAM_BN_EQSCALE_PLACEHOLDER);
+      const void* bp = ptr(CUDNN_PTR_BN_EQBIAS, CUDNN_PARAM_BN_EQBIAS_PLACEHOLDER);
+      if (SB && sp && !read_channels(SB, sp, &vs)) return CUDNN_STATUS_EXECUTION_FAILED;
+      if (SB && bp && !read_channels(SB, bp, &vb)) return CUDNN_STATUS_EXECUTION_FAILED;
+      int64_t N, C, S;
+      ncs(X->l, &N, &C, &S);
+      const bool relu = c.has[CUDNN_PARAM_ACTIVATION_DESC] && c.act.mode == CUDNN_ACTIVATION_RELU;
+      for (int64_t n = 0; n < N; ++n)
+        for (int64_t ch = 0; ch < C; ++ch)
+          for (int64_t s = 0; s < S; ++s) {
+            double& e = vx[static_cast<size_t>((n * C + ch) * S + s)];
+            if (!vs.empty()) e *= vs[static_cast<size_t>(ch)];
+            if (!vb.empty()) e += vb[static_cast<size_t>(ch)];
+            e = round_to(X->l.type, e);
+            if (relu && !(e > 0.0)) e = 0.0;
+          }
+      ConvGeom g;
+      std::string why;
+      conv_geometry(X->l, DW.l, DY->l, 2, c.conv.pad, c.conv.str, c.conv.dil, c.conv.mode == CUDNN_CONVOLUTION, &g, &why);
+      convolve(g, ConvDir::Filter, vdy, vx, &r, Accum::Exact);
+      if (!write(DW.l, dwp, r)) return CUDNN_STATUS_EXECUTION_FAILED;
       return CUDNN_STATUS_SUCCESS;
     }
     case CUDNN_FUSED_BN_FINALIZE_STATISTICS_TRAINING:

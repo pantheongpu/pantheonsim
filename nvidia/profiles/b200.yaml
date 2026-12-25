@@ -1,20 +1,19 @@
 # VirtualGPU device profile: NVIDIA B200 (Blackwell).
-# Public documentation values (sm_100). Blackwell public data is thinner than
-# Hopper's; several values here are best-effort placeholders and MUST be
-# revisited by hardware characterization. verified: false.
+# Measured on a physical B200 (RunPod secure pod, 2026-12-17, driver 595.112.07,
+# CUDA 13.0.48) with nvidia/tools/characterize.cu: SM count, limits, memory, bus
+# width, clocks, L2 size, persisting L2, async engines and PCI ids were read from
+# the card (nvidia/tests/data/card/b200/session/profile.yaml, cuda_attributes_b200.card.txt,
+# nvidia-smi-q.txt with serial and UUID redacted). The GPC layout, NVLink link count,
+# and the thermal limit stay documented or inferred: no tool reads them (see the
+# provenance and evidence blocks).
 id: nvidia/b200
 vendor: nvidia
 model: "NVIDIA B200"
 architecture: blackwell
 compute_capability: "10.0"
 warp_size: 32
-vram_bytes: 192265846784         # capped at the measured framebuffer -- see below
-# The spec sheet's "192 GB" is decimal (183105 MiB) and was stored here as
-# 192 GiB (196608 MiB) -- 13 GB more than a real B200 has in total, which
-# nvidia-smi on one showed as 183359 MiB (driver 580.105.08). totalGlobalMem
-# is smaller than the framebuffer by the driver's reserve and has not been
-# measured yet, so this is an upper bound rather than a characterization.
-verified: false
+vram_bytes: 191495471104         # cudaDeviceProp.totalGlobalMem on the card (178.3 GiB); nvidia-smi shows 183359 MiB, the difference is the driver's reserve
+verified: true
 limits:
   max_threads_per_block: 1024
   max_block_dim: [1024, 1024, 64]
@@ -28,6 +27,7 @@ limits:
   max_blocks_per_sm: 32
   max_registers_per_thread: 255
   shared_mem_per_sm: 233472
+  l2_cache_bytes: 132644864      # cudaDevAttrL2CacheSize read on the card (126.5 MiB)
 features:
   fp16: true
   bf16: true
@@ -38,21 +38,61 @@ features:
 # NOT used by the execution engine -- VirtualGPU does not model performance.
 # Public spec-sheet figures; PCI ids from the public NVIDIA device list.
 telemetry:
-  framebuffer_mb: 183359          # nvidia-smi total on real cards (1 run in the benchmark database)
+  framebuffer_mb: 183359          # nvidia-smi total (read on the card, 2026-12-17; also 1 run in the benchmark database)
   power_limit_w: 1000
   sm_clock_max_mhz: 1965
-  mem_clock_max_mhz: 4000
-  temperature_max_c: 90
+  mem_clock_max_mhz: 3996        # read on the card (cudaDevAttrMemoryClockRate)
+  temperature_max_c: 90           # documented: this driver did not report a thermal threshold
   pci_vendor_id: 4318          # 0x10DE NVIDIA
-  pci_device_id: 10497        # 0x2901 [B200] -- not in the local pci.ids; public listing
+  pci_device_id: 10497        # 0x2901 [B200] -- NVIDIA's open GPU kernel modules name table (g_nv_name_released.h)
   ecc: true                    # supported and on by default (NVIDIA datasheet)
   memory: hbm                  # rows are remapped on failure
   memory_temperature: true     # reported on every real run in the benchmark database
   pcie_link: "Gen5 x16"        # most common link on real cards (30 runs in the benchmark database)
+  nvlink: "NVLink5 x18"        # data sheet: SXM part, NVLink generation 5, 18 links
+
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# All read on the card (cudaDeviceProp, cuDeviceGetAttribute; nvidia/tests/data/card/b200/session/cuda_attributes_b200.card.txt).
+cuda:
+  memory_bus_width_bits: 7680     # 7680 bits (not the 8192 of eight full stacks: the card has 7680 active)
+  clock_khz: 1965000
+  async_engine_count: 4
+  persisting_l2_bytes: 82903040   # 5/8 of the L2 (measured)
+
+# How the SMs are grouped, which a cluster launch needs (a cluster lives in one GPC). NVIDIA publishes no GPC count for the B200 itself.
+# Source: NVIDIA developer blog 'Inside NVIDIA Blackwell Ultra' (the same two-die Blackwell data-centre GPU, 160 SMs in 8 GPCs in the full implementation, 'available SM count varies by SKU'): the B200's 148 SMs are 74 of its 80 TPCs, so 8 GPCs are carried over. NVIDIA does not say which TPCs are off, so the spread is derived (even, larger first; vgpu::GpuLayout).
+layout:
+  gpcs: 8
+  tpcs: 74
+  sms_per_tpc: 2
+  counts_derived: true         # the die's figures, not this SKU's own
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: hopper               # sequential | ampere | hopper
+  tensor_sum_chunk: 16             # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 8         # ... tf32
+  tensor_sum_grid: 26              # a chunk's terms are cut at 2^(top - 26)
+  tensor_sum_fp8: via_f16          # sequential | ada | via_f16: the e4m3 and e5m2 forms (mma.sync), summed as f16 ones are
+  tensor_sum_tcgen05: hopper        # sequential | hopper: tcgen05.mma .kind::f16 and .kind::tf32 (dense)
+  tensor_int_sat_blocks: once      # block | once: where an integer mma.sync .satfinite clamps (block: every 128 bits of K; once: after the whole K)
+  cublaslt_outer_vector_refused: true   # cuBLASLt refuses FP8 outer-vector (row-wise) scales at every shape (all 576 cells of the sweep; an H100 refuses by alignment)
+provenance:
+  inferred: [numerics.tensor_sum_tcgen05, layout.gpcs, layout.tpcs, layout.sms_per_tpc, telemetry.nvlink]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_fp8, numerics.cublaslt_outer_vector_refused, numerics.tensor_int_sat_blocks]
+evidence:
+  layout: "NVIDIA developer blog 'Inside NVIDIA Blackwell Ultra' (the same two-die Blackwell data-centre GPU, 160 SMs in 8 GPCs in the full implementation, 'available SM count varies by SKU'): the B200's 148 SMs are 74 of its 80 TPCs, so 8 GPCs are carried over. NVIDIA does not say which TPCs are off, so the spread is derived (even, larger first; vgpu::GpuLayout). The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
+  numerics: "card: NVIDIA B200 (this model), RunPod secure pod, 1 GPU; driver: 595.112.07; toolkit: CUDA 13.0.48 (nvidia/cuda:13.0.0-devel-ubuntu24.04); date: 2026-12-17. tools/fttn/card-run.sh recorded 4 x 2,097,152 wmma results (f16 to f32, f16 to f16, bf16 to f32, tf32 to f32); chunks of 16 (tf32 8), grid 26, cut toward zero, final round toward zero reproduces 2,097,152 of 2,097,152 for each of the four forms, and every other chunk or grid tried is below 100 percent (nvidia/tests/data/card/b200/fttn/fit.txt; the dump's sha256 is in fttn/dump-sha256.txt, the dump itself, 65 MB, is not kept). The six corners agree with the Hopper model, not the published Ampere ones (S1 0x0001, S2 0x00000042, R3 0x00411fcc: nvidia/tests/data/card/b200/corners.txt). Native mma_forms: 122 of 123 forms match the RTX 3060, the one that differs is s8_m16n8k32_satfinite with the H100's hash 78eaef8c79913f66 (nvidia/tests/data/card/b200/native/mma_forms_hashes.txt). mma.sync, wmma and HMMA only; tcgen05.mma is not covered. The profile limits, memory and CUDA attributes were read on the same card (nvidia/tests/data/card/b200/session/profile.yaml). docs/matrix-numerics.md"
+  numerics.tensor_sum_fp8: "card: NVIDIA B200 (this model), RunPod secure pod, 1 GPU; driver: 595.112.07; toolkit: CUDA 13.0.48 (nvidia/cuda:13.0.0-devel-ubuntu24.04); date: 2026-12-17. tools/tcpapers/fp8-card-run.sh recorded 5,000 vectors each of mma.sync m16n8k32 e4m3 and e5m2 with f32 and f16 accumulators (nvidia/tests/data/tcpapers/fp8-card/b200.mma.e4m3.fp32.txt.gz nvidia/tests/data/tcpapers/fp8-card/b200.mma.e4m3.fp16.txt.gz nvidia/tests/data/tcpapers/fp8-card/b200.mma.e5m2.fp32.txt.gz nvidia/tests/data/tcpapers/fp8-card/b200.mma.e5m2.fp16.txt.gz). The via_f16 model (tools/tcpapers/khattak_fp8_model.py) reproduces e4m3 f32 5000 of 5000, e5m2 f32 5000 of 5000 and the finite vectors of the f16 files (e4m3 2720 of 2720, e5m2 1164 of 1164); the models b200 (3507 and 3709 of 5000), b200_late (4345, 4435), h100 (458, 657) and ada (459, 659) of the paper's vectors do not describe mma.sync on this card. Held by e2e_fp8_b200_card (f32 files bit for bit, SASS and PTX engines; the f16 files are reported). wgmma does not exist on sm_100. docs/numerics/fp8-vectors.md, docs/matrix-numerics.md"
+  numerics.tensor_int_sat_blocks: "card: NVIDIA B200 (this model), RunPod secure pod; driver: 595.112.07; toolkit: CUDA 13.0.48; date: 2026-12-17. mma_forms (sm_100a): 122 of 123 forms match the RTX 3060; the one that does not is s8_m16n8k32_satfinite, card hash 78eaef8c79913f66 (the H100's and the RTX PRO 6000 Server's) against the RTX 3060's 4168a5c5ce5afb48 (nvidia/tests/data/card/b200/native/mma_forms_hashes.txt): one clamp after the whole K. Measured for the dense int8 m16n8k32 form only; the int4 form is by analogy (INFERRED) and the sparse forms keep block (not measured)."
+  numerics.cublaslt_outer_vector_refused: "card: NVIDIA B200 (this model), RunPod secure pod, 1 GPU; driver: 595.112.07; toolkit: CUDA 13.0.48 (nvidia/cuda:13.0.0-devel-ubuntu24.04); date: 2026-12-17. nvidia/tools/h100_probes/lt_rowwise_sweep.cu (cublasLt 13.0 of the toolkit) swept E4M3 x E4M3 into BF16 over the 576 cells of the H100 sweep: the tensor-wise control was accepted in all 576 and the outer-vector matmul (scale mode 3 for A and B) got AlgoGetHeuristic status 15 in all 576, whatever m, lda, k and n (nvidia/tests/data/card/b200/probes/lt_rowwise_sweep.txt.gz; replayed row by row by e2e_lt_h100_rules other). NOT measured: other types, E5M2, B transposed, mixed or block scale modes, batches, cuBLAS 13.3 (the 13.3 wheel download timed out, so the run used 13.0)."
+  numerics.tensor_sum_tcgen05: "inferred, NOT run by us on a card, and no recorded vectors of tcgen05.mma exist. Xie et al. (arXiv 2511.10909, MMA-Sim) give tcgen05.mma .kind::f16 and .kind::tf32 on Blackwell F = 25 and chunks of 32 bytes of operands (16 products, tf32 8), the accumulator joining the chunk: the numbers of the mma.sync rule that 20,000 vectors recorded by Khattak and Mikaitis on a B200 reproduce (numerics.tensor_sum). Khattak and Mikaitis's B200TCRN.m (final f32 rounding to nearest) is a variant for which no vectors exist; it is not used. Dense forms only. docs/matrix-numerics.md"
+  telemetry.nvlink: "NVIDIA publishes 1.8 TB/s of fifth-generation NVLink per Blackwell GPU (DGX B200 and HGX B200 data sheets); the 18 links are that bandwidth divided by the 100 GB/s of a fifth-generation link, derived and not read from a page that says 18. No card of ours has run."
 
 # Facts only NVML reports. Sources are per line; none reaches the execution engine.
 nvml:
-  memory_bus_width_bits: 8192      # 8192-bit HBM3e (eight 1024-bit stacks; 4000 MHz x 2 x 1024 B = 8 TB/s, the datasheet's bandwidth)
   brand: nvidia
   nvlink_links: 18              # B200: 18 fifth-generation NVLink ports (1.8 TB/s total)
   nvlink_version: 5

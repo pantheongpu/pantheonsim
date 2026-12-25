@@ -29,13 +29,26 @@
 
 #include <cuda_runtime.h>
 
+#include "capture_defer.hpp"
+#include "host_parallel.hpp"
+
+// Every read and write of device memory below is the commit point of a call made on a capturing stream
+// (capture_defer.hpp).
+#define cudaMemcpy ::vgpu_capture::memcpy_commit
+#define cudaMemset ::vgpu_capture::memset_commit
+
 #include "npp_core.hpp"
+#include "npp_simd.hpp"
 
 using namespace vgpu_npp;
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
 
 namespace {
+
+// No NPP object is copied for a captured call: everything a call takes is a value or a pointer.
+vgpu_capture::Registry g_reg;
+
 
 // The type of argument I of a function pointer type: GetBufferSize's
 // out-parameter is int* on CUDA 12.0 and size_t* later, so each definition
@@ -52,6 +65,19 @@ struct arg_of<I, R (*)(A...)> {
 template <class T>
 std::vector<T> fetch(const void* dev, int step, int elems_per_row, int rows) {
   std::vector<T> host(static_cast<size_t>(elems_per_row) * rows);
+  const auto* base = static_cast<const unsigned char*>(dev);
+  for (int r = 0; r < rows; ++r)
+    cudaMemcpy(host.data() + static_cast<size_t>(r) * elems_per_row,
+               base + static_cast<size_t>(r) * step, elems_per_row * sizeof(T),
+               cudaMemcpyDeviceToHost);
+  return host;
+}
+
+// fetch() with room after the last pixel for the vector samplers' 32-bit gathers (npp_simd.hpp, kPad bytes); the extra elements are
+// zero and not part of the image.
+template <class T>
+std::vector<T> fetch_padded(const void* dev, int step, int elems_per_row, int rows) {
+  std::vector<T> host(static_cast<size_t>(elems_per_row) * rows + simd::kPad);
   const auto* base = static_cast<const unsigned char*>(dev);
   for (int r = 0; r < rows; ++r)
     cudaMemcpy(host.data() + static_cast<size_t>(r) * elems_per_row,
@@ -215,7 +241,7 @@ NppStatus geometric(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, T* pD
     perspective_quad(NppiRect{sr.x, sr.y, sr.w, sr.h}, fwd3, q);
   }
   if (!meets(q, droi)) return NPP_WRONG_INTERSECTION_QUAD_WARNING;
-  auto src = fetch<T>(pSrc, sstep, ssz.width * ch, ssz.height);
+  auto src = fetch_padded<T>(pSrc, sstep, ssz.width * ch, ssz.height);
   Image<T> si{src.data(), ssz.width, ssz.height, ssz.width * ch, ch};
   Window<T> dst(pDst, dstep, droi.x, droi.y, droi.width, droi.height, ch);
   const Rect dr{droi.x, droi.y, droi.width, droi.height};
@@ -227,14 +253,17 @@ NppStatus geometric(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, T* pD
       b.lo_slack = 0.5f;
       b.clamp_low = true;
     }
-    warp(si, sr, dst.img, dr, interp,
-         [&](int x, int y, float* sx, float* sy) {
-           affine_point(back2, x, y, sx, sy);
-           return true;
-         },
-         b);
+    // (The vector sampler of npp_simd.hpp gives the same pixels as the scalar warp() below; it takes the common pixel types.)
+    if (!simd::warp_affine_back(si, sr, dst.img, dr, back2, interp, b))
+      warp(si, sr, dst.img, dr, interp,
+           [&](int x, int y, float* sx, float* sy) {
+             affine_point(back2, x, y, sx, sy);
+             return true;
+           },
+           b);
   } else {
-    warp_perspective_back(si, sr, dst.img, dr, back3, interp);
+    if (!simd::warp_perspective_back(si, sr, dst.img, dr, back3, interp))
+      warp_perspective_back(si, sr, dst.img, dr, back3, interp);
   }
   dst.put_back(pDst, dstep);
   return NPP_SUCCESS;
@@ -244,7 +273,9 @@ NppStatus geometric(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, T* pD
 
 #define VGPU_NPP_WARP(NAME, MODE, SFX, T, CH, CT)                                                            \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, NppiSize ssz, int ss, NppiRect sroi, T* d,      \
-                                                 int ds, NppiRect droi, CT, int interp, NppStreamContext) { \
+                                                 int ds, NppiRect droi, CT, int interp, NppStreamContext unused9) { \
+  VGPU_DEFER_CALL(g_reg, unused9.hStream, nppi##NAME##_##SFX##_Ctx, s, ssz, ss, sroi, d, ds, droi,       \
+                  vgpu_capture::Host{&c[0][0], [=] { return (MODE < 2 ? 6u : 9u) * sizeof(double); }}, interp, unused9); \
     return geometric<T>(s, ssz, ss, sroi, d, ds, droi, &c[0][0], interp, CH, MODE);                          \
   }                                                                                                          \
   VGPU_PLAIN(nppi##NAME##_##SFX,                                                                              \
@@ -288,7 +319,8 @@ void rotate_coeffs(double angle, double sx, double sy, double c[2][3]) {
 #define VGPU_NPP_ROTATE(SFX, T, CH)                                                                        \
   VGPU_EXPORT NppStatus nppiRotate_##SFX##_Ctx(const T* s, NppiSize ssz, int ss, NppiRect sroi, T* d,      \
                                                int ds, NppiRect droi, double angle, double shx,           \
-                                               double shy, int interp, NppStreamContext) {                \
+                                               double shy, int interp, NppStreamContext unused11) { \
+  VGPU_DEFER_CALL(g_reg, unused11.hStream, nppiRotate_##SFX##_Ctx, s, ssz, ss, sroi, d, ds, droi, angle, shx, shy, interp, unused11); \
     double c[2][3];                                                                                        \
     rotate_coeffs(angle, shx, shy, c);                                                                     \
     return geometric<T>(s, ssz, ss, sroi, d, ds, droi, &c[0][0], interp, CH, 4);                           \
@@ -410,7 +442,7 @@ NppStatus remap(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, const M* 
   if (!known_interp(interp)) return NPP_INTERPOLATION_ERROR;
   Rect sr{};
   if (!clip_src(ssz, sroi, &sr)) return NPP_WRONG_INTERSECTION_ROI_ERROR;
-  auto src = fetch<T>(pSrc, sstep, ssz.width * ch, ssz.height);
+  auto src = fetch_padded<T>(pSrc, sstep, ssz.width * ch, ssz.height);
   Image<T> si{src.data(), ssz.width, ssz.height, ssz.width * ch, ch};
   auto hx = fetch<M>(xm, xstep, dsz.width, dsz.height);
   auto hy = fetch<M>(ym, ystep, dsz.width, dsz.height);
@@ -420,14 +452,18 @@ NppStatus remap(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, const M* 
   b.hi_slack = 1;
   b.hi_open = true;
   b.clamp_low = true;
-  warp(si, sr, dst.img, Rect{0, 0, dsz.width, dsz.height}, interp,
-       [&](int x, int y, float* sx, float* sy) {
-         const size_t i = static_cast<size_t>(y) * dsz.width + x;
-         *sx = static_cast<float>(hx[i]);
-         *sy = static_cast<float>(hy[i]);
-         return true;
-       },
-       b);
+  bool done = false;
+  if constexpr (std::is_same_v<M, float>)
+    done = simd::warp_table(si, sr, dst.img, Rect{0, 0, dsz.width, dsz.height}, hx.data(), hy.data(), dsz.width, interp, b);
+  if (!done)
+    warp(si, sr, dst.img, Rect{0, 0, dsz.width, dsz.height}, interp,
+         [&](int x, int y, float* sx, float* sy) {
+           const size_t i = static_cast<size_t>(y) * dsz.width + x;
+           *sx = static_cast<float>(hx[i]);
+           *sy = static_cast<float>(hy[i]);
+           return true;
+         },
+         b);
   dst.put_back(pDst, dstep);
   return NPP_SUCCESS;
 }
@@ -436,7 +472,8 @@ NppStatus remap(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, const M* 
 #define VGPU_NPP_REMAP(SFX, T, M, CH)                                                                      \
   VGPU_EXPORT NppStatus nppiRemap_##SFX##_Ctx(const T* s, NppiSize ssz, int ss, NppiRect sroi, const M* xm, \
                                               int xs, const M* ym, int ys, T* d, int ds, NppiSize dsz,     \
-                                              int interp, NppStreamContext) {                              \
+                                              int interp, NppStreamContext unused12) { \
+  VGPU_DEFER_CALL(g_reg, unused12.hStream, nppiRemap_##SFX##_Ctx, s, ssz, ss, sroi, xm, xs, ym, ys, d, ds, dsz, interp, unused12); \
     return remap<T, M>(s, ssz, ss, sroi, xm, xs, ym, ys, d, ds, dsz, interp, CH);                          \
   }                                                                                                        \
   VGPU_PLAIN(nppiRemap_##SFX,                                                                               \
@@ -485,14 +522,16 @@ NppStatus mirror(const T* s, int ss, T* d, int ds, NppiSize roi, NppiAxis flip, 
 
 #define VGPU_NPP_MIRROR_R(SFX, T, CH)                                                                \
   VGPU_EXPORT NppStatus nppiMirror_##SFX##_Ctx(const T* s, int ss, T* d, int ds, NppiSize roi,       \
-                                               NppiAxis f, NppStreamContext) {                       \
+                                               NppiAxis f, NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppiMirror_##SFX##_Ctx, s, ss, d, ds, roi, f, unused6); \
     return mirror<T>(s, ss, d, ds, roi, f, CH);                                                      \
   }                                                                                                  \
   VGPU_PLAIN(nppiMirror_##SFX, (const T* s, int ss, T* d, int ds, NppiSize roi, NppiAxis f),          \
              (s, ss, d, ds, roi, f, NppStreamContext{}))
 #define VGPU_NPP_MIRROR_IR(SFX, T, CH)                                                               \
   VGPU_EXPORT NppStatus nppiMirror_##SFX##_Ctx(T* sd, int ss, NppiSize roi, NppiAxis f,              \
-                                               NppStreamContext) {                                   \
+                                               NppStreamContext unused4) { \
+  VGPU_DEFER_CALL(g_reg, unused4.hStream, nppiMirror_##SFX##_Ctx, sd, ss, roi, f, unused4); \
     /* In place needs an even width and height whatever the axis (measured: \
        12x8 works, 12x9 and 13x8 are NPP_SIZE_ERROR). */                    \
     if (roi.width % 2 || roi.height % 2) return NPP_SIZE_ERROR;                                      \
@@ -529,41 +568,149 @@ VGPU_NPP_MIRROR_IR(32f_C4IR, Npp32f, 4)
    likewise in y) -- pixel centres mapped through the scale (measured: nearest
    neighbour matches every pixel at factors 0.5, 0.73, 1.37 and 2) -- with the
    sample point held inside the source ROI. A destination pixel is written
-   when its sample point is before the ROI's width -- (x + 0.5) / xFactor <
-   width + 0.5 -- so a 23-wide source at factor 2 writes columns 0..46, at
-   0.73 columns 0..16 (measured at six factors), clipped to the destination
-   ROI. Nearest neighbour is exact; linear is the warps' bilinear filter, a
-   count away on the odd pixel; cubic is their four-point Lagrange filter,
-   within a few counts of NVIDIA's resize filter, whose kernel is not one of
-   the Keys or Mitchell-Netravali family. Super-sampling and Lanczos are not
-   implemented (NPP_INTERPOLATION_ERROR). */
+   when its sample point is within [-0.25, width + 0.5) of the ROI in pixel
+   edges, ux = (x + 0.5 - shift) / factor -- so a 23-wide source at factor 2
+   writes columns 0..46, at 0.73 columns 0..16 (measured at six factors, and
+   at shifts from -1 to 7 at six more: the lower bound is -0.25 in source
+   pixels at every factor, closed, and the upper bound open at width + 0.5),
+   clipped to the destination ROI. Nearest neighbour is exact; linear is the warps' bilinear filter, a
+   count away on the odd pixel; cubic is a four-point Lagrange filter whose
+   weights and fused multiply-add order were fitted bit for bit to NVIDIA's
+   resize (npp_core.hpp, lagrange4 and sample). Lanczos and super-sampling
+   follow below, each with what was measured. */
 namespace {
+// Lanczos-3 (nppiResizeSqrPixel's NPPI_INTER_LANCZOS): the windowed sinc,
+// sinc(d) * sinc(d / 3) for |d| < 3, taken at the taps within three pixels of
+// the sample point and normalised to sum to one at every point. Not widened
+// when shrinking: at factor 0.5 NPP's weights at the three half-integer
+// offsets are exactly -0.135870, 0.611413 and 0.024457 (an unwidened
+// kernel's), and at factors whose phases are multiples of 0.05 the impulse
+// response is this kernel to within a float rounding. Between those NPP's
+// values differ from the analytic kernel by up to 2e-3 relative (3e-5 in the
+// weights at three and a third); that is where the card's tabulated or
+// approximated sinc shows, and not reproduced here.
+inline double sinc_pi(double x) {
+  if (x == 0) return 1;
+  const double t = 3.14159265358979323846 * x;
+  return std::sin(t) / t;
+}
+inline double lanczos3(double d) { return std::fabs(d) < 3 ? sinc_pi(d) * sinc_pi(d / 3) : 0; }
+
 template <class T>
 NppStatus resize_sqr(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, T* pDst, int dstep, NppiRect droi,
                      double fx, double fy, double shx, double shy, int interp, int ch) {
+  const bool supported = interp == NPPI_INTER_NN || interp == NPPI_INTER_LINEAR || interp == NPPI_INTER_CUBIC ||
+                         interp == NPPI_INTER_SUPER || interp == NPPI_INTER_LANCZOS;
   Rect sr{};
-  if (NppStatus st = check_geometry(pSrc, ssz, sroi, pDst, droi, interp, &sr)) return st;
+  if (!pSrc || !pDst) return NPP_NULL_POINTER_ERROR;
+  if (bad(ssz) || sroi.width <= 0 || sroi.height <= 0 || droi.width <= 0 || droi.height <= 0) return NPP_SIZE_ERROR;
+  if (!supported) return NPP_INTERPOLATION_ERROR;
+  if (!clip_src(ssz, sroi, &sr)) return NPP_WRONG_INTERSECTION_ROI_ERROR;
   if (!(fx > 0) || !(fy > 0)) return NPP_RESIZE_FACTOR_ERROR;
+  // Super-sampling shrinks: both factors must be below one (measured: factors
+  // (1, 0.5), (0.5, 1) and (1, 1) are NPP_RESIZE_FACTOR_ERROR).
+  if (interp == NPPI_INTER_SUPER && !(fx < 1 && fy < 1)) return NPP_RESIZE_FACTOR_ERROR;
   auto src = fetch<T>(pSrc, sstep, ssz.width * ch, ssz.height);
   // Taps clamp to the ROI: a window of the source holding just it.
-  std::vector<T> win(static_cast<size_t>(sr.w) * sr.h * ch);
+  std::vector<T> win(static_cast<size_t>(sr.w) * sr.h * ch + simd::kPad);   // (kPad: room for the vector sampler's gathers)
   for (int y = 0; y < sr.h; ++y)
     std::memcpy(&win[static_cast<size_t>(y) * sr.w * ch], &src[(static_cast<size_t>(y + sr.y) * ssz.width + sr.x) * ch],
                 sizeof(T) * sr.w * ch);
   Image<T> si{win.data(), sr.w, sr.h, sr.w * ch, ch};
   Window<T> dst(pDst, dstep, droi.x, droi.y, droi.width, droi.height, ch);
-  double v[4];
-  for (int y = droi.y; y < droi.y + droi.height; ++y)
-    for (int x = droi.x; x < droi.x + droi.width; ++x) {
-      const double ux = (x + 0.5 - shx) / fx, uy = (y + 0.5 - shy) / fy;
-      if (ux < 0 || uy < 0 || ux >= sr.w + 0.5 || uy >= sr.h + 0.5) continue;
-      float sx = static_cast<float>(ux - 0.5);
-      float sy = static_cast<float>(uy - 0.5);
-      sx = std::min(std::max(sx, 0.f), static_cast<float>(sr.w - 1));
-      sy = std::min(std::max(sy, 0.f), static_cast<float>(sr.h - 1));
-      sample(si, sx, sy, interp, v);
-      for (int c = 0; c < ch; ++c) dst.img.at(x, y, c) = to_pixel<T>(v[c]);
+  if (interp == NPPI_INTER_NN || interp == NPPI_INTER_LINEAR || interp == NPPI_INTER_CUBIC) {
+    // The vector sampler of npp_simd.hpp (the same pixels as the loop below, which does everything and is the fallback).
+    const int sampler = interp == NPPI_INTER_NN ? kNN : (interp == NPPI_INTER_LINEAR ? kLinear : kCubic);
+    const simd::ResizeTables t = simd::resize_tables(Rect{droi.x, droi.y, droi.width, droi.height}, sr.w, sr.h, fx, fy, shx, shy);
+    if (simd::resize_sqr(si, dst.img, Rect{droi.x, droi.y, droi.width, droi.height}, t.invx, t.cx, t.invy, t.cy, t.colok.data(),
+                         t.rowok.data(), sampler)) {
+      dst.put_back(pDst, dstep);
+      return NPP_SUCCESS;
     }
+  }
+  // The sample point of destination column x is fma(1/f, x, c) in single
+  // precision, with 1/f rounded to float and c = 0.5/f - 0.5 - shift/f formed
+  // from it in double and rounded: the only grouping that reproduces NPP's
+  // impulse responses to the last bit, at every factor and shift tried.
+  const float invx = static_cast<float>(1.0 / fx), invy = static_cast<float>(1.0 / fy);
+  const float cx = static_cast<float>(0.5 * invx - 0.5 - shx * invx);
+  const float cy = static_cast<float>(0.5 * invy - 0.5 - shy * invy);
+  // Every destination pixel is its own: rows go to as many threads as the work warrants.
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(droi.width) * static_cast<uint64_t>(droi.height) * 80u * (interp == NPPI_INTER_LANCZOS ? 8u : 1u), droi.height);
+  vgpu::hostpar::parallel_for(threads, droi.height, [&](int64_t row) {
+    // (The images are copied to locals: stores to pixels may alias anything the lambda captured by reference.)
+    const Image<T> sic = si;
+    Image<T> dimg = dst.img;
+    const int y = droi.y + static_cast<int>(row);
+    double v[4];
+    for (int x = droi.x; x < droi.x + droi.width; ++x) {
+      if (interp == NPPI_INTER_SUPER) {
+        // Each destination pixel is the mean of the source over the interval
+        // it covers, [(x - shift) / factor, (x + 1 - shift) / factor): the
+        // overlap-weighted sum times fx * fy (no division by the covered area,
+        // so the part of an interval beyond the ROI counts as zero). It is
+        // written only when its interval starts inside the ROI (measured: a
+        // pixel straddling the first column or row is left alone, one
+        // straddling the last is written).
+        const double x0 = (x - shx) / fx, x1 = (x + 1 - shx) / fx;
+        const double y0 = (y - shy) / fy, y1 = (y + 1 - shy) / fy;
+        if (x0 < 0 || y0 < 0 || x0 >= sr.w || y0 >= sr.h) continue;
+        const int xa = static_cast<int>(std::floor(x0)), xb = std::min(sr.w, static_cast<int>(std::ceil(x1)));
+        const int ya = static_cast<int>(std::floor(y0)), yb = std::min(sr.h, static_cast<int>(std::ceil(y1)));
+        for (int c = 0; c < ch; ++c) {
+          double acc = 0;
+          for (int sy = ya; sy < yb; ++sy) {
+            const double oy = std::min<double>(sy + 1, y1) - std::max<double>(sy, y0);
+            if (oy <= 0) continue;
+            for (int sx = xa; sx < xb; ++sx) {
+              const double ox = std::min<double>(sx + 1, x1) - std::max<double>(sx, x0);
+              if (ox <= 0) continue;
+              acc += static_cast<double>(sic.at(sx, sy, c)) * ox * oy;
+            }
+          }
+          v[c] = acc * fx * fy;
+        }
+        for (int c = 0; c < ch; ++c) dimg.at(x, y, c) = to_pixel<T>(v[c]);
+        continue;
+      }
+      const double ux = (x + 0.5 - shx) / fx, uy = (y + 0.5 - shy) / fy;
+      if (ux < -0.25 || uy < -0.25 || ux >= sr.w + 0.5 || uy >= sr.h + 0.5) continue;
+      const float sx = std::fma(invx, static_cast<float>(x), cx);
+      const float sy = std::fma(invy, static_cast<float>(y), cy);
+      if (interp == NPPI_INTER_LANCZOS) {
+        const int xa = static_cast<int>(std::floor(sx)) - 2, xb = xa + 6;
+        const int ya = static_cast<int>(std::floor(sy)) - 2, yb = ya + 6;
+        double wx[6], wy[6], sxs = 0, sys = 0;
+        for (int i = 0; i < 6; ++i) {
+          wx[i] = lanczos3((xa + i) - static_cast<double>(sx));
+          wy[i] = lanczos3((ya + i) - static_cast<double>(sy));
+          sxs += wx[i];
+          sys += wy[i];
+        }
+        (void)xb;
+        (void)yb;
+        for (int c = 0; c < ch; ++c) {
+          double acc = 0;
+          for (int j = 0; j < 6; ++j) {
+            if (wy[j] == 0) continue;
+            const int yy = std::min(std::max(ya + j, 0), sr.h - 1);
+            double row = 0;
+            for (int i = 0; i < 6; ++i) {
+              if (wx[i] == 0) continue;
+              const int xx = std::min(std::max(xa + i, 0), sr.w - 1);
+              row += wx[i] * static_cast<double>(sic.at(xx, yy, c));
+            }
+            acc += wy[j] * row;
+          }
+          v[c] = acc / (sxs * sys);
+        }
+        for (int c = 0; c < ch; ++c) dimg.at(x, y, c) = to_pixel<T>(v[c]);
+        continue;
+      }
+      sample(sic, sx, sy, interp, v);
+      for (int c = 0; c < ch; ++c) dimg.at(x, y, c) = to_pixel<T>(v[c]);
+    }
+  });
   dst.put_back(pDst, dstep);
   return NPP_SUCCESS;
 }
@@ -572,7 +719,8 @@ NppStatus resize_sqr(const T* pSrc, NppiSize ssz, int sstep, NppiRect sroi, T* p
 #define VGPU_NPP_RESIZESQR(SFX, T, CH)                                                                     \
   VGPU_EXPORT NppStatus nppiResizeSqrPixel_##SFX##_Ctx(const T* s, NppiSize ssz, int ss, NppiRect sroi, T* d, \
                                                        int ds, NppiRect droi, double fx, double fy,          \
-                                                       double shx, double shy, int interp, NppStreamContext) { \
+                                                       double shx, double shy, int interp, NppStreamContext unused12) { \
+  VGPU_DEFER_CALL(g_reg, unused12.hStream, nppiResizeSqrPixel_##SFX##_Ctx, s, ssz, ss, sroi, d, ds, droi, fx, fy, shx, shy, interp, unused12); \
     return resize_sqr<T>(s, ssz, ss, sroi, d, ds, droi, fx, fy, shx, shy, interp, CH);                      \
   }                                                                                                        \
   VGPU_PLAIN(nppiResizeSqrPixel_##SFX,                                                                      \
@@ -602,9 +750,11 @@ NppStatus per_channel(const T* s, int ss, T* d, int ds, NppiSize roi, int ch, in
   auto src = fetch<T>(s, ss, roi.width * ch, roi.height);
   // AC4 forms leave the destination's alpha as it was: start from it.
   std::vector<T> dst = touched < ch ? fetch<T>(d, ds, roi.width * ch, roi.height) : src;
-  for (size_t i = 0; i < src.size(); ++i) {
-    const int c = static_cast<int>(i % ch);
-    if (c < touched) dst[i] = op(src[i], c);
+  // (pixel by pixel, the channels in the pixel: no division per element)
+  const size_t pixels = src.size() / static_cast<size_t>(ch);
+  for (size_t p = 0; p < pixels; ++p) {
+    const size_t base = p * static_cast<size_t>(ch);
+    for (int c = 0; c < touched; ++c) dst[base + static_cast<size_t>(c)] = op(src[base + static_cast<size_t>(c)], c);
   }
   store<T>(d, ds, roi.width * ch, roi.height, dst);
   return NPP_SUCCESS;
@@ -613,7 +763,8 @@ NppStatus per_channel(const T* s, int ss, T* d, int ds, NppiSize roi, int ch, in
 
 #define VGPU_NPP_LOGICC(NAME, OPX, SFX, T, CH)                                                          \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, int ss, const T k[CH], T* d, int ds,        \
-                                                 NppiSize roi, NppStreamContext) {                      \
+                                                 NppiSize roi, NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppi##NAME##_##SFX##_Ctx, s, ss, vgpu_capture::Host{k, [=] { return (size_t)(CH) * sizeof(*k); }}, d, ds, roi, unused6); \
     if (!k) return NPP_NULL_POINTER_ERROR;                                                              \
     T kk[4] = {};                                                                                       \
     std::memcpy(kk, k, sizeof(T) * CH);                                                                 \
@@ -623,7 +774,8 @@ NppStatus per_channel(const T* s, int ss, T* d, int ds, NppiSize roi, int ch, in
              (s, ss, k, d, ds, roi, NppStreamContext{}))
 #define VGPU_NPP_LOGICC1(NAME, OPX, SFX, T)                                                             \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, int ss, const T k, T* d, int ds,            \
-                                                 NppiSize roi, NppStreamContext) {                      \
+                                                 NppiSize roi, NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppi##NAME##_##SFX##_Ctx, s, ss, k, d, ds, roi, unused6); \
     return per_channel<T>(s, ss, d, ds, roi, 1, 1, [&](T v, int) { return T(v OPX k); });               \
   }                                                                                                     \
   VGPU_PLAIN(nppi##NAME##_##SFX, (const T* s, int ss, const T k, T* d, int ds, NppiSize roi),            \
@@ -646,7 +798,8 @@ VGPU_NPP_LOGICC_ALL(XorC, ^)
 // leave the type and a right shift of a signed type is arithmetic.
 #define VGPU_NPP_SHIFTC(NAME, OPX, SFX, T, CH)                                                          \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, int ss, const Npp32u k[CH], T* d, int ds,   \
-                                                 NppiSize roi, NppStreamContext) {                      \
+                                                 NppiSize roi, NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppi##NAME##_##SFX##_Ctx, s, ss, vgpu_capture::Host{k, [=] { return (size_t)(CH) * sizeof(*k); }}, d, ds, roi, unused6); \
     if (!k) return NPP_NULL_POINTER_ERROR;                                                              \
     Npp32u kk[4] = {};                                                                                  \
     std::memcpy(kk, k, sizeof(Npp32u) * CH);                                                            \
@@ -656,7 +809,8 @@ VGPU_NPP_LOGICC_ALL(XorC, ^)
              (s, ss, k, d, ds, roi, NppStreamContext{}))
 #define VGPU_NPP_SHIFTC1(NAME, OPX, SFX, T)                                                             \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, int ss, const Npp32u k, T* d, int ds,       \
-                                                 NppiSize roi, NppStreamContext) {                      \
+                                                 NppiSize roi, NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppi##NAME##_##SFX##_Ctx, s, ss, k, d, ds, roi, unused6); \
     return per_channel<T>(s, ss, d, ds, roi, 1, 1, [&](T v, int) { return shift_##OPX<T>(v, k); });     \
   }                                                                                                     \
   VGPU_PLAIN(nppi##NAME##_##SFX, (const T* s, int ss, const Npp32u k, T* d, int ds, NppiSize roi),       \
@@ -688,7 +842,8 @@ VGPU_NPP_SHIFT_TYPE(RShiftC, right, Npp16s, 16s)
 VGPU_NPP_SHIFT_TYPE(RShiftC, right, Npp32s, 32s)
 
 VGPU_EXPORT NppStatus nppiMagnitude_32fc32f_C1R_Ctx(const Npp32fc* s, int ss, Npp32f* d, int ds, NppiSize roi,
-                                                     NppStreamContext) {
+                                                     NppStreamContext unused5) {
+  VGPU_DEFER_CALL(g_reg, unused5.hStream, nppiMagnitude_32fc32f_C1R_Ctx, s, ss, d, ds, roi, unused5);
   if (!s || !d) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   auto src = fetch<Npp32fc>(s, ss, roi.width, roi.height);
@@ -701,7 +856,8 @@ VGPU_EXPORT NppStatus nppiMagnitude_32fc32f_C1R_Ctx(const Npp32fc* s, int ss, Np
 VGPU_PLAIN(nppiMagnitude_32fc32f_C1R, (const Npp32fc* s, int ss, Npp32f* d, int ds, NppiSize roi),
            (s, ss, d, ds, roi, NppStreamContext{}))
 VGPU_EXPORT NppStatus nppiMagnitudeSqr_32fc32f_C1R_Ctx(const Npp32fc* s, int ss, Npp32f* d, int ds, NppiSize roi,
-                                                        NppStreamContext) {
+                                                        NppStreamContext unused5) {
+  VGPU_DEFER_CALL(g_reg, unused5.hStream, nppiMagnitudeSqr_32fc32f_C1R_Ctx, s, ss, d, ds, roi, unused5);
   if (!s || !d) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   auto src = fetch<Npp32fc>(s, ss, roi.width, roi.height);
@@ -822,7 +978,8 @@ NppStatus alpha_comp(const T* s1, int ss1, const T* s2, int ss2, T* d, int ds, N
 
 #define VGPU_NPP_ALPHACOMP(SFX, T)                                                                         \
   VGPU_EXPORT NppStatus nppiAlphaComp_##SFX##_Ctx(const T* s1, int ss1, const T* s2, int ss2, T* d, int ds, \
-                                                  NppiSize roi, NppiAlphaOp op, NppStreamContext) {        \
+                                                  NppiSize roi, NppiAlphaOp op, NppStreamContext unused8) { \
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiAlphaComp_##SFX##_Ctx, s1, ss1, s2, ss2, d, ds, roi, op, unused8);        \
     return alpha_comp<T>(s1, ss1, s2, ss2, d, ds, roi, op);                                                \
   }                                                                                                        \
   VGPU_PLAIN(nppiAlphaComp_##SFX,                                                                           \
@@ -836,7 +993,8 @@ VGPU_NPP_ALPHACOMP(32f_AC4R, Npp32f)
 // Premultiply by the pixel's own alpha, which is copied through.
 #define VGPU_NPP_PREMUL(SFX, T)                                                                            \
   VGPU_EXPORT NppStatus nppiAlphaPremul_##SFX##_Ctx(const T* s, int ss, T* d, int ds, NppiSize roi,         \
-                                                    NppStreamContext) {                                    \
+                                                    NppStreamContext unused5) { \
+  VGPU_DEFER_CALL(g_reg, unused5.hStream, nppiAlphaPremul_##SFX##_Ctx, s, ss, d, ds, roi, unused5); \
     if (!s || !d) return NPP_NULL_POINTER_ERROR;                                                           \
     if (bad(roi)) return NPP_SIZE_ERROR;                                                                   \
     if (ss % (4 * int(sizeof(T))) || ds % (4 * int(sizeof(T)))) return NPP_NOT_EVEN_STEP_ERROR;            \
@@ -880,36 +1038,50 @@ Npp8u gamma_inv(Npp8u x) {
   const float r = v < 0.081f ? v * 0.222222f : std::pow((v + 0.099f) / 1.099f, 2.22f);
   return static_cast<Npp8u>(std::min(255, std::max(0, static_cast<int>(r * 255.f))));
 }
+// (The transfer functions are functions of the byte alone: tables of their 256 values, made on first use.)
+const Npp8u* gamma_fwd_lut() {
+  static const struct T { Npp8u v[256]; T() { for (int i = 0; i < 256; ++i) v[i] = gamma_fwd(static_cast<Npp8u>(i)); } } t;
+  return t.v;
+}
+const Npp8u* gamma_inv_lut() {
+  static const struct T { Npp8u v[256]; T() { for (int i = 0; i < 256; ++i) v[i] = gamma_inv(static_cast<Npp8u>(i)); } } t;
+  return t.v;
+}
 }  // namespace
 
 #define VGPU_NPP_GAMMA(DIR, FN)                                                                            \
   VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_C3R_Ctx(const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi, \
-                                                    NppStreamContext) {                                    \
-    return per_channel<Npp8u>(s, ss, d, ds, roi, 3, 3, [](Npp8u v, int) { return FN(v); });                \
+                                                    NppStreamContext unused5) { \
+  VGPU_DEFER_CALL(g_reg, unused5.hStream, nppiGamma##DIR##_8u_C3R_Ctx, s, ss, d, ds, roi, unused5); \
+    return per_channel<Npp8u>(s, ss, d, ds, roi, 3, 3, [](Npp8u v, int) { return FN##_lut()[v]; });                \
   }                                                                                                        \
   VGPU_PLAIN(nppiGamma##DIR##_8u_C3R, (const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi),            \
              (s, ss, d, ds, roi, NppStreamContext{}))                                                      \
-  VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_C3IR_Ctx(Npp8u* sd, int ss, NppiSize roi, NppStreamContext) {   \
-    return per_channel<Npp8u>(sd, ss, sd, ss, roi, 3, 3, [](Npp8u v, int) { return FN(v); });              \
+  VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_C3IR_Ctx(Npp8u* sd, int ss, NppiSize roi, NppStreamContext unused3) { \
+  VGPU_DEFER_CALL(g_reg, unused3.hStream, nppiGamma##DIR##_8u_C3IR_Ctx, sd, ss, roi, unused3); \
+    return per_channel<Npp8u>(sd, ss, sd, ss, roi, 3, 3, [](Npp8u v, int) { return FN##_lut()[v]; });              \
   }                                                                                                        \
   VGPU_PLAIN(nppiGamma##DIR##_8u_C3IR, (Npp8u * sd, int ss, NppiSize roi), (sd, ss, roi, NppStreamContext{})) \
   VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_AC4R_Ctx(const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi, \
-                                                     NppStreamContext) {                                   \
+                                                     NppStreamContext unused5) { \
+  VGPU_DEFER_CALL(g_reg, unused5.hStream, nppiGamma##DIR##_8u_AC4R_Ctx, s, ss, d, ds, roi, unused5); \
     if (ss % 4 || ds % 4) return NPP_NOT_EVEN_STEP_ERROR;                                                  \
-    return per_channel<Npp8u>(s, ss, d, ds, roi, 4, 3, [](Npp8u v, int) { return FN(v); });                \
+    return per_channel<Npp8u>(s, ss, d, ds, roi, 4, 3, [](Npp8u v, int) { return FN##_lut()[v]; });                \
   }                                                                                                        \
   VGPU_PLAIN(nppiGamma##DIR##_8u_AC4R, (const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi),           \
              (s, ss, d, ds, roi, NppStreamContext{}))                                                      \
-  VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_AC4IR_Ctx(Npp8u* sd, int ss, NppiSize roi, NppStreamContext) {  \
+  VGPU_EXPORT NppStatus nppiGamma##DIR##_8u_AC4IR_Ctx(Npp8u* sd, int ss, NppiSize roi, NppStreamContext unused3) { \
+  VGPU_DEFER_CALL(g_reg, unused3.hStream, nppiGamma##DIR##_8u_AC4IR_Ctx, sd, ss, roi, unused3); \
     if (ss % 4) return NPP_NOT_EVEN_STEP_ERROR;                                                            \
-    return per_channel<Npp8u>(sd, ss, sd, ss, roi, 4, 3, [](Npp8u v, int) { return FN(v); });              \
+    return per_channel<Npp8u>(sd, ss, sd, ss, roi, 4, 3, [](Npp8u v, int) { return FN##_lut()[v]; });              \
   }                                                                                                        \
   VGPU_PLAIN(nppiGamma##DIR##_8u_AC4IR, (Npp8u * sd, int ss, NppiSize roi), (sd, ss, roi, NppStreamContext{}))
 VGPU_NPP_GAMMA(Fwd, gamma_fwd)
 VGPU_NPP_GAMMA(Inv, gamma_inv)
 
 VGPU_EXPORT NppStatus nppiSwapChannels_8u_C4IR_Ctx(Npp8u* sd, int ss, NppiSize roi, const int order[4],
-                                                   NppStreamContext) {
+                                                   NppStreamContext unused4) {
+  VGPU_DEFER_CALL(g_reg, unused4.hStream, nppiSwapChannels_8u_C4IR_Ctx, sd, ss, roi, vgpu_capture::Host{order, [=] { return (size_t)(4) * sizeof(*order); }}, unused4);
   if (!sd || !order) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   for (int c = 0; c < 4; ++c)
@@ -927,7 +1099,8 @@ VGPU_PLAIN(nppiSwapChannels_8u_C4IR, (Npp8u * sd, int ss, NppiSize roi, const in
 
 // YCbCr 4:2:0 between three planes and NV12's luma plus interleaved CbCr.
 VGPU_EXPORT NppStatus nppiYCbCr420_8u_P3P2R_Ctx(const Npp8u* const src[3], int sstep[3], Npp8u* dy, int dys,
-                                                Npp8u* dc, int dcs, NppiSize roi, NppStreamContext) {
+                                                Npp8u* dc, int dcs, NppiSize roi, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiYCbCr420_8u_P3P2R_Ctx, vgpu_capture::Host{src, [=] { return (size_t)(3) * sizeof(*src); }}, vgpu_capture::Host{sstep, [=] { return (size_t)(3) * sizeof(*sstep); }}, dy, dys, dc, dcs, roi, unused7);
   if (!src || !sstep || !src[0] || !src[1] || !src[2] || !dy || !dc) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   const int cw = roi.width / 2, chh = roi.height / 2;
@@ -946,7 +1119,8 @@ VGPU_PLAIN(nppiYCbCr420_8u_P3P2R,
            (const Npp8u* const src[3], int sstep[3], Npp8u* dy, int dys, Npp8u* dc, int dcs, NppiSize roi),
            (src, sstep, dy, dys, dc, dcs, roi, NppStreamContext{}))
 VGPU_EXPORT NppStatus nppiYCbCr420_8u_P2P3R_Ctx(const Npp8u* const sy, int sys, const Npp8u* sc, int scs,
-                                                Npp8u* dst[3], int dstep[3], NppiSize roi, NppStreamContext) {
+                                                Npp8u* dst[3], int dstep[3], NppiSize roi, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiYCbCr420_8u_P2P3R_Ctx, sy, sys, sc, scs, vgpu_capture::Host{dst, [=] { return (size_t)(3) * sizeof(*dst); }}, vgpu_capture::Host{dstep, [=] { return (size_t)(3) * sizeof(*dstep); }}, roi, unused7);
   if (!sy || !sc || !dst || !dstep || !dst[0] || !dst[1] || !dst[2]) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   const int cw = roi.width / 2, chh = roi.height / 2;
@@ -971,7 +1145,8 @@ VGPU_PLAIN(nppiYCbCr420_8u_P2P3R,
 // or device memory; NVIDIA's reads either.
 VGPU_EXPORT NppStatus nppiLUT_Linear_8u_C1R_Ctx(const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi,
                                                 const Npp32s* values, const Npp32s* levels, int n,
-                                                NppStreamContext) {
+                                                NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiLUT_Linear_8u_C1R_Ctx, s, ss, d, ds, roi, values, levels, n, unused8);
   if (!s || !d || !values || !levels) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   if (n < 2) return NPP_LUT_NUMBER_OF_LEVELS_ERROR;
@@ -1033,7 +1208,8 @@ NppStatus mean_stddev(const T* s, int ss, const Npp8u* mask, int ms, NppiSize ro
 }  // namespace
 
 VGPU_EXPORT NppStatus nppiMean_StdDev_8u_C1MR_Ctx(const Npp8u* s, int ss, const Npp8u* m, int ms, NppiSize roi,
-                                                  Npp8u*, Npp64f* mean, Npp64f* sd, NppStreamContext) {
+                                                  Npp8u* unused5, Npp64f* mean, Npp64f* sd, NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiMean_StdDev_8u_C1MR_Ctx, s, ss, m, ms, roi, unused5, mean, sd, unused8);
   if (!m) return NPP_NULL_POINTER_ERROR;
   return mean_stddev<Npp8u>(s, ss, m, ms, roi, mean, sd);
 }
@@ -1041,15 +1217,17 @@ VGPU_PLAIN(nppiMean_StdDev_8u_C1MR,
            (const Npp8u* s, int ss, const Npp8u* m, int ms, NppiSize roi, Npp8u* b, Npp64f* mean, Npp64f* sd),
            (s, ss, m, ms, roi, b, mean, sd, NppStreamContext{}))
 VGPU_EXPORT NppStatus nppiMean_StdDev_32f_C1MR_Ctx(const Npp32f* s, int ss, const Npp8u* m, int ms, NppiSize roi,
-                                                   Npp8u*, Npp64f* mean, Npp64f* sd, NppStreamContext) {
+                                                   Npp8u* unused5, Npp64f* mean, Npp64f* sd, NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiMean_StdDev_32f_C1MR_Ctx, s, ss, m, ms, roi, unused5, mean, sd, unused8);
   if (!m) return NPP_NULL_POINTER_ERROR;
   return mean_stddev<Npp32f>(s, ss, m, ms, roi, mean, sd);
 }
 VGPU_PLAIN(nppiMean_StdDev_32f_C1MR,
            (const Npp32f* s, int ss, const Npp8u* m, int ms, NppiSize roi, Npp8u* b, Npp64f* mean, Npp64f* sd),
            (s, ss, m, ms, roi, b, mean, sd, NppStreamContext{}))
-VGPU_EXPORT NppStatus nppiMean_StdDev_32f_C1R_Ctx(const Npp32f* s, int ss, NppiSize roi, Npp8u*, Npp64f* mean,
-                                                  Npp64f* sd, NppStreamContext) {
+VGPU_EXPORT NppStatus nppiMean_StdDev_32f_C1R_Ctx(const Npp32f* s, int ss, NppiSize roi, Npp8u* unused3, Npp64f* mean,
+                                                  Npp64f* sd, NppStreamContext unused6) {
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppiMean_StdDev_32f_C1R_Ctx, s, ss, roi, unused3, mean, sd, unused6);
   return mean_stddev<Npp32f>(s, ss, nullptr, 0, roi, mean, sd);
 }
 VGPU_PLAIN(nppiMean_StdDev_32f_C1R, (const Npp32f* s, int ss, NppiSize roi, Npp8u* b, Npp64f* mean, Npp64f* sd),
@@ -1112,6 +1290,24 @@ NppStatus histogram(const T* s, int ss, NppiSize roi, int ch, Npp32s* const* his
     if (!hist[c]) return NPP_NULL_POINTER_ERROR;
     if (lv.size() < 2) return NPP_HISTOGRAM_NUMBER_OF_LEVELS_ERROR;
     std::vector<Npp32s> bins(lv.size() - 1, 0);
+    if constexpr (std::is_integral_v<T> && sizeof(T) <= 2 && std::is_integral_v<L>) {
+      // An 8- or 16-bit value has one of 256 or 65536 values: the bin of each, found once by the search below, and the counting
+      // is a table lookup (a count does not depend on the order).
+      const size_t values = size_t(1) << (8 * sizeof(T));
+      if (v.size() / static_cast<size_t>(ch) >= values) {   // (for an image with fewer pixels than values the searches are cheaper)
+        std::vector<int> bin_of(values, -1);
+        for (size_t u = 0; u < values; ++u) {
+          const auto it = std::upper_bound(lv.begin(), lv.end(), static_cast<L>(static_cast<T>(u)));
+          if (it != lv.begin() && it != lv.end()) bin_of[u] = static_cast<int>(it - lv.begin()) - 1;
+        }
+        for (size_t i = c; i < v.size(); i += ch) {
+          const int b = bin_of[static_cast<std::make_unsigned_t<T>>(v[i])];
+          if (b >= 0) ++bins[static_cast<size_t>(b)];
+        }
+        put_n<Npp32s>(hist[c], bins.data(), bins.size());
+        continue;
+      }
+    }
     for (size_t i = c; i < v.size(); i += ch) {
       const auto x = v[i];
       // Binary search for the last level <= x.
@@ -1128,7 +1324,8 @@ NppStatus histogram(const T* s, int ss, NppiSize roi, int ch, Npp32s* const* his
 
 #define VGPU_NPP_HISTEVEN1(SFX, T)                                                                         \
   VGPU_EXPORT NppStatus nppiHistogramEven_##SFX##_Ctx(const T* s, int ss, NppiSize roi, Npp32s* hist, int n, \
-                                                      Npp32s lo, Npp32s hi, Npp8u*, NppStreamContext) {     \
+                                                      Npp32s lo, Npp32s hi, Npp8u* unused7, NppStreamContext unused8) { \
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiHistogramEven_##SFX##_Ctx, s, ss, roi, hist, n, lo, hi, unused7, unused8);     \
     if (n < 2) return NPP_HISTOGRAM_NUMBER_OF_LEVELS_ERROR;                                                \
     std::vector<Npp32s> lv = even_bins(n, lo, hi);                                                         \
     return histogram<T, Npp32s>(s, ss, roi, 1, &hist, &lv);                                                \
@@ -1138,8 +1335,9 @@ NppStatus histogram(const T* s, int ss, NppiSize roi, int ch, Npp32s* const* his
              (s, ss, roi, hist, n, lo, hi, b, NppStreamContext{}))
 #define VGPU_NPP_HISTEVEN4(SFX, T)                                                                         \
   VGPU_EXPORT NppStatus nppiHistogramEven_##SFX##_Ctx(const T* s, int ss, NppiSize roi, Npp32s* hist[4],     \
-                                                      int n[4], Npp32s lo[4], Npp32s hi[4], Npp8u*,         \
-                                                      NppStreamContext) {                                  \
+                                                      int n[4], Npp32s lo[4], Npp32s hi[4], Npp8u* unused7,         \
+                                                      NppStreamContext unused8) { \
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiHistogramEven_##SFX##_Ctx, s, ss, roi, vgpu_capture::Host{hist, [=] { return (size_t)(4) * sizeof(*hist); }}, vgpu_capture::Host{n, [=] { return (size_t)(4) * sizeof(*n); }}, vgpu_capture::Host{lo, [=] { return (size_t)(4) * sizeof(*lo); }}, vgpu_capture::Host{hi, [=] { return (size_t)(4) * sizeof(*hi); }}, unused7, unused8); \
     if (!hist || !n || !lo || !hi) return NPP_NULL_POINTER_ERROR;                                          \
     std::vector<Npp32s> lv[4];                                                                             \
     for (int c = 0; c < 4; ++c) {                                                                          \
@@ -1161,7 +1359,8 @@ VGPU_NPP_HISTEVEN4(16s_C4R, Npp16s)
 
 #define VGPU_NPP_HISTRANGE1(SFX, T, L)                                                                     \
   VGPU_EXPORT NppStatus nppiHistogramRange_##SFX##_Ctx(const T* s, int ss, NppiSize roi, Npp32s* hist,        \
-                                                       const L* levels, int n, Npp8u*, NppStreamContext) {   \
+                                                       const L* levels, int n, Npp8u* unused6, NppStreamContext unused7) { \
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiHistogramRange_##SFX##_Ctx, s, ss, roi, hist, levels, n, unused6, unused7);   \
     if (!levels) return NPP_NULL_POINTER_ERROR;                                                            \
     if (n < 2) return NPP_HISTOGRAM_NUMBER_OF_LEVELS_ERROR;                                                \
     std::vector<L> lv(n);                                                                                  \
@@ -1173,8 +1372,9 @@ VGPU_NPP_HISTEVEN4(16s_C4R, Npp16s)
              (s, ss, roi, hist, levels, n, b, NppStreamContext{}))
 #define VGPU_NPP_HISTRANGE4(SFX, T, L)                                                                     \
   VGPU_EXPORT NppStatus nppiHistogramRange_##SFX##_Ctx(const T* s, int ss, NppiSize roi, Npp32s* hist[4],     \
-                                                       const L* levels[4], int n[4], Npp8u*,                 \
-                                                       NppStreamContext) {                                  \
+                                                       const L* levels[4], int n[4], Npp8u* unused6,                 \
+                                                       NppStreamContext unused7) { \
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiHistogramRange_##SFX##_Ctx, s, ss, roi, vgpu_capture::Host{hist, [=] { return (size_t)(4) * sizeof(*hist); }}, vgpu_capture::Host{levels, [=] { return (size_t)(4) * sizeof(*levels); }}, vgpu_capture::Host{n, [=] { return (size_t)(4) * sizeof(*n); }}, unused6, unused7); \
     if (!hist || !levels || !n) return NPP_NULL_POINTER_ERROR;                                             \
     std::vector<L> lv[4];                                                                                  \
     for (int c = 0; c < 4; ++c) {                                                                          \
@@ -1254,7 +1454,8 @@ VGPU_NPP_HISTSIZE4(nppiHistogramRangeGetBufferSize_32f_C4R)
 // on top of it.
 #define VGPU_NPP_INTEGRAL(SFX, D)                                                                          \
   VGPU_EXPORT NppStatus nppiIntegral_##SFX##_Ctx(const Npp8u* s, int ss, D* d, int ds, NppiSize roi, D val,  \
-                                                 NppStreamContext) {                                       \
+                                                 NppStreamContext unused6) { \
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppiIntegral_##SFX##_Ctx, s, ss, d, ds, roi, val, unused6); \
     if (!s || !d) return NPP_NULL_POINTER_ERROR;                                                           \
     if (bad(roi)) return NPP_SIZE_ERROR;                                                                   \
     auto v = fetch<Npp8u>(s, ss, roi.width, roi.height);                                                   \
@@ -1278,7 +1479,8 @@ VGPU_NPP_INTEGRAL(8u32f_C1R, Npp32f)
 // Standard deviation over oRect at each ROI position, from an integral image
 // and an integral of squares (as nppiSqrIntegral makes them).
 VGPU_EXPORT NppStatus nppiRectStdDev_32s32f_C1R_Ctx(const Npp32s* s, int ss, const Npp64f* sq, int sqs, Npp32f* d,
-                                                    int ds, NppiSize roi, NppiRect r, NppStreamContext) {
+                                                    int ds, NppiSize roi, NppiRect r, NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiRectStdDev_32s32f_C1R_Ctx, s, ss, sq, sqs, d, ds, roi, r, unused8);
   if (!s || !sq || !d) return NPP_NULL_POINTER_ERROR;
   if (bad(roi) || r.width <= 0 || r.height <= 0) return NPP_SIZE_ERROR;
   const int W = roi.width + r.x + r.width, H = roi.height + r.y + r.height;
@@ -1326,14 +1528,16 @@ NppStatus sum_window(const Npp8u* s, int ss, Npp32f* d, int ds, NppiSize roi, in
 }
 }  // namespace
 VGPU_EXPORT NppStatus nppiSumWindowRow_8u32f_C1R_Ctx(const Npp8u* s, Npp32s ss, Npp32f* d, Npp32s ds, NppiSize roi,
-                                                     Npp32s mask, Npp32s anchor, NppStreamContext) {
+                                                     Npp32s mask, Npp32s anchor, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiSumWindowRow_8u32f_C1R_Ctx, s, ss, d, ds, roi, mask, anchor, unused7);
   return sum_window(s, ss, d, ds, roi, mask, anchor, true);
 }
 VGPU_PLAIN(nppiSumWindowRow_8u32f_C1R,
            (const Npp8u* s, Npp32s ss, Npp32f* d, Npp32s ds, NppiSize roi, Npp32s mask, Npp32s anchor),
            (s, ss, d, ds, roi, mask, anchor, NppStreamContext{}))
 VGPU_EXPORT NppStatus nppiSumWindowColumn_8u32f_C1R_Ctx(const Npp8u* s, Npp32s ss, Npp32f* d, Npp32s ds,
-                                                        NppiSize roi, Npp32s mask, Npp32s anchor, NppStreamContext) {
+                                                        NppiSize roi, Npp32s mask, Npp32s anchor, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiSumWindowColumn_8u32f_C1R_Ctx, s, ss, d, ds, roi, mask, anchor, unused7);
   return sum_window(s, ss, d, ds, roi, mask, anchor, false);
 }
 VGPU_PLAIN(nppiSumWindowColumn_8u32f_C1R,
@@ -1373,27 +1577,92 @@ NppStatus neighbourhood(const T* s, int ss, T* d, int ds, NppiSize roi, NppiSize
   int w = 0;
   auto src = fetch_halo(s, ss, roi, msz, anchor, ch, &w);
   std::vector<T> dst(static_cast<size_t>(roi.width) * roi.height * ch);
-  for (int y = 0; y < roi.height; ++y)
-    for (int x = 0; x < roi.width; ++x)
+  // Every output is its own sum over the mask: rows go to as many threads as the work warrants.
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(roi.width) * static_cast<uint64_t>(roi.height) * static_cast<uint64_t>(ch) *
+                                                   static_cast<uint64_t>(msz.width) * static_cast<uint64_t>(msz.height) * 2u,
+                                               roi.height);
+  vgpu::hostpar::parallel_for(threads, roi.height, [&, mw = msz.width, mh = msz.height, rw = roi.width, sw = w, srcp = src.data(),
+                                                    dstp = dst.data(), mp = m.data(), has_mask = mask != nullptr](int64_t row) {
+    // (The sizes and pointers are copied into the lambda so the loops keep them in registers across the stores.)
+    const int y = static_cast<int>(row);
+    for (int x = 0; x < rw; ++x)
       for (int c = 0; c < ch; ++c) {
         auto acc = init();
-        for (int j = 0; j < msz.height; ++j)
-          for (int i = 0; i < msz.width; ++i) {
-            if (mask && !m[static_cast<size_t>(j) * msz.width + i]) continue;
-            acc = step(acc, src[(static_cast<size_t>(y + j) * w + x + i) * ch + c]);
+        for (int j = 0; j < mh; ++j)
+          for (int i = 0; i < mw; ++i) {
+            if (has_mask && !mp[static_cast<size_t>(j) * mw + i]) continue;
+            acc = step(acc, srcp[(static_cast<size_t>(y + j) * sw + x + i) * ch + c]);
           }
-        dst[(static_cast<size_t>(y) * roi.width + x) * ch + c] = done(acc);
+        dstp[(static_cast<size_t>(y) * rw + x) * ch + c] = done(acc);
       }
+  });
   store<T>(d, ds, roi.width * ch, roi.height, dst);
   return NPP_SUCCESS;
+}
+// neighbourhood() for a maximum (Dilate) or a minimum (Erode) with an INIT that no value of the type is beyond: the same value for
+// every output (the extreme is the same whatever order the mask positions are taken in), formed a row of outputs at a time -- for
+// each mask position, the extreme of the output row and the source row shifted by it, which a vector unit does on a whole row.
+// (std::max(acc, v) is acc < v ? v : acc and std::min is v < acc ? v : acc, as written below, so a NaN v leaves acc alone.)
+template <class T, bool MAX>
+NppStatus neighbourhood_extreme(const T* s, int ss, T* d, int ds, NppiSize roi, NppiSize msz, NppiPoint anchor, const Npp8u* mask, int ch,
+                                T init) {
+  if (!s || !d) return NPP_NULL_POINTER_ERROR;
+  if (bad(roi)) return NPP_SIZE_ERROR;
+  if (msz.width <= 0 || msz.height <= 0) return NPP_MASK_SIZE_ERROR;
+  if (anchor.x < 0 || anchor.y < 0 || anchor.x >= msz.width || anchor.y >= msz.height) return NPP_ANCHOR_ERROR;
+  std::vector<Npp8u> m;
+  if (mask) {
+    m.resize(static_cast<size_t>(msz.width) * msz.height);
+    get_n(m.data(), mask, m.size());
+  }
+  int w = 0;
+  auto src = fetch_halo(s, ss, roi, msz, anchor, ch, &w);
+  std::vector<T> dst(static_cast<size_t>(roi.width) * roi.height * ch);
+  // The mask positions that count, as (row j, element offset i * ch) of the source row from the output row's first element.
+  std::vector<std::pair<int, int>> taps;
+  for (int j = 0; j < msz.height; ++j)
+    for (int i = 0; i < msz.width; ++i)
+      if (!mask || m[static_cast<size_t>(j) * msz.width + i]) taps.emplace_back(j, i * ch);
+  extreme_filter<T, MAX>(src.data(), w * ch, dst.data(), roi.width, roi.height, ch, taps, init);
+  store<T>(d, ds, roi.width * ch, roi.height, dst);
+  return NPP_SUCCESS;
+}
+}  // namespace
+
+namespace {
+// nppiFilterBox on 8-bit data by running sums (box_filter_u8): the same checks, the same halo, as neighbourhood(). Returns false if
+// the window is too large for it (the caller then runs neighbourhood()).
+bool box_8u(const Npp8u* s, int ss, Npp8u* d, int ds, NppiSize roi, NppiSize msz, NppiPoint anchor, int ch, NppStatus* st) {
+  if (!s || !d) { *st = NPP_NULL_POINTER_ERROR; return true; }
+  if (bad(roi)) { *st = NPP_SIZE_ERROR; return true; }
+  if (msz.width <= 0 || msz.height <= 0) { *st = NPP_MASK_SIZE_ERROR; return true; }
+  if (anchor.x < 0 || anchor.y < 0 || anchor.x >= msz.width || anchor.y >= msz.height) { *st = NPP_ANCHOR_ERROR; return true; }
+  int w = 0;
+  auto src = fetch_halo(s, ss, roi, msz, anchor, ch, &w);
+  std::vector<Npp8u> dst(static_cast<size_t>(roi.width) * roi.height * ch);
+  if (!box_filter_u8(src.data(), w, ch, dst.data(), roi.width, roi.height, msz.width, msz.height)) return false;
+  store<Npp8u>(d, ds, roi.width * ch, roi.height, dst);
+  *st = NPP_SUCCESS;
+  return true;
+}
+template <class T>
+bool box_fast(const T* s, int ss, T* d, int ds, NppiSize roi, NppiSize msz, NppiPoint anchor, int ch, NppStatus* st) {
+  if constexpr (std::is_same_v<T, Npp8u>) return box_8u(s, ss, d, ds, roi, msz, anchor, ch, st);
+  else return false;
 }
 }  // namespace
 
 // Box filter: 8-bit truncates the mean, as npp_api.cpp's C1 form measured.
 #define VGPU_NPP_BOX(SFX, T, CH)                                                                           \
   VGPU_EXPORT NppStatus nppiFilterBox_##SFX##_Ctx(const T* s, Npp32s ss, T* d, Npp32s ds, NppiSize roi,      \
-                                                  NppiSize m, NppiPoint a, NppStreamContext) {             \
+                                                  NppiSize m, NppiPoint a, NppStreamContext unused7) { \
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiFilterBox_##SFX##_Ctx, s, ss, d, ds, roi, m, a, unused7); \
     const double n = double(m.width) * m.height;                                                           \
+    {                                                                                                      \
+      /* (8-bit data: running sums of the integers, in npp_core.hpp: the same sums, taken in another order) */ \
+      NppStatus st;                                                                                        \
+      if (box_fast<T>(s, ss, d, ds, roi, m, a, CH, &st)) return st;                                        \
+    }                                                                                                      \
     return neighbourhood<T>(                                                                               \
         s, ss, d, ds, roi, m, a, nullptr, CH, [] { return 0.0; }, [](double acc, T v) { return acc + v; },  \
         [n](double acc) {                                                                                  \
@@ -1409,43 +1678,41 @@ NppStatus neighbourhood(const T* s, int ss, T* d, int ds, NppiSize roi, NppiSize
 VGPU_NPP_BOX(8u_C4R, Npp8u, 4)
 VGPU_NPP_BOX(32f_C1R, Npp32f, 1)
 
-#define VGPU_NPP_RANK(NAME, PICK, INIT, SFX, T, CH)                                                        \
+#define VGPU_NPP_RANK(NAME, IS_MAX, INIT, SFX, T, CH)                                                        \
   VGPU_EXPORT NppStatus nppiFilter##NAME##_##SFX##_Ctx(const T* s, Npp32s ss, T* d, Npp32s ds, NppiSize roi, \
-                                                       NppiSize m, NppiPoint a, NppStreamContext) {        \
-    return neighbourhood<T>(                                                                               \
-        s, ss, d, ds, roi, m, a, nullptr, CH, [] { return INIT; },                                         \
-        [](T acc, T v) { return PICK(acc, v); }, [](T acc) { return acc; });                               \
+                                                       NppiSize m, NppiPoint a, NppStreamContext unused7) { \
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiFilter##NAME##_##SFX##_Ctx, s, ss, d, ds, roi, m, a, unused7);        \
+    return neighbourhood_extreme<T, IS_MAX>(s, ss, d, ds, roi, m, a, nullptr, CH, INIT);                    \
   }                                                                                                        \
   VGPU_PLAIN(nppiFilter##NAME##_##SFX,                                                                      \
              (const T* s, Npp32s ss, T* d, Npp32s ds, NppiSize roi, NppiSize m, NppiPoint a),              \
              (s, ss, d, ds, roi, m, a, NppStreamContext{}))
-VGPU_NPP_RANK(Max, std::max, Npp8u(0), 8u_C1R, Npp8u, 1)
-VGPU_NPP_RANK(Max, std::max, Npp8u(0), 8u_C4R, Npp8u, 4)
-VGPU_NPP_RANK(Min, std::min, Npp8u(255), 8u_C1R, Npp8u, 1)
-VGPU_NPP_RANK(Min, std::min, Npp8u(255), 8u_C4R, Npp8u, 4)
+VGPU_NPP_RANK(Max, true, Npp8u(0), 8u_C1R, Npp8u, 1)
+VGPU_NPP_RANK(Max, true, Npp8u(0), 8u_C4R, Npp8u, 4)
+VGPU_NPP_RANK(Min, false, Npp8u(255), 8u_C1R, Npp8u, 1)
+VGPU_NPP_RANK(Min, false, Npp8u(255), 8u_C4R, Npp8u, 4)
 
 // Dilate/Erode with an arbitrary mask: the extreme over the positions whose
 // mask byte is nonzero.
-#define VGPU_NPP_MORPH(NAME, PICK, INIT, SFX, T, CH)                                                       \
+#define VGPU_NPP_MORPH(NAME, IS_MAX, INIT, SFX, T, CH)                                                       \
   VGPU_EXPORT NppStatus nppi##NAME##_##SFX##_Ctx(const T* s, int ss, T* d, int ds, NppiSize roi,             \
                                                  const Npp8u* mask, NppiSize m, NppiPoint a,                \
-                                                 NppStreamContext) {                                       \
+                                                 NppStreamContext unused8) { \
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppi##NAME##_##SFX##_Ctx, s, ss, d, ds, roi, mask, m, a, unused8); \
     if (!mask) return NPP_NULL_POINTER_ERROR;                                                              \
-    return neighbourhood<T>(                                                                               \
-        s, ss, d, ds, roi, m, a, mask, CH, [] { return INIT; }, [](T acc, T v) { return PICK(acc, v); },   \
-        [](T acc) { return acc; });                                                                        \
+    return neighbourhood_extreme<T, IS_MAX>(s, ss, d, ds, roi, m, a, mask, CH, INIT);                        \
   }                                                                                                        \
   VGPU_PLAIN(nppi##NAME##_##SFX,                                                                            \
              (const T* s, int ss, T* d, int ds, NppiSize roi, const Npp8u* mask, NppiSize m, NppiPoint a), \
              (s, ss, d, ds, roi, mask, m, a, NppStreamContext{}))
-VGPU_NPP_MORPH(Dilate, std::max, Npp8u(0), 8u_C1R, Npp8u, 1)
-VGPU_NPP_MORPH(Dilate, std::max, Npp8u(0), 8u_C4R, Npp8u, 4)
-VGPU_NPP_MORPH(Dilate, std::max, -std::numeric_limits<Npp32f>::max(), 32f_C1R, Npp32f, 1)
-VGPU_NPP_MORPH(Dilate, std::max, -std::numeric_limits<Npp32f>::max(), 32f_C4R, Npp32f, 4)
-VGPU_NPP_MORPH(Erode, std::min, Npp8u(255), 8u_C1R, Npp8u, 1)
-VGPU_NPP_MORPH(Erode, std::min, Npp8u(255), 8u_C4R, Npp8u, 4)
-VGPU_NPP_MORPH(Erode, std::min, std::numeric_limits<Npp32f>::max(), 32f_C1R, Npp32f, 1)
-VGPU_NPP_MORPH(Erode, std::min, std::numeric_limits<Npp32f>::max(), 32f_C4R, Npp32f, 4)
+VGPU_NPP_MORPH(Dilate, true, Npp8u(0), 8u_C1R, Npp8u, 1)
+VGPU_NPP_MORPH(Dilate, true, Npp8u(0), 8u_C4R, Npp8u, 4)
+VGPU_NPP_MORPH(Dilate, true, -std::numeric_limits<Npp32f>::max(), 32f_C1R, Npp32f, 1)
+VGPU_NPP_MORPH(Dilate, true, -std::numeric_limits<Npp32f>::max(), 32f_C4R, Npp32f, 4)
+VGPU_NPP_MORPH(Erode, false, Npp8u(255), 8u_C1R, Npp8u, 1)
+VGPU_NPP_MORPH(Erode, false, Npp8u(255), 8u_C4R, Npp8u, 4)
+VGPU_NPP_MORPH(Erode, false, std::numeric_limits<Npp32f>::max(), 32f_C1R, Npp32f, 1)
+VGPU_NPP_MORPH(Erode, false, std::numeric_limits<Npp32f>::max(), 32f_C4R, Npp32f, 4)
 
 /* ---- border forms ---- */
 namespace {
@@ -1462,8 +1729,10 @@ NppStatus bordered(const Npp8u* s, int ss, NppiSize ssz, NppiPoint off, NppiSize
   if (!s) return NPP_NULL_POINTER_ERROR;
   if (bad(ssz) || bad(roi)) return NPP_SIZE_ERROR;
   if (type != NPP_BORDER_REPLICATE) return NPP_NOT_SUPPORTED_MODE_ERROR;
-  auto img = fetch<Npp8u>(s, ss, ssz.width, ssz.height);
-  // Coordinates relative to the ROI's first pixel, which sits at `off` in the image.
+  // pSrc is the ROI's first pixel, which sits at `off` in the image (measured on an RTX 3060 for the box filter, the
+  // Prewitt gradients and Canny): the image starts `off` before it.
+  auto img = fetch<Npp8u>(offset(s, ss, -off.x, -off.y, 1), ss, ssz.width, ssz.height);
+  // Coordinates relative to the ROI's first pixel.
   out->b = border;
   out->w = roi.width + 2 * border;
   out->h = roi.height + 2 * border;
@@ -1480,7 +1749,8 @@ NppStatus bordered(const Npp8u* s, int ss, NppiSize ssz, NppiPoint off, NppiSize
 
 VGPU_EXPORT NppStatus nppiFilterBoxBorder_8u_C1R_Ctx(const Npp8u* s, Npp32s ss, NppiSize ssz, NppiPoint off,
                                                      Npp8u* d, Npp32s ds, NppiSize roi, NppiSize m, NppiPoint a,
-                                                     NppiBorderType bt, NppStreamContext) {
+                                                     NppiBorderType bt, NppStreamContext unused10) {
+  VGPU_DEFER_CALL(g_reg, unused10.hStream, nppiFilterBoxBorder_8u_C1R_Ctx, s, ss, ssz, off, d, ds, roi, m, a, bt, unused10);
   if (!d) return NPP_NULL_POINTER_ERROR;
   if (m.width <= 0 || m.height <= 0) return NPP_MASK_SIZE_ERROR;
   if (a.x < 0 || a.y < 0 || a.x >= m.width || a.y >= m.height) return NPP_ANCHOR_ERROR;
@@ -1503,6 +1773,104 @@ VGPU_PLAIN(nppiFilterBoxBorder_8u_C1R,
             NppiPoint a, NppiBorderType bt),
            (s, ss, ssz, off, d, ds, roi, m, a, bt, NppStreamContext{}))
 
+/* ---- FilterGaussBorder ----
+   Measured on an RTX 3060 with NPP 13.0 and NPP 12.3, which agree bit for bit (#617). The filter is separable and
+   in single precision: a vertical pass, then a horizontal pass over its float results, each an fma chain over the
+   taps in the order 1, 0, 2, 3, ..., n-1 (tap t weighs the pixel t - n/2 away: the compiler's contraction of
+   p1*g1 + p0*g0 + p2*g2 + ...), and the 8-bit result is the float truncated. The 32f form's impulse response is
+   exactly g[i]*g[j] in float, which pins the taps below; their sigma is 0.6 + 0.4 * (n/2) (the header's
+   "0.4F + (mask width / 2) * 0.6F" does not fit 5x5 and wider), but no float or double evaluation of the
+   Gaussian tried rounds to them, so they are the card's values. A constant image comes out a count low wherever
+   the chain's sum falls below the integer (3 gives 2 with 3x3), which is what truncating it gives.
+   Border pixels replicate the source image's edge (not the ROI's); pSrc points at oSrcOffset. Checks, in order:
+   a null pointer, a negative ROI or an empty source (NPP_SIZE_ERROR), an offset outside the source
+   (NPP_OUT_OFF_RANGE_ERROR), any border but replicate, a mask other than 3x3, 5x5, ..., 15x15; then an empty ROI
+   succeeds doing nothing, and a destination step below the ROI width is NPP_STEP_ERROR (compared unsigned: a
+   negative step passes on the card, which then writes who knows where; the simulator writes nothing). The source
+   step is not checked. */
+namespace {
+const float kGaussTaps[7][8] = {
+    {0x1.18a572p-2f, 0x1.ceb51cp-2f},
+    {0x1.c36b04p-4f, 0x1.e5322p-3f, 0x1.39186p-2f},
+    {0x1.dbfc08p-5f, 0x1.016aa4p-3f, 0x1.98fa14p-3f, 0x1.dd389p-3f},
+    {0x1.280a7ep-5f, 0x1.310e02p-4f, 0x1.ff552p-4f, 0x1.5c8d9p-3f, 0x1.827c74p-3f},
+    {0x1.99436cp-6f, 0x1.8e2cdcp-5f, 0x1.4e1e6ap-4f, 0x1.e3a124p-4f, 0x1.2de40cp-3f, 0x1.451108p-3f},
+    {0x1.2fd348p-6f, 0x1.17e548p-5f, 0x1.cd7848p-5f, 0x1.5469ap-4f, 0x1.c16906p-4f, 0x1.09752ep-3f, 0x1.189f6cp-3f},
+    {0x1.da8744p-7f, 0x1.a05258p-6f, 0x1.4efc76p-5f, 0x1.ee68a4p-5f, 0x1.4e9db4p-4f, 0x1.9f66e6p-4f, 0x1.d8f4fap-4f,
+     0x1.eddcc8p-4f},
+};
+// The mask's width, or 0 for one the Gauss filters refuse.
+int gauss_width(NppiMaskSize m) {
+  switch (m) {
+    case NPP_MASK_SIZE_3_X_3: return 3;
+    case NPP_MASK_SIZE_5_X_5: return 5;
+    case NPP_MASK_SIZE_7_X_7: return 7;
+    case NPP_MASK_SIZE_9_X_9: return 9;
+    case NPP_MASK_SIZE_11_X_11: return 11;
+    case NPP_MASK_SIZE_13_X_13: return 13;
+    case NPP_MASK_SIZE_15_X_15: return 15;
+    default: return 0;
+  }
+}
+}  // namespace
+
+VGPU_EXPORT NppStatus nppiFilterGaussBorder_8u_C1R_Ctx(const Npp8u* s, Npp32s ss, NppiSize ssz, NppiPoint off,
+                                                       Npp8u* d, Npp32s ds, NppiSize roi, NppiMaskSize msz,
+                                                       NppiBorderType bt, NppStreamContext unused10) {
+  VGPU_DEFER_CALL(g_reg, unused10.hStream, nppiFilterGaussBorder_8u_C1R_Ctx, s, ss, ssz, off, d, ds, roi, msz, bt, unused10);
+  if (!s || !d) return NPP_NULL_POINTER_ERROR;
+  if (roi.width < 0 || roi.height < 0 || bad(ssz)) return NPP_SIZE_ERROR;
+  if (off.x < 0 || off.y < 0 || off.x >= ssz.width || off.y >= ssz.height) return NPP_OUT_OFF_RANGE_ERROR;
+  if (bt != NPP_BORDER_REPLICATE) return NPP_NOT_SUPPORTED_MODE_ERROR;
+  const int n = gauss_width(msz);
+  if (!n) return NPP_MASK_SIZE_ERROR;
+  if (roi.width == 0 || roi.height == 0) return NPP_SUCCESS;
+  if (static_cast<unsigned>(ds) < static_cast<unsigned>(roi.width)) return NPP_STEP_ERROR;
+  if (ds < 0) return NPP_SUCCESS;
+  const int r = n / 2;
+  float g[15];
+  int order[15];
+  for (int t = 0; t < n; ++t) {
+    g[t] = kGaussTaps[r - 1][t <= r ? t : n - 1 - t];
+    order[t] = t < 2 ? 1 - t : t;
+  }
+  // The source rows and columns the ROI and its halo reach, clamped to the image.
+  const int x0 = std::max(off.x - r, 0), x1 = std::min(off.x + roi.width + r, ssz.width);
+  const int y0 = std::max(off.y - r, 0), y1 = std::min(off.y + roi.height + r, ssz.height);
+  const int fw = std::max(x1 - x0, 1), fh = std::max(y1 - y0, 1);
+  const Npp8u* origin = offset(s, ss, -off.x, -off.y, 1);
+  const auto img = fetch<Npp8u>(offset(origin, ss, x0, y0, 1), ss, fw, fh);
+  auto px = [&](int ix, int iy) {
+    ix = std::min(std::max(ix, x0), x0 + fw - 1) - x0;
+    iy = std::min(std::max(iy, y0), y0 + fh - 1) - y0;
+    return static_cast<float>(img[static_cast<size_t>(iy) * fw + ix]);
+  };
+  // The vertical pass over the ROI's rows, for its columns and the halo's.
+  const int vw = roi.width + 2 * r;
+  std::vector<float> v(static_cast<size_t>(vw) * roi.height);
+  for (int y = 0; y < roi.height; ++y)
+    for (int x = 0; x < vw; ++x) {
+      float acc = 0.0f;
+      for (int k = 0; k < n; ++k)
+        acc = std::fma(g[order[k]], px(off.x + x - r, off.y + y + order[k] - r), acc);
+      v[static_cast<size_t>(y) * vw + x] = acc;
+    }
+  std::vector<Npp8u> o(static_cast<size_t>(roi.width) * roi.height);
+  for (int y = 0; y < roi.height; ++y)
+    for (int x = 0; x < roi.width; ++x) {
+      const float* row = &v[static_cast<size_t>(y) * vw + x];
+      float acc = 0.0f;
+      for (int k = 0; k < n; ++k) acc = std::fma(g[order[k]], row[order[k]], acc);
+      o[static_cast<size_t>(y) * roi.width + x] = static_cast<Npp8u>(std::min(static_cast<int>(acc), 255));
+    }
+  store<Npp8u>(d, ds, roi.width, roi.height, o);
+  return NPP_SUCCESS;
+}
+VGPU_PLAIN(nppiFilterGaussBorder_8u_C1R,
+           (const Npp8u* s, Npp32s ss, NppiSize ssz, NppiPoint off, Npp8u* d, Npp32s ds, NppiSize roi,
+            NppiMaskSize msz, NppiBorderType bt),
+           (s, ss, ssz, off, d, ds, roi, msz, bt, NppStreamContext{}))
+
 // Prewitt gradients, measured with an impulse: x is the left column minus the
 // right one and y the bottom row minus the top one, each summed over the 3x3
 // neighbourhood; the angle is atan2(y, x) in radians, and the magnitude the
@@ -1511,7 +1879,8 @@ VGPU_PLAIN(nppiFilterBoxBorder_8u_C1R,
 VGPU_EXPORT NppStatus nppiGradientVectorPrewittBorder_8u16s_C1R_Ctx(
     const Npp8u* s, int ss, NppiSize ssz, NppiPoint off, Npp16s* dx, int dxs, Npp16s* dy, int dys, Npp16s* dm,
     int dms, Npp32f* da, int das, NppiSize roi, NppiMaskSize msz, NppiNorm norm, NppiBorderType bt,
-    NppStreamContext) {
+    NppStreamContext unused16) {
+  VGPU_DEFER_CALL(g_reg, unused16.hStream, nppiGradientVectorPrewittBorder_8u16s_C1R_Ctx, s, ss, ssz, off, dx, dxs, dy, dys, dm, dms, da, das, roi, msz, norm, bt, unused16);
   if (msz != NPP_MASK_SIZE_3_X_3) return NPP_MASK_SIZE_ERROR;
   if (norm != nppiNormL1 && norm != nppiNormL2) return NPP_BAD_ARGUMENT_ERROR;
   Bordered b;
@@ -1567,7 +1936,8 @@ VGPU_EXPORT NppStatus nppiFilterCannyBorderGetBufferSize(NppiSize roi, arg_of<1,
 VGPU_EXPORT NppStatus nppiFilterCannyBorder_8u_C1R_Ctx(const Npp8u* s, int ss, NppiSize ssz, NppiPoint off,
                                                        Npp8u* d, int ds, NppiSize roi, NppiDifferentialKernel kt,
                                                        NppiMaskSize msz, Npp16s lo, Npp16s hi, NppiNorm norm,
-                                                       NppiBorderType bt, Npp8u* buffer, NppStreamContext) {
+                                                       NppiBorderType bt, Npp8u* buffer, NppStreamContext unused14) {
+  VGPU_DEFER_CALL(g_reg, unused14.hStream, nppiFilterCannyBorder_8u_C1R_Ctx, s, ss, ssz, off, d, ds, roi, kt, msz, lo, hi, norm, bt, buffer, unused14);
   (void)hi;
   if (!d || !buffer) return NPP_NULL_POINTER_ERROR;
   if (msz != NPP_MASK_SIZE_3_X_3) return NPP_MASK_SIZE_ERROR;
@@ -1649,7 +2019,8 @@ inline bool compare(double a, double b, NppCmpOp op) {
 }  // namespace
 
 VGPU_EXPORT NppStatus nppiThreshold_32f_C1R_Ctx(const Npp32f* s, int ss, Npp32f* d, int ds, NppiSize roi,
-                                                const Npp32f t, NppCmpOp op, NppStreamContext) {
+                                                const Npp32f t, NppCmpOp op, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiThreshold_32f_C1R_Ctx, s, ss, d, ds, roi, t, op, unused7);
   // Only "less" and "greater" are thresholds in NPP's sense.
   if (op != NPP_CMP_LESS && op != NPP_CMP_GREATER) return NPP_NOT_SUPPORTED_MODE_ERROR;
   return per_channel<Npp32f>(s, ss, d, ds, roi, 1, 1, [&](Npp32f v, int) { return compare(v, t, op) ? t : v; });
@@ -1658,7 +2029,8 @@ VGPU_PLAIN(nppiThreshold_32f_C1R, (const Npp32f* s, int ss, Npp32f* d, int ds, N
            (s, ss, d, ds, roi, t, op, NppStreamContext{}))
 
 VGPU_EXPORT NppStatus nppiCompareC_16s_C1R_Ctx(const Npp16s* s, int ss, const Npp16s k, Npp8u* d, int ds,
-                                               NppiSize roi, NppCmpOp op, NppStreamContext) {
+                                               NppiSize roi, NppCmpOp op, NppStreamContext unused7) {
+  VGPU_DEFER_CALL(g_reg, unused7.hStream, nppiCompareC_16s_C1R_Ctx, s, ss, k, d, ds, roi, op, unused7);
   if (!s || !d) return NPP_NULL_POINTER_ERROR;
   if (bad(roi)) return NPP_SIZE_ERROR;
   auto v = fetch<Npp16s>(s, ss, roi.width, roi.height);
@@ -1674,7 +2046,8 @@ VGPU_PLAIN(nppiCompareC_16s_C1R, (const Npp16s* s, int ss, const Npp16s k, Npp8u
 // of the destination with nValue.
 VGPU_EXPORT NppStatus nppiCopyConstBorder_8u_C1R_Ctx(const Npp8u* s, int ss, NppiSize ssz, Npp8u* d, int ds,
                                                      NppiSize dsz, int top, int left, Npp8u value,
-                                                     NppStreamContext) {
+                                                     NppStreamContext unused9) {
+  VGPU_DEFER_CALL(g_reg, unused9.hStream, nppiCopyConstBorder_8u_C1R_Ctx, s, ss, ssz, d, ds, dsz, top, left, value, unused9);
   if (!s || !d) return NPP_NULL_POINTER_ERROR;
   if (bad(ssz) || bad(dsz)) return NPP_SIZE_ERROR;
   if (top < 0 || left < 0 || top + ssz.height > dsz.height || left + ssz.width > dsz.width) return NPP_SIZE_ERROR;
@@ -1761,7 +2134,8 @@ NppStatus cfa_to_rgb(const T* s, int ss, NppiSize ssz, NppiRect sroi, T* d, int 
 #define VGPU_NPP_CFA(SFX, T)                                                                               \
   VGPU_EXPORT NppStatus nppiCFAToRGB_##SFX##_Ctx(const T* s, int ss, NppiSize ssz, NppiRect sroi, T* d,      \
                                                  int ds, NppiBayerGridPosition g, NppiInterpolationMode i,  \
-                                                 NppStreamContext) {                                       \
+                                                 NppStreamContext unused8) { \
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiCFAToRGB_##SFX##_Ctx, s, ss, ssz, sroi, d, ds, g, i, unused8); \
     return cfa_to_rgb<T>(s, ss, ssz, sroi, d, ds, g, i);                                                   \
   }                                                                                                        \
   VGPU_PLAIN(nppiCFAToRGB_##SFX,                                                                            \
@@ -1814,3 +2188,144 @@ VGPU_NPPS_ALLOC(32sc, Npp32sc)
 VGPU_NPPS_ALLOC(64sc, Npp64sc)
 VGPU_NPPS_ALLOC(32fc, Npp32fc)
 VGPU_NPPS_ALLOC(64fc, Npp64fc)
+
+/* ======================================================================
+   Watershed segmentation and marker-label compression (nppif).
+
+   nppiSegmentWatershed*_C1IR, its buffer-size queries, and
+   nppiCompressMarkerLabelsUF_32u_C1IR -- the three functions of the CUDA
+   Samples' watershedSegmentationNPP. The algorithm is in npp_core.hpp
+   (watershed()), with what was measured and what is not reproduced.
+
+   Statuses, measured on NPP 13.0 (an RTX 3060):
+   - null pointers (the image, the work buffer) are NPP_NULL_POINTER_ERROR,
+     checked first, then a non-positive ROI is NPP_SIZE_ERROR, then a norm
+     other than nppiNormInf and nppiNormL1 is NPP_BAD_ARGUMENT_ERROR, then a
+     boundary type outside the enum is NPP_ERROR;
+   - the steps are not validated: the image's is used as given, the marker
+     labels' is ignored -- labels are always written W*4 bytes apart, as the
+     header says -- and a null label pointer just means no labels;
+   - the buffer is not used here (NPP's work memory is for its kernels), but
+     its size is NPP's: 72 bytes plus, for every row, 24 (8-bit) or 32
+     (16-bit) bytes per pixel rounded up to 128.
+   ====================================================================== */
+
+namespace {
+
+template <class T>
+NppStatus segment_watershed(T* img, int step, Npp32u* labels, NppiNorm norm, int boundary, NppiSize roi,
+                            Npp8u* buffer) {
+  if (!img || !buffer) return NPP_NULL_POINTER_ERROR;
+  if (bad(roi)) return NPP_SIZE_ERROR;
+  const int ni = static_cast<int>(norm);
+  if (ni != static_cast<int>(nppiNormInf) && ni != static_cast<int>(nppiNormL1)) return NPP_BAD_ARGUMENT_ERROR;
+  if (boundary < 0 || boundary > 4) return NPP_ERROR;
+  const int W = roi.width, H = roi.height;
+  std::vector<T> px = fetch<T>(img, step, W, H);
+  const Watershed ws = watershed(px.data(), W, H, ni == static_cast<int>(nppiNormL1));
+  const size_t n = static_cast<size_t>(W) * H;
+  std::vector<T> out(n);
+  for (size_t i = 0; i < n; ++i) out[i] = px[static_cast<size_t>(ws.root[i])];
+  if (labels) put_n(labels, ws.label.data(), n);
+  if (boundary != NPP_WATERSHED_SEGMENT_BOUNDARIES_NONE) {
+    constexpr T white = std::numeric_limits<T>::max();
+    constexpr T half = static_cast<T>((static_cast<unsigned>(white) + 1) / 2);
+    // A boundary pixel is one whose upper or left neighbour has another
+    // segmented value; the segmented image is what is compared, not the
+    // regions' roots or labels (measured with ties).
+    std::vector<T> marked(out);
+    for (int y = 0; y < H; ++y)
+      for (int x = 0; x < W; ++x) {
+        const size_t i = static_cast<size_t>(y) * W + x;
+        const bool edge = (y > 0 && out[i - W] != out[i]) || (x > 0 && out[i - 1] != out[i]);
+        switch (boundary) {
+          case NPP_WATERSHED_SEGMENT_BOUNDARIES_BLACK:
+            if (edge) marked[i] = 0;
+            break;
+          case NPP_WATERSHED_SEGMENT_BOUNDARIES_WHITE:
+            if (edge) marked[i] = white;
+            break;
+          case NPP_WATERSHED_SEGMENT_BOUNDARIES_CONTRAST:  // black on a bright region, white on a dark one
+            if (edge) marked[i] = out[i] >= half ? 0 : white;
+            break;
+          default:  // BOUNDARIES_ONLY: black lines on white
+            marked[i] = edge ? 0 : white;
+        }
+      }
+    out.swap(marked);
+  }
+  store<T>(img, step, W, H, out);
+  return NPP_SUCCESS;
+}
+
+template <class T, class SizeOut>
+NppStatus watershed_buffer_size(NppiSize roi, SizeOut* size) {
+  if (!size) return NPP_NULL_POINTER_ERROR;
+  if (bad(roi)) return NPP_SIZE_ERROR;
+  const unsigned long long row = (static_cast<unsigned long long>(roi.width) * (sizeof(T) == 1 ? 24 : 32) + 127) / 128 * 128;
+  *size = static_cast<SizeOut>(72 + row * roi.height);
+  return NPP_SUCCESS;
+}
+
+}  // namespace
+
+VGPU_EXPORT NppStatus nppiSegmentWatershedGetBufferSize_8u_C1R(NppiSize roi,
+                                                               arg_of<1, decltype(&nppiSegmentWatershedGetBufferSize_8u_C1R)>::type size) {
+  return watershed_buffer_size<Npp8u>(roi, size);
+}
+VGPU_EXPORT NppStatus nppiSegmentWatershedGetBufferSize_16u_C1R(NppiSize roi,
+                                                                arg_of<1, decltype(&nppiSegmentWatershedGetBufferSize_16u_C1R)>::type size) {
+  return watershed_buffer_size<Npp16u>(roi, size);
+}
+VGPU_EXPORT NppStatus nppiSegmentWatershed_8u_C1IR_Ctx(Npp8u* img, Npp32s step, Npp32u* labels, Npp32s unused3,
+                                                       NppiNorm norm, NppiWatershedSegmentBoundaryType boundary,
+                                                       NppiSize roi, Npp8u* buffer, NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiSegmentWatershed_8u_C1IR_Ctx, img, step, labels, unused3, norm, boundary, roi, buffer, unused8);
+  return segment_watershed<Npp8u>(img, step, labels, norm, static_cast<int>(boundary), roi, buffer);
+}
+VGPU_PLAIN(nppiSegmentWatershed_8u_C1IR,
+           (Npp8u* img, Npp32s step, Npp32u* labels, Npp32s lstep, NppiNorm norm,
+            NppiWatershedSegmentBoundaryType boundary, NppiSize roi, Npp8u* buffer),
+           (img, step, labels, lstep, norm, boundary, roi, buffer, NppStreamContext{}))
+VGPU_EXPORT NppStatus nppiSegmentWatershed_16u_C1IR_Ctx(Npp16u* img, Npp32s step, Npp32u* labels, Npp32s unused3,
+                                                        NppiNorm norm, NppiWatershedSegmentBoundaryType boundary,
+                                                        NppiSize roi, Npp8u* buffer, NppStreamContext unused8) {
+  VGPU_DEFER_CALL(g_reg, unused8.hStream, nppiSegmentWatershed_16u_C1IR_Ctx, img, step, labels, unused3, norm, boundary, roi, buffer, unused8);
+  return segment_watershed<Npp16u>(img, step, labels, norm, static_cast<int>(boundary), roi, buffer);
+}
+VGPU_PLAIN(nppiSegmentWatershed_16u_C1IR,
+           (Npp16u* img, Npp32s step, Npp32u* labels, Npp32s lstep, NppiNorm norm,
+            NppiWatershedSegmentBoundaryType boundary, NppiSize roi, Npp8u* buffer),
+           (img, step, labels, lstep, norm, boundary, roi, buffer, NppStreamContext{}))
+
+/* ---- CompressMarkerLabelsUF ----
+   Renumbers marker labels (pixel indices, as nppiLabelMarkersUF and
+   nppiSegmentWatershed write them) to consecutive integers. Measured exactly
+   on random label images: labels below nStartingNumber take their rank
+   among the labels present plus 0 -- 0 is always counted, so 0 stays 0, an
+   image without 0 starts at 1, and *pNewNumber is the count including 0 --
+   and labels from nStartingNumber up are left alone. Rows are
+   nSrcDstStep bytes apart, whatever the width (a step of 0 reads row 0 for
+   every row); a start of 0 or less is NPP_BAD_ARGUMENT_ERROR after the size
+   check, and the buffer is 65536 + 20 + 8 * nStartingNumber bytes. */
+VGPU_EXPORT NppStatus nppiCompressMarkerLabelsGetBufferSize_32u_C1R(int start, int* size) {
+  if (!size) return NPP_NULL_POINTER_ERROR;
+  if (start <= 0) return NPP_SIZE_ERROR;
+  *size = static_cast<int>(65536LL + 20 + 8LL * start);
+  return NPP_SUCCESS;
+}
+VGPU_EXPORT NppStatus nppiCompressMarkerLabelsUF_32u_C1IR_Ctx(Npp32u* img, int step, NppiSize roi, int start,
+                                                              int* new_number, Npp8u* buffer, NppStreamContext unused6) {
+  VGPU_DEFER_CALL(g_reg, unused6.hStream, nppiCompressMarkerLabelsUF_32u_C1IR_Ctx, img, step, roi, start, new_number, buffer, unused6);
+  if (!img || !new_number || !buffer) return NPP_NULL_POINTER_ERROR;
+  if (bad(roi)) return NPP_SIZE_ERROR;
+  if (start <= 0) return NPP_BAD_ARGUMENT_ERROR;
+  const int W = roi.width, H = roi.height;
+  std::vector<Npp32u> px = fetch<Npp32u>(img, step, W, H);
+  *new_number = compress_labels(px.data(), px.size(), start);
+  store<Npp32u>(img, step, W, H, px);
+  return NPP_SUCCESS;
+}
+VGPU_PLAIN(nppiCompressMarkerLabelsUF_32u_C1IR,
+           (Npp32u* img, int step, NppiSize roi, int start, int* new_number, Npp8u* buffer),
+           (img, step, roi, start, new_number, buffer, NppStreamContext{}))

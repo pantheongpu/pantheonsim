@@ -1,0 +1,108 @@
+# VirtualGPU device profile: NVIDIA GeForce RTX 4090 (Ada Lovelace, AD102, sm_89).
+# Public values; verified: false -- nothing here has been measured on a card.
+# Where each value comes from:
+#   - compute capability 8.9: NVIDIA's CUDA GPUs table (developer.nvidia.com/cuda-gpus).
+#   - SMs 128: NVIDIA Ada GPU Architecture whitepaper (v2.1), Table 1 and Appendix A
+#     (RTX 4090: 128 SMs, 16384 CUDA Cores at 128 an SM, 512 Tensor Cores); the
+#     GeForce RTX 4090 page gives the same 16384 cores.
+#   - memory 24 GB GDDR6X, 21 Gbps, 384-bit, 1008 GB/s, boost clock 2520 MHz and
+#     450 W Total Graphics Power: the whitepaper and the product page. NVIDIA's
+#     "GB" for graphics memory is binary (see rtx2080ti.yaml), so vram_bytes is
+#     24576 MiB; a real card's nvidia-smi total is a little smaller, so this is
+#     an upper bound.
+#   - PCIe Gen4: the whitepaper's Table 2 and the product page; x16 is the slot the
+#     card is built for, not a figure NVIDIA states there.
+#   - PCI device 0x2684, "NVIDIA GeForce RTX 4090", from the name table in NVIDIA's
+#     open GPU kernel modules (g_nv_name_released.h).
+#   - Per-SM limits are compute capability 8.9's, the same as nvidia/l4 and
+#     nvidia/l40s, which were read from physical cards.
+#   - CUDA attributes (the `cuda:` section and l2_cache_bytes): L2 73728 KB and the 384-bit bus: Ada whitepaper; persisting L2 is 3/4 of the L2, nvidia/l40s's measured ratio.
+id: nvidia/rtx4090
+vendor: nvidia
+model: "NVIDIA GeForce RTX 4090"
+architecture: ada
+compute_capability: "8.9"
+warp_size: 32
+vram_bytes: 25769803776          # 24576 MiB; an upper bound, as for the B200
+verified: false
+limits:
+  max_threads_per_block: 1024
+  max_block_dim: [1024, 1024, 64]
+  max_grid_dim: [2147483647, 65535, 65535]
+  shared_mem_per_block_bytes: 49152
+  shared_mem_per_block_optin_bytes: 101376
+  registers_per_block: 65536
+  multiprocessors: 128
+  registers_per_sm: 65536
+  max_threads_per_sm: 1536
+  max_blocks_per_sm: 24
+  max_registers_per_thread: 255
+  shared_mem_per_sm: 102400
+  l2_cache_bytes: 75497472
+features:
+  fp16: true
+  bf16: true
+  fp64: true
+  tensor_cores: true
+
+# Presentation-only values for monitoring tools (nvidia-smi / vgpu smi).
+# NOT used by the execution engine -- VirtualGPU does not model performance.
+telemetry:
+  framebuffer_mb: 24576          # 24 GB in MiB; not measured on a card
+  power_limit_w: 450             # Total Graphics Power (whitepaper, product page)
+  sm_clock_max_mhz: 2520         # boost clock (whitepaper, product page)
+  mem_clock_max_mhz: 10500       # half the published 21 Gbps data rate; nvidia-smi reports 1 MHz more on real cards
+  pci_vendor_id: 4318            # 0x10DE NVIDIA
+  pci_device_id: 9860            # 0x2684 [GeForce RTX 4090]
+  ecc: false                     # GeForce: no ECC
+  memory: gddr                   # GDDR6X
+  pcie_link: "Gen4 x16"          # see the header
+
+# What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
+# L2 73728 KB and the 384-bit memory interface: NVIDIA Ada whitepaper, Tables 1 and 2.
+# Persisting L2 is 3/4 of the L2 (56623104), the ratio this profile carried for nvidia/l40s before an L40S was
+# read (2026-10-09: 69206016 of 100663296, eleven sixteenths, as the L4); NVIDIA does not publish it, so this
+# is derived and unverified, and probably 51904512 on the same ratio.
+cuda:
+  memory_bus_width_bits: 384
+  persisting_l2_bytes: 56623104
+  peer_access: true   # the default, NOT a claim: see provenance (unknown)
+
+# How the SMs are grouped: the numbers NVIDIA publishes for this part, which a cluster launch needs
+# (a cluster lives in one GPC). NVIDIA does not say how many TPCs each GPC has when some are
+# disabled, so the spread across GPCs is always derived (even, larger first; vgpu::GpuLayout).
+# Source: NVIDIA Ada GPU Architecture whitepaper, Table 1 (GeForce RTX 4090): GPCs 11, TPCs 64, SMs 128.
+layout:
+  gpcs: 11
+  tpcs: 64
+  sms_per_tpc: 2
+
+# Numerics: the sum this device's tensor core makes of f16, bf16 and tf32 products (wmma, mma.sync, HMMA). The engines read it
+# from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
+# rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
+numerics:
+  tensor_sum: ampere               # sequential | ampere | hopper
+  tensor_sum_chunk: 8              # products to a chunk, f16 and bf16
+  tensor_sum_chunk_tf32: 4         # ... tf32
+  tensor_sum_grid: 25              # a chunk's terms are cut at 2^(top - 25)
+  tensor_sum_fp8: ada              # sequential | ada | via_f16: the e4m3 and e5m2 forms (mma.sync)
+  tensor_sum_fp8_chunk: 16         # products to a chunk
+  tensor_sum_fp8_grid: 14          # a chunk's terms are cut at 2^(top - 14)
+  tensor_sum_fp8_out_bits: 13      # fraction bits an f32 result keeps
+  tensor_sum_m8n8k4: chain_c_last   # sequential | volta | chain_c_last: mma.m8n8k4 (f32 accumulator; PTX engine)
+  tensor_sum_sparse: ampere         # sequential | ampere: mma.sp / HMMA.SP with f16, bf16, tf32 operands
+provenance:
+  documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
+  inferred: [numerics.tensor_sum_fp8, numerics.tensor_sum_fp8_chunk, numerics.tensor_sum_fp8_grid, numerics.tensor_sum_fp8_out_bits, numerics.tensor_sum_m8n8k4, numerics.tensor_sum_sparse]
+  measured: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid]
+  unknown: [cuda.peer_access]
+evidence:
+  layout: "NVIDIA Ada GPU Architecture whitepaper, Table 1 (GeForce RTX 4090): GPCs 11, TPCs 64, SMs 128. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
+  numerics: "card: NVIDIA GeForce RTX 4090 (this model), Vast.ai (RTX 4090, 1 GPU); driver: 580.126.20; toolkit: nvcc 12.8.93; date: 2026-12-17. Run by tools/fttn/card-run.sh, recorded in nvidia/tests/data/card/rtx4090/fttn/fit.txt, nvidia/tests/data/card/rtx4090/corners.txt and nvidia/tests/data/card/rtx4090/probe/rc.txt: both probes print the RTX 3060's lines (probe/*.txt), FTTN rows in fttn/, the six corners in corners.txt (S1 0x0000, S2 0x00000041, R1 0x006b1f35, R2 0x00000000, R3 0x00411fcd, R4 0x0000: the Ampere model's; tests/numerics/check_numerics_tools.py holds corners.txt to this profile's tensor_sum), and a dump of 8,388,608 wmma results all reproduced by chunk=8,grid=25,cut=trunc,final=rz (Ampere rule; the other rule's count is in fttn/fit.txt, the dump's sha256 in fttn/dump-sha256.txt, the 65 MB dump itself not kept). Measured: numerics.tensor_sum, tensor_sum_chunk, tensor_sum_chunk_tf32 (FTTN tf32 row: 4), tensor_sum_grid. numerics.tensor_sum_m8n8k4 and tensor_sum_sparse stay inferred from the A10G. docs/matrix-numerics.md"
+  numerics.tensor_sum_fp8: "inferred from data recorded by others, NOT run by us on a card. Khattak and Mikaitis (arXiv 2512.07004) recorded 5,000 e4m3 and 5,000 e5m2 mma.sync m16n8k32 vectors with an f32 accumulator on an L40S and on an RTX 1000 Ada, and the same with an f16 accumulator on the RTX 1000 Ada; MMA-Sim (arXiv 2511.10909) gives the same numbers (chunks of 16, terms cut 13 bits below the largest, an f32 result cut to 13 fraction bits). The rule reproduces them (docs/numerics/fp8-vectors.md). Before this the sum was sequential in f32, which reproduces none of the f32 vectors. docs/matrix-numerics.md"
+  numerics.tensor_sum_fp8_chunk: "see numerics.tensor_sum_fp8"
+  numerics.tensor_sum_fp8_grid: "see numerics.tensor_sum_fp8"
+  numerics.tensor_sum_fp8_out_bits: "see numerics.tensor_sum_fp8"
+  numerics.tensor_sum_m8n8k4: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_m8n8k4 of nvidia/profiles/a10g.yaml): ptxas emulates mma.m8n8k4 as f32 products added in order with C last on sm_80 and later; no card of this model was run, and the emulation is the cubin's (nvcc 13.0.88), not the hardware's. An f32 accumulator only. docs/numerics/m8n8k4-and-sparse.md"
+  numerics.tensor_sum_sparse: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_sparse of nvidia/profiles/a10g.yaml): the Ampere rule over the stored products; no card of this model was run. docs/numerics/m8n8k4-and-sparse.md"
+  cuda.peer_access: "Kept at the default (true). NVIDIA staff said on the NVIDIA developer forums that peer-to-peer is not supported on GeForce RTX 40-series (the RTX 4090 thread 'Standard nVidia CUDA tests fail with dual RTX 4090 Linux box') and on the RTX 5090 ('P2P issue using two RTX 5090 GPUs'), and a forum moderator said NVIDIA has no formal per-product P2P documentation. No NVIDIA specification, driver release note or documentation page was found that says so, and this project has not run a pair of these cards, so the value is not flipped. The two RTX 3060s that were run say false (nvidia/rtx3060, measured)."

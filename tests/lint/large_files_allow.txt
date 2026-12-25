@@ -1,0 +1,5 @@
+# Tracked files over 1 MiB (tests/lint/check_repo_lean.py). Format: path<TAB>reason. Add a line only with a reason; prefer
+# gzip, a generator or a smaller fixture first.
+amd/src/rdna2_exp_data.inc	recorded RDNA2 v_exp table (card measurement), compiled into the library
+amd/tests/hipcc/prim.all	hipcc test fixture read by the amd_hipcc tests
+nvidia/tests/e2e/nvcuvid_hevc.rtx3060.txt	expected output recorded on an RTX 3060 for the nvcuvid HEVC e2e

@@ -2,6 +2,7 @@
 
 #include <time.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,37 +10,11 @@
 #include <filesystem>
 #include <fstream>
 
+#include "vgpu/amd_chip.hpp"
+
 namespace vgpu::amd {
 namespace {
 
-// gpu_metrics_v1_5, field for field, with its natural alignment.
-struct MetricsV15 {
-  uint16_t structure_size;
-  uint8_t format_revision;
-  uint8_t content_revision;
-  uint16_t temperature_hotspot, temperature_mem, temperature_vrsoc;   // Celsius
-  uint16_t curr_socket_power;                                         // W
-  uint16_t average_gfx_activity, average_umc_activity;                // %
-  uint16_t vcn_activity[4];
-  uint16_t jpeg_activity[32];
-  uint64_t energy_accumulator;   // 15.259 uJ units
-  uint64_t system_clock_counter; // ns
-  uint32_t throttle_status;
-  uint32_t gfxclk_lock_status;
-  uint16_t pcie_link_width;      // lanes
-  uint16_t pcie_link_speed;      // 0.1 GT/s
-  uint16_t xgmi_link_width, xgmi_link_speed;
-  uint32_t gfx_activity_acc, mem_activity_acc;
-  uint64_t pcie_bandwidth_acc, pcie_bandwidth_inst;
-  uint64_t pcie_l0_to_recov_count_acc, pcie_replay_count_acc, pcie_replay_rover_count_acc;
-  uint32_t pcie_nak_sent_count_acc, pcie_nak_rcvd_count_acc;
-  uint64_t xgmi_read_data_acc[8], xgmi_write_data_acc[8];
-  uint64_t firmware_timestamp;   // 10 ns
-  uint16_t current_gfxclk[8];    // MHz
-  uint16_t current_socclk[4], current_vclk0[4], current_dclk0[4];
-  uint16_t current_uclk;
-  uint16_t padding;
-};
 // The kernel's own layout, checked field by field where it matters.
 static_assert(sizeof(MetricsV15) == kGpuMetricsSize);
 static_assert(offsetof(MetricsV15, temperature_hotspot) == 4);
@@ -92,24 +67,14 @@ std::string gpu_metrics(const telemetry::DeviceSample& d, const ras::Counters& c
   m.pcie_nak_rcvd_count_acc = static_cast<uint32_t>(pcie(ras::Pcie::NaksReceived));
   for (auto& x : m.xgmi_read_data_acc) x = 0;
   for (auto& x : m.xgmi_write_data_acc) x = 0;
-  // Every XCD at the graphics clock; the memory clock.
-  for (auto& clk : m.current_gfxclk) clk = static_cast<uint16_t>(d.sm_clock_mhz);
+  // Every XCD at the graphics clock (one entry for a part with one graphics die: the rest are
+  // not reported, and AMD's CLI lists only the entries that are); the memory clock.
+  const uint32_t xccs = std::max<uint32_t>(1, std::min<uint32_t>(vgpu::amd::chip(d.architecture, d.pci_device_id).xccs, 8));
+  for (uint32_t i = 0; i < xccs; ++i) m.current_gfxclk[i] = static_cast<uint16_t>(d.sm_clock_mhz);
   m.current_uclk = static_cast<uint16_t>(d.mem_clock_mhz);
   m.padding = 0;
   return std::string(reinterpret_cast<const char*>(&m), sizeof m);
 }
-
-const char* const kDriverFiles[9] = {"gpu_busy_percent",        "mem_busy_percent",
-                                    "mem_info_vram_total",     "mem_info_vram_used",
-                                    "mem_info_vis_vram_total", "mem_info_vis_vram_used",
-                                    // Written from NBIO's registers (regs::write_sysfs_files).
-                                    "current_compute_partition", "current_memory_partition",
-                                    "available_memory_partition"};
-const char* const kHwmonFiles[21] = {
-    "name",          "temp2_input",   "temp2_label",    "temp2_crit",      "temp2_crit_hyst",
-    "temp2_emergency", "temp3_input", "temp3_label",    "temp3_crit",      "temp3_crit_hyst",
-    "temp3_emergency", "power1_average", "power1_label", "power1_cap",     "power1_cap_max",
-    "power1_cap_min", "power1_cap_default", "freq1_input", "freq1_label", "freq2_input", "freq2_label"};
 
 namespace {
 // Replaces a file whole, so a reader never sees half of one.

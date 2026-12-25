@@ -1,0 +1,7 @@
+NVIDIA GeForce RTX 3080 Ti (sm_86)
+S1 f16 -> f16   0x0000   (Turing/Ampere/Ada 0x0000; Hopper model 0x0001; no floor 0x0001)
+R4 f16 -> f16   0x0000   (published 0x0000: +0; a sign kept would be 0x8000)
+S2 bf16 -> f32  0x00000041   (Ampere/Ada 0x00000041; Hopper model 0x00000042; no floor 0x00000042)
+R1 bf16 -> f32  0x006b1f35   (published Ampere 0x006b1f35; rounded instead of cut 0x006b1f36)
+R2 bf16 -> f32  0x00000000   (published Ampere 0x00000000; no floor 0x80000000)
+R3 bf16 -> f32  0x00411fcd   (published Ampere 0x00411fcd; accumulator at its own leading bit 0x00411fcc)

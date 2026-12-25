@@ -136,7 +136,7 @@ VTEST(each_lane_has_a_message_of_its_own_and_stderr_is_its_own_stream) {
   VCHECK_EQ(printed[1].stream, 1);
 }
 
-VTEST(a_service_other_than_printf_is_refused_by_name) {
+VTEST(a_service_the_device_library_does_not_have_is_refused_by_name) {
   MemoryManager mem(64ull << 20);
   amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
   Device dev(mem, hc);
@@ -144,11 +144,160 @@ VTEST(a_service_other_than_printf_is_refused_by_name) {
   lanes[0] = {1024, 0};
   bool refused = false;
   try {
-    dev.call(3 /* device malloc */, 1, lanes);
+    dev.call(9 /* no such service */, 1, lanes);
   } catch (const Error& e) {
-    refused = e.code() == Err::Unsupported && std::string(e.what()).find("device malloc") != std::string::npos;
+    refused = e.code() == Err::Unsupported && std::string(e.what()).find("an unknown service") != std::string::npos;
   }
   VCHECK(refused);
+}
+
+// ockl's __ockl_call_host_function: a host function's address and seven words in a lane's slot,
+// two words back in the slot's first two words (ROCm's CLR documents the function as
+// void (uint64_t* output, const uint64_t* input)).
+namespace {
+int g_arguments_seen = 0;
+void sum_and_count(uint64_t* output, const uint64_t* input) {
+  ++g_arguments_seen;
+  output[0] = 0;
+  for (int k = 0; k < 7; ++k) output[0] += input[k];
+  output[1] = input[6] * 2;
+}
+}  // namespace
+
+VTEST(a_lane_that_names_a_host_function_gets_its_two_words_back) {
+  MemoryManager mem(64ull << 20);
+  amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+  Device dev(mem, hc);
+  std::vector<std::vector<uint64_t>> lanes(64);
+  const uint64_t fn = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&sum_and_count));
+  lanes[2] = {fn, 1, 2, 3, 4, 5, 6, 70};
+  lanes[40] = {fn, 10, 20, 30, 40, 50, 60, 700};
+  g_arguments_seen = 0;
+  const auto r = dev.call(amd::Hostcall::kServiceFunctionCall, 1ull << 2 | 1ull << 40, lanes);
+  VCHECK_EQ(g_arguments_seen, 2);   // once for each lane that was on
+  VCHECK_EQ(r[2].first, uint64_t{91});
+  VCHECK_EQ(r[2].second, uint64_t{140});
+  VCHECK_EQ(r[40].first, uint64_t{910});
+  VCHECK_EQ(r[40].second, uint64_t{1400});
+}
+
+VTEST(a_call_through_a_null_function_pointer_is_refused) {
+  MemoryManager mem(64ull << 20);
+  amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+  Device dev(mem, hc);
+  std::vector<std::vector<uint64_t>> lanes(64);
+  lanes[0] = {0, 1, 2, 3, 4, 5, 6, 7};
+  bool refused = false;
+  try {
+    dev.call(amd::Hostcall::kServiceFunctionCall, 1, lanes);
+  } catch (const Error& e) {
+    refused = e.code() == Err::InvalidValue && std::string(e.what()).find("null pointer") != std::string::npos;
+  }
+  VCHECK(refused);
+}
+
+// A kernel's hidden_heap_v1 argument: the state of the device library's allocator, 128 KiB the runtime
+// makes and sets up -- zeroes, and each of the sixteen block sizes' count of recordable slabs at 256.
+VTEST(the_allocators_state_block_is_made_once_zeroed_and_given_its_slab_counts) {
+  MemoryManager mem(64ull << 20);
+  const uint64_t before = mem.used();
+  {
+    amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+    const uint64_t used_without_heap = mem.used();
+    const uint64_t heap = hc.heap();
+    VCHECK(heap != 0);
+    VCHECK_EQ(hc.heap(), heap);                              // made once
+    VCHECK_EQ(mem.used() - used_without_heap, uint64_t{128 << 10});
+    int wrong = 0;
+    for (uint64_t at = 0; at < (128 << 10); at += 4) {
+      const bool recordable = at >= 4096 && at < 4096 + 16 * 128 && (at - 4096) % 128 == 0;
+      wrong += mem.load_scalar(heap + at, 4) != (recordable ? 256u : 0u);
+    }
+    VCHECK_EQ(wrong, 0);
+  }
+  VCHECK_EQ(mem.used(), before);   // and given back with the rest
+}
+
+// ockl's __ockl_devmem_request(addr, size): memory for a size, with no address; a block
+// back for an address, with no size. What the device's malloc builds its slabs on.
+VTEST(device_memory_is_handed_out_aligned_and_taken_back) {
+  MemoryManager mem(256ull << 20);
+  amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+  Device dev(mem, hc);
+  const uint64_t before = mem.used();
+  std::vector<std::vector<uint64_t>> lanes(64);
+  lanes[0] = {0, 2ull << 20};   // a slab, as the library asks
+  lanes[7] = {0, 6144};
+  lanes[9] = {0, 0};            // nothing asked, nothing given
+  const auto got = dev.call(amd::Hostcall::kServiceDevmem, 1 | 1ull << 7 | 1ull << 9, lanes);
+  VCHECK(got[0].first != 0);
+  VCHECK_EQ(got[0].first % (2ull << 20), uint64_t{0});   // slabs are found by masking an address
+  VCHECK(got[7].first != 0);
+  VCHECK_EQ(got[7].first % 4096, uint64_t{0});
+  VCHECK_EQ(got[9].first, uint64_t{0});
+  // The blocks are device memory the kernel can use.
+  mem.store_scalar(got[0].first + (2ull << 20) - 8, 8, 0x1234);
+  VCHECK_EQ(mem.load_scalar(got[0].first + (2ull << 20) - 8, 8), uint64_t{0x1234});
+  // A request the device cannot hold answers with a null pointer, as malloc does.
+  lanes[0] = {0, 1ull << 40};
+  VCHECK_EQ(dev.call(amd::Hostcall::kServiceDevmem, 1, lanes)[0].first, uint64_t{0});
+  // Giving the blocks back.
+  lanes[0] = {got[0].first, 0};
+  lanes[7] = {got[7].first, 0};
+  dev.call(amd::Hostcall::kServiceDevmem, 1 | 1ull << 7, lanes);
+  VCHECK_EQ(mem.used(), before);
+  // An address the host never handed out, or a request that both asks and gives, is refused.
+  bool refused_free = false, refused_both = false;
+  lanes[0] = {got[0].first, 0};
+  try {
+    dev.call(amd::Hostcall::kServiceDevmem, 1, lanes);
+  } catch (const Error& e) {
+    refused_free = e.code() == Err::InvalidFree;
+  }
+  lanes[0] = {0x1000, 64};
+  try {
+    dev.call(amd::Hostcall::kServiceDevmem, 1, lanes);
+  } catch (const Error& e) {
+    refused_both = e.code() == Err::InvalidValue;
+  }
+  VCHECK(refused_free);
+  VCHECK(refused_both);
+}
+
+VTEST(blocks_still_out_when_the_hostcall_goes_are_given_back) {
+  MemoryManager mem(64ull << 20);
+  const uint64_t before = mem.used();
+  {
+    amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+    Device dev(mem, hc);
+    std::vector<std::vector<uint64_t>> lanes(64);
+    lanes[0] = {0, 3000};
+    VCHECK(dev.call(amd::Hostcall::kServiceDevmem, 1, lanes)[0].first != 0);
+  }
+  VCHECK_EQ(mem.used(), before);
+}
+
+// ockl's __ockl_sanitizer_report(address, pc, wg x, y, z, wave, is_read, size): the kernel
+// ends with the report as the error.
+VTEST(the_address_sanitizers_report_ends_the_kernel_and_says_what_it_found) {
+  MemoryManager mem(64ull << 20);
+  amd::Hostcall hc(mem, [](int, const std::string&) {}, 8);
+  Device dev(mem, hc);
+  std::vector<std::vector<uint64_t>> lanes(64);
+  lanes[2] = {0xdead0000, 0x4200, 1, 2, 3, 4, 1, 8};
+  std::string what;
+  Err code = Err::Internal;
+  try {
+    dev.call(amd::Hostcall::kServiceSanitizer, 1 << 2, lanes);
+  } catch (const Error& e) {
+    what = e.what();
+    code = e.code();
+  }
+  VCHECK(code == Err::DeviceAssert);
+  VCHECK(what.find("AddressSanitizer") != std::string::npos);
+  VCHECK(what.find("read of 8 bytes at 0xdead0000") != std::string::npos);
+  VCHECK(what.find("pc 0x4200") != std::string::npos);
+  VCHECK(what.find("work-group 1,2,3") != std::string::npos);
 }
 
 VTEST(the_conversions_come_out_as_the_hosts_printf_makes_them) {

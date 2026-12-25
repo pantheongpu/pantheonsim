@@ -1,0 +1,2 @@
+sm_70 fp16in rc=0
+sm_70 motivating rc=0

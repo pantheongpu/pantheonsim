@@ -1,0 +1,12 @@
+[04:15:28] start
+cudnn_h=/usr/include/x86_64-linux-gnu/cudnn.h cudnn_so=/usr/lib/x86_64-linux-gnu/libcudnn.so
+[04:15:30] splitk build rc=0
+[04:15:34] survey rc=0
+[04:15:40] scan f16 f32 64 128 16384 L=2368 a-values 36 rows 2805
+[04:15:45] scan bf16 f32 64 64 16384 L=1856 a-values 46 rows 2865
+[04:16:04] scan tf32 f32 256 256 4096 L=16 a-values 1025 rows 24776
+[04:16:06] scan f16 f32 1024 1024 16384 L=16384 a-values 6 rows 3529
+[04:16:12] scan f16 f32 128 512 16384 L=4096 a-values 21 rows 2810
+[04:16:27] scan bf16 f32 2048 64 16384 L=8192 a-values 11 rows 3025
+[04:16:39] scan tf32 f32 128 64 8192 L=256 a-values 161 rows 5291
+[04:16:40] DONE

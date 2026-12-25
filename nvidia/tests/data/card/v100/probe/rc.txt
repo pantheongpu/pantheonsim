@@ -1,0 +1,2 @@
+simd_lane_forms sm_70 rc=1 FAIL: the card (sm_70) disagrees with simd_lane_forms.rtx3060.txt
+float_half_forms sm_70 rc=0 PASS (card, sm_70, 119 lines, float_half_forms.rtx3060.txt)

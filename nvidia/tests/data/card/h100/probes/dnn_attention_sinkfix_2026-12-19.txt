@@ -1,0 +1,196 @@
+cuDNN Frontend warning: Multiple libcudart libraries found: libcudart.so.12 and libcudart.so.13. Using libcudart.so.12. Set CUDNN_FRONTEND_CUDART_LIB_NAME to select one explicitly.
+cuDNN 92900, cudnn-frontend 1.30.0
+ok   half, unified forward: O
+ok   half, unified, causal forward: O
+ok   half, unified, causal forward: the log-sum-exp statistics
+ok   half, unified, causal backward: dQ
+ok   half, unified, causal backward: dK
+ok   half, unified, causal backward: dV
+ok   half, composite forward: O
+ok   half, composite forward: the log-sum-exp statistics
+ok   half, composite backward: dQ
+ok   half, composite backward: dK
+ok   half, composite backward: dV
+ok   half, composite, causal forward: O
+ok   half, composite, causal forward: the log-sum-exp statistics
+ok   half, composite, causal backward: dQ
+ok   half, composite, causal backward: dK
+ok   half, composite, causal backward: dV
+ok   bfloat16, composite, causal, s_q != s_kv forward: O
+ok   bfloat16, composite, causal, s_q != s_kv forward: the log-sum-exp statistics
+ok   bfloat16, composite, causal, s_q != s_kv backward: dQ
+ok   bfloat16, composite, causal, s_q != s_kv backward: dK
+ok   bfloat16, composite, causal, s_q != s_kv backward: dV
+ok   half, composite, bottom-right causal, s_q < s_kv forward: O
+ok   half, composite, bottom-right causal, s_q < s_kv forward: the log-sum-exp statistics
+ok   half, composite, bottom-right causal, s_q < s_kv backward: dQ
+ok   half, composite, bottom-right causal, s_q < s_kv backward: dK
+ok   half, composite, bottom-right causal, s_q < s_kv backward: dV
+ok   half, composite, sliding window forward: O
+ok   half, composite, sliding window forward: the log-sum-exp statistics
+ok   half, composite, sliding window backward: dQ
+ok   half, composite, sliding window backward: dK
+ok   half, composite, sliding window backward: dV
+ok   half, composite, grouped-query heads forward: O
+ok   half, composite, grouped-query heads forward: the log-sum-exp statistics
+ok   half, composite, grouped-query heads backward: dQ
+ok   half, composite, grouped-query heads backward: dK
+ok   half, composite, grouped-query heads backward: dV
+ok   half, composite, bias forward: O
+ok   half, composite, bias forward: the log-sum-exp statistics
+ok   half, composite, bias backward: dQ
+ok   half, composite, bias backward: dK
+ok   half, composite, bias backward: dV
+ok   half, composite, bias backward: dBias
+ok   half, composite, padding forward: O
+ok   half, composite, padding forward: the log-sum-exp statistics
+ok   half, composite, padding backward: dQ
+ok   half, composite, padding backward: dK
+ok   half, composite, padding backward: dV
+ok   half, composite, ragged (packed THD) sequences forward: O
+ok   half, composite, ragged (packed THD) sequences forward: the log-sum-exp statistics
+ok   half, composite, ragged (packed THD) sequences backward: dQ
+ok   half, composite, ragged (packed THD) sequences backward: dK
+ok   half, composite, ragged (packed THD) sequences backward: dV
+ok   bfloat16, unified, ragged (packed THD) sequences forward: O
+ok   half, unified, padding forward: O
+ok   half, composite, paged K/V caches forward: O
+ok   half, unified, paged K/V caches forward: O
+ok   half, composite, BSHD layout, d = 32 forward: O
+ok   half, composite, BSHD layout, d = 32 forward: the log-sum-exp statistics
+ok   half, composite, BSHD layout, d = 32 backward: dQ
+ok   half, composite, BSHD layout, d = 32 backward: dK
+ok   half, composite, BSHD layout, d = 32 backward: dV
+ok   half, composite, dropout: the dropout mask is 0/1 and keeps about 1 - p
+ok   half, composite, dropout forward: O
+ok   half, composite, dropout forward: the log-sum-exp statistics
+ok   half, composite, dropout: the backward pass regenerates the forward pass's dropout mask
+ok   half, composite, dropout backward: dQ
+ok   half, composite, dropout backward: dK
+ok   half, composite, dropout backward: dV
+ok   float, composite forward: O
+ok   float, composite forward: the log-sum-exp statistics
+     float, composite backward: No valid engine configs for __________________
+{"engineId":1,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(getPerfKnobs(), opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+{"engineId":2,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(getPerfKnobs(), opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+{"engineId":3,"smVersion":900,"knobChoices":{}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: CUDNN_SDPA_FORT_NATIVE_SDPA_10X_RUNTIME_FUSION_ENGINE cannot run on device version 900 (forward compatibility off) at: !supported
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: check_arch(family, name, deviceVer, fwd_compat)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: status
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: engine.finalize()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+
+{"engineId":4,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(getPerfKnobs(), opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+{"engineId":16,"smVersion":900,"knobChoices":{}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: CUDNN_SDPA_FORT_NATIVE_SDPA_107_RUNTIME_FUSION_ENGINE cannot run on device version 900 (forward compatibility off) at: !supported
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: check_arch(family, name, deviceVer, fwd_compat)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: status
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: engine.finalize()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+
+{"engineId":5,"smVersion":900,"knobChoices":{}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: CUDNN_SDPA_FORT_NATIVE_SDPA_BPROP_SM100_RUNTIME_FUSION_ENGINE cannot run on device version 900 (forward compatibility off) at: !supported
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: check_arch(family, name, deviceVer, fwd_compat)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: status
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: engine.finalize()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+
+{"engineId":6,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_STAGES":-1,"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(knobs, opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+{"engineId":7,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_STAGES":-1,"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(knobs, opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+{"engineId":17,"smVersion":900,"knobChoices":{}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: CUDNN_SDPA_FORT_NATIVE_SDPA_BPROP_SM107_RUNTIME_FUSION_ENGINE cannot run on device version 900 (forward compatibility off) at: !supported
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: check_arch(family, name, deviceVer, fwd_compat)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: status
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: engine.finalize()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: finalize_internal()
+
+{"engineId":20,"smVersion":900,"knobChoices":{"CUDNN_KNOB_TYPE_STAGES":-1,"CUDNN_KNOB_TYPE_KERNEL_CFG":-1,"CUDNN_KNOB_TYPE_TILE_CGA_M":-1,"CUDNN_KNOB_TYPE_STREAM_K":-1,"CUDNN_KNOB_TYPE_TILE_M":-1,"CUDNN_KNOB_TYPE_TILE_N":-1}}
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: KERNEL_CFG knob must be set at: kcfg_idx < 0 && !defaults.has_value()
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: resolveSDPAKernelConfig(knobs, opSet, *this->getDeviceProp(), getEngineName(), kcfg, chosen_knob)
+Warning: CUDNN_STATUS_NOT_SUPPORTED_GRAPH_PATTERN; Reason: process_knob_choices()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: (CUDNN_STATUS_NOT_INITIALIZED == status) || (CUDNN_STATUS_NOT_SUPPORTED == ((status) / 1000 * 1000))
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: ptr->isSupported()
+Warning: CUDNN_STATUS_NOT_SUPPORTED; Reason: finalize_internal()
+
+
+skip float, composite backward (no engine offered on this GPU)
+ok   half, auto forward: O
+ok   half, auto forward: the log-sum-exp statistics
+ok   half, auto backward: dQ
+ok   half, auto backward: dK
+ok   half, auto backward: dV
+ok   half, unified, sink forward: O
+ok   half, unified, sink forward: the log-sum-exp statistics
+ok   half, unified, sink backward: dQ
+ok   half, unified, sink backward: dK
+ok   half, unified, sink backward: dV
+ok   half, unified, sink backward: dSink
+ok   half, composite, sink forward: O
+ok   half, composite, sink forward: the log-sum-exp statistics
+ok   half, composite, sink backward: dQ
+ok   half, composite, sink backward: dK
+ok   half, composite, sink backward: dV
+ok   half, composite, sink backward: dSink
+ok   half, unified, cumulative sequence lengths forward: O
+ok   half, unified, cumulative query lengths, plain K/V lengths forward: O
+ok   half, unified, plain query lengths, cumulative K/V lengths forward: O
+ok   half, unified, cumulative sequence lengths, ragged forward: O
+ok   half, auto, rotary embeddings: the rotated queries
+ok   half, auto, rotary embeddings: the rotated keys
+ok   half, auto, rotary embeddings forward: O
+ok   half, auto, rotary embeddings forward: the log-sum-exp statistics
+ok   half, auto, rotary embeddings backward: dQ
+ok   half, auto, rotary embeddings backward: dK
+ok   half, auto, rotary embeddings backward: dV
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled: the rotated queries
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled: the rotated keys
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled forward: O
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled forward: the log-sum-exp statistics
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled backward: dQ
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled backward: dK
+ok   bfloat16, auto, rotary embeddings, rotated width 32, scaled backward: dV
+ok   raw SDPA backward operation, half, sink runs
+ok   raw SDPA backward operation, half, sink: dQ
+ok   raw SDPA backward operation, half, sink: dK
+ok   raw SDPA backward operation, half, sink: dV
+ok   raw SDPA backward operation, half, sink: dSink
+PASS

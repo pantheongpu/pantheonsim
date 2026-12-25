@@ -145,10 +145,22 @@ bool is_cuda_soname(const std::string& soname) {
       "libcufft.so",  "libcurand.so",  "libcusparse.so", "libcusolver.so", "libcusolverMg.so",
       "libnccl.so",   "libnvrtc.so",  "libcupti.so",   "libnvidia-ml.so", "libnpp", "libnvjpeg.so",
       "libnvidia-encode.so", "libcustatevec.so", "libcudss.so", "libnvJitLink.so", "libnvfatbin.so", "libcufile.so",
-      "libnvcomp.so", "libnvshmem_host.so", "libcutensor.so", "libcutensornet.so", "libcusparseLt.so"};
+      "libnvcomp.so", "libnvcomp_cpu.so", "libnvcuvid.so", "libnvshmem_host.so", "libcutensor.so", "libcutensornet.so", "libcusparseLt.so"};
   for (const char* p : kPrefixes)
     if (soname.rfind(p, 0) == 0) return true;
   return false;
+}
+
+// The AMD libraries the shim stands in for, and the CMake target that puts each
+// in build/shim. A HIP-only build has only the first two.
+const char* amd_soname_target(const std::string& soname) {
+  static const struct { const char* prefix; const char* target; } kAmd[] = {
+      {"libamdhip64.so.", "vgpuhip"},       {"libhsa-runtime64.so.", "vgpuhip"},
+      {"librocprofiler-sdk.so.", "vgpurocprof"}, {"librocm_smi64.so.", "vgpursmi"},
+      {"libamd_smi.so.", "vgpuamdsmi"}};
+  for (const auto& a : kAmd)
+    if (soname.rfind(a.prefix, 0) == 0) return a.target;
+  return nullptr;
 }
 
 // ---------------------------------------------------------------------------
@@ -254,7 +266,7 @@ int usage(FILE* to) {
                "\n"
                "Loading:\n"
                "  --preload             Also LD_PRELOAD the shim. Needed when the program\n"
-               "                        carries a RUNPATH, which the loader consults before\n"
+               "                        carries a DT_RPATH, which the loader consults before\n"
                "                        LD_LIBRARY_PATH. 'vgpu run' says so when it applies.\n"
                "                        For an interpreter (python with PyTorch), which names\n"
                "                        no CUDA library itself, every CUDA library the shim\n"
@@ -320,12 +332,6 @@ int cmd_run(const std::vector<std::string>& args) {
     return usage(stderr);
   }
 
-  const std::string shim = exe_dir() + "/shim";
-  if (!is_file(shim + "/libcuda.so.1"))
-    return fail("no simulator libraries at %s. Build them first (cmake --build <dir>), "
-                "and run the vgpu binary from that same build.",
-                shim);
-
   // Validate the device model now rather than letting the program discover it,
   // so a typo is one clear line instead of a failure inside CUDA init.
   std::string gpu = o.gpu;
@@ -333,7 +339,20 @@ int cmd_run(const std::vector<std::string>& args) {
     const char* e = std::getenv("VGPU_GPU");
     gpu = (e && e[0]) ? e : "nvidia/h100";
   }
-  vgpu::load_gpu(gpu);  // throws with the list of known models
+  const bool amd = vgpu::load_gpu(gpu).vendor == "amd";  // throws with the list of known models
+
+  // The library the vendor's programs reach the simulator through. An AMD run needs
+  // the HIP shim and not the CUDA driver's, so a build of the HIP target alone runs
+  // (#647).
+  const std::string shim = exe_dir() + "/shim";
+  if (amd && !is_file(shim + "/libamdhip64.so.6"))
+    return fail("no HIP shim at %s/libamdhip64.so.6. Build it first "
+                "(cmake --build <dir> --target vgpuhip), and run the vgpu binary from that same build.",
+                shim);
+  if (!amd && !is_file(shim + "/libcuda.so.1"))
+    return fail("no simulator libraries at %s. Build them first (cmake --build <dir>), "
+                "and run the vgpu binary from that same build.",
+                shim);
 
   const std::string program = resolve_program(args[i]);
   std::vector<std::string> argv_str(args.begin() + i, args.end());
@@ -370,15 +389,36 @@ int cmd_run(const std::vector<std::string>& args) {
     return 1;
   }
 
+  // The same for the AMD libraries, each its own target: a HIP-only build has
+  // libamdhip64 but not ROCm SMI, and without this a program that needs it would
+  // load the host's, or stop in the loader with nothing said about the build.
+  for (const auto& n : dyn.needed) {
+    const char* target = amd_soname_target(n);
+    if (!target || is_file(shim + "/" + n)) continue;
+    std::fprintf(stderr,
+                 "vgpu run: %s needs %s, but\n"
+                 "          this build of the simulator has no %s.\n"
+                 "          Build it with: cmake --build <dir> --target %s\n",
+                 program.c_str(), n.c_str(), n.c_str(), target);
+    return 1;
+  }
+
+  // The AMD libraries the program needs and the shim carries (an AMD run's CUDA list is empty): the RPATH check below and
+  // --preload treat them as they treat the CUDA ones. A program built by the apt packages of ROCm 10 carries a DT_RPATH to
+  // /opt/rocm/core-10.2/lib, where the real libamdhip64.so.7 is.
+  std::vector<std::string> gpu_needs = cuda_needs;
+  for (const auto& n : dyn.needed)
+    if (amd_soname_target(n) && is_file(shim + "/" + n)) gpu_needs.push_back(n);
+
   // Only DT_RPATH outranks LD_LIBRARY_PATH; DT_RUNPATH is searched after it and
   // changes nothing here. And even an RPATH only matters if the directory it
   // names actually holds one of the libraries the program needs -- pointing at
   // an empty or unrelated directory is common and harmless, so the check is for
   // a real conflicting file rather than for the tag.
-  if (dyn.runpath_is_rpath && !cuda_needs.empty()) {
+  if (dyn.runpath_is_rpath && !gpu_needs.empty()) {
     std::string shadowed;
     for (const auto& dir : split_paths(expand_origin(dyn.runpath, program))) {
-      for (const auto& n : cuda_needs)
+      for (const auto& n : gpu_needs)
         if (is_file(dir + "/" + n)) { shadowed = dir + "/" + n; break; }
       if (!shadowed.empty()) break;
     }
@@ -440,7 +480,7 @@ int cmd_run(const std::vector<std::string>& args) {
     // The libraries the program asked for, when it names any: preloading the
     // whole shim would pull cuDNN and NCCL into every child process.
     std::string pre;
-    for (const auto& n : cuda_needs)
+    for (const auto& n : gpu_needs)
       if (is_file(shim + "/" + n)) pre += (pre.empty() ? "" : " ") + shim + "/" + n;
     // Nothing named: an interpreter whose extension modules load CUDA later --
     // PyTorch, whose libraries carry an RPATH to NVIDIA's -- or a program that
@@ -448,13 +488,30 @@ int cmd_run(const std::vector<std::string>& args) {
     // later request for one of those sonames gets VirtualGPU's. The runtime
     // and the driver share one simulated machine (shared_runtime.cpp), so
     // loading both stands up no second set of devices.
-    if (pre.empty()) {
+    // The driver's libraries (libcuda.so.1, NVML, the video codecs: one soname each, never in a directory an RPATH names) and NVRTC are
+    // not preloaded but loaded privately (RTLD_LOCAL) by the runtime shim's constructor, before the program's own code runs
+    // (VGPU_PRELOAD_PRIVATE, runtime_api.cpp): already loaded under their sonames, they are what every later request for one gets, as a
+    // preloaded library is, but their symbols are not in the global scope. A library that loads the driver or NVRTC itself and keeps
+    // what dlsym gives in exported function pointers named like the API (ThrustRTC's `cuInit`, `nvrtcVersion`, ...) has its references
+    // to those pointers bound to the first definition in the global scope: a preloaded shim's function, whose code it then overwrote
+    // (a segmentation fault on `import ThrustRTC`, #597; NVIDIA's own libcuda.so.1 preloaded does the same).
+    std::string priv;
+    const bool runtime_preloaded = [&] {
+      for (int major = 0; major < 32; ++major)
+        if (is_file(shim + "/libcudart.so." + std::to_string(major))) return true;
+      return false;
+    }();
+    const auto is_private = [&](const std::string& found) {
+      return runtime_preloaded && (found.rfind("libcuda.so.", 0) == 0 || found.rfind("libnvidia-", 0) == 0 || found.rfind("libnvcuvid.", 0) == 0 ||
+                                   found.rfind("libnvrtc.so.", 0) == 0);
+    };
+    if (pre.empty() && !amd) {
       static const char* kCuda[] = {"libcuda.so.1", "libcudart.so", "libcublasLt.so", "libcublas.so",
                                     "libcudnn.so", "libcufft.so", "libcurand.so", "libcusparse.so",
                                     "libcusolver.so", "libnccl.so", "libnvrtc.so", "libcupti.so",
-                                    "libnvidia-ml.so.1", "libcustatevec.so", "libcudss.so", "libnvJitLink.so",
-                                    "libnvfatbin.so", "libcufile.so", "libnvcomp.so", "libnvshmem_host.so",
-                                    "libcutensor.so", "libcutensornet.so", "libcusparseLt.so"};
+                                    "libnvidia-ml.so.1", "libnvidia-encode.so.1", "libnvcuvid.so.1", "libcustatevec.so", "libcudss.so", "libnvJitLink.so",
+                                    "libnvfatbin.so", "libcufile.so", "libnvcomp.so", "libnvcomp_cpu.so",
+                                    "libnvshmem_host.so", "libcutensor.so", "libcutensornet.so", "libcusparseLt.so"};
       for (const char* stem : kCuda) {
         std::string found;
         if (std::string(stem).find(".so.") != std::string::npos) {
@@ -465,11 +522,14 @@ int cmd_run(const std::vector<std::string>& args) {
             if (is_file(shim + "/" + stem + "." + std::to_string(major)))
               found = std::string(stem) + "." + std::to_string(major);
         }
-        if (!found.empty()) pre += (pre.empty() ? "" : " ") + shim + "/" + found;
+        if (found.empty()) continue;
+        std::string& list = is_private(found) ? priv : pre;
+        list += (list.empty() ? "" : " ") + shim + "/" + found;
       }
     }
     const char* old_pre = std::getenv("LD_PRELOAD");
     env.emplace_back("LD_PRELOAD", pre + (old_pre && old_pre[0] ? " " + std::string(old_pre) : ""));
+    if (!priv.empty()) env.emplace_back("VGPU_PRELOAD_PRIVATE", priv);
   }
 
   if (o.print_env) {
@@ -478,7 +538,7 @@ int cmd_run(const std::vector<std::string>& args) {
     for (const auto& a : argv_str) std::printf(" %s", a.c_str());
     std::printf("\n");
     if (advise_preload && !o.preload)
-      std::printf("note: the program has a RUNPATH; --preload may be required\n");
+      std::printf("note: the program has a DT_RPATH; --preload may be required\n");
     return 0;
   }
 

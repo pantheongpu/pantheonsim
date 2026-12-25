@@ -74,17 +74,17 @@ int main() {
   cudaPointerGetAttributes(&a, m);
   CHECK("attributes: managed", a.type == cudaMemoryTypeManaged, "type %d", (int)a.type);
 
-  // Launch configurations the device cannot run. These used to be
-  // cudaErrorInvalidValue.
+  // Launch configurations the device cannot run: cudaErrorInvalidValue, as an RTX 3060's CUDA 13.0 runtime answers every one of them
+  // (probed for each case in launch_refusals.cu; cudaErrorInvalidConfiguration, 9, is what a CUDA 12 runtime said).
   fill<<<1, 2000>>>(d, 64);
   e = cudaGetLastError();
-  CHECK("2000 threads per block", e == cudaErrorInvalidConfiguration, "got %d %s", e, cudaGetErrorName(e));
+  CHECK("2000 threads per block", e == cudaErrorInvalidValue, "got %d %s", e, cudaGetErrorName(e));
   fill<<<dim3(1, 1, 1), dim3(1, 1, 65)>>>(d, 64);
   e = cudaGetLastError();
-  CHECK("blockDim.z 65", e == cudaErrorInvalidConfiguration, "got %d", e);
+  CHECK("blockDim.z 65", e == cudaErrorInvalidValue, "got %d", e);
   fill<<<0, 16>>>(d, 64);
   e = cudaGetLastError();
-  CHECK("an empty grid", e == cudaErrorInvalidConfiguration, "got %d", e);
+  CHECK("an empty grid", e == cudaErrorInvalidValue, "got %d", e);
   fill<<<1, 64>>>(d, 64);
   CHECK("a valid launch still works after them", cudaDeviceSynchronize() == cudaSuccess, "unexpected");
 
@@ -260,12 +260,16 @@ int main() {
         "%s / %s", cudaGetErrorName(cudaErrorNoDevice), cudaGetErrorString((cudaError_t)12345));
 
   // A freed device pointer is not a device pointer. It used to report one,
-  // with a device ordinal computed from the address.
+  // with a device ordinal computed from the address. An RTX 3060 answers
+  // success and "unregistered" (no device, -2), as for any address CUDA does
+  // not know, and the last error stays clear.
   int* gone = nullptr;
   cudaMalloc(&gone, 64);
   cudaFree(gone);
+  cudaGetLastError();
   e = cudaPointerGetAttributes(&a, gone);
-  CHECK("attributes of a freed device pointer -> invalid value", e == cudaErrorInvalidValue, "got %d type %d", e, (int)a.type);
+  CHECK("attributes of a freed device pointer -> unregistered", e == cudaSuccess && a.type == cudaMemoryTypeUnregistered &&
+        a.device == cudaInvalidDeviceId && cudaGetLastError() == cudaSuccess, "got %d type %d device %d", e, (int)a.type, a.device);
   cudaGetLastError();
 
   // Last: a kernel's illegal address corrupts the context, and it stays
@@ -406,11 +410,9 @@ int main() {
 
   // A driver function outside the runtime, fetched the way NanoVDB fetches
   // cuMemGetAllocationGranularity and then calls without checking for null;
-  // and a name the driver does not have, which is not found. Not under
-  // AddressSanitizer: fetching it loads the simulator's libcuda beside its
-  // libcudart, two copies of the core that ASan refuses as an ODR violation
-  // (the reason run_mixed_apis.sh skips sanitizer builds).
-#ifndef __SANITIZE_ADDRESS__
+  // and a name the driver does not have, which is not found. Fetching it
+  // loads the simulator's libcuda beside its libcudart (run with
+  // both_shims_env under a sanitizer build).
   {
     void* fn = nullptr;
     cudaDriverEntryPointQueryResult q = cudaDriverEntryPointSymbolNotFound;
@@ -441,7 +443,6 @@ int main() {
           e == cudaSuccess && fn == nullptr && q == cudaDriverEntryPointSymbolNotFound,
           "got %d %s, status %d", e, cudaGetErrorName(e), (int)q);
   }
-#endif
 
   // A 2D copy whose rows are wider than a pitch is refused, on either side, as
   // an RTX 3060 refuses it; cublasSetMatrix with ld < rows reports it.

@@ -18,7 +18,7 @@
 //
 // reorder 0 keeps the natural order; 1 is csrsymrcm's reverse Cuthill-McKee
 // and 2 csrsymamd's approximate minimum degree, both NVIDIA's exact
-// permutations; 3 (METIS) is csrsymmdq's minimum degree. They change the fill
+// permutations; 3 (METIS) is csrmetisnd's (METIS 5.1.0's nested dissection). They change the fill
 // and the rounding, not the answer. What an RTX 3060's cuSOLVER (CUDA 13.0) showed,
 // and this follows (nvidia/tests/e2e/solver_sparse_paths.cu):
 //
@@ -44,10 +44,11 @@
 //     augmentation), unmatched columns given the unmatched rows in order.
 //
 // Not reproduced: which index NVIDIA's Cholesky names when several columns
-// are independent of one another (its internal order differs), csrmetisnd's
-// METIS permutation (any fill-reducing permutation is a correct answer), and
+// are independent of one another (its internal order differs), and
 // its Cholesky with reorder = 1 reading the upper triangle it documents as
 // ignored.
+// The deprecated routines are what this file defines, and refers to by address when it records them.
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #include <cusolverSp.h>
 #include <cusolverSp_LOWLEVEL_PREVIEW.h>
 
@@ -68,7 +69,13 @@
 
 #include <cuda_runtime.h>
 
+#include "capture_defer.hpp"
 #include "complex_linalg.hpp"
+#include "cusolver_metis.hpp"
+
+// Every device access below goes through this, so that the first one a call makes is its commit point (see
+// capture_defer.hpp).
+#define cudaMemcpy ::vgpu_capture::memcpy_commit
 
 namespace {
 
@@ -94,9 +101,19 @@ struct QrInfo {
 
 std::mutex& g_mu = *new std::mutex;
 std::set<const void*>& g_live = *new std::set<const void*>;
+// The handles, and the matrix descriptors of a call being recorded into a graph, with how to copy each: what a
+// recorded call runs on when the graph does (the program may destroy them as soon as the capture ends). The info
+// objects are not copied -- they are the state the factorization and the solve share, and have to outlive the graph.
+vgpu_capture::Registry& g_reg = *new vgpu_capture::Registry;
 template <class T> T* track(T* p) { std::lock_guard<std::mutex> l(g_mu); g_live.insert(p); return p; }
-bool known(const void* p) { std::lock_guard<std::mutex> l(g_mu); return p && g_live.count(p); }
+bool known(const void* p) {
+  if (g_reg.known(p)) return true;   // a handle's copy, in a recorded call
+  std::lock_guard<std::mutex> l(g_mu);
+  return p && g_live.count(p);
+}
 void untrack(const void* p) { std::lock_guard<std::mutex> l(g_mu); g_live.erase(p); }
+// The stream a call on `h` is on (null for a handle that is not one).
+cudaStream_t sp_stream(cusolverSpHandle_t h) { return h && known(h) ? reinterpret_cast<SpHandle*>(h)->stream : nullptr; }
 
 // Element types: the host or device type, the arithmetic type, the type tol and
 // norms come in.
@@ -419,13 +436,27 @@ std::vector<int> approximate_minimum_degree(const std::vector<std::set<int>>& g)
   return etree_postorder(g, order);
 }
 
+// METIS_NodeND's permutation of a graph (neighbour sets, no loops); minimum
+// degree and the elimination tree's postorder if METIS fails.
+std::vector<int> metis_order(const std::vector<std::set<int>>& g) {
+  const int n = (int)g.size();
+  if (n == 0) return {};
+  std::vector<int64_t> xadj(1, 0), adj, perm, iperm;
+  for (const auto& nb : g) {
+    adj.insert(adj.end(), nb.begin(), nb.end());
+    xadj.push_back((int64_t)adj.size());
+  }
+  if (vgpu::cusolver_metis::node_nd(n, xadj, adj, nullptr, &perm, &iperm) != 1 /* METIS_OK */)
+    return etree_postorder(g, minimum_degree(g));
+  return std::vector<int>(perm.begin(), perm.end());
+}
+
 // The column order `reorder` names, over the graph a factorization fills:
-// 1 csrsymrcm's, 2 csrsymamd's, 3 csrsymmdq's in place of METIS (see
-// csrmetisndHost).
+// 1 csrsymrcm's, 2 csrsymamd's, 3 csrmetisnd's (see csrmetisndHost).
 std::vector<int> column_order(int reorder, const std::vector<std::set<int>>& g, const std::vector<char>& diag = {}) {
   if (reorder == 1) return rcm(g, diag);
   if (reorder == 2) return approximate_minimum_degree(g);
-  if (reorder == 3) return etree_postorder(g, minimum_degree(g));
+  if (reorder == 3) return metis_order(g);
   std::vector<int> q(g.size());
   for (size_t i = 0; i < q.size(); ++i) q[i] = (int)i;
   return q;
@@ -927,14 +958,35 @@ cusolverStatus_t zero_free_diagonal(cusolverSpHandle_t h, int n, int nnz, cuspar
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
 
+// A matrix descriptor, copied for a recorded call (the descriptor itself is cuSPARSE's).
+namespace {
+void* clone_descr(const void* q, vgpu_capture::Snapshot&) {
+  cusparseMatDescr_t o = const_cast<cusparseMatDescr_t>(reinterpret_cast<const cusparseMatDescr*>(q)), c = nullptr;
+  if (cusparseCreateMatDescr(&c) != CUSPARSE_STATUS_SUCCESS) return nullptr;
+  cusparseSetMatType(c, cusparseGetMatType(o));
+  cusparseSetMatFillMode(c, cusparseGetMatFillMode(o));
+  cusparseSetMatDiagType(c, cusparseGetMatDiagType(o));
+  cusparseSetMatIndexBase(c, cusparseGetMatIndexBase(o));
+  return c;
+}
+void destroy_descr(void* q) { cusparseDestroyMatDescr(reinterpret_cast<cusparseMatDescr_t>(q)); }
+// Makes `d` something a recorded call can copy, for as long as the call is being made.
+struct DescrScope {
+  const void* d;
+  explicit DescrScope(cusparseMatDescr_t desc) : d(desc) { if (d) g_reg.track_raw(d, clone_descr, destroy_descr); }
+  ~DescrScope() { if (d) g_reg.untrack(d); }
+};
+}  // namespace
+
 VGPU_EXPORT cusolverStatus_t cusolverSpCreate(cusolverSpHandle_t* h) {
   if (!h) return CUSOLVER_STATUS_INVALID_VALUE;
-  *h = reinterpret_cast<cusolverSpHandle_t>(track(new SpHandle()));
+  *h = reinterpret_cast<cusolverSpHandle_t>(g_reg.track(track(new SpHandle())));
   return CUSOLVER_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusolverStatus_t cusolverSpDestroy(cusolverSpHandle_t h) {
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   untrack(h);
+  g_reg.untrack(h);
   delete reinterpret_cast<SpHandle*>(h);
   return CUSOLVER_STATUS_SUCCESS;
 }
@@ -969,11 +1021,10 @@ VGPU_EXPORT cusolverStatus_t cusolverSpXcsrissymHost(cusolverSpHandle_t h, int m
 // permutations NVIDIA's do (see rcm, approximate_minimum_degree and below);
 // symmdq is exact minimum degree (lowest index on a tie) followed by the
 // elimination tree's postorder, identical on the same 100 matrices.
-// csrmetisndHost runs METIS 5.1.0's METIS_NodeND with default options on the
-// pattern of A + A^T without its diagonal (a reference METIS 5.1.0 build gave
-// NVIDIA's permutation on 99 of those 100). VirtualGPU carries no METIS, so
-// metisnd returns symmdq's permutation: a correct fill-reducing ordering, not
-// METIS's.
+// csrmetisndHost runs METIS 5.1.0's METIS_NodeND (the vendored copy in
+// nvidia/third_party/metis, built with 64-bit indices as NVIDIA's is) on the
+// pattern of A + A^T without its diagonal, columns ascending; a reference
+// METIS 5.1.0 build gave NVIDIA's permutation on 99 of 100 test matrices.
 static cusolverStatus_t ordering(cusolverSpHandle_t h, int n, int nnz, cusparseMatDescr_t d, const int* off,
                                  const int* col, int* p, int reorder) {
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
@@ -981,7 +1032,10 @@ static cusolverStatus_t ordering(cusolverSpHandle_t h, int n, int nnz, cusparseM
   if (const cusolverStatus_t st = check_descr(d); st != CUSOLVER_STATUS_SUCCESS) return st;
   std::vector<int> o, c;
   if (!read_pattern(n, n, nnz, d, off, col, false, &o, &c)) return CUSOLVER_STATUS_INVALID_VALUE;
-  const auto q = column_order(reorder, symmetric_graph(n, o, c), diagonal_flags(n, o, c));
+  // The three entry points number their orderings 1 (rcm), 2 (amd) and 3 (mdq);
+  // the solvers' `reorder` numbers them 1, 2 and 3 (METIS), see column_order.
+  const auto g = symmetric_graph(n, o, c);
+  const auto q = reorder == 3 ? etree_postorder(g, minimum_degree(g)) : column_order(reorder, g, diagonal_flags(n, o, c));
   std::copy(q.begin(), q.end(), p);
   return CUSOLVER_STATUS_SUCCESS;
 }
@@ -999,8 +1053,35 @@ VGPU_EXPORT cusolverStatus_t cusolverSpXcsrsymamdHost(cusolverSpHandle_t h, int 
 }
 VGPU_EXPORT cusolverStatus_t cusolverSpXcsrmetisndHost(cusolverSpHandle_t h, int n, int nnz,
                                                        const cusparseMatDescr_t d, const int* off, const int* col,
-                                                       const int64_t*, int* p) {
-  return ordering(h, n, nnz, d, off, col, p, 3);
+                                                       const int64_t* options, int* p) {
+  // The arguments, as an RTX 3060's cuSOLVER 13.0 answers them (measured):
+  // n <= 0 or nnz = 0 is INVALID_VALUE, a negative nnz ALLOC_FAILED, a NULL
+  // matrix descriptor MATRIX_TYPE_NOT_SUPPORTED, a non-general type likewise.
+  // It takes a pattern whose offsets disagree with nnz, or whose columns are
+  // out of range, and reads past the arrays; this refuses them
+  // (INVALID_VALUE). A NULL p crashes it. An options array that asks for
+  // Fortran numbering (METIS_OPTION_NUMBERING = 1) crashes it, because the
+  // arrays it hands METIS are zero-based: INVALID_VALUE here.
+  if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
+  if (!d) return CUSOLVER_STATUS_MATRIX_TYPE_NOT_SUPPORTED;
+  if (n <= 0) return CUSOLVER_STATUS_INVALID_VALUE;
+  if (nnz < 0) return CUSOLVER_STATUS_ALLOC_FAILED;
+  if (nnz == 0 || !p) return CUSOLVER_STATUS_INVALID_VALUE;
+  if (options && options[17 /* METIS_OPTION_NUMBERING */] == 1) return CUSOLVER_STATUS_INVALID_VALUE;
+  if (const cusolverStatus_t st = check_descr(d); st != CUSOLVER_STATUS_SUCCESS) return st;
+  std::vector<int> o, c;
+  if (!read_pattern(n, n, nnz, d, off, col, false, &o, &c)) return CUSOLVER_STATUS_INVALID_VALUE;
+  const auto g = symmetric_graph(n, o, c);
+  std::vector<int64_t> xadj(1, 0), adj;
+  for (const auto& nb : g) {
+    adj.insert(adj.end(), nb.begin(), nb.end());
+    xadj.push_back((int64_t)adj.size());
+  }
+  std::vector<int64_t> perm, iperm;
+  if (vgpu::cusolver_metis::node_nd(n, xadj, adj, options, &perm, &iperm) != 1 /* METIS_OK */)
+    return CUSOLVER_STATUS_INTERNAL_ERROR;
+  for (int i = 0; i < n; ++i) p[i] = (int)perm[(size_t)i];
+  return CUSOLVER_STATUS_SUCCESS;
 }
 
 // B = P A Q^T in place: row i of B is row p[i] of A, column j of B column q[j]
@@ -1062,6 +1143,8 @@ VGPU_EXPORT cusolverStatus_t cusolverSpDestroyCsrqrInfo(csrqrInfo_t info) {
 VGPU_EXPORT cusolverStatus_t cusolverSpXcsrqrAnalysisBatched(cusolverSpHandle_t h, int m, int n, int nnz,
                                                              const cusparseMatDescr_t d, const int* off,
                                                              const int* col, csrqrInfo_t info) {
+  VGPU_REFUSE_CALL(sp_stream(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverSpXcsrqrAnalysisBatched, h, m, n, nnz, d, off,
+                   col, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (!known(info) || m < n || n < 0 || nnz < 0) return CUSOLVER_STATUS_INVALID_VALUE;
   if (const cusolverStatus_t st = check_descr(d); st != CUSOLVER_STATUS_SUCCESS) return st;
@@ -1123,6 +1206,8 @@ template <class T> cd to_cd(T v) { return cd(El<T>::in(v)); }
                                                        const cusparseMatDescr_t d, const T* val, const int* off,    \
                                                        const int* col, const T* b, El<T>::R tol, int reorder, T* x, \
                                                        int* singularity) {                                          \
+    VGPU_REFUSE_CALL(sp_stream(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverSp##P##csrlsvqr, h, m, nnz, d, val, off, \
+                     col, b, tol, reorder, x, singularity);                                                         \
     return linear_solve<T>(Method::Qr, h, m, nnz, d, val, off, col, b, tol, reorder, x, singularity, true);         \
   }                                                                                                                 \
   VGPU_EXPORT cusolverStatus_t cusolverSp##P##csrlsvqrHost(                                                         \
@@ -1139,6 +1224,8 @@ template <class T> cd to_cd(T v) { return cd(El<T>::in(v)); }
                                                          const cusparseMatDescr_t d, const T* val, const int* off,  \
                                                          const int* col, const T* b, El<T>::R tol, int reorder,     \
                                                          T* x, int* singularity) {                                  \
+    VGPU_REFUSE_CALL(sp_stream(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverSp##P##csrlsvchol, h, m, nnz, d, val,    \
+                     off, col, b, tol, reorder, x, singularity);                                                    \
     return linear_solve<T>(Method::Chol, h, m, nnz, d, val, off, col, b, tol, reorder, x, singularity, true);       \
   }                                                                                                                 \
   VGPU_EXPORT cusolverStatus_t cusolverSp##P##csrlsqvqrHost(                                                        \
@@ -1155,6 +1242,8 @@ template <class T> cd to_cd(T v) { return cd(El<T>::in(v)); }
                                                         const cusparseMatDescr_t d, const T* val, const int* off,   \
                                                         const int* col, T mu0, const T* x0, int maxite,             \
                                                         El<T>::R eps, T* mu, T* x) {                                \
+    VGPU_REFUSE_CALL(sp_stream(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverSp##P##csreigvsi, h, m, nnz, d, val,     \
+                     off, col, mu0, x0, maxite, eps, mu, x);                                                        \
     return eig_shift_inverse<T>(h, m, nnz, d, val, off, col, mu0, x0, maxite, eps, mu, x, true);                    \
   }                                                                                                                 \
   VGPU_EXPORT cusolverStatus_t cusolverSp##P##csrzfdHost(cusolverSpHandle_t h, int n, int nnz,                      \
@@ -1169,7 +1258,10 @@ template <class T> cd to_cd(T v) { return cd(El<T>::in(v)); }
   }                                                                                                                 \
   VGPU_EXPORT cusolverStatus_t cusolverSp##P##csrqrsvBatched(                                                       \
       cusolverSpHandle_t h, int m, int n, int nnz, const cusparseMatDescr_t d, const T* val, const int* off,        \
-      const int* col, const T* b, T* x, int batch, csrqrInfo_t info, void*) {                                       \
+      const int* col, const T* b, T* x, int batch, csrqrInfo_t info, void* buf) {                                    \
+    DescrScope descr_(d);                                                                                           \
+    VGPU_DEFER_CALL(g_reg, sp_stream(h), cusolverSp##P##csrqrsvBatched, h, m, n, nnz, d, val, off, col, b, x,       \
+                    batch, info, buf);                                                                              \
     return qr_solve_batched<T>(h, m, n, nnz, d, val, off, col, b, x, batch, info);                                  \
   }
 VGPU_SP(S, float)

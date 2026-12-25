@@ -68,6 +68,7 @@ inline constexpr ErrorInfo kErrors[] = {
     {45, "cudaErrorDuplicateSurfaceName", nullptr, "duplicate surface name"},
     {46, "cudaErrorDevicesUnavailable", "CUDA_ERROR_DEVICE_UNAVAILABLE",
      "CUDA-capable device(s) is/are busy or unavailable"},
+    {47, nullptr, "CUDA_ERROR_MULTICAST_RESOURCE_FULL", "the multicast object has no resource left to bind"},   // cuda.h 13.4
     {49, "cudaErrorIncompatibleDriverContext", nullptr, "incompatible driver context"},
     {52, "cudaErrorMissingConfiguration", nullptr, "__global__ function call is not configured"},
     {53, "cudaErrorPriorLaunchFailure", nullptr, "unspecified launch failure in prior launch"},
@@ -124,6 +125,8 @@ inline constexpr ErrorInfo kErrors[] = {
      "the PTX contains an unsupported call to cudaDeviceSynchronize"},
     {226, "cudaErrorContained", "CUDA_ERROR_CONTAINED",
      "an error was contained; the process must be restarted to use CUDA again"},
+    {227, "cudaErrorInsufficientLoaderVersion", "CUDA_ERROR_INSUFFICIENT_LOADER_VERSION",
+     "the loader version is insufficient for the fatbin"},   // 13.4
     {300, "cudaErrorInvalidSource", "CUDA_ERROR_INVALID_SOURCE", "device kernel source is invalid"},
     {301, "cudaErrorFileNotFound", "CUDA_ERROR_FILE_NOT_FOUND", "file not found"},
     {302, "cudaErrorSharedObjectSymbolNotFound", "CUDA_ERROR_SHARED_OBJECT_SYMBOL_NOT_FOUND",
@@ -227,6 +230,11 @@ inline constexpr ErrorInfo kErrors[] = {
     {915, "cudaErrorInvalidResourceConfiguration", "CUDA_ERROR_INVALID_RESOURCE_CONFIGURATION",
      "the resource configuration is not valid for this operation"},
     {916, nullptr, "CUDA_ERROR_KEY_ROTATION", "a key rotation is in progress"},
+    {917, "cudaErrorStreamDetached", "CUDA_ERROR_STREAM_DETACHED", "the stream is detached"},   // cuda.h 13.2
+    {918, "cudaErrorGraphRecaptureFailure", "CUDA_ERROR_GRAPH_RECAPTURE_FAILURE",
+     "a graph recapture failed and had to be terminated"},   // 13.3
+    {919, "cudaErrorFabricNotReady", "CUDA_ERROR_FABRIC_NOT_READY",
+     "the fabric manager probe is still in progress; retry after a delay"},   // 13.4
     {999, "cudaErrorUnknown", "CUDA_ERROR_UNKNOWN", "unknown error"},
 };
 

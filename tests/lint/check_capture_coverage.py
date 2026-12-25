@@ -25,7 +25,7 @@ CAPTURE_AWARE = re.compile(
     r"\b(capture_active|capture_record|capture_refuse|capture_host_fn|capture_malloc|"
     r"capture_free|capture_wait|capture_event_node|capture_position|capture_target|"
     r"stream_capture|capture_info|update_capture_deps|vgpu_record_\w+|vgpu_drop_capture|"
-    r"launch_kernel_impl)\s*\(")
+    r"launch_kernel_impl|capture_array_box)\s*\(")
 
 # Stream functions that need no capture handling, each with why. Adding a name
 # here is a claim about CUDA's semantics, so it needs a reason that holds.
@@ -42,30 +42,53 @@ EXEMPT = {
     # Managed memory has one physical copy here, so a prefetch moves nothing and
     # there is nothing for a replay to repeat.
     "cudaMemPrefetchAsync": "managed memory has one copy; nothing to replay",
+    "cudaMemPrefetchAsync_v2": "the same prefetch with a location; managed memory has one copy, nothing to replay",
     # Nor does attaching it to a stream: it only checks its arguments.
     "cudaStreamAttachMemAsync": "managed memory has one copy; attaching moves nothing to replay",
     # There is no device to stage a graph onto; uploading does nothing either way.
     "cudaGraphUpload": "nothing to upload, captured or not",
+    # A batch of one: memcpy_batch hands the copy to cudaMemcpyAsync / cudaMemcpy3DAsync, which record it on a capturing stream.
+    "cudaMemcpyWithAttributesAsync": "a batch of one; the copy goes to cudaMemcpyAsync, which records it under capture",
+    "cudaMemcpy3DWithAttributesAsync": "a batch of one; the copy goes to cudaMemcpy3DAsync, which records it under capture",
+    # Refused whatever the stream (green contexts are not simulated), so nothing is enqueued.
+    "cudaStreamGetDevResource": "a query, refused: green contexts are not simulated",
 }
+
+
+def _body_at(text, start):
+    depth, i = 1, start
+    while depth and i < len(text):
+        depth += {"{": 1, "}": -1}.get(text[i], 0)
+        i += 1
+    return text[start:i]
+
+
+def traced_bodies(text):
+    """The bodies of the entry points a profiler can subscribe to by name.
+
+    Those are exported as a one-line wrapper (traced_call) around `NAME_body` (or `NAME_traced`),
+    which holds what the function does; capture state is consulted there.
+    """
+    return {m.group(1): _body_at(text, m.end())
+            for m in re.finditer(r"static\s+cudaError_t\s+(cuda\w+?)_(?:body|traced)\s*\(([^)]*)\)\s*\{", text)}
 
 
 def exported_stream_functions(text):
     """Yields (name, body) for each exported cuda* function with a stream parameter."""
+    traced = traced_bodies(text)
     for m in re.finditer(r"VGPU_EXPORT\s+cudaError_t\s+(cuda\w+)\s*\(([^)]*)\)\s*\{", text):
         name, params = m.group(1), m.group(2)
         # A stream taken by value is one work goes onto; a cudaStream_t* is a
         # stream being handed out (cudaStreamCreate), which enqueues nothing.
         if not re.search(r"cudaStream_t(?!\s*\*)", params):
             continue
-        depth, i = 1, m.end()
-        while depth and i < len(text):
-            depth += {"{": 1, "}": -1}.get(text[i], 0)
-            i += 1
-        yield name, text[m.end():i]
+        yield name, _body_at(text, m.end()) + traced.get(name, "")
 
 
 def main():
-    text = SOURCE.read_text()
+    # And the functions only the CUDA 13.2 header declares (runtime_132.inc).
+    extra = SOURCE.with_name("runtime_132.inc")
+    text = SOURCE.read_text() + ("\n" + extra.read_text() if extra.exists() else "")
     bodies = dict(exported_stream_functions(text))
     missing = []
     for name, body in sorted(bodies.items()):

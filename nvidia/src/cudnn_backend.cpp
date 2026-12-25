@@ -28,24 +28,43 @@
 //     tensors are float, half, bfloat16, double or integer, and a HALF
 //     compute type accumulates in half precision, as the hardware does.
 //
-// Declarations and values are cuDNN's own headers (nvidia/third_party/
-// cudnn_include); nothing here is NVIDIA's code.
+// Declarations and values are cuDNN's own headers (fetched at configure time by
+// scripts/fetch-cudnn-headers.py); nothing here is NVIDIA's code.
 #include "cudnn_common.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include <dirent.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cuda_runtime.h>
+
+#include "host_gemm.hpp"
+#include "host_parallel.hpp"
+#include "vgpu/exec/tc_fp8.hpp"
+#include "vgpu/runtime/capture.hpp"
+#include "vgpu/telemetry.hpp"
 
 namespace {
 
@@ -190,6 +209,9 @@ struct GTensor {
   // mem_strides are the descriptor's own.
   int64_t vcount = 1;
   int vdim = -1;
+  // A filter reordered for the INT8x32 tensor-core kernels (CUDNN_TENSOR_REORDERING_INT8x32): its memory holds
+  // what cudnnReorderFilterAndBias makes of the plain [K][C/32][R][S][32] filter.
+  bool int8x32_reordered = false;
   int64_t mem_dims[vc::kMaxRank] = {}, mem_strides[vc::kMaxRank] = {};
   // A ragged tensor (CUDNN_ATTR_TENSOR_RAGGED_OFFSET_DESC): batch b's first
   // element is at offset[b] * mult elements rather than b * strides[0] --
@@ -238,10 +260,19 @@ bool tensor_of(const Desc* d, GTensor* t, std::string* why) {
     if (t->ragged_mult < 1) { *why = "tensor " + std::to_string(t->uid) + ": the ragged offset multiplier is below 1"; return false; }
   }
   if (const Attr* cv = d->get(CUDNN_ATTR_TENSOR_CONSTANT_VALUE)) t->constant = cv->bytes;
-  // A reordered filter (INT8x32's interleaving for IMMA) is in a layout cuDNN
-  // does not document.
-  if (d->i64(CUDNN_ATTR_TENSOR_REORDERING_MODE, CUDNN_TENSOR_REORDERING_NONE) != CUDNN_TENSOR_REORDERING_NONE) {
-    *why = "tensor " + std::to_string(t->uid) + " is reordered (INT8x32 or F16x16 interleaving), which is not supported";
+  // A reordered filter: INT8x32's interleaving for the tensor cores, the layout cudnnReorderFilterAndBias makes
+  // (vgpu_cudnn::x32_filter_map, measured on an RTX 3060). The other reorderings (F16x16, and FP8's 128x4 blocks
+  // of scale factors) are in layouts that were not measured here.
+  const int64_t reorder = d->i64(CUDNN_ATTR_TENSOR_REORDERING_MODE, CUDNN_TENSOR_REORDERING_NONE);
+  if (reorder == CUDNN_TENSOR_REORDERING_INT8x32) {
+    if (t->l.type != CUDNN_DATA_INT8 || t->vcount != 32 || t->vdim != 1 || dims.size() < 3) {
+      *why = "tensor " + std::to_string(t->uid) + " is reordered as INT8x32, which needs an INT8 filter whose channel dimension "
+             "holds vectors of 32";
+      return false;
+    }
+    t->int8x32_reordered = true;
+  } else if (reorder != CUDNN_TENSOR_REORDERING_NONE) {
+    *why = "tensor " + std::to_string(t->uid) + " is reordered (F16x16 or FP8 128x4 interleaving), which is not supported";
     return false;
   }
   if (!vc::storable(t->l.type)) {
@@ -273,23 +304,40 @@ std::vector<int64_t> element_offsets(const GTensor& t, const std::vector<double>
   std::vector<int64_t> o(L.count());
   const int64_t end = offs && offs->size() > static_cast<size_t>(L.dims[0])
                           ? static_cast<int64_t>((*offs)[static_cast<size_t>(L.dims[0])]) * t.ragged_mult : -1;
-  int64_t at[vc::kMaxRank] = {};
-  for (size_t i = 0; i < o.size(); ++i) {
-    int64_t off = 0;
-    for (int d = 0; d < L.rank; ++d) {
-      int64_t idx = at[d];
-      if (d == t.vdim) {
-        off += (idx / t.vcount) * t.mem_strides[d] * t.vcount + idx % t.vcount;
-        continue;
-      }
-      if (d == 0 && offs) { off += static_cast<int64_t>((*offs)[static_cast<size_t>(idx)]) * t.ragged_mult; continue; }
-      off += idx * t.mem_strides[d] * (t.vdim >= 0 ? t.vcount : 1);
-    }
-    o[i] = end >= 0 && off >= end ? -1 : off;
+  // In pieces over the host's threads: each starts from its first element's multi-index and walks with counters.
+  vgpu::hostpar::for_range(o.size(), static_cast<uint64_t>(L.rank) * 4 + 4, [&](size_t pb, size_t pe) {
+    int64_t at[vc::kMaxRank] = {};
+    size_t rest = pb;
     for (int d = L.rank; d-- > 0;) {
-      if (++at[d] < L.dims[d]) break;
-      at[d] = 0;
+      at[d] = static_cast<int64_t>(rest % static_cast<size_t>(L.dims[d]));
+      rest /= static_cast<size_t>(L.dims[d]);
     }
+    for (size_t i = pb; i < pe; ++i) {
+      int64_t off = 0;
+      for (int d = 0; d < L.rank; ++d) {
+        int64_t idx = at[d];
+        if (d == t.vdim) {
+          off += (idx / t.vcount) * t.mem_strides[d] * t.vcount + idx % t.vcount;
+          continue;
+        }
+        if (d == 0 && offs) { off += static_cast<int64_t>((*offs)[static_cast<size_t>(idx)]) * t.ragged_mult; continue; }
+        off += idx * t.mem_strides[d] * (t.vdim >= 0 ? t.vcount : 1);
+      }
+      o[i] = end >= 0 && off >= end ? -1 : off;
+      for (int d = L.rank; d-- > 0;) {
+        if (++at[d] < L.dims[d]) break;
+        at[d] = 0;
+      }
+    }
+  });
+  if (t.int8x32_reordered && !o.empty()) {
+    // The plain byte at o[i] sits where the reordering moved it (K rows of L bytes, K padded to 8 rows).
+    const int64_t K = L.dims[0], cols = static_cast<int64_t>(o.size()) / K;
+    std::vector<int64_t> moved(o.size(), -1);
+    vc::x32_filter_map(K, cols, static_cast<size_t>((K + 7) / 8 * 8 * cols),
+                       [&](size_t at_byte, int64_t from) { if (from >= 0) moved[static_cast<size_t>(from)] = static_cast<int64_t>(at_byte); });
+    for (auto& v : o)
+      if (v >= 0) v = moved[static_cast<size_t>(v)];
   }
   return o;
 }
@@ -335,7 +383,7 @@ double scalar(const Desc* op, cudnnBackendAttributeName_t n, double dflt) {
 // checked: everything a graph's finalization needs to accept it and its
 // execution needs to run it.
 enum class Kind { ConvFwd, ConvData, ConvFilter, Matmul, Pointwise, Reduction, NormFwd, NormBwd, PoolFwd, PoolBwd, Concat,
-                  Reshape, Transpose, Slice, Rng, GenStats, Softmax, BandMask, SdpaFwd, SdpaBwd, PagedLoad };
+                  Reshape, Transpose, Slice, Rng, GenStats, Softmax, BandMask, SdpaFwd, SdpaBwd, PagedLoad, MoeFwd, Rope, NoEngine };
 
 // An operation's tensors, by role: which of an Op's inputs (or, for an
 // output role, which of {out, more...}) each is; -1 when the graph does not
@@ -348,7 +396,11 @@ enum Role { kX, kScale, kBias, kEps, kMean, kInv, kFactor, kRunMeanIn, kRunVarIn
             kSeed, kOffset,
             // softmax and attention
             kSink, kStats, kMax, kSumExp, kFill, kSeqQ, kSeqKV, kLeft, kShift,
-            kQ, kK, kV, kO, kDO, kDQ, kDK, kDV, kRngDump, kPageK, kPageV, kDSink,
+            kQ, kK, kV, kO, kDO, kDQ, kDK, kDV, kRngDump, kPageK, kPageV, kDSink, kCuQ, kCuKV,
+            // FP8 attention: descale factors of Q, K, V and S, scale factors of S and O, amax of S and O
+            kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO, kAmaxS, kAmaxO,
+            // MoE grouped matmul; rotary embedding
+            kWeight, kFirstOffset, kTokenIndex, kTokenKs, kFreqs,
             // statistics generation; paged cache load
             kSum, kSqSum, kContainer, kPageTable, kSeqLen,
             kRoles };
@@ -362,6 +414,8 @@ struct Op {
   vc::ConvGeom geom;
   double alpha = 1.0, beta = 0.0, alpha2 = 1.0;
   vc::Accum acc = vc::Accum::Exact;
+  // Convolutions: the plan's engine reads FP32 inputs as TF32 (engine global index 1, numerical note TF32).
+  bool tf32 = false;
   // Pointwise: the mode and its parameters; in = {x}, {x, b}, {x, b, t} or,
   // for a backward mode, {dy, x}.
   cudnnPointwiseMode_t pw = CUDNN_POINTWISE_ADD;
@@ -401,6 +455,22 @@ struct Op {
   std::shared_ptr<std::vector<struct Op>> sub;
   int64_t sub_in = 0, sub_out = 0;
   std::shared_ptr<struct Op> softmax;
+  // An operation this library computes but no cuDNN engine offers on the
+  // RTX 3060 it follows (cuDNN 9.27): the graph finalizes, the heuristics
+  // return no configuration, and this says why (the reason cuDNN's own
+  // support check gives). Such an operation is never run.
+  std::string gap;
+  // An operation whose engine the heuristics offer but whose execution plan
+  // cannot be built (cudnn-frontend's build_plans fails with "No valid
+  // execution plans built"): why.
+  std::string late_gap;
+  // Multi-GPU batch normalization: the unique ids of the peer statistics tensors.
+  std::vector<int64_t> peers;
+  // MoE grouped matmul: the routing mode (cudnnMoeGroupedMatmulMode_t's value) and top-k;
+  // rotary embedding: the output scale and the rotated width (0: all of it).
+  int64_t moe_mode = 0, top_k = 1, rope_dim = 0;
+  double out_scale = 1.0;
+  bool rope_bwd = false;
   std::vector<GTensor> more;
   int role[kRoles];
   Op() { for (int& r : role) r = -1; }
@@ -752,16 +822,13 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
         return false;
       }
       const bool interp = op->resample == CUDNN_RESAMPLE_NEAREST || op->resample == CUDNN_RESAMPLE_BILINEAR;
-      // Interpolation: cuDNN documents neither how the window, strides and
-      // paddings place the samples nor how bilinear weights them, and an RTX
-      // 3060 with cuDNN 9.27 offers no engine for either mode (forward or
-      // backward, NCHW or NHWC, upsampling or downsampling -- measured), so
-      // there is nothing to match: refused by name, as that hardware does.
-      if (interp) {
-        *why = "resample: nearest and bilinear interpolation are not supported (no engine on the hardware, semantics "
-               "undocumented)";
-        return false;
-      }
+      // Interpolation: the engines. Nearest has none, for any parameters (cuDNN
+      // documents that, and an RTX 3060 with cuDNN 9.27 agrees); bilinear has
+      // one, for upsampling by 2 in NHWC with float data, window 2, strides 1/2,
+      // pre-padding 1/2 and post-padding 1 -- documented as the only
+      // configuration, and measured to be (every other parameter set tried has
+      // no engine; half and bfloat16 data get an engine whose plan cannot be
+      // built). That is decided below, once the tensors are known.
       op->padding = static_cast<cudnnPaddingMode_t>(rd->i64(CUDNN_ATTR_RESAMPLE_PADDING_MODE, CUDNN_ZERO_PAD));
       op->nsp = static_cast<int>(rd->i64(CUDNN_ATTR_RESAMPLE_SPATIAL_DIMS));
       // Each setting: integers, or fractions (interpolation's strides and
@@ -867,6 +934,20 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
           return false;
         }
       }
+      if (interp) {
+        const char* no_engine = "CUDNN_STATUS_NOT_SUPPORTED; Reason: no engine supports resampling by this interpolation";
+        auto nhwc = [](const vc::Layout& l) {
+          return l.rank == 4 && l.strides[1] == 1 && l.strides[3] == l.dims[1] && l.strides[2] == l.dims[1] * l.dims[3] &&
+                 l.strides[0] == l.dims[1] * l.dims[2] * l.dims[3];
+        };
+        bool bilinear_config = op->resample == CUDNN_RESAMPLE_BILINEAR && fwd && op->nsp == 2 && op->role[kIdx] < 0 &&
+                               (op->padding == CUDNN_ZERO_PAD || op->padding == CUDNN_EDGE_VAL_PAD) && nhwc(*X) && nhwc(*Y);
+        for (int i = 0; i < op->nsp && bilinear_config; ++i)
+          bilinear_config = op->fstr[i] == 0.5 && op->fpre[i] == 0.5 && op->fpost[i] == 1.0 && op->fwin[i] == 2.0;
+        if (!bilinear_config) op->gap = no_engine;
+        else if (X->type != CUDNN_DATA_FLOAT || Y->type != CUDNN_DATA_FLOAT)
+          op->late_gap = "CUDNN_STATUS_NOT_SUPPORTED; Reason: bilinear resampling runs on FLOAT data only";
+      }
       if (op->role[kIdx] >= 0) {
         const vc::Layout& I = fwd ? op->more[0].l : op->in[op->role[kIdx]].l;
         if (!I.same_dims(*Y) || (op->resample != CUDNN_RESAMPLE_MAXPOOL && op->resample != CUDNN_RESAMPLE_NEAREST)) {
@@ -894,9 +975,43 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
         *why = "batch normalization's inference phase is not supported (nor is it by cuDNN's graph API)";
         return false;
       }
-      if (d->get(fwd ? CUDNN_ATTR_OPERATION_NORM_FWD_PEER_STAT_DESCS : CUDNN_ATTR_OPERATION_NORM_BWD_PEER_STAT_DESCS)) {
-        *why = "multi-GPU normalization (peer statistics) is not supported";
-        return false;
+      // Multi-GPU batch normalization: the peer statistics tensors are how
+      // the participating GPUs, one execution each, exchange their local
+      // statistics. cuDNN documents the contract (the list has one tensor
+      // per GPU, at most 32, each [num_gpu, 4 * C] floats, zeroed before the
+      // run; batch normalization's training forward and its backward only);
+      // the words inside are its own protocol, which this library does not
+      // use: it meets the executions in memory (peer_exchange: threads of
+      // one process) or, for tensors that are memory shared between
+      // processes, through files (peer_exchange_files) instead.
+      const cudnnBackendAttributeName_t peer_attr =
+          fwd ? CUDNN_ATTR_OPERATION_NORM_FWD_PEER_STAT_DESCS : CUDNN_ATTR_OPERATION_NORM_BWD_PEER_STAT_DESCS;
+      if (const Attr* ps = d->get(peer_attr)) {
+        if (op->norm != CUDNN_BATCH_NORM || (fwd && !op->training)) {
+          *why = "multi-GPU normalization (peer statistics) is for batch normalization's training forward and its backward";
+          return false;
+        }
+        if (ps->count < 1 || ps->count > 32) {
+          *why = "multi-GPU normalization: the peer statistics list has 1 to 32 tensors, one per participating GPU";
+          return false;
+        }
+        for (int64_t i = 0; i < ps->count; ++i) {
+          GTensor pt;
+          std::string w;
+          if (!tensor_of(d->desc(peer_attr, static_cast<size_t>(i)), &pt, &w)) {
+            *why = "multi-GPU normalization: a peer statistics tensor: " + w;
+            return false;
+          }
+          if (pt.is_virtual || pt.by_value || pt.l.type != CUDNN_DATA_FLOAT) {
+            *why = "multi-GPU normalization: the peer statistics tensors are non-virtual FLOAT device tensors";
+            return false;
+          }
+          op->peers.push_back(pt.uid);
+        }
+        if (!fwd && !(d->desc(CUDNN_ATTR_OPERATION_NORM_BWD_MEAN_DESC) && d->desc(CUDNN_ATTR_OPERATION_NORM_BWD_INV_VARIANCE_DESC))) {
+          *why = "multi-GPU normalization backward: the saved mean and inverse variance are required";
+          return false;
+        }
       }
       const bool rms = op->norm == CUDNN_RMS_NORM;
       bool ok;
@@ -1123,6 +1238,109 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
         }
       return true;
     }
+    case CUDNN_BACKEND_OPERATION_ROPE_FWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_ROPE_BWD_DESCRIPTOR: {
+      // Rotary position embedding (non-interleaved), per position s with
+      // angles a_j = freqs[s, j], j below half the rotated width r:
+      //   y[j] = x[j] c_j - x[j + r/2] s_j,  y[j + r/2] = x[j + r/2] c_j + x[j] s_j
+      // on the last r elements of the head dimension, c = scale cos a,
+      // s = scale sin a; the first D - r elements are x scaled (measured on
+      // an RTX 3060, bf16 and fp16, through a RoPE + attention graph, the
+      // only graph shape its engines run). The backward pass is the inverse
+      // rotation, scaled alike.
+      const bool fwd = d->type == CUDNN_BACKEND_OPERATION_ROPE_FWD_DESCRIPTOR;
+      op->kind = Kind::Rope;
+      op->out_scale = scalar(d, fwd ? CUDNN_ATTR_OPERATION_ROPE_FWD_OUTPUT_SCALE : CUDNN_ATTR_OPERATION_ROPE_BWD_OUTPUT_SCALE, 1.0);
+      op->rope_dim = d->i64(fwd ? CUDNN_ATTR_OPERATION_ROPE_FWD_ROPE_DIM : CUDNN_ATTR_OPERATION_ROPE_BWD_ROPE_DIM, 0);
+      op->rope_bwd = !fwd;
+      if (!take(fwd ? CUDNN_ATTR_OPERATION_ROPE_FWD_YDESC : CUDNN_ATTR_OPERATION_ROPE_BWD_DXDESC, kY, true, true) ||
+          !take(fwd ? CUDNN_ATTR_OPERATION_ROPE_FWD_XDESC : CUDNN_ATTR_OPERATION_ROPE_BWD_DYDESC, kX, true, false) ||
+          !take(fwd ? CUDNN_ATTR_OPERATION_ROPE_FWD_FREQSDESC : CUDNN_ATTR_OPERATION_ROPE_BWD_FREQSDESC, kFreqs, true, false))
+        return false;
+      const vc::Layout &X = op->in[op->role[kX]].l, &F = op->in[op->role[kFreqs]].l;
+      if (!op->out.l.same_dims(X)) { *why = "rotary embedding: x and y must have the same dimensions"; return false; }
+      const int64_t D = X.dims[X.rank - 1], r = op->rope_dim ? op->rope_dim : D;
+      if (X.rank != 4 || F.rank != 4 || r < 2 || r > D || r % 2 || F.dims[3] != r || F.dims[1] != 1 || F.dims[2] != 1 ||
+          F.dims[0] < X.dims[2]) {
+        *why = "rotary embedding: x is [B, H, S, D], the frequencies [S, 1, 1, rotated width] with an even width of at most D";
+        return false;
+      }
+      return true;
+    }
+    case CUDNN_BACKEND_OPERATION_MOE_GROUPED_MATMUL_DESCRIPTOR: {
+      // Mixture-of-experts grouped matmul (measured on an RTX 3060, fp16,
+      // bf16 and fp32): token rows are grouped by expert, the groups being
+      // the first_token_offset entries (B * E of them, group g using expert
+      // g % E; group g holds the rows from its offset to the next group's,
+      // the first from row 0 and the last to the end), and
+      //   NONE:    out[i] = token[i] W[e(i)]
+      //   GATHER:  out[i] = token[index[i]] W[e(i)]            (i over the index's rows)
+      //   SCATTER: out[index[i] * top_k + ks[i]] = token[i] W[e(i)]
+      op->kind = Kind::MoeFwd;
+      op->moe_mode = d->i64(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_MODE, CUDNN_MOE_GROUPED_MATMUL_MODE_NONE);
+      op->top_k = d->i64(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_TOP_K, 1);
+      if (op->moe_mode < CUDNN_MOE_GROUPED_MATMUL_MODE_NONE || op->moe_mode > CUDNN_MOE_GROUPED_MATMUL_MODE_SCATTER) {
+        *why = "MoE grouped matmul: the routing mode is not defined";
+        return false;
+      }
+      if (!take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_OUTPUT_DESC, kY, true, true) ||
+          !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_TOKEN_DESC, kX, true, false) ||
+          !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_WEIGHT_DESC, kWeight, true, false) ||
+          !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_FIRST_TOKEN_OFFSET_DESC, kFirstOffset, true, false) ||
+          !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_TOKEN_INDEX_DESC, kTokenIndex, false, false) ||
+          !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_TOKEN_KS_DESC, kTokenKs, false, false))
+        return false;
+      const vc::Layout &Tk = op->in[op->role[kX]].l, &W = op->in[op->role[kWeight]].l, &Off = op->in[op->role[kFirstOffset]].l,
+                       &Y = op->out.l;
+      auto floating = [](cudnnDataType_t t) { return t == CUDNN_DATA_HALF || t == CUDNN_DATA_BFLOAT16 || t == CUDNN_DATA_FLOAT; };
+      if (!floating(Tk.type) || Tk.type != W.type || !floating(Y.type)) {
+        *why = "MoE grouped matmul: only half, bfloat16 and float tokens and weights are supported";
+        return false;
+      }
+      const bool gather = op->moe_mode == CUDNN_MOE_GROUPED_MATMUL_MODE_GATHER, scatter = op->moe_mode == CUDNN_MOE_GROUPED_MATMUL_MODE_SCATTER;
+      if ((gather || scatter) && op->role[kTokenIndex] < 0) { *why = "MoE grouped matmul: gather and scatter need the token index"; return false; }
+      if (scatter && (op->role[kTokenKs] < 0 || op->top_k < 1)) { *why = "MoE grouped matmul: scatter needs the token ks and a top-k"; return false; }
+      for (int r : {kFirstOffset, kTokenIndex, kTokenKs})
+        if (op->role[r] >= 0 && op->in[op->role[r]].l.type != CUDNN_DATA_INT32) { *why = "MoE grouped matmul: the offsets and indices are INT32"; return false; }
+      if (Tk.rank != 3 || W.rank != 3 || Y.rank != 3 || Off.rank != 3 || Tk.dims[0] != 1 || Y.dims[0] != 1 || Tk.dims[2] != W.dims[1] ||
+          Y.dims[2] != W.dims[2] || Off.count() % static_cast<size_t>(W.dims[0]) != 0) {
+        *why = "MoE grouped matmul: token [1, rows, K], weight [E, K, N], output [1, rows, N] and B * E offsets do not fit together";
+        return false;
+      }
+      const int64_t rows_in = gather ? op->in[op->role[kTokenIndex]].l.count() : Tk.dims[1];
+      if (Y.dims[1] != rows_in) { *why = "MoE grouped matmul: the output has one row per routed token"; return false; }
+      // The card computes a bf16 product only in float: with the compute
+      // type of bf16 itself (what cudnn-frontend passes for a graph made in
+      // bf16) it finds no engine.
+      const int64_t math = d->i64(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_MATH_PREC, CUDNN_DATA_FLOAT);
+      if (Tk.type == CUDNN_DATA_BFLOAT16 && math != CUDNN_DATA_FLOAT)
+        op->gap = "CUDNN_STATUS_NOT_SUPPORTED_DATA_TYPE; Reason: MOE grouped matmul: input/compute type mismatch";
+      return true;
+    }
+    case CUDNN_BACKEND_OPERATION_MOE_GROUPED_MATMUL_BWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_EXPAND_BAND_MATRIX_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_CONTRACT_BAND_MATRIX_DESCRIPTOR: {
+      // Operations an RTX 3060 (cuDNN 9.27) finalizes and builds a graph
+      // from but offers no engine for -- measured: the heuristics return
+      // nothing for the band-matrix operations (which cudnn-frontend never
+      // emits) and the MoE backward pass (measured to want Hopper or Blackwell; and
+      // cudnn-frontend documents cuBLASLt 13.5, newer than this stack's) -- so there is no result to match and no
+      // layout to learn: they are never run.
+      op->kind = Kind::NoEngine;
+      const bool moe = d->type == CUDNN_BACKEND_OPERATION_MOE_GROUPED_MATMUL_BWD_DESCRIPTOR;
+      const bool expand = d->type == CUDNN_BACKEND_OPERATION_EXPAND_BAND_MATRIX_DESCRIPTOR;
+      if (!take(moe ? CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_BWD_DWEIGHT_DESC
+                    : expand ? CUDNN_ATTR_OPERATION_EXPAND_BAND_MATRIX_YDESC : CUDNN_ATTR_OPERATION_CONTRACT_BAND_MATRIX_YDESC,
+                kY, true, true) ||
+          !take(moe ? CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_BWD_DOUTPUT_DESC
+                    : expand ? CUDNN_ATTR_OPERATION_EXPAND_BAND_MATRIX_XDESC : CUDNN_ATTR_OPERATION_CONTRACT_BAND_MATRIX_XDESC,
+                kX, true, false))
+        return false;
+      if (moe && !take(CUDNN_ATTR_OPERATION_MOE_GROUPED_MATMUL_BWD_TOKEN_DESC, kWeight, true, false)) return false;
+      op->gap = moe ? "CUDNN_STATUS_NOT_SUPPORTED; Reason: MoE grouped matmul backward has no engine for this GPU and cuBLASLt"
+                    : "CUDNN_STATUS_NOT_SUPPORTED; Reason: no engine supports the band-matrix operations on this GPU";
+      return true;
+    }
     case CUDNN_BACKEND_OPERATION_PAGED_CACHE_LOAD_DESCRIPTOR: {
       // y[b, h, s, d] = container[table[b, s / bs], h, s % bs, d] for s below
       // the batch's sequence length (y may be K's transpose, through its strides).
@@ -1145,17 +1363,18 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
       op->kind = fwd ? Kind::SdpaFwd : Kind::SdpaBwd;
       bool ok;
       if (fwd) {
-        if (d->desc(CUDNN_ATTR_OPERATION_SDPA_FWD_BLOCK_MASK_DESC)) {
-          *why = "scaled dot-product attention: block masks are not supported";
-          return false;
-        }
-        for (cudnnBackendAttributeName_t n : {CUDNN_ATTR_OPERATION_SDPA_FWD_CU_SEQ_LEN_QDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_CU_SEQ_LEN_KVDESC,
-                                              CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_QDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_KDESC,
-                                              CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_VDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_SDESC,
-                                              CUDNN_ATTR_OPERATION_SDPA_FWD_SCALE_SDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_SCALE_ODESC,
-                                              CUDNN_ATTR_OPERATION_SDPA_FWD_AMAX_SDESC, CUDNN_ATTR_OPERATION_SDPA_FWD_AMAX_ODESC})
-          if (d->desc(n)) {
-            *why = "scaled dot-product attention: cumulative sequence lengths and FP8 scaling are not supported";
+        // A block mask finalizes, but cuDNN's only engines for it are
+        // Blackwell's and Rubin's: an RTX 3060 offers none (measured: the
+        // heuristics' configurations all fail their support check with
+        // NOT_SUPPORTED_ARCH_MISMATCH, "Block mask is only supported on
+        // Blackwell and Rubin"), and the mask's bit layout is undocumented.
+        if (d->desc(CUDNN_ATTR_OPERATION_SDPA_FWD_BLOCK_MASK_DESC))
+          op->gap = "CUDNN_STATUS_NOT_SUPPORTED_ARCH_MISMATCH; Reason: Block mask is only supported on Blackwell and Rubin";
+        // MXFP8 attention (E8M0 block scales in cuDNN's F8_128x4 layout, Blackwell's engines) is not implemented: the
+        // layout is documented only by name. Per-tensor FP8 attention is below.
+        if (const Desc* dq = d->desc(CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_QDESC))
+          if (dq->i64(CUDNN_ATTR_TENSOR_DATA_TYPE, 0) == CUDNN_DATA_FP8_E8M0) {
+            *why = "scaled dot-product attention: MXFP8 (E8M0 block scales) is not supported";
             return false;
           }
         ok = take(CUDNN_ATTR_OPERATION_SDPA_FWD_ODESC, kO, true, true) && take(CUDNN_ATTR_OPERATION_SDPA_FWD_QDESC, kQ, true, false) &&
@@ -1164,11 +1383,21 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_SCALEDESC, kScale, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_QDESC, kSeqQ, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_SEQ_LEN_KVDESC, kSeqKV, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_CU_SEQ_LEN_QDESC, kCuQ, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_CU_SEQ_LEN_KVDESC, kCuKV, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_PAGE_TABLE_KDESC, kPageK, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_PAGE_TABLE_VDESC, kPageV, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_SEED_DESC, kSeed, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_OFFSET_DESC, kOffset, false, false) &&
-             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_RNG_DUMP_DESC, kRngDump, false, true);
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_RNG_DUMP_DESC, kRngDump, false, true) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_QDESC, kDescQ, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_KDESC, kDescK, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_VDESC, kDescV, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_DESCALE_SDESC, kDescS, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_SCALE_SDESC, kScaleS, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_SCALE_ODESC, kScaleO, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_AMAX_SDESC, kAmaxS, false, true) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_FWD_AMAX_ODESC, kAmaxO, false, true);
         op->dropout = scalar(d, CUDNN_ATTR_OPERATION_SDPA_FWD_DROPOUT_PROBABILITY, 0.0);
         if (ok && op->dropout != 0.0 && (op->role[kSeed] < 0 || op->role[kOffset] < 0 || op->dropout < 0 || op->dropout >= 1)) {
           *why = "scaled dot-product attention: dropout needs a seed, an offset and a probability in [0, 1)";
@@ -1194,10 +1423,6 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
           op->softmax = sm;
         }
       } else {
-        if (d->desc(CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC) || d->desc(CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC)) {
-          *why = "scaled dot-product attention backward: sinks are not supported";
-          return false;
-        }
         ok = take(CUDNN_ATTR_OPERATION_SDPA_BWD_DQDESC, kDQ, true, true) && take(CUDNN_ATTR_OPERATION_SDPA_BWD_DKDESC, kDK, true, true) &&
              take(CUDNN_ATTR_OPERATION_SDPA_BWD_DVDESC, kDV, true, true) && take(CUDNN_ATTR_OPERATION_SDPA_BWD_QDESC, kQ, true, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_BWD_KDESC, kK, true, false) && take(CUDNN_ATTR_OPERATION_SDPA_BWD_VDESC, kV, true, false) &&
@@ -1205,9 +1430,36 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
              take(CUDNN_ATTR_OPERATION_SDPA_BWD_STATSDESC, kStats, true, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_BWD_SCALEDESC, kScale, false, false) &&
              take(CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_QDESC, kSeqQ, false, false) &&
-             take(CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC, kSeqKV, false, false);
+             take(CUDNN_ATTR_OPERATION_SDPA_BWD_SEQ_LEN_KVDESC, kSeqKV, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_BWD_SINK_DESC, kSink, false, false) &&
+             take(CUDNN_ATTR_OPERATION_SDPA_BWD_DSINK_DESC, kDSink, false, true);
+        // The sink's gradient needs the sink (cudnn-frontend's rule too).
+        if (ok && op->role[kDSink] >= 0 && op->role[kSink] < 0) {
+          *why = "scaled dot-product attention backward: the sink's gradient needs the sink";
+          return false;
+        }
       }
       if (!ok) return false;
+      // FP8 attention (documentation-derived, not checked against a card): Q, K and V all FP8, with the four descale
+      // factors, the two scale factors and O's amax, each one float.
+      if (fwd) {
+        auto fp8 = [](cudnnDataType_t t) { return t == CUDNN_DATA_FP8_E4M3 || t == CUDNN_DATA_FP8_E5M2; };
+        const bool qkv8 = fp8(op->in[op->role[kQ]].l.type) && fp8(op->in[op->role[kK]].l.type) && fp8(op->in[op->role[kV]].l.type);
+        const bool any8 = fp8(op->in[op->role[kQ]].l.type) || fp8(op->in[op->role[kK]].l.type) || fp8(op->in[op->role[kV]].l.type);
+        bool given = false;
+        for (int r : {kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO, kAmaxS, kAmaxO}) given = given || op->role[r] >= 0;
+        if (any8 && !qkv8) { *why = "scaled dot-product attention: Q, K and V must all be FP8 or none"; return false; }
+        if (given && !qkv8) { *why = "scaled dot-product attention: FP8 scale factors on an attention that is not FP8"; return false; }
+        if (qkv8) {
+          for (int r : {kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
+            if (op->role[r] < 0 || op->in[op->role[r]].l.count() != 1 || op->in[op->role[r]].l.type != CUDNN_DATA_FLOAT) {
+              *why = "scaled dot-product attention: FP8 attention needs the descale factors of Q, K, V and S and the scale factors "
+                     "of S and O, each one float";
+              return false;
+            }
+          if (op->role[kAmaxO] < 0) { *why = "scaled dot-product attention: FP8 attention needs O's amax"; return false; }
+        }
+      }
       // The score modifier subgraph: a graph run on the scaled scores
       // (bias, masks, ALiBi, soft-capping) whose input and output uids are
       // given; its other tensors come from this graph's variant pack.
@@ -1228,7 +1480,7 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
       const vc::Layout &Q = op->in[op->role[kQ]].l, &K = op->in[op->role[kK]].l, &V = op->in[op->role[kV]].l;
       const vc::Layout& O = fwd ? op->out.l : op->in[op->role[kO]].l;
       const bool paged = op->role[kPageK] >= 0 || op->role[kPageV] >= 0;
-      if (paged && (op->role[kPageK] < 0 || op->role[kPageV] < 0 || op->role[kSeqKV] < 0)) {
+      if (paged && (op->role[kPageK] < 0 || op->role[kPageV] < 0 || (op->role[kSeqKV] < 0 && op->role[kCuKV] < 0))) {
         *why = "scaled dot-product attention: paged K and V need both page tables and the K/V sequence lengths";
         return false;
       }
@@ -1243,9 +1495,33 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
           *why = "scaled dot-product attention: a sequence-length tensor does not have one element per batch";
           return false;
         }
+      // Cumulative sequence lengths: one more element than batches (the
+      // running sum of the lengths, from 0), INT32, and a side gives either
+      // its length or its cumulative length, not both.
+      for (int r : {kCuQ, kCuKV}) {
+        if (op->role[r] < 0) continue;
+        const GTensor& cu = op->in[op->role[r]];
+        if (cu.l.count() != static_cast<size_t>(Q.dims[0] + 1) || cu.l.type != CUDNN_DATA_INT32) {
+          *why = "scaled dot-product attention: a cumulative sequence-length tensor must be INT32 with one element per batch and one more";
+          return false;
+        }
+        if (op->role[r == kCuQ ? kSeqQ : kSeqKV] >= 0) {
+          *why = "scaled dot-product attention: a side gives its sequence length or its cumulative one, not both";
+          return false;
+        }
+      }
       if (op->role[kScale] >= 0 && op->in[op->role[kScale]].l.count() != 1) {
         *why = "scaled dot-product attention: the scale is not a single element";
         return false;
+      }
+      if (!fwd && op->role[kSink] >= 0) {
+        vc::Layout rows;
+        rows.rank = 4, rows.dims[0] = Q.dims[0], rows.dims[1] = Q.dims[1], rows.dims[2] = Q.dims[2], rows.dims[3] = 1;
+        if (!broadcasts(op->in[op->role[kSink]].l, rows) ||
+            (op->role[kDSink] >= 0 && !broadcasts(op->more[static_cast<size_t>(op->role[kDSink] - 1)].l, rows))) {
+          *why = "scaled dot-product attention backward: the sink (and its gradient) must broadcast onto the rows";
+          return false;
+        }
       }
       return true;
     }
@@ -1262,6 +1538,41 @@ bool op_of(const Desc* d, Op* op, std::string* why) {
 // outputs it reads. Every tensor no operation writes must be one the variant
 // pack supplies (not virtual) -- or, for a subgraph (an attention operation's
 // score modifiers), one of free_inputs, which its operation provides.
+// cudnn-frontend 1.30 builds an attention sink's gradient as
+//   dSink = reduce_add(exp(sink - stats) * rowsum(dO * O))
+// (a SUB, an EXP, a MUL and an ADD reduction), whose sign is the opposite of
+// the gradient: the sink's probability exp(sink - stats) goes to no value, so
+// dSink = -sum(exp(sink - stats) * D). The card returns the gradient
+// (measured: dnn_attention's sink cases on an RTX 3060, cuDNN 9.27, fail by
+// exactly the sign against the literal graph and pass against the gradient),
+// so a reduction of that shape -- an ADD over a product of an EXP of (a graph
+// input - a tensor) and another tensor, into a result the shape of that
+// input -- is negated.
+void mark_sink_gradients(std::vector<Op>* order) {
+  std::map<int64_t, const Op*> producer;
+  for (const Op& o : *order) {
+    producer[o.out.uid] = &o;
+    for (const GTensor& t : o.more) producer[t.uid] = &o;
+  }
+  auto made_by = [&](const GTensor& t, Kind k, cudnnPointwiseMode_t pw) -> const Op* {
+    const auto it = producer.find(t.uid);
+    if (it == producer.end() || it->second->kind != k) return nullptr;
+    if (k == Kind::Pointwise && it->second->pw != pw) return nullptr;
+    return it->second;
+  };
+  for (Op& r : *order) {
+    if (r.kind != Kind::Reduction || r.red != CUDNN_REDUCE_TENSOR_ADD || r.in.empty()) continue;
+    const Op* mul = made_by(r.in[0], Kind::Pointwise, CUDNN_POINTWISE_MUL);
+    if (!mul || mul->in.size() != 2) continue;
+    for (const GTensor& factor : mul->in) {
+      const Op* ex = made_by(factor, Kind::Pointwise, CUDNN_POINTWISE_EXP);
+      const Op* sub = ex && !ex->in.empty() ? made_by(ex->in[0], Kind::Pointwise, CUDNN_POINTWISE_SUB) : nullptr;
+      if (!sub || sub->in.size() != 2 || producer.count(sub->in[0].uid)) continue;
+      if (sub->in[0].l.count() == r.out.l.count()) r.alpha = -r.alpha;
+    }
+  }
+}
+
 bool schedule_ops(const Desc* graph, std::vector<Op>* order, std::string* why, const std::set<int64_t>& free_inputs) {
   const Attr* ops = graph->get(CUDNN_ATTR_OPERATIONGRAPH_OPS);
   if (!ops || ops->count < 1) { *why = "the graph has no operations"; return false; }
@@ -1301,6 +1612,7 @@ bool schedule_ops(const Desc* graph, std::vector<Op>* order, std::string* why, c
     }
     if (!progress) { *why = "the graph's operations depend on each other in a cycle"; return false; }
   }
+  mark_sink_gradients(order);
   return true;
 }
 bool schedule(const Desc* graph, std::vector<Op>* order, std::string* why) {
@@ -1328,6 +1640,69 @@ bool runnable(const Desc* graph, std::string* why) {
     return schedule_ops(graph, &order, why, any);
   }
   return schedule(graph, &order, why);
+}
+
+// Does the current device's cuDNN have an engine for a rotary embedding alone? An H100 (cc 9.0) plans both the forward and the backward graph
+// (nvidia/tests/data/card/h100/logs/native/cudnn-dnn_frontend_ops.txt.gz, 2026-12-15); the RTX 3060 refuses them. The profile says which
+// (numerics.cudnn_rope_alone, absent: refuse); the runtime shim exports the answer.
+bool rope_alone_engine() {
+  using Fn = int (*)(int);
+  static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cudnn_rope_alone_v1"));
+  if (!fn) return false;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return fn(dev) != 0;
+}
+
+// The sum the current device's tensor cores make of e4m3 products in wgmma, when its profile names one (numerics.tensor_sum_wgmma_fp8; false: none,
+// the products are summed exactly). cuDNN's FP8 attention on an H100 runs both of its products through it (the unnormalised-P form, see run_sdpa).
+bool wgmma_fp8_rule(vgpu::Fp8SumRule* rule) {
+  using Fn = int (*)(int, unsigned*, int*, int*);
+  static const Fn fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, "vgpu_cudnn_wgmma_fp8_rule_v1"));
+  if (!fn) return false;
+  int dev = 0;
+  cudaGetDevice(&dev);
+  unsigned chunk = 0;
+  int grid = 0, bits = 0;
+  if (!fn(dev, &chunk, &grid, &bits)) return false;
+  *rule = vgpu::Fp8SumRule{"wgmma e4m3", chunk, grid, bits};
+  return true;
+}
+
+// Why no cuDNN engine on the RTX 3060 this follows offers one for a graph
+// that is otherwise valid (empty: one does). An operation's own reason, or:
+// rotary embedding alone -- cuDNN runs it only inside a graph with a matrix
+// multiplication or attention (the kernel-generation engine's "no MMA node"
+// refusal, measured on an RTX 3060; an H100's profile lifts it, see rope_alone_engine).
+std::string engine_gap(const Desc* graph) {
+  const Attr* ops = graph->get(CUDNN_ATTR_OPERATIONGRAPH_OPS);
+  bool rope = false, mma = false;
+  for (int64_t i = 0; ops && i < ops->count; ++i) {
+    Op o;
+    std::string why;
+    const Desc* d = graph->desc(CUDNN_ATTR_OPERATIONGRAPH_OPS, static_cast<size_t>(i));
+    if (!d || !op_of(d, &o, &why)) continue;
+    if (!o.gap.empty()) return o.gap;
+    rope |= o.kind == Kind::Rope;
+    mma |= o.kind == Kind::Matmul || o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter ||
+           o.kind == Kind::SdpaFwd || o.kind == Kind::SdpaBwd || o.kind == Kind::MoeFwd;
+  }
+  if (rope && !mma && !rope_alone_engine())
+    return "CUDNN_STATUS_NOT_SUPPORTED; Reason: (mmaNodeCount == 0) && !is_pointwise_fusion && (resampleNodeCount == 0)";
+  return "";
+}
+
+// Why an execution plan cannot be built for a graph the heuristics offered an
+// engine for (empty: it can).
+std::string plan_gap(const Desc* graph) {
+  const Attr* ops = graph->get(CUDNN_ATTR_OPERATIONGRAPH_OPS);
+  for (int64_t i = 0; ops && i < ops->count; ++i) {
+    Op o;
+    std::string why;
+    const Desc* d = graph->desc(CUDNN_ATTR_OPERATIONGRAPH_OPS, static_cast<size_t>(i));
+    if (d && op_of(d, &o, &why) && !o.late_gap.empty()) return o.late_gap;
+  }
+  return "";
 }
 
 /* ---- running one operation ---- */
@@ -1418,16 +1793,45 @@ double pointwise(const Op& op, double x, double b, double t, int64_t index) {
 std::vector<size_t> broadcast_index(const vc::Layout& a0, const vc::Layout& c) {
   const vc::Layout a = at_rank(a0, c.rank);
   std::vector<size_t> idx(c.count());
-  int64_t at[vc::kMaxRank] = {};
-  for (size_t i = 0; i < idx.size(); ++i) {
-    size_t j = 0;
-    for (int d = 0; d < c.rank; ++d) j = j * a.dims[d] + at[d] / (c.dims[d] / a.dims[d]);
-    idx[i] = j;
+  if (a.same_dims(c)) {   // nothing to broadcast: element i is element i
+    vgpu::hostpar::for_range(idx.size(), 1, [&](size_t b, size_t e) { for (size_t i = b; i < e; ++i) idx[i] = i; });
+    return idx;
+  }
+  // a's logical stride in each dimension, and how many consecutive c elements share one of a's entries along it.
+  size_t sa[vc::kMaxRank] = {};
+  int64_t grp[vc::kMaxRank] = {};
+  {
+    size_t s = 1;
     for (int d = c.rank; d-- > 0;) {
-      if (++at[d] < c.dims[d]) break;
-      at[d] = 0;
+      sa[d] = s;
+      s *= static_cast<size_t>(a.dims[d]);
+      grp[d] = c.dims[d] / a.dims[d];
     }
   }
+  // In pieces over the host's threads; each starts from its first element's multi-index and then walks with counters
+  // (no division per element): j = sum over d of (at[d] / grp[d]) * sa[d].
+  vgpu::hostpar::for_range(idx.size(), static_cast<uint64_t>(c.rank) + 2, [&](size_t b, size_t e) {
+    int64_t at[vc::kMaxRank] = {}, rem[vc::kMaxRank] = {};
+    size_t rest = b, j = 0;
+    for (int d = c.rank; d-- > 0;) {
+      at[d] = static_cast<int64_t>(rest % static_cast<size_t>(c.dims[d]));
+      rest /= static_cast<size_t>(c.dims[d]);
+      rem[d] = at[d] % grp[d];
+      j += static_cast<size_t>(at[d] / grp[d]) * sa[d];
+    }
+    for (size_t i = b; i < e; ++i) {
+      idx[i] = j;
+      for (int d = c.rank; d-- > 0;) {
+        if (++at[d] < c.dims[d]) {
+          if (++rem[d] == grp[d]) rem[d] = 0, j += sa[d];
+          break;
+        }
+        // d wraps to 0: its entry of a goes back to the first
+        j -= static_cast<size_t>((at[d] - 1) / grp[d]) * sa[d];
+        at[d] = 0, rem[d] = 0;
+      }
+    }
+  });
   return idx;
 }
 
@@ -1461,19 +1865,42 @@ void run_matmul(const Op& op, const std::vector<const std::vector<double>*>& in,
   };
   const std::vector<int64_t> Mq = per_batch(kMOverride, M), Nq = per_batch(kNOverride, N), Kq = per_batch(kKOverride, K);
   c->assign(batches * M * N, op.pad_value);
+  // Many products too small to thread inside: the batches (independent) go to the host's threads, one product each.
+  if (op.acc != vc::Accum::Half && batches > 1 && static_cast<uint64_t>(M) * N * K < (1u << 24)) {
+    double* const cdata = c->data();
+    const double* const adata = a.data();
+    const double* const bdata = b.data();
+    const unsigned nt = vgpu::hostpar::plan(static_cast<uint64_t>(batches) * static_cast<uint64_t>(M) * N * static_cast<uint64_t>(K > 0 ? K : 1),
+                                            static_cast<int64_t>(batches), 1u << 22);
+    vgpu::hostpar::parallel_for(nt, static_cast<int64_t>(batches), [&](int64_t qi) {
+      const size_t q = static_cast<size_t>(qi);
+      const double* pa = adata + ai[q] * M * K;
+      const double* pb = bdata + bi[q] * K * N;
+      double* pc = cdata + q * M * N;
+      if (Mq[q] > 0 && Nq[q] > 0)
+        vgpu::hostgemm::gemm<double, double>(true, true, Mq[q], Nq[q], Kq[q], pa, K, pb, N,
+                                             [=](int64_t i, int64_t j, double acc) { pc[i * N + j] = acc; },
+                                             vgpu::hostgemm::Isa::Auto, /*threads=*/1);
+    });
+    return;
+  }
   for (size_t q = 0; q < batches; ++q) {
     const double* pa = a.data() + ai[q] * M * K;
     const double* pb = b.data() + bi[q] * K * N;
     double* pc = c->data() + q * M * N;
+    if (op.acc != vc::Accum::Half) {
+      // Each element is the chain  s = s + a*b  over k, which the host product runs for many elements at once in the same
+      // order (A is [M, K] and B is [K, N], both row-major: op(A) = A^T and op(B) = B^T of the column-major views).
+      if (Mq[q] > 0 && Nq[q] > 0)
+        vgpu::hostgemm::gemm<double, double>(true, true, Mq[q], Nq[q], Kq[q], pa, K, pb, N,
+                                       [=](int64_t i, int64_t j, double acc) { pc[i * N + j] = acc; });
+      continue;
+    }
     for (int64_t i = 0; i < Mq[q]; ++i)
       for (int64_t j = 0; j < Nq[q]; ++j) {
         double s = 0.0;
-        for (int64_t k = 0; k < Kq[q]; ++k) {
-          if (op.acc == vc::Accum::Half)
-            s = vc::half_to_float(vc::float_to_half(static_cast<float>(s) + static_cast<float>(pa[i * K + k]) * static_cast<float>(pb[k * N + j])));
-          else
-            s += pa[i * K + k] * pb[k * N + j];
-        }
+        for (int64_t k = 0; k < Kq[q]; ++k)
+          s = vc::half_to_float(vc::float_to_half(static_cast<float>(s) + static_cast<float>(pa[i * K + k]) * static_cast<float>(pb[k * N + j])));
         pc[i * N + j] = s;
       }
   }
@@ -1521,7 +1948,293 @@ void run_reduction(const Op& op, const std::vector<double>& x, std::vector<doubl
 //   dx = inv * (g - mean(g) - xhat * mean(g * xhat)),  g = dy * scale
 // (no mean(g) term for RMS), and dscale, dbias summed over the dimensions
 // where they have extent 1. outs[0] is op.out; outs[k] is op.more[k - 1].
-void run_norm(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs) {
+/* ---- multi-GPU batch normalization: the executions meet here ---- */
+
+// One round of a group's exchange: every participant adds its vector, and all
+// get the sum back. The group is named by its peer statistics tensors'
+// addresses (every participant passes the same list). The sum is taken in
+// sorted order, so every participant, and every run, gets the same bits.
+struct PeerRound {
+  size_t expected;
+  std::vector<std::vector<double>> parts;
+  std::vector<double> sum;
+  bool done = false, failed = false;
+  std::string error;
+  explicit PeerRound(size_t n) : expected(n) {}
+};
+std::mutex g_peer_mutex;
+std::condition_variable g_peer_cv;
+std::map<std::vector<uintptr_t>, std::shared_ptr<PeerRound>> g_peer_open;
+
+// How long a participant waits for the others: cuDNN's kernels wait for as
+// long as it takes, but a host thread that waits on a participant which never
+// comes (another process, or the same thread's next call) would hang the
+// program, so it fails instead. VGPU_CUDNN_PEER_TIMEOUT_MS overrides it.
+int64_t peer_timeout_ms() {
+  const char* e = std::getenv("VGPU_CUDNN_PEER_TIMEOUT_MS");
+  const long long v = e ? std::atoll(e) : 0;
+  return v > 0 ? v : 60000;
+}
+
+// The sum of the participants' vectors, in the order of their bits (a NaN has no order of its own), so that every
+// participant and every run gets the same bits. False if they differ in length.
+bool sum_parts(std::vector<std::vector<double>>* parts, std::vector<double>* sum, std::string* error) {
+  std::sort(parts->begin(), parts->end(), [](const std::vector<double>& a, const std::vector<double>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+      uint64_t x, y;
+      std::memcpy(&x, &a[i], sizeof x);
+      std::memcpy(&y, &b[i], sizeof y);
+      if (x != y) return x < y;
+    }
+    return a.size() < b.size();
+  });
+  sum->assign((*parts)[0].size(), 0.0);
+  for (const std::vector<double>& p : *parts) {
+    if (p.size() != sum->size()) {
+      *error = "the participants' statistics do not have the same shape";
+      return false;
+    }
+    for (size_t i = 0; i < p.size(); ++i) (*sum)[i] += p[i];
+  }
+  return true;
+}
+
+bool peer_exchange(const std::vector<uintptr_t>& group, std::vector<double>* v, std::string* why) {
+  std::unique_lock<std::mutex> lk(g_peer_mutex);
+  std::shared_ptr<PeerRound>& open = g_peer_open[group];
+  if (!open) open = std::make_shared<PeerRound>(group.size());
+  const std::shared_ptr<PeerRound> r = open;
+  r->parts.push_back(*v);
+  if (vc::trace()) {
+    std::fprintf(stderr, "[vgpu][trace] peer exchange: thread %zu, group of %zu (first buffer %p), %zu of %zu here\n",
+                 std::hash<std::thread::id>()(std::this_thread::get_id()) % 100000, group.size(),
+                 group.empty() ? nullptr : reinterpret_cast<void*>(group[0]), r->parts.size(), r->expected);
+  }
+  if (r->parts.size() == r->expected) {
+    if (!sum_parts(&r->parts, &r->sum, &r->error)) r->failed = true;
+    r->done = true;
+    g_peer_open.erase(group);
+    g_peer_cv.notify_all();
+  } else if (!g_peer_cv.wait_for(lk, std::chrono::milliseconds(peer_timeout_ms()), [&] { return r->done; })) {
+    // The round is abandoned for everyone in it.
+    r->done = r->failed = true;
+    r->error = std::to_string(r->parts.size()) + " of " + std::to_string(r->expected) +
+               " participants arrived (threads of this process, one per peer statistics tensor, or processes whose tensors are shared memory)";
+    auto it = g_peer_open.find(group);
+    if (it != g_peer_open.end() && it->second == r) g_peer_open.erase(it);
+    g_peer_cv.notify_all();
+  }
+  if (r->failed) {
+    *why = "multi-GPU normalization: " + r->error;
+    return false;
+  }
+  *v = r->sum;
+  return true;
+}
+
+// ---- participants in other processes ----
+//
+// A peer statistics tensor that is memory shared between processes -- a file mapped MAP_SHARED, which is what
+// cudaIpcOpenMemHandle gives, and what a program that has pinned a shared mapping (cudaHostRegister) has -- names its
+// group by the file and offset, the same in every process however each maps it. Such a group meets through files
+// in the machine directory instead: a round is a set of files r<k>.<participant>, each holding one participant's
+// vector, written whole and renamed into place. A participant joins the newest round if it is not complete yet,
+// else starts the next, waits for all of the group's files, and sums them as peer_exchange does. A round's files
+// are removed two rounds on, when every participant has certainly read them (a round starts only once the one
+// before it is complete); files of processes that no longer exist are ignored.
+
+// The (device, inode, byte offset) of the file mapping `addr` is in, as a string; empty if it is not in a
+// MAP_SHARED mapping of a file (or of shared memory) -- ordinary memory, which another process cannot see.
+std::string shared_identity(uintptr_t addr) {
+  using HostAddr = void* (*)(const void*, size_t);
+  static const HostAddr host_address = reinterpret_cast<HostAddr>(dlsym(RTLD_DEFAULT, "vgpu_host_address_v1"));
+  uintptr_t host = addr;
+  if (host_address)
+    if (void* h = host_address(reinterpret_cast<const void*>(addr), 1)) host = reinterpret_cast<uintptr_t>(h);
+  FILE* f = std::fopen("/proc/self/maps", "r");
+  if (!f) return {};
+  std::string id;
+  char line[1024];
+  while (std::fgets(line, sizeof line, f)) {
+    unsigned long long lo = 0, hi = 0, off = 0, inode = 0;
+    char perms[8] = {0}, dev[16] = {0};
+    if (std::sscanf(line, "%llx-%llx %7s %llx %15s %llu", &lo, &hi, perms, &off, dev, &inode) != 6) continue;
+    if (host < lo || host >= hi) continue;
+    if (perms[3] == 's' && inode != 0) id = std::string(dev) + ":" + std::to_string(inode) + ":" + std::to_string(off + (host - lo));
+    break;
+  }
+  std::fclose(f);
+  return id;
+}
+
+// The files of round `k` in `dir` that belong to live processes: their names.
+std::vector<std::string> round_files(const std::string& dir, uint64_t k) {
+  std::vector<std::string> out;
+  DIR* d = ::opendir(dir.c_str());
+  if (!d) return out;
+  const std::string prefix = "r" + std::to_string(k) + ".";
+  while (dirent* e = ::readdir(d)) {
+    const std::string n = e->d_name;
+    if (n.compare(0, prefix.size(), prefix) != 0 || n.find(".tmp") != std::string::npos) continue;
+    // r<k>.<pid>.<participant>: a process that is gone left it behind.
+    const long pid = std::atol(n.c_str() + prefix.size());
+    if (pid > 0 && ::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH) continue;
+    out.push_back(n);
+  }
+  ::closedir(d);
+  return out;
+}
+
+// The round directories this process used. At exit, a directory whose files all belong to this process or to
+// processes that are gone is removed (the last participant out does it); one a peer still has files in is left,
+// and the next group to start sweeps the leftovers.
+std::mutex g_peer_dirs_mutex;
+std::set<std::string> g_peer_dirs;
+
+bool peer_dir_is_stale(const std::string& dir) {
+  DIR* d = ::opendir(dir.c_str());
+  if (!d) return false;
+  bool stale = true;
+  while (dirent* e = ::readdir(d)) {
+    const std::string n = e->d_name;
+    if (n[0] != 'r' || n.size() < 2 || n[1] < '0' || n[1] > '9') continue;
+    const size_t dot = n.find('.');
+    const long pid = dot == std::string::npos ? 0 : std::atol(n.c_str() + dot + 1);
+    if (pid > 0 && pid != static_cast<long>(::getpid()) && !(::kill(static_cast<pid_t>(pid), 0) != 0 && errno == ESRCH)) stale = false;
+  }
+  ::closedir(d);
+  return stale;
+}
+
+void remove_peer_dir(const std::string& dir) {
+  if (DIR* d = ::opendir(dir.c_str())) {
+    std::vector<std::string> names;
+    while (dirent* e = ::readdir(d))
+      if (e->d_name[0] == 'r') names.push_back(e->d_name);
+    ::closedir(d);
+    for (const std::string& n : names) ::unlink((dir + "/" + n).c_str());
+  }
+  ::rmdir(dir.c_str());
+}
+
+void sweep_peer_dirs_at_exit() {
+  std::lock_guard<std::mutex> lk(g_peer_dirs_mutex);
+  for (const std::string& dir : g_peer_dirs)
+    if (peer_dir_is_stale(dir)) remove_peer_dir(dir);
+}
+
+// Leftovers of groups whose processes are all gone.
+void sweep_old_peer_dirs(const std::string& root, const std::string& keep) {
+  DIR* d = ::opendir(root.c_str());
+  if (!d) return;
+  std::vector<std::string> dirs;
+  while (dirent* e = ::readdir(d))
+    if (std::strncmp(e->d_name, "cudnn-peers-", 12) == 0) dirs.push_back(root + "/" + e->d_name);
+  ::closedir(d);
+  for (const std::string& dir : dirs)
+    if (dir != keep && peer_dir_is_stale(dir)) remove_peer_dir(dir);
+}
+
+bool peer_exchange_files(const std::vector<std::string>& ids, std::vector<double>* v, std::string* why) {
+  uint64_t h = 1469598103934665603ull;
+  for (const std::string& s : ids)
+    for (char c : s) h = (h ^ static_cast<unsigned char>(c)) * 1099511628211ull;
+  char name[64];
+  std::snprintf(name, sizeof name, "/cudnn-peers-%016llx", static_cast<unsigned long long>(h));
+  const std::string dir = vgpu::telemetry::default_path() + name;
+  ::mkdir(vgpu::telemetry::default_path().c_str(), 0700);
+  ::mkdir(dir.c_str(), 0700);
+  {
+    std::lock_guard<std::mutex> lk(g_peer_dirs_mutex);
+    static const bool registered = (std::atexit(sweep_peer_dirs_at_exit), true);
+    (void)registered;
+    if (g_peer_dirs.insert(dir).second) sweep_old_peer_dirs(vgpu::telemetry::default_path(), dir);
+  }
+  const size_t expected = ids.size();
+  static std::atomic<unsigned> seq{0};
+  const std::string who = std::to_string(::getpid()) + "." + std::to_string(seq.fetch_add(1));
+  // The round: the newest one with files, if it is not complete, else the next.
+  uint64_t k = 0;
+  {
+    std::vector<uint64_t> seen;
+    if (DIR* d = ::opendir(dir.c_str())) {
+      while (dirent* e = ::readdir(d))
+        if (e->d_name[0] == 'r' && e->d_name[1] >= '0' && e->d_name[1] <= '9') seen.push_back(std::strtoull(e->d_name + 1, nullptr, 10));
+      ::closedir(d);
+    }
+    for (uint64_t r : seen) k = std::max(k, r);
+    if (!seen.empty() && round_files(dir, k).size() >= expected) ++k;
+  }
+  const std::string mine = "r" + std::to_string(k) + "." + who;
+  {
+    const std::string tmp = dir + "/" + mine + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) {
+      *why = "multi-GPU normalization: cannot write " + tmp;
+      return false;
+    }
+    const uint64_t n = v->size();
+    std::fwrite(&n, sizeof n, 1, f);
+    std::fwrite(v->data(), sizeof(double), v->size(), f);
+    std::fclose(f);
+    ::rename(tmp.c_str(), (dir + "/" + mine).c_str());
+  }
+  if (k >= 2) {
+    DIR* d = ::opendir(dir.c_str());
+    std::vector<std::string> old;
+    if (d) {
+      while (dirent* e = ::readdir(d))
+        if (e->d_name[0] == 'r' && e->d_name[1] >= '0' && e->d_name[1] <= '9' && std::strtoull(e->d_name + 1, nullptr, 10) + 2 <= k) old.push_back(e->d_name);
+      ::closedir(d);
+    }
+    for (const std::string& n : old) ::unlink((dir + "/" + n).c_str());
+  }
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(peer_timeout_ms());
+  std::vector<std::string> files;
+  for (;;) {
+    files = round_files(dir, k);
+    if (files.size() >= expected) break;
+    if (std::chrono::steady_clock::now() > deadline) {
+      ::unlink((dir + "/" + mine).c_str());
+      *why = "multi-GPU normalization: " + std::to_string(files.size()) + " of " + std::to_string(expected) +
+             " participants arrived (one process or thread per peer statistics tensor)";
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  std::vector<std::vector<double>> parts;
+  for (const std::string& n : files) {
+    FILE* f = std::fopen((dir + "/" + n).c_str(), "rb");
+    uint64_t cnt = 0;
+    if (!f || std::fread(&cnt, sizeof cnt, 1, f) != 1) {
+      if (f) std::fclose(f);
+      *why = "multi-GPU normalization: cannot read " + n;
+      return false;
+    }
+    parts.emplace_back(cnt);
+    if (std::fread(parts.back().data(), sizeof(double), cnt, f) != cnt) {
+      std::fclose(f);
+      *why = "multi-GPU normalization: " + n + " is cut short";
+      return false;
+    }
+    std::fclose(f);
+  }
+  std::vector<double> sum;
+  std::string error;
+  if (!sum_parts(&parts, &sum, &error)) {
+    *why = "multi-GPU normalization: " + error;
+    return false;
+  }
+  *v = std::move(sum);
+  return true;
+}
+
+// Sums a vector over the participants; false (and a reason) if they do not all come.
+using Exchange = std::function<bool(std::vector<double>*)>;
+
+bool run_norm(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs,
+              const Exchange& exchange) {
   const vc::Layout& X = op.in[op.role[kX]].l;
   const std::vector<double>& x = *in[op.role[kX]];
   const size_t n = x.size();
@@ -1560,10 +2273,27 @@ void run_norm(const Op& op, const std::vector<const std::vector<double>*>& in, s
   std::vector<double> mean(ns, 0.0), inv(ns, 0.0), var(ns, 0.0);
   const bool saved = op.role[kInv] >= 0 && (rms || op.role[kMean] >= 0);
   if ((op.kind == Kind::NormFwd && op.training) || (op.kind == Kind::NormBwd && !saved)) {
+    if (!op.peers.empty()) {
+      // Every participant's sums of x and x^2 and its count, per statistic:
+      // the batch is all of their batches together (measured on two RTX
+      // 3060s, cuDNN 9.27: the mean, inverse variance, output and running
+      // statistics are those of the combined batch).
+      std::vector<double> v(3 * ns, 0.0);
+      for (size_t i = 0; i < n; ++i) v[si[i]] += x[i], v[ns + si[i]] += x[i] * x[i];
+      for (size_t k = 0; k < ns; ++k) v[2 * ns + k] = cnt[k];
+      if (!exchange(&v)) return false;
+      for (size_t k = 0; k < ns; ++k) {
+        cnt[k] = v[2 * ns + k];
+        mean[k] = v[k] / cnt[k];
+        var[k] = std::max(0.0, v[ns + k] / cnt[k] - mean[k] * mean[k]);
+        inv[k] = 1.0 / std::sqrt(var[k] + eps);
+      }
+    } else {
     for (size_t i = 0; i < n; ++i) mean[si[i]] += rms ? 0.0 : x[i];
     for (size_t k = 0; k < ns; ++k) mean[k] /= cnt[k];
     for (size_t i = 0; i < n; ++i) { const double c = x[i] - mean[si[i]]; var[si[i]] += c * c; }
     for (size_t k = 0; k < ns; ++k) var[k] /= cnt[k], inv[k] = 1.0 / std::sqrt(var[k] + eps);
+    }
   } else {
     // From the given statistics, read in st's own order.
     const std::vector<size_t> mi = input(kMean) ? broadcast_index(*layout_in(kMean), st) : std::vector<size_t>{};
@@ -1608,7 +2338,7 @@ void run_norm(const Op& op, const std::vector<const std::vector<double>*>& in, s
         stats_out(kRunVarOut, rv);
       }
     }
-    return;
+    return true;
   }
   // Backward.
   const std::vector<double> dy = bcast(kDy, 0.0);
@@ -1619,20 +2349,46 @@ void run_norm(const Op& op, const std::vector<const std::vector<double>*>& in, s
     mg[si[i]] += g[i];
     mgx[si[i]] += g[i] * xhat[i];
   }
+  // The scale and bias gradients, over this batch.
+  std::vector<double> grads[2];
+  const int grad_roles[2] = {kDscale, kDbias};
+  for (int j = 0; j < 2; ++j) {
+    const vc::Layout* l = layout_out(grad_roles[j]);
+    if (!l) continue;
+    const std::vector<size_t> bi = broadcast_index(*l, X);
+    grads[j].assign(l->count(), 0.0);
+    for (size_t i = 0; i < n; ++i) grads[j][bi[i]] += j == 0 ? dy[i] * xhat[i] : dy[i];
+  }
+  if (!op.peers.empty()) {
+    // The batch is every participant's together (measured on two RTX 3060s,
+    // cuDNN 9.27): dx follows from the combined sums, and the gradients of
+    // the scale and bias come back as the combined sums divided by the
+    // number of participants -- their mean, which a data-parallel program
+    // sums again across GPUs.
+    std::vector<double> v;
+    v.insert(v.end(), mg.begin(), mg.end());
+    v.insert(v.end(), mgx.begin(), mgx.end());
+    v.insert(v.end(), cnt.begin(), cnt.end());
+    v.insert(v.end(), grads[0].begin(), grads[0].end());
+    v.insert(v.end(), grads[1].begin(), grads[1].end());
+    if (!exchange(&v)) return false;
+    size_t at = 0;
+    for (double* dst : {mg.data(), mgx.data(), cnt.data()}) {
+      std::copy(v.begin() + static_cast<std::ptrdiff_t>(at), v.begin() + static_cast<std::ptrdiff_t>(at + ns), dst);
+      at += ns;
+    }
+    for (std::vector<double>& gr : grads)
+      for (double& e : gr) e = v[at++] / static_cast<double>(op.peers.size());
+  }
   std::vector<double> dx(n);
   for (size_t i = 0; i < n; ++i) {
     const size_t k = si[i];
     dx[i] = inv[k] * (g[i] - (rms ? 0.0 : mg[k] / cnt[k]) - xhat[i] * mgx[k] / cnt[k]);
   }
   put(kDx, std::move(dx));
-  for (int r : {kDscale, kDbias}) {
-    const vc::Layout* l = layout_out(r);
-    if (!l) continue;
-    const std::vector<size_t> bi = broadcast_index(*l, X);
-    std::vector<double> o(l->count(), 0.0);
-    for (size_t i = 0; i < n; ++i) o[bi[i]] += r == kDscale ? dy[i] * xhat[i] : dy[i];
-    put(r, std::move(o));
-  }
+  for (int j = 0; j < 2; ++j)
+    if (layout_out(grad_roles[j])) put(grad_roles[j], std::move(grads[j]));
+  return true;
 }
 
 // Pooling as the graph API's resampling: per (n, c), each output's window
@@ -1649,6 +2405,31 @@ void run_pool(const Op& op, const std::vector<const std::vector<double>*>& in, s
   const bool fwd = op.kind == Kind::PoolFwd;
   const vc::Layout& X = fwd ? op.in[0].l : op.out.l;
   const vc::Layout& Y = fwd ? op.out.l : op.in[0].l;
+  if (op.resample == CUDNN_RESAMPLE_BILINEAR) {
+    // Bilinear upsampling (the one configuration with an engine: see op_of). Output i, in each
+    // spatial dimension, samples the input at s = i * stride - pre + window / 2 - 1/2, clamped to
+    // the input's extent, between the two pixels either side of it by their distance -- measured
+    // on an RTX 3060 (the weights are exact: s is a multiple of 1/2 here).
+    const int64_t C = X.dims[1], H = X.dims[2], W = X.dims[3], OH = Y.dims[2], OW = Y.dims[3];
+    auto s_of = [&](int64_t i, int dim) { return static_cast<double>(i) * op.fstr[dim] - op.fpre[dim] + op.fwin[dim] / 2 - 0.5; };
+    r->assign(static_cast<size_t>(X.dims[0] * C * OH * OW), 0.0);
+    for (int64_t n = 0; n < X.dims[0]; ++n)
+      for (int64_t c = 0; c < C; ++c)
+        for (int64_t i = 0; i < OH; ++i) {
+          const double sy = std::min(std::max(s_of(i, 0), 0.0), static_cast<double>(H - 1));
+          const int64_t y0 = static_cast<int64_t>(std::floor(sy)), y1 = std::min(y0 + 1, H - 1);
+          const double fy = sy - static_cast<double>(y0);
+          for (int64_t j = 0; j < OW; ++j) {
+            const double sx = std::min(std::max(s_of(j, 1), 0.0), static_cast<double>(W - 1));
+            const int64_t x0 = static_cast<int64_t>(std::floor(sx)), x1 = std::min(x0 + 1, W - 1);
+            const double fx = sx - static_cast<double>(x0);
+            auto at = [&](int64_t y, int64_t x) { return (*in[0])[static_cast<size_t>(((n * C + c) * H + y) * W + x)]; };
+            (*r)[static_cast<size_t>(((n * C + c) * OH + i) * OW + j)] =
+                (1 - fy) * ((1 - fx) * at(y0, x0) + fx * at(y0, x1)) + fy * ((1 - fx) * at(y1, x0) + fx * at(y1, x1));
+          }
+        }
+    return;
+  }
   int64_t I[3] = {1, 1, 1}, O[3] = {1, 1, 1}, Wn[3] = {1, 1, 1}, P[3] = {0, 0, 0}, S[3] = {1, 1, 1};
   for (int i = 0; i < op.nsp; ++i) {
     const int k = 3 - op.nsp + i;
@@ -1929,7 +2710,10 @@ SoftmaxRows softmax_rows(const std::vector<double>& x, int64_t cols, const std::
   const size_t rows = x.size() / static_cast<size_t>(cols);
   r.y.assign(x.size(), 0.0);
   r.stats.assign(rows, 0.0), r.max.assign(rows, 0.0), r.sum.assign(rows, 0.0);
-  for (size_t i = 0; i < rows; ++i) {
+  // Rows are independent. Each exp is computed once and kept (the value is the same each time it is asked for).
+  const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(x.size()) * 25, static_cast<int64_t>(rows));
+  vgpu::hostpar::parallel_for(threads, static_cast<int64_t>(rows), [&](int64_t ri) {
+    const size_t i = static_cast<size_t>(ri);
     const double* xr = x.data() + i * static_cast<size_t>(cols);
     double m = -INFINITY;
     for (int64_t j = 0; j < cols; ++j) m = std::max(m, xr[j]);
@@ -1937,12 +2721,17 @@ SoftmaxRows softmax_rows(const std::vector<double>& x, int64_t cols, const std::
     m = std::max(m, sink);
     double z = 0.0;
     if (m != -INFINITY) {
-      for (int64_t j = 0; j < cols; ++j) z += std::exp(xr[j] - m);
+      double* yr = r.y.data() + i * static_cast<size_t>(cols);
+      for (int64_t j = 0; j < cols; ++j) {
+        const double e = std::exp(xr[j] - m);
+        yr[j] = e;
+        z += e;
+      }
       if (sink != -INFINITY) z += std::exp(sink - m);
-      for (int64_t j = 0; j < cols; ++j) r.y[i * static_cast<size_t>(cols) + static_cast<size_t>(j)] = std::exp(xr[j] - m) / z;
+      for (int64_t j = 0; j < cols; ++j) yr[j] = yr[j] / z;
     }
     r.max[i] = m, r.sum[i] = z, r.stats[i] = m + std::log(z);
-  }
+  });
   return r;
 }
 
@@ -2012,16 +2801,50 @@ void run_bandmask(const Op& op, const std::vector<const std::vector<double>*>& i
   const Bcast fill = bcast_of(op, in, kFill, X, 0.0), sq = bcast_of(op, in, kSeqQ, X, 0.0), skv = bcast_of(op, in, kSeqKV, X, 0.0);
   const Bcast bound = bcast_of(op, in, left_mode ? kLeft : kShift, X, 0.0);
   y->assign(x.size(), 0.0);
-  int64_t at[vc::kMaxRank] = {};
-  for (size_t i = 0; i < x.size(); ++i) {
-    const double row = static_cast<double>(at[X.rank - 2]), col = static_cast<double>(at[X.rank - 1]);
-    const bool keep = in_band(left_mode, op.cmp, row, col, bound[i], sq[i], skv[i], op.role[kSeqQ] >= 0, op.role[kSeqKV] >= 0);
-    (*y)[i] = keep ? x[i] : fill[i];
+  // Elements are independent: pieces of them go to the host's threads (the row and column come from the multi-index).
+  vgpu::hostpar::for_range(x.size(), 20, [&](size_t pb, size_t pe) {
+    int64_t at[vc::kMaxRank] = {};
+    size_t rest = pb;
     for (int d = X.rank; d-- > 0;) {
-      if (++at[d] < X.dims[d]) break;
-      at[d] = 0;
+      at[d] = static_cast<int64_t>(rest % static_cast<size_t>(X.dims[d]));
+      rest /= static_cast<size_t>(X.dims[d]);
     }
-  }
+    for (size_t i = pb; i < pe; ++i) {
+      const double row = static_cast<double>(at[X.rank - 2]), col = static_cast<double>(at[X.rank - 1]);
+      const bool keep = in_band(left_mode, op.cmp, row, col, bound[i], sq[i], skv[i], op.role[kSeqQ] >= 0, op.role[kSeqKV] >= 0);
+      (*y)[i] = keep ? x[i] : fill[i];
+      for (int d = X.rank; d-- > 0;) {
+        if (++at[d] < X.dims[d]) break;
+        at[d] = 0;
+      }
+    }
+  });
+}
+
+// A value as a TF32 operand: float, the low 13 mantissa bits rounded away to
+// nearest, ties away from zero (what the card's fp32 grouped matmul reads).
+double tf32(double v) { return vc::tf32_round(v); }
+
+// Rotary position embedding, forward or backward, as op_of defines it.
+void run_rope(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<double>* y) {
+  const vc::Layout &X = op.in[op.role[kX]].l, &F = op.in[op.role[kFreqs]].l;
+  const std::vector<double> &x = *in[op.role[kX]], &freqs = *in[op.role[kFreqs]];
+  const int64_t BH = X.dims[0] * X.dims[1], S = X.dims[2], D = X.dims[3], r = F.dims[3], nope = D - r, half = r / 2;
+  const bool bwd = op.rope_bwd;
+  y->assign(x.size(), 0.0);
+  for (int64_t bh = 0; bh < BH; ++bh)
+    for (int64_t s = 0; s < S; ++s) {
+      const size_t row = static_cast<size_t>((bh * S + s) * D);
+      for (int64_t d = 0; d < nope; ++d) (*y)[row + static_cast<size_t>(d)] = x[row + static_cast<size_t>(d)] * op.out_scale;
+      for (int64_t j = 0; j < half; ++j) {
+        const float a = static_cast<float>(freqs[static_cast<size_t>(s * r + j)]);
+        const double c = std::cos(a) * op.out_scale, sn = std::sin(a) * op.out_scale;
+        const size_t i1 = row + static_cast<size_t>(nope + j), i2 = row + static_cast<size_t>(nope + half + j);
+        const double x1 = x[i1], x2 = x[i2];
+        (*y)[i1] = bwd ? x1 * c + x2 * sn : x1 * c - x2 * sn;
+        (*y)[i2] = bwd ? x2 * c - x1 * sn : x2 * c + x1 * sn;
+      }
+    }
 }
 
 /* ---- running a graph ---- */
@@ -2087,7 +2910,17 @@ struct Runner {
   // (and read back, rounded to its type, if a later operation reads it).
   cudnnStatus_t store(const GTensor& o, std::vector<double> r, double alpha, double beta) {
     if (o.is_virtual) {
-      for (double& v : r) v = vc::round_to(o.l.type, alpha * v);
+      // v = round_to(type, alpha * v): the type chosen once for the usual floating types, the rest element by element; the
+      // elements spread over the host's threads.
+      double* d = r.data();
+      const cudnnDataType_t ty = o.l.type;
+      vgpu::hostpar::for_range(r.size(), 6, [&](size_t b, size_t e) {
+        switch (ty) {
+          case CUDNN_DATA_FLOAT: for (size_t i = b; i < e; ++i) d[i] = static_cast<double>(static_cast<float>(alpha * d[i])); break;
+          case CUDNN_DATA_DOUBLE: for (size_t i = b; i < e; ++i) d[i] = alpha * d[i]; break;
+          default: for (size_t i = b; i < e; ++i) d[i] = vc::round_to(ty, alpha * d[i]); break;
+        }
+      });
       values[o.uid] = std::move(r);
       return CUDNN_STATUS_SUCCESS;
     }
@@ -2140,15 +2973,67 @@ struct Runner {
   }
 
   cudnnStatus_t run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs);
+  cudnnStatus_t run_moe(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<double>* y);
   cudnnStatus_t run_op(const Op& op);
 };
 
-// Attention's dropout decision for element (b, h, i, j) of the [B, H, Sq,
-// Skv] probabilities: kept (1) with probability 1 - p.
-// The same draw and test as the RNG operation's Bernoulli with probability
-// 1 - p, so the single operation and the composite graph agree.
-double dropout_keep(uint64_t seed, uint64_t offset, size_t linear, double p) {
-  return unit(draw(seed, offset, linear)) < 1.0 - p ? 1.0 : 0.0;
+// Attention's dropout mask for the [B, H, Sq, Skv] probabilities: 1 where an element is kept (chance 1 - p), else 0.
+//
+// This is the layout of cuDNN's fused attention kernels' dropout, measured on an RTX 3060 (cuDNN 9, the graph API's SDPA
+// node, rng_dump read back; black-box -- the values were read off the card by bisecting the probability, never from
+// its code). Each element draws a 16-bit number r from a Philox4x32-7 call (seven rounds, key = {seed low, seed high}),
+// and is kept when r <= floor((1 - p) * 65536), in float. A call covers eight elements, two 32-bit words each holding
+// two halves (low half first), and the call an element belongs to is picked by its position (i, j) in its (b, h) plane:
+//
+//   counter = {c0, c1, c2, c3} = the 128-bit number  (tile << 64) + (offset + ri) / 4 + 8 * (b * H + h) + (j % 8)
+//     tile = i / 16 + ceil(Sq / 16) * (j / 16)          the 16x16 tile, numbered down the rows first
+//     ri   = (i % 8) / 2                                 offset advances by one for every second row of eight
+//   the half taken, 0..7 = word * 2 + (low ? 0 : 1):    (i % 2) + 2 * ((j / 8) % 2) + 4 * ((i / 8) % 2)
+//
+// (so rows i, i + 2, i + 4, i + 6 of a group of eight draw from counters that differ only through ri, which is why
+// they agree until the offset reaches into the next counter). The offset is the graph's offset tensor read as a signed
+// 64-bit number; for a negative offset the card's value of every eighth column was not matched (a negative offset is
+// not a meaningful input, and the others are right), and the layout was checked on batches and heads up to 4 x 8,
+// sequence lengths 1 to 1000 (not multiples of 16 included), head sizes 32 to 256, half and bfloat16, seeds and
+// offsets up to 2^62 -- all bit for bit. Where the card's kernel does not write the dump (a single query row over
+// 257 to 512 keys writes only the first 32 columns of every 128) nothing was observable, and the same formula is used.
+void sdpa_dropout_mask(uint64_t seed, int64_t offset, int64_t B, int64_t H, int64_t Sq, int64_t Skv, double p, std::vector<double>* mask) {
+  typedef unsigned __int128 u128;
+  mask->assign(static_cast<size_t>(B * H * Sq * Skv), 0.0);
+  const float threshold = std::floor((1.0f - static_cast<float>(p)) * 65536.0f);
+  const int64_t rows = (Sq + 15) / 16, cols = (Skv + 15) / 16;
+  const uint32_t k0 = static_cast<uint32_t>(seed), k1 = static_cast<uint32_t>(seed >> 32);
+  for (int64_t bh = 0; bh < B * H; ++bh)
+    for (int64_t ri = 0; ri < 4; ++ri) {
+      const u128 base = static_cast<u128>(static_cast<__int128>((offset + ri) >> 2) + 8 * bh);
+      for (int64_t ib = 0; ib < rows; ++ib)
+        for (int64_t jb = 0; jb < cols; ++jb) {
+          const u128 tile = static_cast<u128>(ib + rows * jb) << 64;
+          for (int64_t c = 0; c < 8; ++c) {
+            const u128 n = tile + base + static_cast<u128>(c);
+            uint32_t v[4] = {static_cast<uint32_t>(n), static_cast<uint32_t>(n >> 32), static_cast<uint32_t>(n >> 64),
+                             static_cast<uint32_t>(n >> 96)};
+            uint32_t k[2] = {k0, k1};
+            for (int r = 0; r < 7; ++r) {
+              const uint64_t p0 = 0xD2511F53ull * v[0], p1 = 0xCD9E8D57ull * v[2];
+              const uint32_t n0 = static_cast<uint32_t>(p1 >> 32) ^ v[1] ^ k[0], n2 = static_cast<uint32_t>(p0 >> 32) ^ v[3] ^ k[1];
+              v[0] = n0, v[1] = static_cast<uint32_t>(p1), v[2] = n2, v[3] = static_cast<uint32_t>(p0);
+              k[0] += 0x9E3779B9u, k[1] += 0xBB67AE85u;
+            }
+            // The elements of this call: rows 2 * ri + {0, 1} (+ 8 for the second half) of the tile, columns c and c + 8.
+            for (int64_t hi = 0; hi < 2; ++hi)
+              for (int64_t hj = 0; hj < 2; ++hj)
+                for (int64_t par = 0; par < 2; ++par) {
+                  const int64_t i = ib * 16 + hi * 8 + 2 * ri + par, j = jb * 16 + hj * 8 + c;
+                  if (i >= Sq || j >= Skv) continue;
+                  const int k_half = static_cast<int>(par + 2 * hj + 4 * hi);
+                  const uint32_t w = v[k_half / 2];
+                  const uint32_t r16 = (k_half % 2) ? (w >> 16) : (w & 0xffffu);
+                  (*mask)[static_cast<size_t>(((bh * Sq) + i) * Skv + j)] = static_cast<float>(r16) <= threshold ? 1.0 : 0.0;
+                }
+          }
+        }
+    }
 }
 
 // Scaled dot-product attention, forward and backward, as cuDNN's fused
@@ -2171,6 +3056,20 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   const std::vector<double>& Q = *in[op.role[kQ]];
   std::vector<double> K = *in[op.role[kK]], V = *in[op.role[kV]];
   int64_t Skv = KL.dims[2];
+  // Each batch's sequence lengths: given directly, or as the differences of
+  // cumulative ones (cu[b + 1] - cu[b]; measured on an RTX 3060: the same
+  // result as the lengths themselves, padded or ragged); the full extent
+  // when the side gives none.
+  auto lengths = [&](int seq_role, int cu_role, int64_t full) {
+    std::vector<double> l(static_cast<size_t>(B), static_cast<double>(full));
+    for (int64_t b = 0; b < B; ++b) {
+      const size_t i = static_cast<size_t>(b);
+      if (cu_role >= 0) l[i] = (*in[cu_role])[i + 1] - (*in[cu_role])[i];
+      else if (seq_role >= 0) l[i] = (*in[seq_role])[i];
+    }
+    return l;
+  };
+  const bool has_len_kv = op.role[kSeqKV] >= 0 || op.role[kCuKV] >= 0;
   if (op.role[kPageK] >= 0) {
     // Paged K and V: gather each batch's sequence from its pages.
     const vc::Layout &TK = op.in[op.role[kPageK]].l, &TV = op.in[op.role[kPageV]].l;
@@ -2178,14 +3077,33 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
     const int64_t SkvV = TV.dims[2] * VL.dims[2];
     if (SkvV < Skv) return refuse(fn, "scaled dot-product attention: V's pages cover fewer positions than K's");
     std::vector<double> k2, v2;
-    page_gather(KL, K, *in[op.role[kPageK]], TK.dims[2], B, Skv, in[op.role[kSeqKV]], &k2);
-    page_gather(VL, V, *in[op.role[kPageV]], TV.dims[2], B, Skv, in[op.role[kSeqKV]], &v2);
+    const std::vector<double> kvlen = lengths(op.role[kSeqKV], op.role[kCuKV], Skv);
+    page_gather(KL, K, *in[op.role[kPageK]], TK.dims[2], B, Skv, &kvlen, &k2);
+    page_gather(VL, V, *in[op.role[kPageV]], TV.dims[2], B, Skv, &kvlen, &v2);
     K.swap(k2), V.swap(v2);
   }
-  const double scale = op.role[kScale] >= 0 ? (*in[op.role[kScale]])[0] : 1.0;
-  const bool padded = op.role[kSeqQ] >= 0 && op.role[kSeqKV] >= 0;
+  // FP8 attention (documentation-derived): S = (Q K^T) descale_Q descale_K scale; the softmax's P is quantized to
+  // E4M3 after times scale_S; O = (P8 V) descale_S descale_V, its amax is taken, and scaled by scale_O into an FP8 O.
+  const bool fp8 = fwd && op.role[kDescQ] >= 0;
+  auto factor = [&](int r) { return r >= 0 ? (*in[r])[0] : 1.0; };
+  const double d_q = fp8 ? factor(op.role[kDescQ]) : 1.0, d_k = fp8 ? factor(op.role[kDescK]) : 1.0,
+               d_v = fp8 ? factor(op.role[kDescV]) : 1.0, d_s = fp8 ? factor(op.role[kDescS]) : 1.0,
+               s_s = fp8 ? factor(op.role[kScaleS]) : 1.0, s_o = fp8 ? factor(op.role[kScaleO]) : 1.0;
+  const double attn_scale = op.role[kScale] >= 0 ? (*in[op.role[kScale]])[0] : 1.0;
+  const double scale = attn_scale * d_q * d_k;
+  // A profile that names the wgmma e4m3 sum (numerics.tensor_sum_wgmma_fp8: the H100's) runs FP8 attention as the card does (17,408 of 17,408 recorded
+  // bytes, tools/tcpapers/fp8_attention_fit.py --check): S = Q K^T and O = P8 V are both that tensor-core sum (chunks of 32 products, terms aligned to
+  // the largest exponent, 13 fraction bits kept, cut toward zero), and P is NOT normalised before it is quantised: P8 = E4M3(exp(S - rowmax) scale_S),
+  // O = (P8 V) descale_S descale_V / rowsum(exp(S - rowmax)) scale_O. Any other profile keeps the exact products and the normalised P.
+  vgpu::Fp8SumRule tc_rule{};
+  const bool tc = fp8 && op.dropout <= 0.0 && op.in[op.role[kQ]].l.type == CUDNN_DATA_FP8_E4M3 && op.in[op.role[kK]].l.type == CUDNN_DATA_FP8_E4M3 &&
+                  op.in[op.role[kV]].l.type == CUDNN_DATA_FP8_E4M3 && wgmma_fp8_rule(&tc_rule);
+  constexpr int kE4M3Emin = vgpu::exec::tc86::kEminE4M3;
+  const bool padded = (op.role[kSeqQ] >= 0 || op.role[kCuQ] >= 0) && has_len_kv;
+  const std::vector<double> len_q = lengths(op.role[kSeqQ], op.role[kCuQ], Sq), len_kv = lengths(op.role[kSeqKV], op.role[kCuKV], Skv);
   auto len = [&](int r, int64_t b, int64_t full) {
-    return op.role[r] >= 0 ? std::min<int64_t>(full, static_cast<int64_t>((*in[op.role[r]])[static_cast<size_t>(b)])) : full;
+    const std::vector<double>& l = r == kSeqQ ? len_q : len_kv;
+    return std::min<int64_t>(full, static_cast<int64_t>(l[static_cast<size_t>(b)]));
   };
   const cudnnDataType_t io = op.in[op.role[kQ]].l.type;
   const size_t nS = static_cast<size_t>(B * Hq * Sq * Skv);
@@ -2194,13 +3112,19 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   for (int64_t b = 0; b < B; ++b)
     for (int64_t h = 0; h < Hq; ++h) {
       const int64_t hk = h / (Hq / Hk);
-      for (int64_t i = 0; i < Sq; ++i)
-        for (int64_t j = 0; j < Skv; ++j) {
-          double acc = 0.0;
-          for (int64_t d = 0; d < D; ++d)
-            acc += Q[static_cast<size_t>(((b * Hq + h) * Sq + i) * D + d)] * K[static_cast<size_t>(((b * Hk + hk) * Skv + j) * D + d)];
-          S[static_cast<size_t>(((b * Hq + h) * Sq + i) * Skv + j)] = static_cast<float>(acc * scale);
-        }
+      // S(i, j) is the chain  acc = acc + Q(i, d) * K(j, d)  over d, the host product's chain: Q and K are [rows, D] row-major,
+      // so both are transposed views of the column-major matrices with leading dimension D.
+      const double* q = Q.data() + static_cast<size_t>((b * Hq + h) * Sq) * D;
+      const double* k = K.data() + static_cast<size_t>((b * Hk + hk) * Skv) * D;
+      double* s = S.data() + static_cast<size_t>((b * Hq + h) * Sq) * Skv;
+      if (tc) {
+        for (int64_t i = 0; i < Sq; ++i)
+          for (int64_t j = 0; j < Skv; ++j)
+            s[i * Skv + j] = ((vgpu::exec::tc86::fp8_dot(tc_rule, false, kE4M3Emin, kE4M3Emin, q + i * D, 1, k + j * D, 1, static_cast<unsigned>(D), 0.0) *
+                               attn_scale) * d_q) * d_k;
+      } else if (Sq > 0 && Skv > 0)
+        vgpu::hostgemm::gemm<double, double>(true, false, Sq, Skv, D, q, D, k, D,
+                                             [=](int64_t i, int64_t j, double acc) { s[i * Skv + j] = static_cast<float>(acc * scale); });
     }
   cudnnStatus_t st = modify_scores(op, &S);
   if (st != CUDNN_STATUS_SUCCESS) return st;
@@ -2230,27 +3154,84 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
     std::vector<double> mask;
     if (op.dropout > 0.0) {
       const uint64_t seed = static_cast<uint64_t>(static_cast<int64_t>((*in[op.role[kSeed]])[0]));
-      const uint64_t offset = static_cast<uint64_t>(static_cast<int64_t>((*in[op.role[kOffset]])[0]));
-      mask.resize(nS);
-      for (size_t e = 0; e < nS; ++e) {
-        mask[e] = dropout_keep(seed, offset, e, op.dropout);
-        P[e] *= mask[e] / (1.0 - op.dropout);
-      }
+      const int64_t offset = static_cast<int64_t>((*in[op.role[kOffset]])[0]);
+      sdpa_dropout_mask(seed, offset, B, Hq, Sq, Skv, op.dropout, &mask);
+      for (size_t e = 0; e < nS; ++e) P[e] *= mask[e] / (1.0 - op.dropout);
     }
+    double amax_s = 0.0, amax_o = 0.0;
+    if (fp8)
+      for (size_t e = 0; e < P.size(); ++e) amax_s = std::fmax(amax_s, std::fabs(P[e]));
     std::vector<double> O(static_cast<size_t>(B * Hq * Sq * Dv), 0.0);
+    // O(i, e) is the chain over j of  p(i, j) * V(j, e)  with the zero p skipped, and a row that is not live left at 0. The host
+    // product does not skip: a zero p adds a product 0 * V, which is +-0 when V is finite and changes no bit of a chain that is
+    // never -0. So with a finite V the products go to the host product (dead rows as rows of zeros); otherwise the loops below run.
+    bool v_finite = true;
+    if (!tc)
+    for (double e : V)
+      if (!std::isfinite(e)) {
+        v_finite = false;
+        break;
+      }
+    if (tc) {
+      // Row r: e_j = exp(S_j - max_r), P8_j = E4M3(e_j scale_S), O_e = tensor-core sum over j of P8_j V_je, times descale_S, descale_V, over sum_j e_j.
+      const int64_t rows = B * Hq * Sq;
+      const unsigned threads = vgpu::hostpar::plan(static_cast<uint64_t>(rows) * static_cast<uint64_t>(Skv) * static_cast<uint64_t>(Dv + 1) * 4, rows);
+      vgpu::hostpar::parallel_for(threads, rows, [&](int64_t r) {
+        if (!row_live[static_cast<size_t>(r)] || !(sm.sum[static_cast<size_t>(r)] > 0.0)) return;   // a dead row stays 0
+        const int64_t bh = r / Sq, b = bh / Hq, h = bh % Hq, hv = h / (Hq / Hv);
+        std::vector<double> pr(static_cast<size_t>(Skv));
+        const double m = sm.max[static_cast<size_t>(r)];
+        for (int64_t j = 0; j < Skv; ++j) pr[static_cast<size_t>(j)] = vc::round_to(CUDNN_DATA_FP8_E4M3, std::exp(S[static_cast<size_t>(r * Skv + j)] - m) * s_s);
+        const double* v = V.data() + static_cast<size_t>((b * Hv + hv) * Skv) * Dv;
+        for (int64_t e = 0; e < Dv; ++e)
+          O[static_cast<size_t>(r * Dv + e)] =
+              ((vgpu::exec::tc86::fp8_dot(tc_rule, false, kE4M3Emin, kE4M3Emin, pr.data(), 1, v + e, static_cast<size_t>(Dv), static_cast<unsigned>(Skv), 0.0) *
+                d_s) * d_v) / sm.sum[static_cast<size_t>(r)];
+      });
+    } else if (v_finite) {
+      std::vector<double> pr(static_cast<size_t>(Sq) * static_cast<size_t>(Skv));
+      for (int64_t b = 0; b < B; ++b)
+        for (int64_t h = 0; h < Hq; ++h) {
+          const int64_t hv = h / (Hq / Hv);
+          for (int64_t i = 0; i < Sq; ++i) {
+            const bool live = row_live[static_cast<size_t>((b * Hq + h) * Sq + i)];
+            for (int64_t j = 0; j < Skv; ++j) {
+              const double pe = P[static_cast<size_t>(((b * Hq + h) * Sq + i) * Skv + j)];
+              pr[static_cast<size_t>(i * Skv + j)] = !live ? 0.0
+                                                     : fp8 ? vc::round_to(CUDNN_DATA_FP8_E4M3, pe * s_s) : vc::round_to(io, pe);
+            }
+          }
+          const double* v = V.data() + static_cast<size_t>((b * Hv + hv) * Skv) * Dv;
+          double* o = O.data() + static_cast<size_t>((b * Hq + h) * Sq) * Dv;
+          if (Sq > 0 && Dv > 0)
+            vgpu::hostgemm::gemm<double, double>(true, true, Sq, Dv, Skv, pr.data(), Skv, v, Dv,
+                                                 [=](int64_t i, int64_t e, double acc) { o[i * Dv + e] = acc; });
+        }
+    } else
     for (int64_t b = 0; b < B; ++b)
       for (int64_t h = 0; h < Hq; ++h) {
         const int64_t hv = h / (Hq / Hv);
         for (int64_t i = 0; i < Sq; ++i) {
           if (!row_live[static_cast<size_t>((b * Hq + h) * Sq + i)]) continue;  // padded rows stay 0
           for (int64_t j = 0; j < Skv; ++j) {
-            const double p = vc::round_to(io, P[static_cast<size_t>(((b * Hq + h) * Sq + i) * Skv + j)]);
+            const double p = fp8 ? vc::round_to(CUDNN_DATA_FP8_E4M3, P[static_cast<size_t>(((b * Hq + h) * Sq + i) * Skv + j)] * s_s)
+                                 : vc::round_to(io, P[static_cast<size_t>(((b * Hq + h) * Sq + i) * Skv + j)]);
             if (p == 0.0) continue;
             for (int64_t e = 0; e < Dv; ++e)
               O[static_cast<size_t>(((b * Hq + h) * Sq + i) * Dv + e)] += p * V[static_cast<size_t>(((b * Hv + hv) * Skv + j) * Dv + e)];
           }
         }
       }
+    if (fp8) {
+      const bool o8 = op.out.l.type == CUDNN_DATA_FP8_E4M3 || op.out.l.type == CUDNN_DATA_FP8_E5M2;
+      for (double& o : O) {
+        if (!tc) o = static_cast<float>(o * d_s * d_v);   // (the tensor-core form has applied both factors, and the row sum, in double)
+        amax_o = std::fmax(amax_o, std::fabs(o));
+        if (o8) o = tc ? o * s_o : static_cast<float>(o * s_o);
+      }
+      if (op.role[kAmaxS] > 0) (*outs)[op.role[kAmaxS]] = {amax_s};
+      if (op.role[kAmaxO] > 0) (*outs)[op.role[kAmaxO]] = {amax_o};
+    }
     (*outs)[0] = std::move(O);
     if (op.role[kStats] > 0) (*outs)[op.role[kStats]] = std::move(sm.stats);
     if (op.role[kMax] > 0) (*outs)[op.role[kMax]] = std::move(sm.max);
@@ -2261,6 +3242,21 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   // Backward.
   const std::vector<double> &O = *in[op.role[kO]], &dO = *in[op.role[kDO]], &stats = *in[op.role[kStats]];
   std::vector<double> dQ(Q.size(), 0.0), dK(K.size(), 0.0), dV(V.size(), 0.0);
+  // The sink (one more logit per row, its probability exp(sink - stats)
+  // going to no value) takes the gradient -exp(sink - stats) * rowsum(dO O),
+  // summed over the rows that share it (measured on an RTX 3060 through
+  // cudnn-frontend's composite graph, which the card runs: dSink matches).
+  std::vector<double> dsink;
+  std::vector<size_t> sink_of_row, dsink_of_row;
+  if (op.role[kSink] >= 0) {
+    vc::Layout rows;
+    rows.rank = 4, rows.dims[0] = B, rows.dims[1] = Hq, rows.dims[2] = Sq, rows.dims[3] = 1;
+    sink_of_row = broadcast_index(op.in[op.role[kSink]].l, rows);
+    if (op.role[kDSink] >= 0) {
+      dsink.assign(op.more[static_cast<size_t>(op.role[kDSink] - 1)].l.count(), 0.0);
+      dsink_of_row = broadcast_index(op.more[static_cast<size_t>(op.role[kDSink] - 1)].l, rows);
+    }
+  }
   for (int64_t b = 0; b < B; ++b)
     for (int64_t h = 0; h < Hq; ++h) {
       const int64_t hk = h / (Hq / Hk), hv = h / (Hq / Hv);
@@ -2269,6 +3265,7 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
         if (!row_live[row]) continue;
         double Drow = 0.0;
         for (int64_t e = 0; e < Dv; ++e) Drow += dO[row * Dv + e] * O[row * Dv + e];
+        if (!dsink.empty()) dsink[dsink_of_row[row]] -= std::exp((*in[op.role[kSink]])[sink_of_row[row]] - stats[row]) * Drow;
         for (int64_t j = 0; j < Skv; ++j) {
           const double s = S[row * Skv + j];
           const double p = s == -INFINITY ? 0.0 : std::exp(s - stats[row]);
@@ -2291,10 +3288,62 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   (*outs)[0] = std::move(dQ);
   (*outs)[op.role[kDK]] = std::move(dK);
   (*outs)[op.role[kDV]] = std::move(dV);
+  if (!dsink.empty()) (*outs)[op.role[kDSink]] = std::move(dsink);
+  return CUDNN_STATUS_SUCCESS;
+}
+
+// The MoE grouped matmul, as op_of defines it. Scatter writes only the rows
+// the index names, so the rest of the output keeps what it held.
+cudnnStatus_t Runner::run_moe(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<double>* y) {
+  const vc::Layout &Tk = op.in[op.role[kX]].l, &W = op.in[op.role[kWeight]].l, &Y = op.out.l;
+  const int64_t E = W.dims[0], K = W.dims[1], N = W.dims[2], M = Y.dims[1];
+  const std::vector<double> &tok = *in[op.role[kX]], &w = *in[op.role[kWeight]], &off = *in[op.role[kFirstOffset]];
+  const bool gather = op.moe_mode == CUDNN_MOE_GROUPED_MATMUL_MODE_GATHER, scatter = op.moe_mode == CUDNN_MOE_GROUPED_MATMUL_MODE_SCATTER;
+  const std::vector<double>* idx = op.role[kTokenIndex] >= 0 ? in[op.role[kTokenIndex]] : nullptr;
+  const std::vector<double>* ks = op.role[kTokenKs] >= 0 ? in[op.role[kTokenKs]] : nullptr;
+  const int64_t routed = gather ? static_cast<int64_t>(idx->size()) : Tk.dims[1];
+  const bool tf = Tk.type == CUDNN_DATA_FLOAT;
+  y->assign(static_cast<size_t>(M * N), 0.0);
+  if (scatter) {
+    void* p = op.out.is_virtual ? nullptr : ptr_of(op.out.uid);
+    if (p && !vc::read(Y, p, y)) return CUDNN_STATUS_EXECUTION_FAILED;
+  }
+  const int64_t groups = static_cast<int64_t>(off.size());
+  int64_t cursor = 0;
+  auto clampi = [&](double v) { return static_cast<int64_t>(std::max(0.0, std::min(static_cast<double>(routed), v))); };
+  for (int64_t g = 0; g < groups; ++g) {
+    const int64_t start = std::max(cursor, g == 0 ? int64_t{0} : clampi(off[static_cast<size_t>(g)]));
+    const int64_t end = g + 1 < groups ? clampi(off[static_cast<size_t>(g + 1)]) : routed;
+    if (end <= start) continue;
+    cursor = end;
+    const int64_t e = g % E;
+    for (int64_t i = start; i < end; ++i) {
+      int64_t src = i, dst = i;
+      if (gather) {
+        src = static_cast<int64_t>((*idx)[static_cast<size_t>(i)]);
+        // An index outside the tokens makes the card's kernel read outside
+        // them (a fault there): refused here.
+        if (src < 0 || src >= Tk.dims[1]) return refuse(fn, "MoE grouped matmul: a token index is outside the token tensor");
+      } else if (scatter) {
+        dst = static_cast<int64_t>((*idx)[static_cast<size_t>(i)]) * op.top_k + static_cast<int64_t>((*ks)[static_cast<size_t>(i)]);
+        // A row that lands outside the output is dropped (measured).
+        if (dst < 0 || dst >= M || (*idx)[static_cast<size_t>(i)] < 0) continue;
+      }
+      for (int64_t n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int64_t k = 0; k < K; ++k) {
+          const double a = tok[static_cast<size_t>(src * K + k)], b = w[static_cast<size_t>((e * K + k) * N + n)];
+          acc += tf ? tf32(a) * tf32(b) : a * b;
+        }
+        (*y)[static_cast<size_t>(dst * N + n)] = acc;
+      }
+    }
+  }
   return CUDNN_STATUS_SUCCESS;
 }
 
 cudnnStatus_t Runner::run_op(const Op& op) {
+  if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
   std::vector<const std::vector<double>*> in(op.in.size());
   for (size_t i = 0; i < op.in.size(); ++i) {
     cudnnStatus_t s = input(op.in[i], &in[i]);
@@ -2305,11 +3354,29 @@ cudnnStatus_t Runner::run_op(const Op& op) {
   std::vector<double>& r = outs[0];
   double alpha = 1.0, beta = 0.0;
   switch (op.kind) {
-    case Kind::ConvFwd: vc::convolve(op.geom, vc::ConvDir::Forward, *in[0], *in[1], &r, op.acc); alpha = op.alpha, beta = op.beta; break;
-    case Kind::ConvData: vc::convolve(op.geom, vc::ConvDir::Data, *in[0], *in[1], &r, op.acc); alpha = op.alpha, beta = op.beta; break;
-    case Kind::ConvFilter: vc::convolve(op.geom, vc::ConvDir::Filter, *in[0], *in[1], &r, op.acc); alpha = op.alpha, beta = op.beta; break;
+    case Kind::ConvFwd:
+    case Kind::ConvData:
+    case Kind::ConvFilter: {
+      // The TF32 engine: FP32 operands are read as TF32 (the products are then exact in FP32; the sum is a double one here, rounded once: the card's
+      // order of the sum is not modelled, nvidia/docs/libraries.md).
+      const std::vector<double>* a = in[0];
+      const std::vector<double>* b = in[1];
+      std::vector<double> ra, rb;
+      if (op.tf32 && op.in[0].l.type == CUDNN_DATA_FLOAT && op.in[1].l.type == CUDNN_DATA_FLOAT) {
+        ra.resize(a->size());
+        rb.resize(b->size());
+        for (size_t i = 0; i < a->size(); ++i) ra[i] = tf32((*a)[i]);
+        for (size_t i = 0; i < b->size(); ++i) rb[i] = tf32((*b)[i]);
+        a = &ra;
+        b = &rb;
+      }
+      const vc::ConvDir dir = op.kind == Kind::ConvFwd ? vc::ConvDir::Forward : op.kind == Kind::ConvData ? vc::ConvDir::Data : vc::ConvDir::Filter;
+      vc::convolve(op.geom, dir, *a, *b, &r, op.acc);
+      alpha = op.alpha, beta = op.beta;
+      break;
+    }
     case Kind::Matmul: run_matmul(op, in, &r); break;
-    case Kind::Reduction: run_reduction(op, *in[0], &r); break;
+    case Kind::Reduction: run_reduction(op, *in[0], &r); alpha = op.alpha; break;
     case Kind::PoolFwd:
     case Kind::PoolBwd:
       run_pool(op, in, &outs);
@@ -2317,7 +3384,38 @@ cudnnStatus_t Runner::run_op(const Op& op) {
       break;
     case Kind::Concat: run_concat(op, in, &r); break;
     case Kind::NormFwd:
-    case Kind::NormBwd: run_norm(op, in, &outs); break;
+    case Kind::NormBwd: {
+      Exchange exchange;
+      std::string why;
+      std::vector<uintptr_t> group;  // outlives the exchange that refers to it
+      if (!op.peers.empty()) {
+        for (int64_t uid : op.peers) {
+          void* p = ptr_of(uid);
+          if (!p) return refuse(fn, "no data pointer for peer statistics tensor " + std::to_string(uid));
+          group.push_back(reinterpret_cast<uintptr_t>(p));
+        }
+        std::sort(group.begin(), group.end());
+        if (std::adjacent_find(group.begin(), group.end()) != group.end())
+          return vc::fail(CUDNN_STATUS_BAD_PARAM, fn, "multi-GPU normalization: two peer statistics tensors are one buffer");
+        // Peers in other processes: every tensor is memory shared through a file.
+        std::vector<std::string> ids;
+        for (uintptr_t a : group) ids.push_back(shared_identity(a));
+        const bool across = std::none_of(ids.begin(), ids.end(), [](const std::string& i) { return i.empty(); });
+        if (across) {
+          std::sort(ids.begin(), ids.end());
+          if (std::adjacent_find(ids.begin(), ids.end()) != ids.end())
+            return vc::fail(CUDNN_STATUS_BAD_PARAM, fn, "multi-GPU normalization: two peer statistics tensors are one buffer");
+          exchange = [ids, &why](std::vector<double>* v) { return peer_exchange_files(ids, v, &why); };
+        } else {
+          exchange = [&group, &why](std::vector<double>* v) { return peer_exchange(group, v, &why); };
+        }
+      }
+      if (!run_norm(op, in, &outs, exchange)) {
+        if (!vc::quiet()) std::fprintf(stderr, "[vgpu] %s: %s\n", fn, why.c_str());
+        return vc::fail(CUDNN_STATUS_EXECUTION_FAILED, fn, why);
+      }
+      break;
+    }
     case Kind::Reshape: {
       const std::vector<double>*xr = nullptr, *yr = nullptr;
       for (auto [t, o] : {std::pair<const GTensor*, const std::vector<double>**>{&op.in[0], &xr}, {&op.out, &yr}})
@@ -2335,6 +3433,13 @@ cudnnStatus_t Runner::run_op(const Op& op) {
     case Kind::Softmax: run_softmax(op, in, &outs); break;
     case Kind::BandMask: run_bandmask(op, in, &r); break;
     case Kind::PagedLoad: run_paged_load(op, in, &r); break;
+    case Kind::Rope: run_rope(op, in, &r); break;
+    case Kind::MoeFwd: {
+      cudnnStatus_t s = run_moe(op, in, &r);
+      if (s != CUDNN_STATUS_SUCCESS) return s;
+      break;
+    }
+    case Kind::NoEngine: break;
     case Kind::SdpaFwd:
     case Kind::SdpaBwd: {
       cudnnStatus_t s = run_sdpa(op, in, &outs);
@@ -2347,18 +3452,27 @@ cudnnStatus_t Runner::run_op(const Op& op) {
       std::vector<std::vector<size_t>> bi;
       for (const GTensor& t : op.in) bi.push_back(broadcast_index(t.l, Y));
       const bool backward = arity(op.pw) == Arity::Backward;
-      int64_t at[vc::kMaxRank] = {};
-      for (size_t i = 0; i < r.size(); ++i) {
-        // Backward modes: in = {dy, x}; the others: {x, b, t}.
-        const double x = backward ? (*in[1])[bi[1][i]] : op.alpha * (*in[0])[bi[0][i]];
-        const double b = backward ? (*in[0])[bi[0][i]] : in.size() > 1 ? op.alpha2 * (*in[1])[bi[1][i]] : 0.0;
-        const double t = in.size() > 2 ? (*in[2])[bi[2][i]] : 0.0;
-        r[i] = pointwise(op, x, b, t, op.axis >= 0 && op.axis < Y.rank ? at[op.axis] : 0);
+      // The elements are independent: pieces of them go to the host's threads, each starting from its first element's
+      // multi-index (the position along op.axis is what some modes read).
+      vgpu::hostpar::for_range(r.size(), 40, [&](size_t pb, size_t pe) {
+        int64_t at[vc::kMaxRank] = {};
+        size_t rest = pb;
         for (int d = Y.rank; d-- > 0;) {
-          if (++at[d] < Y.dims[d]) break;
-          at[d] = 0;
+          at[d] = static_cast<int64_t>(rest % static_cast<size_t>(Y.dims[d]));
+          rest /= static_cast<size_t>(Y.dims[d]);
         }
-      }
+        for (size_t i = pb; i < pe; ++i) {
+          // Backward modes: in = {dy, x}; the others: {x, b, t}.
+          const double x = backward ? (*in[1])[bi[1][i]] : op.alpha * (*in[0])[bi[0][i]];
+          const double b = backward ? (*in[0])[bi[0][i]] : in.size() > 1 ? op.alpha2 * (*in[1])[bi[1][i]] : 0.0;
+          const double t = in.size() > 2 ? (*in[2])[bi[2][i]] : 0.0;
+          r[i] = pointwise(op, x, b, t, op.axis >= 0 && op.axis < Y.rank ? at[op.axis] : 0);
+          for (int d = Y.rank; d-- > 0;) {
+            if (++at[d] < Y.dims[d]) break;
+            at[d] = 0;
+          }
+        }
+      });
       break;
     }
   }
@@ -2378,15 +3492,33 @@ cudnnStatus_t execute_graph(cudnnHandle_t handle, const std::vector<Op>& order, 
   return runner.run(order);
 }
 
+// Engine global index 1 is the TF32 one (numerical note CUDNN_NUMERICAL_NOTE_TENSOR_CORE, the only note the A10G's TF32 engines carry; cuDNN 9 has no TF32 note): a card with TF32 tensor cores (compute capability 8.0 and later) runs a
+// convolution of FP32 tensors with the inputs read as TF32, and cuDNN offers that engine next to the plain FP32 one (index 0), the TF32 one first as its
+// heuristics rank it. PyTorch picks by torch.backends.cudnn.allow_tf32 (True by default): it drops the engines that note TF32 when it is False.
+// Whether the card's own engine also exists for a graph is not asked here: this one is offered whenever the graph has a FP32 convolution and the card has
+// TF32 (nvidia/docs/libraries.md, issue #739; the sum order inside it is not the card's).
+constexpr int64_t kTf32Engine = 1;
+bool graph_has_tf32_conv(const Desc* graph) {
+  if (!vc::conv_tf32_available()) return false;
+  std::vector<Op> order;
+  std::string why;
+  if (!schedule(graph, &order, &why)) return false;
+  for (const Op& o : order)
+    if ((o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter) && o.in.size() >= 2 && o.in[0].l.type == CUDNN_DATA_FLOAT &&
+        o.in[1].l.type == CUDNN_DATA_FLOAT && vc::conv_tf32_eligible(o.geom))
+      return true;
+  return false;
+}
+
+// The engines of a graph: the plain one, global index 0, and the TF32 one (above).
 // The one engine: global index 0, for the graph it was made for, owned (with
 // its own copy of the graph) by `owner`.
-Desc* make_engine(Desc* owner, const Desc* graph) {
+Desc* make_engine(Desc* owner, const Desc* graph, int64_t index = 0) {
   auto e = std::make_unique<Desc>();
   e->type = CUDNN_BACKEND_ENGINE_DESCRIPTOR;
   e->owned.push_back(clone(graph));
   Desc* g = e->owned.back().get();
   e->set(CUDNN_ATTR_ENGINE_OPERATION_GRAPH, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &g);
-  const int64_t index = 0;
   e->set(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, CUDNN_TYPE_INT64, 1, &index);
   e->finalized = true;
   Desc* raw = e.get();
@@ -2496,6 +3628,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
       {
         std::string why;
         if (!runnable(d->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH), &why)) return refuse("cudnnBackendFinalize(engine)", why);
+        if (const std::string gap = engine_gap(d->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)); !gap.empty())
+          return refuse("cudnnBackendFinalize(engine)", "this engine does not support the operation graph: " + gap);
       }
       break;
     case CUDNN_BACKEND_ENGINECFG_DESCRIPTOR:
@@ -2508,6 +3642,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
       const Desc* cfg = d->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
       const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
       if (!eng || !eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
+      if (const std::string gap = plan_gap(eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)); !gap.empty())
+        return refuse("cudnnBackendFinalize(execution plan)", "no plan can be built for this graph: " + gap);
       break;
     }
     case CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR:
@@ -2529,6 +3665,12 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
     case CUDNN_BACKEND_OPERATION_SOFTMAX_DESCRIPTOR:
     case CUDNN_BACKEND_OPERATION_DIAGONAL_BAND_MASK_DESCRIPTOR:
     case CUDNN_BACKEND_OPERATION_PAGED_CACHE_LOAD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_ROPE_FWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_ROPE_BWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_MOE_GROUPED_MATMUL_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_MOE_GROUPED_MATMUL_BWD_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_EXPAND_BAND_MATRIX_DESCRIPTOR:
+    case CUDNN_BACKEND_OPERATION_CONTRACT_BAND_MATRIX_DESCRIPTOR:
     case CUDNN_BACKEND_OPERATION_SDPA_FWD_DESCRIPTOR:
     case CUDNN_BACKEND_OPERATION_SDPA_BWD_DESCRIPTOR: {
       // Shapes that do not fit are the caller's error; a setting this
@@ -2640,7 +3782,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
     // What this library computes rather than stores.
     case CUDNN_ATTR_OPERATIONGRAPH_ENGINE_GLOBAL_COUNT: {
       std::string why;
-      return give_i64(runnable(d, &why) ? 1 : 0);
+      if (!(runnable(d, &why) && engine_gap(d).empty())) return give_i64(0);
+      return give_i64(graph_has_tf32_conv(d) ? 2 : 1);
     }
     case CUDNN_ATTR_ENGINEHEUR_RESULTS: {
       // One configuration: engine 0, no knobs. The caller made the ENGINECFG
@@ -2651,15 +3794,30 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
         if (trace()) std::fprintf(stderr, "[vgpu][trace] engine heuristics: no engine: %s\n", why.c_str());
         return give_none();
       }
-      if (count) *count = 1;
-      if (requested >= 1 && values) {
+      // A valid graph no engine of the card offers: no configuration, as
+      // cuDNN's own filter of its heuristics' candidates leaves none (its
+      // support checks' reasons are the last error's text, which
+      // cudnn-frontend puts in "No valid engine configs for ...").
+      if (const std::string gap = engine_gap(graph); !gap.empty()) {
+        if (trace()) std::fprintf(stderr, "[vgpu][trace] engine heuristics: no engine: %s\n", gap.c_str());
+        vgpu_cudnn::set_last_error("Warning: No viable engine configs among (0) heuristics result(s). \nWarning: " + gap);
+        return give_none();
+      }
+      // The TF32 engine first (as the card's heuristics rank it), then the plain one; one configuration where the graph has no TF32 convolution.
+      std::vector<int64_t> indices;
+      if (graph_has_tf32_conv(graph)) indices.push_back(kTf32Engine);
+      indices.push_back(0);
+      // With a result array the count is what was written, never more than was asked for (PyTorch's cudnn-frontend asks for one result and sizes its
+      // list by the count: two for one asked left an empty entry and the convolution crashed). Without an array it is how many there are.
+      if (count) *count = values ? std::min<int64_t>(requested, static_cast<int64_t>(indices.size())) : static_cast<int64_t>(indices.size());
+      for (int64_t i = 0; i < requested && i < static_cast<int64_t>(indices.size()) && values; ++i) {
         Desc* cfg = nullptr;
-        std::memcpy(&cfg, values, sizeof(void*));
+        std::memcpy(&cfg, static_cast<char*>(values) + i * sizeof(void*), sizeof(void*));
         if (!live(cfg)) return CUDNN_STATUS_BAD_PARAM;
         cfg->type = CUDNN_BACKEND_ENGINECFG_DESCRIPTOR;
         cfg->attrs.clear();
         cfg->owned.clear();
-        Desc* engine = make_engine(cfg, graph);
+        Desc* engine = make_engine(cfg, graph, indices[static_cast<size_t>(i)]);
         cfg->set(CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine);
         cfg->finalized = true;
       }
@@ -2697,8 +3855,19 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
       return give_i64(0);  // computed on the host: no workspace
     // Engine 0 has no knobs, numerical notes or behaviour notes to report,
     // and a plan computes no intermediates.
-    case CUDNN_ATTR_ENGINE_KNOB_INFO:
     case CUDNN_ATTR_ENGINE_NUMERICAL_NOTE:
+      if (d->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine) {
+        // The TF32 engine says so (as the A10G's do: note 0, TENSOR_CORE), and PyTorch's allow_tf32 = False filters on it.
+        if (count) *count = 1;
+        if (requested >= 1 && values) {
+          const cudnnBackendNumericalNote_t note = CUDNN_NUMERICAL_NOTE_TENSOR_CORE;
+          std::memcpy(values, &note, sizeof note);
+        }
+        return CUDNN_STATUS_SUCCESS;
+      }
+      if (!d->get(name)) return give_none();
+      break;
+    case CUDNN_ATTR_ENGINE_KNOB_INFO:
     case CUDNN_ATTR_ENGINE_BEHAVIOR_NOTE:
     case CUDNN_ATTR_ENGINE_LAYOUT_INFO:
     case CUDNN_ATTR_ENGINECFG_KNOB_CHOICES:
@@ -2748,28 +3917,64 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
   return CUDNN_STATUS_SUCCESS;
 }
 
-VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
-                                             cudnnBackendDescriptor_t pack) {
-  if (!live(plan) || !live(pack)) return CUDNN_STATUS_BAD_PARAM;
-  const auto* p = reinterpret_cast<const Desc*>(plan);
-  const auto* v = reinterpret_cast<const Desc*>(pack);
+namespace {
+
+// Checks a plan and its variant pack, and gives the operations to run and the
+// device pointers the pack names.
+cudnnStatus_t prepare_plan(const Desc* p, const Desc* v, std::vector<Op>* order, std::map<int64_t, void*>* ptrs) {
   if (!p->finalized || !v->finalized) return CUDNN_STATUS_BAD_PARAM;
   const Desc* cfg = p->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
   const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
   const Desc* graph = eng ? eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH) : nullptr;
   if (!graph) return CUDNN_STATUS_BAD_PARAM;
   std::string why;
-  std::vector<Op> order;
-  if (!schedule(graph, &order, &why)) return refuse("cudnnBackendExecute", why);
+  if (!schedule(graph, order, &why)) return refuse("cudnnBackendExecute", why);
+  if (eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine && vc::conv_tf32_available())
+    for (Op& o : *order)
+      if (o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter) o.tf32 = vc::conv_tf32_eligible(o.geom);
+  if (const std::string gap = engine_gap(graph); !gap.empty()) return refuse("cudnnBackendExecute", "no engine for this graph: " + gap);
   // The variant pack: unique ids and the device pointers that go with them.
   const std::vector<int64_t> uids = v->i64s(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS);
   const Attr* ptr_attr = v->get(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS);
   if (!ptr_attr || static_cast<size_t>(ptr_attr->count) != uids.size()) return CUDNN_STATUS_BAD_PARAM;
-  std::map<int64_t, void*> ptrs;
   for (size_t i = 0; i < uids.size(); ++i) {
     void* ptr = nullptr;
     std::memcpy(&ptr, ptr_attr->bytes.data() + i * sizeof(void*), sizeof(void*));
-    ptrs[uids[i]] = ptr;
+    (*ptrs)[uids[i]] = ptr;
+  }
+  return CUDNN_STATUS_SUCCESS;
+}
+
+}  // namespace
+
+VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
+                                             cudnnBackendDescriptor_t pack) {
+  if (!live(plan) || !live(pack)) return CUDNN_STATUS_BAD_PARAM;
+  const auto* p = reinterpret_cast<const Desc*>(plan);
+  const auto* v = reinterpret_cast<const Desc*>(pack);
+  std::vector<Op> order;
+  std::map<int64_t, void*> ptrs;
+  if (const cudnnStatus_t st = prepare_plan(p, v, &order, &ptrs); st != CUDNN_STATUS_SUCCESS) return st;
+  // Inside a captured region the plan is recorded, not run: it executes at each
+  // launch of the graph, over what the graph's kernels have produced by then
+  // (computing now would read operands that do not exist yet, and the
+  // synchronization it begins with is not allowed on a capturing stream). The
+  // plan and the pack are copied, because the caller may destroy both once the
+  // capture is over; the device pointers in the pack are read at launch.
+  cudaStream_t stream = nullptr;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudnnGetStream(handle, &stream) == CUDNN_STATUS_SUCCESS && stream &&
+      cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+    std::shared_ptr<Desc> plan_copy = clone(p), pack_copy = clone(v);
+    if (vgpu_record_host_op_if_capturing(stream, [plan_copy, pack_copy, stream] {
+          std::vector<Op> ops;
+          std::map<int64_t, void*> device_ptrs;
+          if (prepare_plan(plan_copy.get(), pack_copy.get(), &ops, &device_ptrs) != CUDNN_STATUS_SUCCESS) return;
+          cudaStreamSynchronize(stream);
+          Runner runner(nullptr, device_ptrs);
+          runner.run(ops);
+        }))
+      return CUDNN_STATUS_SUCCESS;
   }
   return execute_graph(handle, order, ptrs);
 }

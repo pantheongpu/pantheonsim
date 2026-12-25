@@ -5,6 +5,7 @@
 // (nvidia/tests/data/sass/, test_sass_decode).
 #include "vgpu/sass/sass.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -611,6 +612,70 @@ void dec_fadd(Instr& ins, const Word& w) {
   float_srcs(ins, w);
 }
 
+// ---- sm_100's packed fp32: FFMA2, FMUL2, FADD2 -----------------------------------
+//
+// Low nine bits 0x49, 0x4a, 0x4b with the ALU operand forms in bits 9-11 (registers, an immediate, a uniform register; the
+// constant-bank forms are not ones ptxas emits, and nvdisasm refuses them). Every operand is a register pair (R14 is
+// R14:R15), the destination too; the lower half of each is the first lane. Fields beyond FFMA/FMUL/FADD's (written down in
+// docs/perf-design/round10-ffma2.md, from nvdisasm's own output for flipped bits):
+//   rounding 78-79 as FFMA's; 80 .FTZ; 76 .FMZ (FFMA2, FMUL2); both is nvdisasm's ".INVALID3"
+//   |.| and -: a at 73 and 72, the operand in the register field at 64 at 74 and 75, any other operand (the field at 32, a
+//   uniform register) at 62 and 63
+//   per operand (a, b, c; FADD2's second operand is "c" for all of these): bit 81/87/84 .F32x2.LO_HI (the halves swapped),
+//   82/88/85 .F32 (one 32-bit register for both halves), neither .F32x2.HI_LO, both ".INVALID3"; and .NP at 83/-/86:
+//   the sign change of the second lane is the opposite of the first's (its - flipped), |.| unchanged
+// The swizzle applies first, then |.| and - (and .NP) on the lanes that come out. An immediate is one float for both lanes.
+void dec_f32x2(Instr& ins, const Word& w) {
+  const unsigned k = static_cast<unsigned>(w.field(0, 9));
+  const bool fma = k == 0x49, add = k == 0x4b;
+  ins.op = fma ? Op::FFMA2 : add ? Op::FADD2 : Op::FMUL2;
+  ins.mnemonic = fma ? "FFMA2" : add ? "FADD2" : "FMUL2";
+  const bool ftz = w.bit(80), fmz = !add && w.bit(76);
+  const unsigned rnd = static_cast<unsigned>(w.field(78, 2));
+  if (ftz && fmz) ins.mods.push_back("INVALID3");
+  else if (ftz) ins.mods.push_back("FTZ");
+  else if (fmz) ins.mods.push_back("FMZ");
+  if (rnd) ins.mods.push_back(kRnd[rnd]);
+  ins.f[0] = rnd;
+  ins.f[1] = ftz;
+  ins.f[2] = fmz;
+  uint32_t refuse = fmz;   // f[4]: a form whose meaning is not known stays with the PTX engine (runs_instr)
+  Operand d = dst_reg(w, false, ins.sm);
+  d.width = 2;
+  ins.dst.push_back(d);
+  if (fma) {
+    alu3(ins, w, kFloat);
+  } else {
+    alu2(ins, w, kFloat);
+    // Like FADD, FADD2's second operand takes the third operand's place for reuse.
+    if (add && ins.src[1].kind == Kind::Reg) ins.src[1].reuse = reuse(w, 2);
+  }
+  float_srcs(ins, w);
+  static const unsigned kLoHi[3] = {81, 87, 84}, kF32[3] = {82, 88, 85}, kNp[3] = {83, 0, 86};
+  uint32_t modes = 0;
+  for (size_t i = 0; i < ins.src.size(); ++i) {
+    Operand& o = ins.src[i];
+    if (o.kind == Kind::CBank || o.kind == Kind::UCBank)
+      throw Error(Err::UnsupportedPtx, "SASS: " + ins.mnemonic + " with a constant bank operand");
+    const unsigned p = add && i == 1 ? 2 : static_cast<unsigned>(i);
+    const bool lohi = w.bit(kLoHi[p]), f32 = w.bit(kF32[p]), np = kNp[p] && w.bit(kNp[p]);
+    const unsigned mode = f32 ? 2 : lohi ? 1 : 0;
+    std::string sfx = f32 && lohi ? ".INVALID3" : f32 ? ".F32" : lohi ? ".F32x2.LO_HI" : ".F32x2.HI_LO";
+    if (f32 && lohi) refuse = 1;
+    if (o.kind == Kind::FImm) {   // nvdisasm prints the float alone; ptxas sets .F32, which is all the executor knows
+      sfx.clear();
+      if (mode != 2) refuse = 1;
+    }
+    if (np) sfx += ".NP";
+    o.suffix = sfx;
+    o.bars_after = o.kind == Kind::UReg;   // |UR8.F32x2.HI_LO|, where a vector register's bars close before the swizzle
+    o.width = mode == 2 ? 1 : 2;
+    modes |= (mode | (np ? 4u : 0u)) << (4 * i);
+  }
+  ins.f[3] = modes;
+  ins.f[4] = refuse;
+}
+
 // ---- control -----------------------------------------------------------------
 
 // A relative branch target: a signed offset in bytes from the next
@@ -730,6 +795,7 @@ std::string sreg_name(unsigned idx) {
     case 0x3d: return "SR_REGALLOC";
     case 0x3f: return "SR_GLOBALERRORSTATUS";
     case 0x41: return "SR_WARPERRORSTATUS";
+    case 0x43: return "SR_VIRTUALSMID";
     case 0x50: return "SR_CLOCKLO";
     case 0x88: return "SR_CgaCtaId";   // sm_90: the block's rank in its cluster
     case 0x8a: return "SR_CgaSize";
@@ -975,8 +1041,8 @@ void one_src(Instr& ins, const Word& w, ImmStyle imm, bool uniform);
 // Packed-half ops read each source as two halves; a register source can be
 // swizzled (.H0_H0 takes the low half for both, .H1_H1 the high, .F32 reads a
 // 32-bit float). Swizzle fields: src0 74-75, the second slot 60-61, the third
-// 81-82; the third slot's abs/neg move to 83/84 for these ops. An immediate
-// holds two halves, printed as two operands, high half first.
+// 81-82 (76-77 for VHMNMX). The third slot's abs/neg move to 83/84 for these
+// ops. An immediate holds two halves, printed as two operands, high half first.
 
 // A half as nvdisasm prints it: its exact value to twenty significant digits.
 std::string half_text(uint16_t h) {
@@ -994,7 +1060,7 @@ std::string half_text(uint16_t h) {
 
 const char* const kSwz[] = {"", "F32", "H0_H0", "H1_H1"};
 
-void half_src_mods(Instr& ins, const Word& w) {
+void half_src_mods(Instr& ins, const Word& w, unsigned third_swizzle = 81) {
   for (Operand& o : ins.src) {
     switch (static_cast<Slot>(o.slot)) {
       case Slot::R24:
@@ -1012,7 +1078,7 @@ void half_src_mods(Instr& ins, const Word& w) {
       case Slot::R64:
         o.abs = w.bit(83);
         o.neg = w.bit(84);
-        if (w.field(81, 2)) o.suffix = std::string(".") + kSwz[w.field(81, 2)];
+        if (w.field(third_swizzle, 2)) o.suffix = std::string(".") + kSwz[w.field(third_swizzle, 2)];
         break;
       case Slot::Imm32: break;
     }
@@ -1093,6 +1159,44 @@ void dec_hfma2(Instr& ins, const Word& w) {
   alu3(ins, w, kUnsigned);
   half_src_mods(ins, w);
   split_half_imm(ins, w.bit(85));
+}
+
+// HMNMX2 d, a, b, p: the min (p) or max of two packed f16 (or bf16) pairs, lane by lane. .NAN returns a NaN if either input
+// is one, .XORSIGN the smaller or larger magnitude with the XOR of the inputs' signs (the operands carry |.|).
+void dec_hmnmx2(Instr& ins, const Word& w) {
+  ins.op = Op::HMNMX2;
+  ins.mnemonic = "HMNMX2";
+  if (w.bit(85)) ins.mods.push_back("BF16_V2");
+  if (w.bit(80)) ins.mods.push_back("FTZ");
+  if (w.bit(81)) ins.mods.push_back("NAN");
+  if (w.bit(82)) ins.mods.push_back("XORSIGN");
+  ins.f[0] = w.bit(85);
+  ins.f[1] = w.bit(80);
+  ins.f[2] = w.bit(81);
+  ins.f[3] = w.bit(82);
+  ins.dst.push_back(dst_reg(w, false, ins.sm));
+  alu2(ins, w, kUnsigned);
+  half_src_mods(ins, w);
+  split_half_imm(ins, w.bit(85));
+  ins.src.push_back(pred_src(w, 87, 90));
+}
+
+// Hopper's three-input packed min/max, emitted for two consecutive min or max operations.
+void dec_vhmnmx(Instr& ins, const Word& w) {
+  const unsigned form = static_cast<unsigned>(w.field(9, 3));
+  if (w.bit(82)) throw Error(Err::UnsupportedPtx, "SASS: VHMNMX.XORSIGN");  // Not emitted for a PTX min/max chain.
+  if (w.bit(78) || w.field(74, 2) == 1 || w.field(76, 2) == 1 || (form != 4 && w.field(60, 2) == 1))
+    throw Error(Err::UnsupportedPtx, "SASS: invalid VHMNMX swizzle or destination mode");
+  ins.op = Op::VHMNMX;
+  ins.mnemonic = "VHMNMX";
+  if ((ins.f[0] = w.bit(85))) ins.mods.push_back("BF16_V2");
+  if ((ins.f[1] = w.bit(80))) ins.mods.push_back("FTZ");
+  if ((ins.f[2] = w.bit(81))) ins.mods.push_back("NAN");
+  ins.dst.push_back(dst_reg(w, false, ins.sm));
+  alu3(ins, w, kUnsigned);
+  half_src_mods(ins, w, 76);
+  split_half_imm(ins, ins.f[0]);
+  ins.src.push_back(pred_src(w, 87, 90));
 }
 
 const char* const kFloatCmp[] = {"F",  "LT",  "EQ",  "LE",  "GT",  "NE",  "GE",  "NUM",
@@ -1224,6 +1328,15 @@ void dec_fsel(Instr& ins, const Word& w) {
   ins.src.push_back(pred_src(w, 87, 90));
 }
 
+// An f16 source's half of its register, bits 60-61 (the same field as I2F's narrow-source select): `.H1` is the high half. FRND, F2I and
+// F2F with an f16 source read the low half unless it says otherwise (an RTX 3060 converts the high half: probed with conv_forms).
+static void f16_part(Instr& ins, const Word& w, unsigned ssize) {
+  if (ssize != 1) return;
+  const unsigned part = static_cast<unsigned>(w.field(60, 2));
+  ins.f[5] = part;
+  if (part && ins.src[0].kind == Kind::Reg) ins.src[0].suffix = ".H" + std::to_string(part);
+}
+
 // FRND (0x107, 32-bit; 0x113 with a 64-bit side): round to an integral
 // value. 78-79 the rounding (none: to nearest even), 75-76 the result's
 // size and 84-85 the source's (log2 bytes), 80 FTZ.
@@ -1231,7 +1344,7 @@ void dec_frnd(Instr& ins, const Word& w) {
   ins.op = Op::FRND;
   ins.mnemonic = "FRND";
   const unsigned dsz = static_cast<unsigned>(w.field(75, 2)), ssz = static_cast<unsigned>(w.field(84, 2));
-  if (dsz == 3 && ssz == 3) ins.mods.push_back("F64");
+  if (dsz == ssz && dsz != 2) ins.mods.push_back(dsz == 3 ? "F64" : "F16");   // (nvdisasm names a same-size pair once)
   else if (dsz != 2 || ssz != 2) {
     ins.mods.push_back(dsz == 3 ? "F64" : dsz == 1 ? "F16" : "F32");
     ins.mods.push_back(ssz == 3 ? "F64" : ssz == 1 ? "F16" : "F32");
@@ -1249,6 +1362,7 @@ void dec_frnd(Instr& ins, const Word& w) {
   if (ssz == 3 && ins.src[0].kind == Kind::Reg) ins.src[0].width = 2;
   src_neg_abs(ins.src[0], w, true);
   if (ssz == 3) double_imm(ins);
+  f16_part(ins, w, ssz);
 }
 
 // FCHK: whether a / b needs the division's slow path.
@@ -1320,6 +1434,7 @@ void dec_f2i(Instr& ins, const Word& w) {
   one_src(ins, w, kFloat, false);
   src_neg_abs(ins.src[0], w, true);
   if (ssize == 3) ins.src[0].width = 2;
+  f16_part(ins, w, ssize);
 }
 
 // F2F: float (84-85) to float (75-76).
@@ -1341,6 +1456,7 @@ void dec_f2f(Instr& ins, const Word& w) {
   one_src(ins, w, kFloat, false);
   src_neg_abs(ins.src[0], w, true);
   if (ssize == 3) ins.src[0].width = 2;
+  f16_part(ins, w, ssize);
 }
 
 // I2I: saturating integer narrowing (sm_75+): 32-bit source to U8/S8/U16/S16.
@@ -1363,33 +1479,67 @@ void dec_i2i(Instr& ins, const Word& w) {
 // 1 PACK_AB_MERGE_C: the pair into c's low half, 4 UNPACK_B: b's two bytes
 // to two halves), 75 .RELU, 79-80 the rounding, 90 .SATFINITE. From sm_89
 // nvdisasm names both types.
+// The narrow formats an F2FP packs to or unpacks from, as one code: kept in
+// f[3] (packed to) or f[4] (unpacked from).
+enum : unsigned { kNarrowNone = 0, kNarrowE4M3 = 10, kNarrowE5M2, kNarrowE3M2, kNarrowE2M3, kNarrowE2M1, kNarrowUE8M0 };
+
 void dec_f2fp(Instr& ins, const Word& w) {
   ins.op = Op::F2FP;
   ins.mnemonic = "F2FP";
   static const char* const dts[] = {"F16", "BF16", "(2)", "(3)", "(4)", "TF32", "E5M2", "E4M3"};
   static const char* const sts[] = {"F32", "(1)", "E5M2", "E4M3"};
-  const unsigned dt = static_cast<unsigned>(w.field(76, 3)), st = static_cast<unsigned>(w.field(73, 2));
-  // 89: the one-operand forms (88: its source's upper half), 87: MERGE_C.
-  const unsigned mode = w.bit(89) ? 4 : w.bit(87) ? 1 : 0;
+  unsigned dt = static_cast<unsigned>(w.field(76, 3)), st = static_cast<unsigned>(w.field(73, 2));
+  // 89: the one-operand forms (88: its source's upper half). Packing to a
+  // narrow type merges into C; 85-87 say which family (4 FP8, 3 FP6, 1 FP4,
+  // 6 UE8M0) and dt which of it. Unpacking, 82-83 say the source's family
+  // (0 FP8, 1 FP6/FP4, 2 UE8M0) and st which of it.
+  const unsigned fam = static_cast<unsigned>(w.field(85, 3)), ufam = static_cast<unsigned>(w.field(82, 2));
+  // Mode 2: the one-conversion f16/bf16 form `F2FP.{RELU}{.BF16}.MERGE_C{.rnd} Rd, Rb, Rc` (bit 78 set with the family clear and a
+  // type of 4 or 5): Rb converts into the low half and Rc is the merged-in register (ptxas always gives RZ). The type's low bit
+  // says bf16, as in the two-operand form.
+  const bool merge16 = !w.bit(89) && fam == 0 && (dt == 4 || dt == 5);
+  if (merge16) dt -= 4;
+  // The two-operand f16/bf16 form's .SATFINITE is bit 77 (a type of 2 or 3: the type's bit 76 still says bf16), where the FP8 forms
+  // of sm_89 put the type's own bit; bit 90 is the sm_100 forms'. Overflow gives the largest finite value, not infinity.
+  const bool sat16 = !w.bit(89) && fam == 0 && (dt == 2 || dt == 3);
+  if (sat16) dt -= 2;
+  const unsigned mode = w.bit(89) ? 4 : fam ? 1 : merge16 ? 2 : 0;
+  const char* dname = dts[dt];
+  const char* sname = sts[st];
+  unsigned narrow = 0;
+  if (mode == 1) {
+    if (fam == 4) narrow = dt == 7 ? kNarrowE4M3 : dt == 6 ? kNarrowE5M2 : kNarrowNone;
+    else if (fam == 3) narrow = dt == 7 ? kNarrowE3M2 : dt == 6 ? kNarrowE2M3 : kNarrowNone;
+    else if (fam == 1) narrow = dt == 7 ? kNarrowE2M1 : kNarrowNone;
+    else if (fam == 6) narrow = dt == 6 ? kNarrowUE8M0 : kNarrowNone;
+    static const char* const nn[] = {"E4M3", "E5M2", "E3M2", "E2M3", "E2M1", "E8"};
+    if (narrow) dname = nn[narrow - kNarrowE4M3];
+  } else if (mode == 4 && st != 0) {
+    if (ufam == 0) narrow = st == 3 ? kNarrowE4M3 : st == 2 ? kNarrowE5M2 : kNarrowNone;
+    else if (ufam == 1) narrow = st == 3 ? kNarrowE3M2 : st == 2 ? kNarrowE2M3 : kNarrowE2M1;
+    else if (ufam == 2) narrow = st == 3 ? kNarrowUE8M0 : kNarrowNone;
+    static const char* const nn[] = {"E4M3", "E5M2", "E3M2", "E2M3", "E2M1", "E8"};
+    if (narrow) sname = nn[narrow - kNarrowE4M3];
+  }
+  if (w.bit(90) || sat16) ins.mods.push_back("SATFINITE");
   if (w.bit(75)) ins.mods.push_back("RELU");   // negatives become zero
-  if (w.bit(90)) ins.mods.push_back("SATFINITE");
   if (ins.sm >= 89) {
-    ins.mods.push_back(dts[dt]);
-    ins.mods.push_back(sts[st]);
+    ins.mods.push_back(dname);
+    ins.mods.push_back(sname);
   } else if (dt != 0) {
-    ins.mods.push_back(dts[dt]);
+    ins.mods.push_back(dname);
   }
   // Form 4 is one operand: b packed from F32 (PACK_B: tf32), else unpacked.
-  ins.mods.push_back(mode == 4 ? (st == 0 ? "PACK_B" : "UNPACK_B") : mode == 1 ? "PACK_AB_MERGE_C" : "PACK_AB");
+  ins.mods.push_back(mode == 4 ? (st == 0 ? "PACK_B" : "UNPACK_B") : mode == 2 ? "MERGE_C" : mode == 1 ? "PACK_AB_MERGE_C" : "PACK_AB");
   const unsigned rnd = static_cast<unsigned>(w.field(79, 2));
   if (rnd) ins.mods.push_back(kRnd[rnd]);
   ins.f[0] = dt == 1;
   ins.f[1] = rnd;
   ins.f[2] = w.bit(75);
-  ins.f[3] = dt;
-  ins.f[4] = st;
+  ins.f[3] = mode == 1 && narrow ? narrow : dt;
+  ins.f[4] = mode == 4 && narrow ? narrow : st;
   ins.f[5] = mode;
-  ins.f[6] = w.bit(90);
+  ins.f[6] = w.bit(90) || sat16;
   ins.dst.push_back(dst_reg(w, false, ins.sm));
   if (mode == 4) {
     one_src(ins, w, kUnsigned, false);
@@ -1397,7 +1547,8 @@ void dec_f2fp(Instr& ins, const Word& w) {
     ins.f[7] = w.bit(88);
   } else {
     alu2(ins, w, kFloat);
-    if (mode == 1) ins.src.push_back(R(static_cast<unsigned>(w.field(64, 8))));
+    if (mode == 2) ins.src.erase(ins.src.begin());   // the converted source is the second field; the first is unused
+    if (mode == 1 || mode == 2) ins.src.push_back(R(static_cast<unsigned>(w.field(64, 8))));
   }
 }
 
@@ -1685,22 +1836,33 @@ void dec_plop3_sign(Instr& ins, const Word& w) {
 void dec_viadd(Instr& ins, const Word& w) {
   ins.op = Op::VIADD;
   ins.mnemonic = "VIADD";
-  // sm_120: 74-75 the lanes (1 S32, 2 U8x4), 80 saturating (.ISAT).
+  // sm_120: 73-75 the lanes -- 0 U32 (nothing printed), 1 .16x2 (unsigned), 2 .S32, 3 .S16x2, 4 .U8x4,
+  // 5 .S8x4 -- 80 saturating (.ISAT), 72 the first source negated (the second's is 63's).
   const unsigned lanes = static_cast<unsigned>(w.field(74, 2));
-  if (lanes == 1) ins.mods.push_back("S32");
-  if (lanes == 2) ins.mods.push_back(w.bit(73) ? "S8x4" : "U8x4");
+  const unsigned mode = static_cast<unsigned>(w.field(73, 3));
+  static const char* const kModes[] = {"", "16x2", "S32", "S16x2", "U8x4", "S8x4", "(6)", "(7)"};
+  if (ins.sm >= 120 && *kModes[mode]) ins.mods.push_back(kModes[mode]);
+  else if (ins.sm < 120) {   // before sm_120: S32, the byte forms and (add.u16x2 / add.s16x2) .16x2
+    if (lanes == 1) ins.mods.push_back("S32");
+    if (lanes == 2) ins.mods.push_back(w.bit(73) ? "S8x4" : "U8x4");
+    if (lanes == 0 && w.bit(73)) ins.mods.push_back("16x2");
+  }
   if (w.bit(80)) ins.mods.push_back("ISAT");
   ins.f[0] = lanes;
   ins.f[1] = w.bit(80);
+  ins.f[2] = ins.sm >= 120 ? mode : (lanes == 1 ? 2 : lanes == 2 ? 4 + w.bit(73) : lanes == 0 && w.bit(73) ? 1 : 0);
   ins.dst.push_back(dst_reg(w, false, ins.sm));
   alu2(ins, w, kUnsigned);
   int_neg(ins.src[1], w);
+  if (ins.sm >= 120 && w.bit(72)) ins.src[0].neg = true;
 }
 
 void dec_vimnmx(Instr& ins, const Word& w, int nsrc, bool add) {
   ins.op = add ? Op::VIADDMNMX : nsrc == 3 ? Op::VIMNMX3 : Op::VIMNMX;
   ins.mnemonic = add ? "VIADDMNMX" : nsrc == 3 ? "VIMNMX3" : "VIMNMX";
-  const bool s16x2 = !add && w.bit(73);   // per 16-bit half
+  // Per 16-bit half: VIMNMX, VIMNMX3 and, with the add first, VIADDMNMX (__viaddmax_s16x2,
+  // __viaddmin_u16x2 ...; nvdisasm prints VIADDMNMX.S16x2[.RELU] and VIADDMNMX.U16x2).
+  const bool s16x2 = w.bit(73);
   const bool u8x4 = !add && w.bit(74);    // per byte (sm_120)
   if (s16x2) ins.mods.push_back(w.bit(72) ? "S16x2" : "U16x2");
   else if (u8x4) ins.mods.push_back(w.bit(72) ? "S8x4" : "U8x4");
@@ -1712,6 +1874,13 @@ void dec_vimnmx(Instr& ins, const Word& w, int nsrc, bool add) {
   ins.f[2] = w.bit(76);
   ins.dst.push_back(dst_reg(w, false, ins.sm));
   if (ins.sm >= 100 && ins.sm < 120 && !add && nsrc == 2) {   // sm_100 prints two predicate results (PT so far)
+    ins.dst.push_back(P(static_cast<unsigned>(w.field(81, 3))));
+    ins.dst.push_back(P(static_cast<unsigned>(w.field(84, 3))));
+  } else if (ins.sm >= 90 && ins.sm < 100 && s16x2 && !add && nsrc == 2 &&
+             (w.field(81, 3) != 7 || w.field(84, 3) != 7)) {
+    // sm_90: the packed min/max also says, per half, which operand it chose -- true for the low half in the
+    // first predicate, the high half in the second: a >= b for a maximum, a <= b for a minimum. This is what
+    // __vibmax_s16x2 and __vibmin_u16x2 return through their pred_lo and pred_hi. PT discards one.
     ins.dst.push_back(P(static_cast<unsigned>(w.field(81, 3))));
     ins.dst.push_back(P(static_cast<unsigned>(w.field(84, 3))));
   }
@@ -1738,9 +1907,11 @@ void dec_p2r(Instr& ins, const Word& w) {
 void dec_r2p(Instr& ins, const Word& w) {
   ins.op = Op::R2P;
   ins.mnemonic = "R2P";
-  // Which byte of the register: 72-73, printed as a modifier; Turing keeps
-  // it at 76-77 and prints it on the register.
-  const unsigned byte = static_cast<unsigned>(ins.sm < 80 ? w.field(76, 2) : w.field(72, 2));
+  // Which byte of the register: bits 76-77 on every architecture (ptxas's R2P PR, R5.B1 / .B2 / .B3 for the
+  // second to fourth byte of a loop counter's bits, which a fully unrolled shift-and-test loop makes: 0x...1000,
+  // 0x...2000, 0x...3000 in the high word of an sm_86 cubin). Printed as a modifier from Ampere on; Turing
+  // prints it on the register. It was read at 72-73 from Ampere on, so every R2P took byte 0.
+  const unsigned byte = static_cast<unsigned>(w.field(76, 2));
   if (byte && ins.sm >= 80) ins.mods.push_back("B" + std::to_string(byte));
   ins.f[0] = byte;
   ins.dst.push_back(Txt("PR"));
@@ -1802,12 +1973,20 @@ void dec_mufu(Instr& ins, const Word& w) {
                                     "SQRT", "TANH", "(10)", "(11)", "(12)", "(13)", "(14)", "(15)"};
   const unsigned op = static_cast<unsigned>(w.field(74, 4));
   ins.mods.push_back(ops[op]);
-  if (w.bit(73)) ins.mods.push_back("F16");
+  // The half-precision forms. Up to sm_89 bit 73 is .F16; from sm_90 bit 72 is .F16 and bit 73 is .BF16 (nvcc's EX2.F16 / TANH.F16 and
+  // EX2.BF16 / TANH.BF16 words, an H100 and cuobjdump of sm_90, sm_100, sm_120). f[1] is .F16, f[2] is .BF16.
+  const bool wide = ins.sm >= 90;
+  const bool f16 = wide ? w.bit(72) : w.bit(73);
+  const bool bf16 = wide && w.bit(73);
+  if (f16) ins.mods.push_back("F16");
+  if (bf16) ins.mods.push_back("BF16");
   ins.f[0] = op;
-  ins.f[1] = w.bit(73);
+  ins.f[1] = f16;
+  ins.f[2] = bf16;
   ins.dst.push_back(dst_reg(w, false, ins.sm));
   one_src(ins, w, kFloat, false);
   src_neg_abs(ins.src[0], w, true);
+  if (f16 || bf16) f16_part(ins, w, 1);   // a half reads the low half of the register, or the high one (.H1, bits 60-61)
   if (op == 6 || op == 7) double_imm(ins);   // an immediate is a double's high word
 }
 
@@ -1816,8 +1995,10 @@ void dec_fmnmx(Instr& ins, const Word& w) {
   ins.mnemonic = "FMNMX";
   if (w.bit(80)) ins.mods.push_back("FTZ");
   if (w.bit(81)) ins.mods.push_back("NAN");   // a NaN operand gives NaN
+  if (w.bit(82)) ins.mods.push_back("XORSIGN");   // min/max.xorsign.abs: the magnitude of the operands (they carry |.|), signed by the XOR of theirs
   ins.f[0] = w.bit(80);
   ins.f[1] = w.bit(81);
+  ins.f[2] = w.bit(82);
   ins.dst.push_back(dst_reg(w, false, ins.sm));
   alu2(ins, w, kFloat);
   float_srcs(ins, w);
@@ -1885,13 +2066,39 @@ void dec_bar(Instr& ins, const Word& w) {
   if (w.bit(80)) ins.mods.push_back("DEFER_BLOCKING");
   ins.f[0] = mode;
   ins.f[1] = red;
+  // The operand forms are four opcodes (ptxas gives the same words on every architecture from sm_80; compiled with distinct registers and
+  // read back with cuobjdump): 0xb1d an immediate barrier (54-57) and an immediate count (42-53); 0x51d a barrier in the register at 32 and an
+  // immediate count; 0x91d an immediate barrier and the count in the register at 32; 0x31d one register at 32 for both, which ptxas fills with
+  // the barrier in its low four bits and the count from bit 16 up (a `bar.sync %a, %b` with both in registers is
+  // `SHF.L R, count, 0x10; LOP3 R, R, 0xf, id, 0xf8` then BAR.SYNC R, R). f[3] says where the count comes from: 0 the instruction's own
+  // (f[2]), 1 the register in src[1], 2 the upper half of src[0]'s register.
+  const unsigned opc = static_cast<unsigned>(w.field(0, 12));
+  const unsigned count = static_cast<unsigned>(w.field(42, 12));
+  if (opc == 0x31d || opc == 0x51d || opc == 0x91d) {
+    const Operand reg = R(static_cast<unsigned>(w.field(32, 8)));
+    if (opc == 0x91d) {
+      ins.src.push_back(Imm(w.field(54, 4)));
+      ins.src.push_back(reg);
+      ins.f[3] = 1;
+    } else {
+      ins.src.push_back(reg);
+      if (opc == 0x31d) {
+        ins.src.push_back(reg);   // (printed twice: the one register is both operands)
+        ins.f[3] = 2;
+      } else {
+        if (mode == 1 || count) ins.src.push_back(Imm(count));
+        ins.f[2] = count;
+      }
+    }
+    if (mode == 2) ins.src.push_back(pred_src(w, 87, 90));
+    return;
+  }
   // The barrier: an immediate at 54-57 unless bit 90 says it is a register
   // (for .RED, bit 90 is the predicate's not).
   const bool breg = mode != 2 && w.bit(90);
   if (breg) ins.src.push_back(R(static_cast<unsigned>(w.field(24, 8))));
   else ins.src.push_back(Imm(w.field(54, 4)));
   // A thread count at 42-53 (.ARV always has one).
-  const unsigned count = static_cast<unsigned>(w.field(42, 12));
   if (mode == 1 || count) ins.src.push_back(Imm(count));
   ins.f[2] = count;
   if (mode == 2) ins.src.push_back(pred_src(w, 87, 90));
@@ -1937,6 +2144,9 @@ void dec_ret(Instr& ins, const Word& w) {
   ins.src.push_back(Txt("R" + std::to_string(r) + " " + signed_hex(static_cast<int64_t>(branch_target(w, ins.pc, ins.sm)))));
   ins.src.back().reg = r;
   ins.src.back().imm = static_cast<int64_t>(branch_target(w, ins.pc, ins.sm));
+  // Like BRA and EXIT, a condition predicate beside the guard: only the lanes where both hold return.
+  const unsigned cond = static_cast<unsigned>(w.field(87, 3));
+  if (cond != kPT || w.bit(90)) ins.src.push_back(pred_src(w, 87, 90));
 }
 
 // BRX jumps to the next instruction's address plus the register plus the
@@ -2051,30 +2261,49 @@ void dec_atom_g(Instr& ins, const Word& w, Op op, const char* name) {
 }
 
 // sm_90's float atomics, opcodes of their own: ATOM (0x9a2, generic),
-// ATOMG (0x9a3), REDG (0x9a6). 73-76 the type (9 F32, 15 F64, 0 F16x2,
-// 3 BF16x2), mapped onto the older types' numbering (BF16x2 is 7).
+// ATOMG (0x9a3), REDG (0x9a6). 73-76 the type, mapped onto the older types'
+// numbering (BF16x2 is 7), and for the vector forms (PTX .v2/.v4/.v8, checked
+// against ptxas and cuobjdump for sm_90, sm_100 and sm_120) a count of 32-bit
+// words in f[7]:
+//    0 F16x2   1 F16x4   2 F16x8   3 BF16x2   4 BF16x4   5 BF16x8
+//    9 F32    10 F32x2  11 F32x4  15 F64
+// The operation, 87-89, is 0 ADD, 2 MIN, 4 MAX here, not the integer atomics'
+// numbering (MIN and MAX exist only for the half types, and only as vectors).
 void dec_atom_f(Instr& ins, const Word& w, Op op, const char* name) {
   ins.op = op;
   ins.mnemonic = name;
   const bool red = op == Op::RED;
   if (w.bit(72)) ins.mods.push_back("E");
-  const unsigned aop = static_cast<unsigned>(w.field(87, 3));   // 90 is something else from sm_100
-  ins.mods.push_back(kAtomOp[aop]);
-  unsigned t;
+  unsigned aop = static_cast<unsigned>(w.field(87, 3));   // 90 is something else from sm_100
+  switch (aop) {
+    case 0: ins.mods.push_back("ADD"); break;
+    case 2: ins.mods.push_back("MIN"); aop = 1; break;
+    case 4: ins.mods.push_back("MAX"); aop = 2; break;
+    default: throw Error(Err::UnsupportedPtx, "SASS: float atomic operation " + std::to_string(aop));
+  }
+  unsigned t, words = 1;
   const char* tname;
   switch (w.field(73, 4)) {
     case 9: t = 3; tname = "F32.FTZ.RN"; break;
+    case 10: t = 3; words = 2; tname = "F32x2.FTZ.RN"; break;
+    case 11: t = 3; words = 4; tname = "F32x4.FTZ.RN"; break;
     case 15: t = 6; tname = "F64.RN"; break;
     case 0: t = 4; tname = "F16x2.RN"; break;
+    case 1: t = 4; words = 2; tname = "F16x4.RN"; break;
+    case 2: t = 4; words = 4; tname = "F16x8.RN"; break;
     case 3: t = 7; tname = "BF16x2.RN"; break;
+    case 4: t = 7; words = 2; tname = "BF16x4.RN"; break;
+    case 5: t = 7; words = 4; tname = "BF16x8.RN"; break;
     default: throw Error(Err::UnsupportedPtx, "SASS: float atomic type " + std::to_string(w.field(73, 4)));
   }
+  if (aop != 0 && t != 4 && t != 7) throw Error(Err::UnsupportedPtx, "SASS: float atomic MIN/MAX on " + std::string(tname));
   ins.mods.push_back(tname);
   mem_order_mods(ins, w);
   evict_mods(ins, w);
   ins.f[0] = aop;
   ins.f[4] = t;
-  const unsigned width = t == 6 ? 2 : 1;
+  ins.f[7] = words > 1 ? words : 0;
+  const unsigned width = t == 6 ? 2 : words;
   if (!red) {
     ins.dst.push_back(P(static_cast<unsigned>(w.field(81, 3))));
     ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8)), width));
@@ -2190,6 +2419,8 @@ void tex_object(Instr& ins, const Word& w) {
 }
 
 void tex_common(Instr& ins, const Word& w, bool with_mask) {
+  // 81-83: the predicate the fetch sets when the texel is resident (PT: none), printed first.
+  if (w.field(81, 3) != 7) ins.dst.push_back(P(static_cast<unsigned>(w.field(81, 3))));
   ins.dst.push_back(R(static_cast<unsigned>(w.field(64, 8))));
   ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8))));
   ins.src.push_back(R(static_cast<unsigned>(w.field(24, 8))));
@@ -2213,13 +2444,46 @@ unsigned tex_lod(const Instr& ins, const Word& w) {
   return static_cast<unsigned>(w.field(87, 3));
 }
 
+// The offset and depth-compare flags every fetch shares: AOFFI (offsets
+// packed into a register after the LOD, four bits an axis) or PTP (per-texel
+// offsets, tld4 only) -- sm_100 puts the mode in 56-57, earlier parts in
+// 76-77 -- and DC (a depth reference in the register after them).
+void tex_flags(Instr& ins, const Word& w) {
+  unsigned mode = 0;   // 0 none, 1 AOFFI, 2 PTP
+  if (ins.sm >= 100 && ins.mnemonic != "TLD4") {
+    mode = static_cast<unsigned>(w.field(56, 2));
+  } else if (w.bit(77) && ins.mnemonic == "TLD4") {
+    mode = 2;
+  } else if (w.bit(76)) {
+    mode = 1;
+  }
+  if (mode == 1) ins.mods.push_back("AOFFI");
+  if (mode == 2) ins.mods.push_back("PTP");
+  if (w.bit(78)) ins.mods.push_back("DC");
+  ins.f[3] = mode;
+  ins.f[4] = static_cast<uint32_t>(w.bit(78));
+}
+
+// Before sm_90 a fetch can return packed halves: bit 79 asks for the texel
+// converted to f16, two a register (.F16.RN, ptxas's tex.v4.f16 and .f16x2).
+void tex_f16(Instr& ins, const Word& w) {
+  if (ins.sm < 90 && w.bit(79)) {
+    ins.mods.push_back("F16");
+    ins.mods.push_back("RN");
+    ins.f[5] = 1;
+  }
+}
+
 void dec_tex(Instr& ins, const Word& w) {
   ins.op = Op::TEX;
   ins.mnemonic = "TEX";
   if (w.bit(60)) ins.mods.push_back("SCR");
+  if (w.bit(77)) ins.mods.push_back("NDV");   // bit 77: the quad is complete (ptxas's tex.grad on 3D and cube)
+  tex_f16(ins, w);
   const unsigned lod = tex_lod(ins, w);
   if (lod) ins.mods.push_back(kLod[lod]);
   ins.f[2] = lod;
+  tex_flags(ins, w);
   tex_common(ins, w, true);
 }
 
@@ -2227,11 +2491,25 @@ void dec_tld(Instr& ins, const Word& w) {
   ins.op = Op::TLD;
   ins.mnemonic = "TLD";
   if (w.bit(60)) ins.mods.push_back("SCR");
+  tex_f16(ins, w);
   unsigned lod = tex_lod(ins, w);
   if (ins.sm >= 100 && lod == 0) lod = 1;   // a fetch's LOD is explicit: 0 reads as .LZ
   static const char* const lods[] = {"", "LZ", "(2)", "LL", "(4)", "(5)", "(6)", "(7)"};
   if (lod) ins.mods.push_back(lods[lod]);
   ins.f[2] = lod;
+  tex_flags(ins, w);
+  tex_common(ins, w, true);
+}
+
+// TXD is tex.grad (1D, 2D and their layered forms; ptxas builds 3D and cube gradient fetches out of quads of
+// TEX instead): the coordinates in the register at 24 (the layer last), the gradients in four registers from
+// the one at 32, ordered ddx.x, ddy.x, ddx.y, ddy.y (a 1D texture uses the first two). It has no LOD mode.
+void dec_txd(Instr& ins, const Word& w) {
+  ins.op = Op::TXD;
+  ins.mnemonic = "TXD";
+  if (w.bit(60)) ins.mods.push_back("SCR");
+  tex_f16(ins, w);
+  tex_flags(ins, w);
   tex_common(ins, w, true);
 }
 
@@ -2242,6 +2520,7 @@ void dec_tld4(Instr& ins, const Word& w) {
   static const char* const comps[] = {"R", "G", "B", "A"};
   ins.mods.push_back(comps[w.field(87, 2)]);
   ins.f[2] = static_cast<uint32_t>(w.field(87, 2));
+  tex_flags(ins, w);
   tex_common(ins, w, false);
 }
 
@@ -2274,6 +2553,31 @@ void dec_suld(Instr& ins, const Word& w) {
   const unsigned size = static_cast<unsigned>(w.field(73, 3));
   ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8)), mem_regs(size)));
   ins.src.push_back(mem_addr(static_cast<unsigned>(w.field(24, 8)), false, "", -1, 0, ins.sm));
+  tex_object(ins, w);
+}
+
+// SUST.P: a formatted store -- the values in consecutive registers from 32 converted to the
+// surface's format (R, RG, RGB or RGBA by the mask at 72-75, nothing printed for all four), x
+// counting texels where SUST.D's counts bytes. Printed: P, the dimension, the memory order, the
+// mask, then the out-of-bounds mode.
+void dec_sust_p(Instr& ins, const Word& w) {
+  ins.op = Op::SUST;
+  ins.mnemonic = "SUST";
+  ins.mods.push_back("P");
+  ins.mods.push_back(kImgDim[w.field(61, 3)]);
+  mem_order_mods(ins, w);
+  static const char* const masks[] = {"", "R", "G", "RG", "B", "RB", "GB", "RGB", "A", "RA", "GA", "RGA", "BA", "RBA", "GBA", ""};
+  const unsigned mask = static_cast<unsigned>(w.field(72, 4));
+  if (*masks[mask]) ins.mods.push_back(masks[mask]);
+  static const char* const oob[] = {"IGN", "", "TRAP", "(3)"};
+  const unsigned mode = static_cast<unsigned>(w.field(59, 2));
+  if (*oob[mode]) ins.mods.push_back(oob[mode]);
+  ins.f[0] = static_cast<uint32_t>(w.field(61, 3));
+  ins.f[1] = mask;
+  ins.f[4] = 1;   // formatted
+  ins.f[5] = mode;
+  ins.src.push_back(mem_addr(static_cast<unsigned>(w.field(24, 8)), false, "", -1, 0, ins.sm));
+  ins.src.push_back(R(static_cast<unsigned>(w.field(32, 8)), std::max(1, std::popcount(mask))));
   tex_object(ins, w);
 }
 
@@ -2347,6 +2651,54 @@ void dec_bmov_r(Instr& ins, const Word& w) {
   ins.src.push_back(b);
 }
 
+// BMOV.32 Bn, MACTIVE (0xf55) and BMOV.32(.PQUAD) MACTIVE, Bn (0xf56): the thread mask a warp runs with, to or
+// from a convergence barrier register. ptxas wraps the quad of TEX.NDV fetches that implement tex.grad on a 3D
+// or cube texture in these: it saves the mask, runs the quad's instructions with .PQUAD (every thread of a quad
+// that has any thread active runs them, the inactive ones as helpers), and puts the mask back.
+// f[0]: 2 reads MACTIVE into Bn, 3 writes it from Bn; f[2]: .PQUAD (bit 84).
+void dec_bmov_active(Instr& ins, const Word& w) {
+  ins.op = Op::BMOV;
+  ins.mnemonic = "BMOV";
+  ins.mods.push_back("32");
+  const bool to_active = (w.field(0, 12) & 0xf) == 0x6;
+  if (to_active && w.bit(84)) ins.mods.push_back("PQUAD");
+  Operand b;
+  b.kind = Kind::Bar;
+  b.reg = static_cast<unsigned>(w.field(16, 4));
+  const Operand m = Txt("MACTIVE");
+  if (to_active) {
+    ins.dst.push_back(m);
+    ins.src.push_back(b);
+  } else {
+    ins.dst.push_back(b);
+    ins.src.push_back(m);
+  }
+  ins.f[0] = to_active ? 3 : 2;
+  ins.f[1] = b.reg;
+  ins.f[2] = to_active && w.bit(84);
+}
+
+// FSWZADD Rd, Ra, Rb, pattern: a float add across a quad's threads, each thread taking Ra into the sum or not. The
+// pattern is two bits a thread (bits 32-39, thread 0 in the low pair): 0 leaves Ra out ("Z"), 3 puts it in ("P").
+// Rb always goes in. .NDV (bit 77): ptxas's mark for fetches whose quad is complete.
+void dec_fswzadd(Instr& ins, const Word& w) {
+  ins.op = Op::FSWZADD;
+  ins.mnemonic = "FSWZADD";
+  if (w.bit(77)) ins.mods.push_back("NDV");
+  ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8))));
+  ins.src.push_back(R(static_cast<unsigned>(w.field(24, 8))));
+  ins.src.push_back(R(static_cast<unsigned>(w.field(64, 8))));
+  std::string pat;
+  const unsigned bits = static_cast<unsigned>(w.field(32, 8));
+  for (unsigned t = 0; t < 4; ++t) {
+    const unsigned v = (bits >> (2 * t)) & 3;
+    pat += v == 0 ? 'Z' : v == 3 ? 'P' : '?';
+    pat += 'P';
+  }
+  ins.src.push_back(Txt(pat));
+  ins.f[0] = bits;
+}
+
 // BRXU URn offset: BRX with the index in a uniform register.
 void dec_brxu(Instr& ins, const Word& w) {
   ins.op = Op::BRX;
@@ -2384,19 +2736,29 @@ void dec_ldgsts(Instr& ins, const Word& w) {
   if (p != kPT || w.bit(90)) ins.src.push_back(pred_src(w, 87, 90));
 }
 
-// LDSM.16.M88(.2/.4) (ldmatrix): 72-73 the matrix count, 78 .MT88
-// (transposed); the address as for LDS.
+// LDSM (ldmatrix): 72-73 the matrix count (.2, .4); 75-76 what a row holds
+// (.16; .U4x16P64TO8 and .U6x16P32TO8, sixteen packed 4- or 6-bit values
+// unpacked to a byte each; .8); 77-80 the shape (.M88, .MT88 transposed,
+// .M816 eight rows of sixteen, .MT1616 sixteen of sixteen transposed); the
+// address as for LDS. A 16-row matrix fills two registers per lane.
 void dec_ldsm(Instr& ins, const Word& w) {
   ins.op = Op::LDSM;
   ins.mnemonic = "LDSM";
-  ins.mods.push_back("16");
-  ins.mods.push_back(w.bit(78) ? "MT88" : "M88");
+  static const char* const fmts[] = {"16", "U4x16P64TO8", "U6x16P32TO8", "8"};
+  const unsigned fmt = static_cast<unsigned>(w.field(75, 2));
+  const unsigned shape = static_cast<unsigned>(w.field(77, 4));
+  const char* shape_name = shape == 0 ? "M88" : shape == 2 ? "MT88" : shape == 5 ? "M816" : shape == 9 ? "MT1616" : nullptr;
+  ins.mods.push_back(fmts[fmt]);
+  ins.mods.push_back(shape_name ? std::string(shape_name) : "(shape " + std::to_string(shape) + ")");
   const unsigned n = static_cast<unsigned>(w.field(72, 2));
   if (n == 1) ins.mods.push_back("2");
   if (n == 2) ins.mods.push_back("4");
   ins.f[0] = 1u << n;
-  ins.f[1] = w.bit(78);
-  ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8)), 1u << n));
+  ins.f[1] = shape == 2 || shape == 9;   // transposed
+  ins.f[2] = fmt;
+  ins.f[3] = shape;
+  const unsigned regs_per_matrix = shape == 9 ? 2 : 1;
+  ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8)), (1u << n) * regs_per_matrix));
   const int ur = w.bit(91) ? static_cast<int>(w.field(32, ureg_bits(ins.sm))) : -1;
   ins.src.push_back(mem_addr(static_cast<unsigned>(w.field(24, 8)), false, "", ur, w.sfield(40, 24), ins.sm));
 }
@@ -2443,12 +2805,14 @@ void dec_ldgdepbar(Instr& ins, const Word&) {
 }
 
 // ULDC URd, c[bank][URa + offset]: the constant bank indexed by a uniform
-// register.
+// register. The offset is a signed 16-bit number, as LDC's is: ptxas writes
+// 0x8d20 as -0x72e0 and adds 0x10000 to the register.
 void dec_uldc_idx(Instr& ins, const Word& w) {
   dec_uldc(ins, w);
   const unsigned ur = static_cast<unsigned>(w.field(24, ureg_bits(ins.sm)));
-  const unsigned bank = static_cast<unsigned>(w.field(54, 5)), off = static_cast<unsigned>(w.field(38, 16));
-  Operand c = Txt("c[" + hex(bank) + "][UR" + std::to_string(ur) + (off ? "+" + hex(off) : "") + "]");
+  const unsigned bank = static_cast<unsigned>(w.field(54, 5));
+  const int64_t off = w.sfield(38, 16);
+  Operand c = Txt("c[" + hex(bank) + "][UR" + std::to_string(ur) + (off ? "+" + signed_hex(off) : "") + "]");
   c.reg = ur;
   c.imm = off;
   ins.src[0] = c;
@@ -2586,12 +2950,25 @@ void dec_lepc_target(Instr& ins, const Word& w) {
 
 // ELECT Pd, URd, Ps: one leader among the threads with Ps; Pd says which,
 // URd gets its lane.
+// ptxas 12.4 spells the same `elect.sync` another way (measured: cuobjdump of nvcc 12.4.131 output, sm_90; 12.8 and 13.0 give the Ps form): bit 72 is set,
+// bits 87-89 are clear, and the third operand is a uniform register at bits 24-31 with bit 91 as its bitwise not, printed `ELECT P0, URZ, ~URZ`
+// (low word 0x000000003f3f782f, high word 0x000fe20008000100). Read as a predicate source that word named P0, which is false, so no thread was
+// elected and `elect.sync` answered "nobody" (inferred: the register is the membermask operand, and ~URZ is the all-ones mask of
+// `elect.sync _|%p, 0xffffffff`; ptxas 12.4 gave this same operand for masks 0xffff0000 and a register as well, so the value of any other
+// register here has no card evidence). f[0] = 1 marks the register form.
 void dec_elect(Instr& ins, const Word& w) {
   ins.op = Op::ELECT;
   ins.mnemonic = "ELECT";
   ins.dst.push_back(P(static_cast<unsigned>(w.field(81, 3))));
   ins.dst.push_back(UR(static_cast<unsigned>(w.field(16, ureg_bits(ins.sm))), ins.sm));
-  ins.src.push_back(pred_src(w, 87, 90));
+  if (w.bit(72)) {
+    Operand m = UR(static_cast<unsigned>(w.field(24, ureg_bits(ins.sm))), ins.sm);
+    m.bnot = w.bit(91);
+    ins.src.push_back(m);
+    ins.f[0] = 1;
+  } else {
+    ins.src.push_back(pred_src(w, 87, 90));
+  }
 }
 
 // Operand-less housekeeping the executor treats as no-ops or waits.
@@ -2618,7 +2995,8 @@ void dec_utmacctl(Instr& ins, const Word& w) {
 }
 
 // USETMAXREG.DEALLOC/.TRY_ALLOC.CTAPOOL [UPd,] n (setmaxnreg): 72-73 the
-// direction, 74 .CTAPOOL, the count at 32.
+// direction, 74 .CTAPOOL, the count at 32 -- nine bits, as 256 (0x100, a
+// Blackwell GEMM's consumers) takes.
 void dec_usetmaxreg(Instr& ins, const Word& w) {
   ins.op = Op::USETMAXREG;
   ins.mnemonic = "USETMAXREG";
@@ -2627,7 +3005,7 @@ void dec_usetmaxreg(Instr& ins, const Word& w) {
   if (w.bit(74)) ins.mods.push_back("CTAPOOL");
   const unsigned up = static_cast<unsigned>(w.field(81, 3));
   if (up != kPT) ins.dst.push_back(UP(up));
-  ins.src.push_back(Imm(w.field(32, 8)));
+  ins.src.push_back(Imm(w.field(32, 9)));
 }
 
 // WARPGROUP.ARRIVE (wgmma.fence) and WARPGROUP.DEPBAR.LE gsb0, n
@@ -2767,8 +3145,10 @@ void dec_tma(Instr& ins, const Word& w, Op op, const char* name) {
   ins.mods.push_back(std::to_string(dims) + "D");
   if (op == Op::UTMAREDG) ins.mods.push_back(kAtomOp[w.field(87, 3)]);   // 87-89: ADD MIN MAX INC DEC AND OR XOR
   // A load's mode at 82-83 (1 im2col, 3 im2col::w, 2 im2col::w::128; 80 with
-  // the ::w ones) and 84 .tile::gather4; a store's 83 .tile::scatter4.
-  const unsigned mode = store ? 0 : static_cast<unsigned>(w.field(82, 2));
+  // the ::w ones) and 84 .tile::gather4; a store's 82 .IM2COL (PTX's
+  // .im2col_no_offs, with no offsets register: CUTLASS's conv epilogue
+  // stores through its im2col map so) and 83 .tile::scatter4.
+  const unsigned mode = store ? (w.bit(82) ? 1u : 0u) : static_cast<unsigned>(w.field(82, 2));
   if (mode == 1) ins.mods.push_back("IM2COL");
   if (mode == 3) ins.mods.push_back("W");
   if (mode == 2) ins.mods.push_back("W128");
@@ -2786,7 +3166,7 @@ void dec_tma(Instr& ins, const Word& w, Op op, const char* name) {
   const int ub = static_cast<int>(ureg_bits(ins.sm));
   ins.src.push_back(mem_addr(kRZ, false, "", static_cast<int>(w.field(32, ub)), 0, ins.sm));
   ins.src.push_back(mem_addr(kRZ, false, "", static_cast<int>(w.field(24, ub)), 0, ins.sm));
-  if (mode || w.bit(75)) ins.src.push_back(UR(static_cast<unsigned>(w.field(64, ub)), ins.sm));
+  if ((mode && !store) || w.bit(75)) ins.src.push_back(UR(static_cast<unsigned>(w.field(64, ub)), ins.sm));
   if (w.bit(76)) ins.src.push_back(Txt("desc[UR" + std::to_string(w.field(40, ub)) + "]"));
 }
 
@@ -2876,9 +3256,15 @@ void dec_iadd(Instr& ins, const Word& w) {
   ins.op = Op::IADD;
   ins.mnemonic = "IADD";
   const bool wide = w.bit(73);
+  // 74 .X (a carry in, the predicate at 87-90 as IADD3's), 81-83 the carry out when not PT: `add.cc.u64` is
+  // `IADD.64 RZ, P0, R2, UR8` and its `addc` the IADD3.X that reads P0 (nvdisasm, CUDA 13.0, sm_120).
+  const bool x = w.bit(74);
   if (wide) ins.mods.push_back("64");
+  if (x) ins.mods.push_back("X");
   ins.f[0] = wide;
+  ins.f[1] = x;
   ins.dst.push_back(R(static_cast<unsigned>(w.field(16, 8)), wide ? 2 : 1));
+  if (const unsigned p0 = static_cast<unsigned>(w.field(81, 3)); p0 != kPT) ins.dst.push_back(P(p0));
   alu2(ins, w, kSigned);
   ins.src[0].neg = w.bit(72);
   if (wide && ins.src[1].kind == Kind::Imm) ins.src[1].fwidth = 64;
@@ -2886,6 +3272,15 @@ void dec_iadd(Instr& ins, const Word& w) {
   if (wide)
     for (Operand& o : ins.src)
       if (o.kind == Kind::Reg) o.width = 2;
+  if (x) {
+    // With a carry in, "negation" is the one's complement (IADD.X R3, ~R5, R9, P0): the + 1 is the carry.
+    for (Operand& o : ins.src)
+      if (o.neg) {
+        o.neg = false;
+        o.bnot = true;
+      }
+    ins.src.push_back(pred_src(w, 87, 90));
+  }
 }
 
 // FMNMX3 d, a, b, c, p (sm_100): the min (p) or max of three.
@@ -3281,6 +3676,20 @@ void dec_ugetnextworkid(Instr& ins, const Word& w) {
   ins.src.push_back(mem_addr(kRZ, false, "", ur + 1, 0, ins.sm));
 }
 
+// VABSDIFF Rd, Ra, Rb, Rc = |a - b| + c (the 32-bit sum of absolute difference, which is what __sad and __usad compile to): .U32 when bit
+// 73 is clear, otherwise the operands are signed. The difference is taken at full width (a - b of two int32 does not wrap before the
+// absolute value) and the sum with c wraps at 32 bits, as the PTX sad.s32 / sad.u32 the card agrees with (probed with INT_MIN, INT_MAX
+// and -1 operands). Bits 74-80 are not known to mean anything: an encoding that sets one is refused, not guessed at.
+void dec_vabsdiff(Instr& ins, const Word& w) {
+  if (w.field(74, 7) != 0) throw Error(Err::UnsupportedPtx, "SASS: VABSDIFF with modifier bits 74-80 set");
+  ins.op = Op::VABSDIFF;
+  ins.mnemonic = "VABSDIFF";
+  if (!w.bit(73)) ins.mods.push_back("U32");
+  ins.f[0] = w.bit(73);   // signed
+  ins.dst.push_back(dst_reg(w, false, ins.sm));
+  alu3(ins, w, kUnsigned);
+}
+
 void dec_vabsdiff4(Instr& ins, const Word& w) {
   ins.op = Op::VABSDIFF4;
   ins.mnemonic = "VABSDIFF4";
@@ -3427,6 +3836,7 @@ const std::unordered_map<unsigned, Dec>& float_table() {
          i.mods.insert(i.mods.begin(), "MMA");
        }},
       {0x32, dec_hmul2},
+      {0x40, dec_hmnmx2},
       {0x33, [](Instr& i, const Word& w) { dec_hset2(i, w, false); }},
       {0x34, [](Instr& i, const Word& w) { dec_hset2(i, w, true); }},
       {0x28, [](Instr& i, const Word& w) { dec_dop(i, w, Op::DMUL, "DMUL", 2); }},
@@ -3443,6 +3853,7 @@ const std::unordered_map<unsigned, Dec>& float_table() {
       {0x104, dec_f2f}, {0x110, dec_f2f},
       {0x38, dec_i2i},
       {0x3e, dec_f2fp},
+      {0x14, dec_vabsdiff},
       {0x15, dec_vabsdiff4},
       {0x26, dec_idp},
       {0x1b, dec_bmsk},
@@ -3501,7 +3912,7 @@ const std::unordered_map<unsigned, Dec>& fixed_table() {
       {0x81c, [](Instr& i, const Word& w) { dec_plop3(i, w, false); }},
       {0x89c, [](Instr& i, const Word& w) { dec_plop3(i, w, true); }},
       {0x803, dec_p2r}, {0x804, dec_r2p},
-      {0x948, dec_warpsync}, {0x95d, dec_nanosleep}, {0xb1d, dec_bar},
+      {0x948, dec_warpsync}, {0x95d, dec_nanosleep}, {0xb1d, dec_bar}, {0x31d, dec_bar}, {0x51d, dec_bar}, {0x91d, dec_bar},
       {0x343, [](Instr& i, const Word& w) { dec_call(i, w, true); }},
       {0x943, [](Instr& i, const Word& w) { dec_call(i, w, false, false, true); }},
       {0x944, [](Instr& i, const Word& w) { dec_call(i, w, false); }},
@@ -3518,8 +3929,8 @@ const std::unordered_map<unsigned, Dec>& fixed_table() {
       {0x98c, [](Instr& i, const Word& w) { dec_atoms(i, w, false); }},
       {0x38d, [](Instr& i, const Word& w) { dec_atoms(i, w, true); }},
       {0xf8c, dec_atoms_popc},
-      {0xb60, dec_tex}, {0xb66, dec_tld}, {0xb63, dec_tld4}, {0xb99, dec_suld}, {0xb9d, dec_sust},
-      {0xf60, dec_tex}, {0xf66, dec_tld}, {0xf63, dec_tld4}, {0xf99, dec_suld}, {0xf9d, dec_sust},
+      {0xb60, dec_tex}, {0xb66, dec_tld}, {0xb63, dec_tld4}, {0xb6c, dec_txd}, {0xb99, dec_suld}, {0xb9d, dec_sust}, {0xb9b, dec_sust_p},
+      {0xf60, dec_tex}, {0xf66, dec_tld}, {0xf63, dec_tld4}, {0xf6c, dec_txd}, {0xf99, dec_suld}, {0xf9d, dec_sust}, {0xf9b, dec_sust_p},
       {0x34e, dec_lepc}, {0x98f, dec_cctl}, {0x31c, dec_b2r}, {0x3aa, dec_qspc}, {0x9aa, dec_qspc}, {0x9ab, dec_errbar},
       {0x942, dec_break}, {0x95c, dec_bpt},
       {0x3a9, [](Instr& i, const Word& w) { dec_atom_cas(i, w, Op::ATOMG, "ATOMG"); }},
@@ -3571,7 +3982,7 @@ const std::unordered_map<unsigned, Dec>& fixed_table() {
       {0xdbd, [](Instr& i, const Word& w) { dec_stas(i, w, false); }},
       {0xdbe, [](Instr& i, const Word& w) { dec_stas(i, w, true); }},
       {0x84c, dec_uvirtcount}, {0x3ca, dec_ugetnextworkid},
-      {0x356, dec_bmov}, {0x355, dec_bmov_r}, {0x958, dec_brxu}, {0xfae, dec_ldgsts}, {0x83b, dec_ldsm}, {0x9af, dec_ldgdepbar},
+      {0x356, dec_bmov}, {0x355, dec_bmov_r}, {0xf55, dec_bmov_active}, {0xf56, dec_bmov_active}, {0x822, dec_fswzadd}, {0x958, dec_brxu}, {0xfae, dec_ldgsts}, {0x83b, dec_ldsm}, {0x9af, dec_ldgdepbar},
       {0xabb, dec_uldc_idx},
       {0x23c, dec_hmma}, {0x27a, dec_qmma},
       {0x47a, [](Instr& i, const Word& w) { dec_mma_sf(i, w, false); }},
@@ -3591,16 +4002,49 @@ const std::unordered_map<unsigned, Dec>& fixed_table() {
 
 }  // namespace
 
+// The decoder tables as arrays indexed by the opcode (or its low bits): the maps above stay the one place that lists
+// them, and a look-up is a load instead of a hash and a bucket walk -- it ran once per instruction decoded, and a
+// process decodes a million of them loading the cubins of a PyTorch run.
+namespace {
+
+template <class F>
+struct DirectTable {
+  std::vector<F> by_key;
+  DirectTable(const std::unordered_map<unsigned, F>& m, unsigned size) : by_key(size, nullptr) {
+    for (const auto& [k, f] : m) by_key.at(k) = f;
+  }
+  F find(unsigned k) const { return k < by_key.size() ? by_key[k] : nullptr; }
+};
+
+const DirectTable<Dec>& fixed_direct() {
+  static const DirectTable<Dec> t(fixed_table(), 4096);
+  return t;
+}
+const DirectTable<Dec>& float_direct() {
+  static const DirectTable<Dec> t(float_table(), 512);
+  return t;
+}
+const DirectTable<AluDec>& alu_direct() {
+  static const DirectTable<AluDec> t(alu_table(), 128);
+  return t;
+}
+
+}  // namespace
+
 Instr decode(const Word& w, uint64_t pc, int sm) {
   Instr ins;
+  // Most instructions have up to three sources and one destination: the vectors grow once, not by 1, 2, 4.
+  ins.src.reserve(4);
+  ins.dst.reserve(2);
+  ins.mods.reserve(4);
   ins.w = w;
   ins.pc = pc;
   ins.sm = sm;
   ins.guard = static_cast<uint8_t>(w.field(12, 3));
   ins.guard_not = w.bit(15);
   const unsigned opc = static_cast<unsigned>(w.field(0, 12));
-  if (const auto it = fixed_table().find(opc); it != fixed_table().end()) {
-    it->second(ins, w);
+  if (const Dec fixed = fixed_direct().find(opc)) {
+    fixed(ins, w);
     // The uniform datapath's own ops take a UP guard.
     if (opc == 0x9c3 || opc == 0xab9 || opc == 0xabb || opc == 0x89c || opc == 0x5b2 || opc == 0x5b4 || opc == 0x3b4 ||
         opc == 0x3b5 || opc == 0x3b6 || opc == 0x3ba || opc == 0x3bb || opc == 0x3bc || opc == 0x5b8 ||
@@ -3611,11 +4055,26 @@ Instr decode(const Word& w, uint64_t pc, int sm) {
     return ins;
   }
   const unsigned low9 = opc & 0x1ff;
+  // VHMNMX has a register, immediate or uniform second source; Hopper also accepts a constant bank there.
+  if (low9 == 0x47 && (sm == 90 || sm == 100 || sm == 103)) {
+    const unsigned form = opc >> 9;
+    // Bit 91 selects the uniform path; for constant banks it selects bindless addressing instead.
+    const bool uniform_path = w.bit(91);
+    if (((form == 1 || form == 4) && !uniform_path) || (form == 6 && uniform_path) || (form == 5 && sm == 90)) {
+      dec_vhmnmx(ins, w);
+      return ins;
+    }
+  }
+  // sm_100's packed fp32 ops (sm_120 lowers the same PTX to scalar ones, and has sm_120's UVIMNMX at 0x4a).
+  if (sm >= 100 && sm < 120 && w.field(9, 3) != 0 && (low9 == 0x49 || low9 == 0x4a || low9 == 0x4b)) {
+    dec_f32x2(ins, w);
+    return ins;
+  }
   // Ops with their own decoders that take the ALU operand forms (bits 9-11),
   // whatever bit 8 holds.
   if (w.field(9, 3) != 0) {
-    if (const auto it = float_table().find(low9); it != float_table().end()) {
-      it->second(ins, w);
+    if (const Dec dec = float_direct().find(low9)) {
+      dec(ins, w);
       if ((low9 & 0x180) == 0x80) ins.guard_uniform = true;
       return ins;
     }
@@ -3623,9 +4082,12 @@ Instr decode(const Word& w, uint64_t pc, int sm) {
   // ALU ops keep bit 8 clear; the form in bits 9-11 is never zero for them.
   if (w.field(9, 3) != 0 && (low9 & 0x100) == 0) {
     const bool uniform = (low9 & 0x80) != 0;
-    // sm_120 gives the uniform datapath 64-bit ops of its own: UIADD3.64
-    // (0x97, the vector IMNMX's number) and UIMNMX.S64/U64 (0x85).
-    if (sm >= 120 && uniform && ((low9 & 0x7f) == 0x17 || (low9 & 0x7f) == 0x05)) {
+    // The uniform datapath's own 64-bit ops: UIADD3.64 (0x97, the vector
+    // IMNMX's number), which CUDA 13's ptxas uses from sm_90 (a bulk copy's
+    // source address, CuTe's), and from sm_120 UIMNMX.S64/U64 (0x85).
+    // Before sm_90 ptxas has no UIADD3.64; taking 0x97 as UIMNMX there
+    // turned an address plus 0x30 into the larger of the two.
+    if (uniform && ((sm >= 90 && (low9 & 0x7f) == 0x17) || (sm >= 120 && (low9 & 0x7f) == 0x05))) {
       if ((low9 & 0x7f) == 0x17) {
         dec_iadd3(ins, w, true);
         ins.mods.insert(ins.mods.begin(), "64");
@@ -3639,13 +4101,13 @@ Instr decode(const Word& w, uint64_t pc, int sm) {
       ins.guard_uniform = true;
       return ins;
     }
-    if (const auto it = alu_table().find(low9 & 0x7f); it != alu_table().end()) {
-      it->second(ins, w, uniform);
+    if (const AluDec dec = alu_direct().find(low9 & 0x7f)) {
+      dec(ins, w, uniform);
       ins.guard_uniform = uniform;   // the uniform datapath's guards are UP<n>
       return ins;
     }
-    if (const auto it = float_table().find(low9); it != float_table().end()) {
-      it->second(ins, w);
+    if (const Dec dec = float_direct().find(low9)) {
+      dec(ins, w);
       return ins;
     }
   }
@@ -3712,9 +4174,10 @@ std::string operand_text(const Operand& o, int sm) {
     case Kind::SReg:
     case Kind::Text: s = o.text; break;
   }
-  if (o.abs) s = "|" + s + "|";
+  const bool inside = o.abs && o.bars_after;   // the suffix goes inside the bars: |UR8.F32x2.HI_LO|
+  if (o.abs) s = "|" + s + (inside ? o.suffix : std::string()) + "|";
   if (o.reuse) s += ".reuse";   // after the bars: |R4|.reuse
-  s += o.suffix;                // then the swizzle: R4.reuse.H0_H0
+  if (!inside) s += o.suffix;   // then the swizzle: R4.reuse.H0_H0
   if (o.neg && o.kind != Kind::Pred && o.kind != Kind::UPred) s = "-" + s;
   if (o.bnot) s = "~" + s;
   return s;

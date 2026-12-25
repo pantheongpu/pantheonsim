@@ -11,8 +11,10 @@
 // nothing here is taken from AMD's runtime.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vgpu::amd {
@@ -43,8 +45,13 @@ struct Kernel {
   uint32_t kernarg_align = 8;
   uint32_t group_segment = 0;             // LDS the kernel reserves, bytes
   uint32_t private_segment = 0;           // scratch per work-item, bytes
+  // The kernel's stack grows past private_segment at run time (recursion, indirect or virtual calls): kernel_code_properties
+  // bit 11, .amdhsa_uses_dynamic_stack. ROCm's HIP then gives each work-item the device's stack size (Dispatch::private_segment).
+  bool uses_dynamic_stack = false;
   uint32_t sgpr_count = 0, vgpr_count = 0, agpr_count = 0;
   uint32_t max_flat_workgroup_size = 0;
+  // gfx1250: the cluster the kernel was built for, in work-groups per dimension (.cluster_dims; 1, 1, 1: none).
+  uint32_t cluster_dims[3] = {1, 1, 1};
   uint32_t wavefront_size = 64;
   // The kernel was built for work-groups that all have the same size
   // (.uniform_work_group_size, clang's uniform-work-group-size attribute):
@@ -57,6 +64,9 @@ struct Kernel {
   bool kernarg_segment_ptr = false, dispatch_ptr = false, queue_ptr = false;
   bool dispatch_id = false, flat_scratch_init = false, private_segment_buffer = false;
   uint32_t user_sgpr_count = 0;
+  // Kernarg preload (descriptor bytes 58-59): how many dwords of the kernel's arguments the hardware puts in the last of
+  // the user SGPRs, and the dword of the kernarg segment they start at.
+  uint32_t kernarg_preload_length = 0, kernarg_preload_offset = 0;
   // Which of the work-group's ids the hardware puts in scalar registers
   // after the user ones (COMPUTE_PGM_RSRC2's enable bits): only those, one
   // after another, so a kernel that asks for x and z finds z where y would
@@ -76,6 +86,18 @@ struct Kernel {
   // RDNA: the kernel runs 32 lanes to a wave (kernel code property bit 10,
   // ENABLE_WAVEFRONT_SIZE32), as HIP builds for those GPUs; CDNA is always 64.
   bool wave32 = false;
+  // Whether the kernel has a loop that polls global memory, so that its work-groups may wait on one
+  // another and a launch runs the resident ones together (vgpu/exec/lockstep.hpp): -1 not looked at yet,
+  // else 0 (no), 1 (it polls with loads), 2 (with atomics) or 3 (both). Found the first time it launches; copyable so that a Kernel still is.
+  struct PollsFlag {
+    mutable std::atomic<int8_t> v{-1};
+    PollsFlag() = default;
+    PollsFlag(const PollsFlag& o) : v(o.v.load()) {}
+    PollsFlag& operator=(const PollsFlag& o) {
+      v.store(o.v.load());
+      return *this;
+    }
+  } polls;
 };
 
 // A variable the kernels share: a __device__ global. It lives in the module's
@@ -97,6 +119,7 @@ struct Relocation {
   // both ends are in .text, so the distance between them is known as soon as
   // the module is read and the loader fills it in then.
   bool in_text = false;
+  bool wide = false;   // the whole 64-bit address (R_AMDGPU_REL64, gfx1250's s_add_nc_u64 literal)
 };
 
 struct CodeObject {
@@ -147,6 +170,7 @@ struct CodeObject {
   // FNUZ on gfx942 and OCP on gfx950 -- this says which.
   uint32_t mach = 0;
   bool gfx950() const { return mach == 0x4f; }
+  bool gfx1250() const { return mach == 0x49; }   // CDNA 5: 320 KB of LDS a work-group (LLVM's limit)
 };
 
 // Writes the addresses of the module's globals into its code, for a data
@@ -163,7 +187,7 @@ const GlobalVar* find_global(const CodeObject& o, const std::string& name);
 // Reads a code object. Throws Err::ProfileParse naming what is wrong: not an
 // ELF, not AMDGPU, a note that is not MessagePack, a kernel whose descriptor
 // is missing.
-CodeObject load_code_object(const std::string& bytes, const std::string& origin);
+CodeObject load_code_object(std::string_view bytes, const std::string& origin);
 
 // The kernel of that name, or null.
 const Kernel* find_kernel(const CodeObject& o, const std::string& name);

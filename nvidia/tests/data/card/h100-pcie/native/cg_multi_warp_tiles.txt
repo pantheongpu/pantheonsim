@@ -1,0 +1,7 @@
+%reserved_smem/begin: got 0, want 0x600
+%reserved_smem/end: got 0x120, want 0x720
+%reserved_smem/cap: got 0x400, want 0xa00
+%reserved_smem/offset_0: got 0, want 0x600
+%reserved_smem/offset_1: got 0, want 0x600
+5 mismatches
+FAIL

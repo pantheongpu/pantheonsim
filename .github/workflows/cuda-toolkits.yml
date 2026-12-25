@@ -5,14 +5,18 @@ name: CUDA toolkits
 # SASS jobs with 13.0, so code behind `CUDART_VERSION >= 12020` ... `< 13000`
 # (12.2's, 12.3's, 12.5's, 12.6's and 12.8's API additions, the 12.x shims'
 # sonames with them) was never compiled, let alone run, in CI. This builds the
-# simulator and the e2e programs with CUDA 12.8 and runs the build job's tests.
+# simulator and the e2e programs with other toolkits and runs the build job's
+# tests:
+#   12.8  every 12.x guard (>= 12020 ... >= 12080) on.
+#   12.9  also cuBLAS's emulation-strategy declarations (cublas_api.h).
+#   12.4  the 12.2 and 12.3 guards on and the 12.5, 12.6 and 12.8 ones off:
+#         the older branches of those guards, which 12.0 compiles only with
+#         everything else off too. NVIDIA's Ubuntu 24.04 repository starts at
+#         12.5, so this leg runs on 22.04 (with GCC 12: the simulator is C++20).
 #
 # On pull requests that touch the NVIDIA side, when a change lands, nightly
 # and by hand. Another 12.x is one more row.
 on:
-  push:
-    branches: [main]
-    paths: ["nvidia/**", "src/**", "include/**", "tests/**", "CMakeLists.txt", ".github/workflows/cuda-toolkits.yml"]
   pull_request:
     paths: ["nvidia/**", "include/**", "tests/shim_guard.sh", "CMakeLists.txt", ".github/workflows/cuda-toolkits.yml"]
   schedule:
@@ -29,47 +33,97 @@ concurrency:
 jobs:
   suite:
     name: build + tests, CUDA ${{ matrix.cuda }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    runs-on: ${{ matrix.os }}
+    # A hosted runner can be half again as slow as the next one: the same
+    # tests took 93 minutes on one and 122 on another (2026-11-10).
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        cuda: ['12.8']
+        include:
+          - { cuda: '12.8', os: ubuntu-24.04, repo: ubuntu2404, skip: '' }
+          # 12.9 declares cublasGet/SetEmulationStrategy (conflicting with the
+          # shim's definitions when they used int), and nothing else of 13's.
+          - { cuda: '12.9', os: ubuntu-24.04, repo: ubuntu2404, skip: '' }
+          # amd_tools and regs_cli compare with the host's own lspci, whose
+          # output 22.04's older pciutils formats differently; amd_hipcc runs
+          # the checked-in hipCUB and rocThrust programs, which ROCm's GCC 13
+          # built and 22.04's libstdc++ (GLIBCXX_3.4.30) cannot load. Nothing
+          # in them depends on the toolkit, and the build job runs them on 24.04.
+          - { cuda: '12.4', os: ubuntu-22.04, repo: ubuntu2204, skip: '|amd_tools|regs_cli|amd_hipcc' }
     # On the runner itself, not the cuda12.8 image: it runs the build job's
     # tests, whose session tests need user namespaces and mounts a container
     # refuses.
     env:
-      # CUDA 12.4 and later take GCC 13, the runner's own.
+      # CUDA 12.4 and later take the runner's GCC (13 on 24.04, 11 on 22.04).
       NVCC_PREPEND_FLAGS: ''
+    permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
     steps:
       - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
 
       - name: Install CUDA ${{ matrix.cuda }}
         env:
           CUDA: ${{ matrix.cuda }}
+          REPO: ${{ matrix.repo }}
         run: |
           v=${CUDA/./-}
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
-          wget -qO /tmp/keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          # NVIDIA's mirror is sometimes mid-sync ("File has unexpected size ... Mirror sync in progress?", apt exit 100), which a
+          # minute later is over: every network step is tried three times, as the setup action's are.
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              "$@" && return 0
+              echo "::warning::'$*' failed (attempt $attempt of 3)"
+              sleep $((attempt * 20))
+            done
+            return 1
+          }
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          retry sudo apt-get update -qq
+          retry sudo apt-get install -y -qq --no-install-recommends build-essential cmake ninja-build wget ca-certificates
+          # The simulator is C++20: 22.04's GCC 11 is too old, so GCC 12 builds it.
+          if [[ "$(g++ -dumpversion | cut -d. -f1)" -lt 12 ]]; then
+            sudo apt-get install -y -qq --no-install-recommends g++-12
+            { echo "CC=gcc-12"; echo "CXX=g++-12"; } >> "$GITHUB_ENV"
+          fi
+          retry wget -qO /tmp/keyring.deb "https://developer.download.nvidia.com/compute/cuda/repos/$REPO/x86_64/cuda-keyring_1.1-1_all.deb"
           sudo dpkg -i /tmp/keyring.deb
-          sudo apt-get update -qq
+          [ ! -x scripts/apt-mirror-fallback.sh ] || scripts/apt-mirror-fallback.sh
+          retry sudo apt-get update -qq
           pkgs="cuda-nvcc-$v cuda-cudart-dev-$v cuda-nvml-dev-$v cuda-cupti-dev-$v cuda-nvrtc-dev-$v
                 libcublas-dev-$v libcufft-dev-$v libcurand-dev-$v libcusparse-dev-$v libnvjpeg-dev-$v
                 libcusolver-dev-$v libnpp-dev-$v cuda-profiler-api-$v"
           if apt-cache show "cuda-crt-$v" >/dev/null 2>&1; then pkgs="$pkgs cuda-crt-$v"; fi
           # shellcheck disable=SC2086
-          sudo apt-get install -y -qq --no-install-recommends $pkgs
+          retry sudo apt-get install -y -qq --no-install-recommends $pkgs
           echo "/usr/local/cuda-$CUDA/bin" >> "$GITHUB_PATH"
           echo "CUDA_HOME=/usr/local/cuda-$CUDA" >> "$GITHUB_ENV"
 
+      # Compile cache (.github/actions/ccache), one key per toolkit, written by the nightly run on main and read by
+      # pull requests. Until 2026-12 every leg compiled the whole tree from nothing (16 to 20 minutes).
+      - name: Compile cache
+        id: ccache
+        uses: ./.github/actions/ccache
+        with:
+          key: cuda${{ matrix.cuda }}-release
+
       - name: Configure
+        env:
+          CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
+          CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           nvcc --version | tail -2
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
-        run: cmake --build build -j"$(nproc)"
+        run: cmake --build build -j"$(ci/jobs.sh -p release)"
+
+      - name: Save the compile cache
+        if: always()
+        uses: ./.github/actions/ccache-save
+        with:
+          key: cuda${{ matrix.cuda }}-release
 
       - name: The shims follow this toolkit
         # libcudart.so.12 from 12.x headers: a 13 here would mean the build
@@ -83,7 +137,24 @@ jobs:
 
       - name: Unit and end-to-end tests
         # The build job's set. The ML tests are the ml job's, the workloads
-        # and ollama ci.yml's, and CUTLASS's builds take hours.
+        # and ollama ci.yml's, and CUTLASS's builds take hours. The two _jit_link
+        # repeats of a unit test (7 to 11 minutes) are left to the build job.
+        #
+        # On a pull request the AMD tests are left out as well: nothing in them is compiled against the CUDA
+        # toolkit this leg is about (the HIP runtime and the AMD executor), so they repeat ci.yml's run of the same
+        # tests, about 2,500 test-seconds a leg (the build job's run of them, 2026-12-13). The nightly run keeps them,
+        # which is also where 22.04's libraries meet them (the 12.4 leg).
+        #
+        # Up to four at a time where the memory allows (ci/jobs.sh: two on a 16 GB hosted runner), as in ci.yml's
+        # build job, which runs the same tests that way; until 2026-12 this ran one at a time, 100 to 144 minutes.
+        env:
+          SKIP: ${{ matrix.skip }}
+          PR_SKIP: ${{ github.event_name == 'pull_request' && '|amd_.*|test_amd.*' || '' }}
         run: |
-          ctest --test-dir build --output-on-failure \
-            -E '^(pantheon_workloads|.*ollama.*|amd_pytorch.*|amd_rocblas|amd_hipsparselt.*|amd_vllm|e2e_cutlass.*)$'
+          ctest --test-dir build --output-on-failure -j"$(ci/jobs.sh -g 6 -m 4)" \
+            -E "^(pantheon_workloads|.*ollama.*|amd_pytorch.*|amd_rocblas|amd_rocm_libraries_new|amd_hipsparselt.*|amd_vllm.*|e2e_cutlass.*|test_sass_alu_runs_jit_link|test_sass_dispatch_counts_jit_link$SKIP$PR_SKIP)\$"
+
+      - name: Slowest tests
+        # The longest tests of the run above, in the job's summary; a test over 25 minutes warns and one over 30 fails (ci/slowest_tests.sh).
+        if: always()
+        run: ci/slowest_tests.sh build

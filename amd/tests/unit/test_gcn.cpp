@@ -146,7 +146,7 @@ void check_corpus(const std::string& file, amd::gcn::Target target = amd::gcn::T
       got = std::string("(refused: ") + e.what() + ")";
     }
     ++checked;
-    if (got != want && wrong_count++ < 40) wrong += "\n  want \"" + want + "\"\n  got  \"" + got + "\"";
+    if (got != want && wrong_count++ < (std::getenv("VGPU_CORPUS_ALL") ? 100000 : 40)) wrong += "\n  want \"" + want + "\"\n  got  \"" + got + "\"";
   }
   VCHECK(checked > at_least);
   if (wrong_count)
@@ -182,6 +182,14 @@ VTEST(every_gfx1201_instruction_shape_decodes_as_llvm_prints_it) {
   check_corpus("isa_corpus_gfx1201.txt", amd::gcn::Target::Gfx1200);
 }
 
+// And gfx1250 (CDNA 5, MI455X): gfx12's encodings with the matrix, tensor, cluster and 64-bit
+// additions. No library has code for it yet, so the corpus is made from AMD's ISA specification by
+// amd/tools/isa-fuzz.py -- every instruction's plain encodings with zero, random and sparse fields --
+// and what LLVM's disassembler prints for them. There is no card to check this against.
+VTEST(every_gfx1250_instruction_shape_decodes_as_llvm_prints_it) {
+  check_corpus("isa_corpus_gfx1250.txt", amd::gcn::Target::Gfx1250, 2000);
+}
+
 // RDNA's image instructions (MIMG; RDNA4's VIMAGE and VSAMPLE): what HIP's
 // texture and surface functions compile to, and hand-written forms beside
 // them (NSA addresses, d16, a16, tfe, arrays, cubes, atomics), each decoded
@@ -190,6 +198,12 @@ VTEST(every_rdna_image_instruction_shape_decodes_as_llvm_prints_it) {
   check_corpus("isa_corpus_images_gfx1030.txt", amd::gcn::Target::Gfx1030, 40);
   check_corpus("isa_corpus_images_gfx1100.txt", amd::gcn::Target::Gfx1100, 40);
   check_corpus("isa_corpus_images_gfx1201.txt", amd::gcn::Target::Gfx1200, 40);
+}
+
+// gfx90a's (MI200) image instructions: every opcode of the guide's Table 91
+// with the operand and modifier forms the assembler takes.
+VTEST(every_gfx90a_image_instruction_shape_decodes_as_llvm_prints_it) {
+  check_corpus("isa_corpus_images_gfx90a.txt", amd::gcn::Target::Gfx90a, 1000);
 }
 
 // And gfx1030 (RDNA2): gfx9's names, gfx10's memory bits, M0 and null the
@@ -283,8 +297,8 @@ VTEST(a_branch_says_where_it_goes) {
 VTEST(an_instruction_this_does_not_know_is_refused_by_name) {
   std::string what;
   try {
-    // VOP3 with an opcode nothing uses.
-    const std::vector<uint8_t> code = {0x00, 0x00, 0x9b, 0xd3, 0x00, 0x00, 0x00, 0x00};
+    // VOP3P with an opcode nothing uses (0x1e: gfx950's 0x1b and 0x1c are v_pk_minimum3_f16 and v_pk_maximum3_f16).
+    const std::vector<uint8_t> code = {0x00, 0x00, 0x9e, 0xd3, 0x00, 0x00, 0x00, 0x00};
     amd::gcn::decode(code, 0, 0);
   } catch (const std::exception& e) {
     what = e.what();
