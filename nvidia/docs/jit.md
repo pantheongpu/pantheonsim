@@ -9,7 +9,7 @@ different.
 | --- | --- | --- |
 | Numba | yes, unmodified | its own PTX, assembled through the driver's JIT link API |
 | Triton (and `torch.compile`) | yes, unmodified under `vgpu run` / `vgpu shell` | its own PTX, passed through `vgpu-ptxas` in place of a cubin |
-| CuPy | no | statically links cudart; never reaches either path |
+| CuPy | yes, built from source; not the pip wheels | NVRTC, after `scripts/build-cupy.sh` |
 
 ## Numba
 
@@ -98,25 +98,39 @@ underneath.
 
 ## CuPy
 
-CuPy does not work, and the reason is not fixable from the PTX side. It links
-the CUDA runtime **statically** rather than loading `libcudart.so`, so
-`LD_LIBRARY_PATH` never reaches it. Its embedded runtime asks the driver for the
-undocumented export tables (`cuGetExportTable`) during startup and fails at
-`cudaGetDeviceCount` with `cudaErrorSoftwareValidityNotEstablished` — before it
-has compiled a single kernel.
+The CuPy from `pip install cupy-cuda12x` does not work. It links the CUDA runtime
+**statically** rather than loading `libcudart.so`, so `LD_LIBRARY_PATH` never
+reaches it. Its embedded runtime asks the driver for the undocumented export
+tables (`cuGetExportTable`) during startup and fails at `cudaGetDeviceCount`
+with `cudaErrorSoftwareValidityNotEstablished`, before it has compiled a single
+kernel. Passing that self-test needs values that have no public specification
+([dark-api.md](dark-api.md)). A plain source build fails the same way, because
+CuPy links `libcudart_static.a` by its full path.
 
-Building CuPy from source does not change this: its build links
-`cudart_static` either way, so a source-built CuPy has no `libcudart` in its
-`DT_NEEDED` and fails in exactly the same place. (Checked, because it is the
-obvious thing to try.)
+A source build that links the shared runtime works:
 
-Unblocking CuPy means implementing enough of the dark API to satisfy a static
-cudart, which is the same work Nsight Systems needs. That has now been
-investigated in detail and stopped for a specific reason rather than a general
-one -- see [dark-api.md](dark-api.md). The short version: the runtime's validity
-self-test never asks the driver to compute anything, so passing it is not a
-matter of being functionally correct, and the values it does want have no
-specification a clean-room project can read.
+```bash
+python3 -m venv venv && . venv/bin/activate
+/path/to/pantheonsim/scripts/build-cupy.sh 13.6.0 wheels
+pip install wheels/cupy-*.whl
+export CUDA_PATH=/usr/local/cuda-12.9   # your toolkit
+vgpu run --preload --gpu nvidia/h100 python your_program.py
+```
+
+The script needs NVIDIA's toolkit packages (not Ubuntu's
+`nvidia-cuda-toolkit`). It changes neither CuPy nor the toolkit: the build sees
+the toolkit through a directory of links in which `libcudart_static.a` is a
+linker script naming `libcudart.so`. `--preload` is required because CuPy's
+modules carry an RPATH to the toolkit, which would otherwise win over
+`LD_LIBRARY_PATH`. `CUDA_PATH` is needed because CuPy compiles kernels at run
+time and looks for the CUDA headers beside `nvcc`, which in a PantheonSim job is
+the simulator's. For CuPy 14 the script also sets `CUPY_USE_CUDA_PYTHON=0`, a
+switch CuPy marks as deprecated, so a later CuPy may need another way.
+
+Building takes several minutes, so cache the wheel in CI. A project's `pip
+install` can replace it with the pip wheel if the project depends on
+`cupy-cuda12x`: install the project without that dependency, and check with
+`pip list` that only `cupy` is installed.
 
 ## Running the tests
 
