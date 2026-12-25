@@ -704,9 +704,10 @@ VGPU_EXPORT cudaError_t cudaGraphExecMemcpyNodeSetParamsFromSymbol(cudaGraphExec
 // ---- one call to change any node (CUDA 12.2) --------------------------------------------------------------------------
 // cudaGraphNodeSetParams changes a node of a graph and cudaGraphExecNodeSetParams the node of an instantiated
 // graph, by the union of every node type's parameters. A kernel, copy, fill, host and event node goes to the
-// call that node type already has; the rest -- allocation, free, empty, child graph, external semaphores,
-// conditional -- are cudaErrorNotSupported here (once said). A null node, null parameters and a type that does
-// not exist are cudaErrorInvalidValue, as on an RTX 3060.
+// call that node type already has, and so does a child graph of an instantiated graph; the rest -- allocation,
+// free, empty, external semaphores, conditional, and a child graph before instantiation, for which there is no such
+// call -- are cudaErrorNotSupported here (once said). A null node, null parameters and a type that does not exist
+// are cudaErrorInvalidValue, as on an RTX 3060.
 #if CUDART_VERSION >= 12020
 namespace {
 cudaError_t node_params_dispatch(const char* api, cudaGraphExec_t exec, cudaGraphNode_t node, cudaGraphNodeParams* np) {
@@ -749,12 +750,15 @@ cudaError_t node_params_dispatch(const char* api, cudaGraphExec_t exec, cudaGrap
     case cudaGraphNodeTypeWaitEvent:
       return exec ? cudaGraphExecEventWaitNodeSetEvent(exec, node, np->eventWait.event)
                   : cudaGraphEventWaitNodeSetEvent(node, np->eventWait.event);
-    case cudaGraphNodeTypeGraph: case cudaGraphNodeTypeEmpty: case cudaGraphNodeTypeExtSemaphoreSignal:
+    case cudaGraphNodeTypeGraph:
+      if (exec) return cudaGraphExecChildGraphNodeSetParams(exec, node, np->graph.graph);
+      return refuse(api, "a child graph's node is changed in an instantiated graph only");
+    case cudaGraphNodeTypeEmpty: case cudaGraphNodeTypeExtSemaphoreSignal:
     case cudaGraphNodeTypeExtSemaphoreWait: case cudaGraphNodeTypeMemAlloc: case cudaGraphNodeTypeMemFree:
 #if CUDART_VERSION >= 12030
     case cudaGraphNodeTypeConditional:
 #endif
-      return refuse(api, "only kernel, copy, fill, host and event nodes can be changed this way");
+      return refuse(api, "only kernel, copy, fill, host, event and child graph nodes can be changed this way");
     default:
       return cudaErrorInvalidValue;
   }

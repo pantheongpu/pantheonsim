@@ -310,6 +310,29 @@ int main() {
     CUdeviceptr freed = 0;
     CK(cuGraphMemFreeNodeGetParams(nfree, &freed));
     expect("cuGraphMemFreeNodeGetParams", freed == ap.dptr);
+
+    // The child graph's parameters replaced through the call that takes any node, as cuGraphExecChildGraphNodeSetParams
+    // does it: from a graph of the same shape, and refused for one of another.
+    CUgraph child2, longer;
+    CK(cuGraphCreate(&child2, 0));
+    CK(cuGraphCreate(&longer, 0));
+    ms.value = 0x41f00000u;   // 30.0f
+    CK(cuGraphAddMemsetNode(&cm, child2, nullptr, 0, &ms, ctx));
+    CK(cuGraphAddMemsetNode(&cm, longer, nullptr, 0, &ms, ctx));
+    CK(cuGraphAddMemsetNode(&cm, longer, &cm, 1, &ms, ctx));
+    CUgraphNodeParams gp;
+    std::memset(&gp, 0, sizeof gp);
+    gp.type = CU_GRAPH_NODE_TYPE_GRAPH;
+    gp.graph.graph = longer;
+    expect("cuGraphExecNodeSetParams with a child graph of another shape is refused",
+           cuGraphExecNodeSetParams(exec, nchild, &gp) == CUDA_ERROR_INVALID_VALUE);
+    gp.graph.graph = child2;
+    CK(cuGraphExecNodeSetParams(exec, nchild, &gp));
+    CK(cuGraphLaunch(exec, stream));
+    CK(cuStreamSynchronize(stream));
+    expect("cuGraphExecNodeSetParams with a child graph", all_equal(get(w), 30.0f));
+    cuGraphDestroy(child2);
+    cuGraphDestroy(longer);
     cuGraphExecDestroy(exec);
     cuGraphDestroy(g);
     cuGraphDestroy(child);

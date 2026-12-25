@@ -383,6 +383,43 @@ static void array_copies() {
     cudaGraphDestroy(g);
     cudaGetLastError();
   }
+#if CUDART_VERSION >= 12020
+  // A child graph's parameters replaced through cudaGraphExecNodeSetParams, which takes any node.
+  {
+    cudaGraph_t child, other, g;
+    cudaGraphCreate(&child, 0);
+    cudaGraphCreate(&other, 0);
+    cudaGraphCreate(&g, 0);
+    cudaMemsetParams m = {};
+    m.dst = d;
+    m.value = 0x11;
+    m.elementSize = 1;
+    m.width = 128;
+    m.height = 1;
+    cudaGraphNode_t n, nchild;
+    IS(cudaGraphAddMemsetNode(&n, child, nullptr, 0, &m), cudaSuccess);
+    m.value = 0x22;
+    IS(cudaGraphAddMemsetNode(&n, other, nullptr, 0, &m), cudaSuccess);
+    IS(cudaGraphAddChildGraphNode(&nchild, g, nullptr, 0, child), cudaSuccess);
+    cudaGraphExec_t ge;
+    IS(cudaGraphInstantiate(&ge, g, 0), cudaSuccess);
+    alignas(cudaGraphNodeParams) unsigned char raw[sizeof(cudaGraphNodeParams)];
+    std::memset(raw, 0, sizeof raw);
+    auto* np = reinterpret_cast<cudaGraphNodeParams*>(raw);
+    np->type = cudaGraphNodeTypeGraph;
+    np->graph.graph = other;
+    IS(cudaGraphExecNodeSetParams(ge, nchild, np), cudaSuccess);
+    IS(cudaGraphLaunch(ge, s), cudaSuccess);
+    cudaStreamSynchronize(s);
+    unsigned char got[128];
+    cudaMemcpy(got, d, 128, cudaMemcpyDeviceToHost);
+    check(got[0] == 0x22 && got[127] == 0x22, "the child graph runs its new parameters");
+    cudaGraphExecDestroy(ge);
+    cudaGraphDestroy(g);
+    cudaGraphDestroy(child);
+    cudaGraphDestroy(other);
+  }
+#endif
   // Nodes built by hand.
   {
     cudaGraph_t g;
