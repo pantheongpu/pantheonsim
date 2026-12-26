@@ -28,6 +28,7 @@
 #include "vgpu/ras.hpp"
 #include "vgpu/regs.hpp"
 #include "vgpu/amd_chip.hpp"
+#include "vgpu/clock_table.hpp"
 #include "vgpu/driver_version.hpp"
 #include "vgpu/nvlink_traffic.hpp"
 #include "vgpu/registry.hpp"
@@ -111,6 +112,24 @@ vgpu::regs::Link link_of(const vgpu::telemetry::DeviceSample& d) {
 const char* brand_name(const vgpu::telemetry::DeviceSample& d) {
   if (std::strcmp(d.vendor, "amd") == 0) return "AMD";
   return std::strstr(d.name, "GeForce") || std::strstr(d.name, "RTX 30") ? "GeForce" : "NVIDIA";
+}
+// The nvml: facts of the device's profile (by model name), or an empty record.
+const vgpu::NvmlClass& nvml_facts(const vgpu::telemetry::DeviceSample& d) {
+  static std::map<std::string, vgpu::NvmlClass> cache;
+  if (cache.empty()) {
+    for (const std::string& id : vgpu::available_gpus()) {
+      try {
+        const vgpu::DeviceProfile p = vgpu::load_gpu(id);
+        if (p.vendor == "nvidia") cache.emplace(p.model, p.nvml);
+      } catch (const std::exception&) {
+      }
+    }
+  }
+  return cache[d.name];
+}
+// Application and customer boost clocks: the maximum, and none on a GeForce card, as NVML answers.
+bool has_application_clocks(const vgpu::telemetry::DeviceSample& d) {
+  return nvml_facts(d).brand != "geforce" && d.sm_clock_max_mhz;
 }
 std::string architecture_name(const char* arch) {
   const std::string a = lower(arch);
@@ -266,6 +285,13 @@ const QueryField kGpuFields[] = {
     {"clocks.current.memory", "MHz"},   {"clocks.mem", "MHz"},
     {"clocks.max.graphics", "MHz"},     {"clocks.max.gr", "MHz"},
     {"clocks.max.memory", "MHz"},       {"clocks.max.mem", "MHz"},
+    {"clocks.applications.graphics", "MHz"}, {"clocks.applications.gr", "MHz"},
+    {"clocks.applications.memory", "MHz"},   {"clocks.applications.mem", "MHz"},
+    {"clocks.default_applications.graphics", "MHz"}, {"clocks.default_applications.gr", "MHz"},
+    {"clocks.default_applications.memory", "MHz"},   {"clocks.default_applications.mem", "MHz"},
+    {"inforom.img", nullptr}, {"inforom.image", nullptr}, {"inforom.oem", nullptr},
+    {"inforom.ecc", nullptr}, {"inforom.pwr", nullptr},   {"inforom.power", nullptr},
+    {"accounting.mode", nullptr}, {"accounting.buffer_size", nullptr},
     // VirtualGPU's own earlier spellings of the graphics clock, kept so the
     // callers that already use them keep working.
     {"clocks.sm", "MHz"}, {"clocks.current.sm", "MHz"}, {"clocks.max.sm", "MHz"},
@@ -527,6 +553,22 @@ std::string query_field(const vgpu::telemetry::DeviceSample& d, uint32_t index,
   if (field == "memory.free")
     return num(mib(d.vram_total_bytes) - mib(d.vram_reserved_bytes) - mib(d.vram_used_bytes), "MiB");
   if (field == "memory.reserved") return num(mib(d.vram_reserved_bytes), "MiB");
+  if (field.rfind("clocks.applications.", 0) == 0 || field.rfind("clocks.default_applications.", 0) == 0) {
+    if (!has_application_clocks(d)) return "[N/A]";
+    const bool memory = field.compare(field.rfind('.'), std::string::npos, ".gr") != 0 &&
+                        field.compare(field.rfind('.'), std::string::npos, ".graphics") != 0;
+    return num(memory ? d.mem_clock_max_mhz : d.sm_clock_max_mhz, "MHz");
+  }
+  if (field.rfind("inforom.", 0) == 0) {
+    const vgpu::NvmlClass& n = nvml_facts(d);
+    const std::string v = field == "inforom.img" || field == "inforom.image" ? n.inforom_image
+                          : field == "inforom.oem"                           ? n.inforom_oem
+                                                                             : std::string();
+    return v.empty() ? "[N/A]" : v;
+  }
+  // Accounting is off in every new process, as print_accounting below says.
+  if (field == "accounting.mode") return "Disabled";
+  if (field == "accounting.buffer_size") return "4000";
   if (field == "utilization.gpu") return num(d.utilization_gpu, "%");
   if (field == "utilization.memory") return num(d.utilization_mem, "%");
   if (field == "temperature.gpu") return std::to_string(d.temperature_c);
@@ -680,6 +722,7 @@ enum : unsigned {
   kSecRetired = 1u << 9,
   kSecRemap = 1u << 10,
   kSecAccounting = 1u << 11,
+  kSecSupportedClocks = 1u << 12,
   kSecAll = ~0u,
 };
 
@@ -860,6 +903,26 @@ void print_verbose(const vgpu::telemetry::Shared& s, const std::vector<uint32_t>
       // so a fresh report always finds it at its default, off.
       std::printf("    %-51s: %s\n", "Accounting Mode", "Disabled");
       std::printf("    %-51s: %d\n", "Accounting Mode Buffer Size", 4000);
+      std::printf("    %-51s: %s\n", "Accounted Processes", "None");
+    }
+    if (sections == kSecAll) {
+      const vgpu::NvmlClass& n = nvml_facts(d);
+      auto or_na = [](const std::string& v) { return v.empty() ? "N/A" : v.c_str(); };
+      std::printf("    Inforom Version\n");
+      std::printf("        %-47s: %s\n", "Image Version", or_na(n.inforom_image));
+      std::printf("        %-47s: %s\n", "OEM Object", or_na(n.inforom_oem));
+      std::printf("        %-47s: %s\n", "ECC Object", "N/A");
+      std::printf("        %-47s: %s\n", "Power Management Object", "N/A");
+    }
+    // Only when asked for by name, as nvidia-smi does: the list is hundreds of lines.
+    if (sections != kSecAll && (sections & kSecSupportedClocks)) {
+      std::printf("    Supported Clocks\n");
+      const vgpu::NvmlClass& n = nvml_facts(d);
+      for (const unsigned mem : vgpu::memory_clock_list(n, d.mem_clock_max_mhz)) {
+        std::printf("        %-47s: %u MHz\n", "Memory", mem);
+        for (const unsigned gr : vgpu::graphics_clock_list(n, d.sm_clock_max_mhz, d.mem_clock_max_mhz, mem))
+          std::printf("            %-43s: %u MHz\n", "Graphics", gr);
+      }
     }
     if (want(kSecPerformance)) {
       std::printf("    %-51s: P%u\n", "Performance State", d.perf_state);
@@ -925,6 +988,15 @@ void print_verbose(const vgpu::telemetry::Shared& s, const std::vector<uint32_t>
       std::printf("    Clocks\n");
       std::printf("        %-47s: %u MHz\n", "SM", d.sm_clock_mhz);
       std::printf("        %-47s: %u MHz\n", "Memory", d.mem_clock_mhz);
+      const bool app = has_application_clocks(d);
+      auto mhz = [app](unsigned v) { return app ? std::to_string(v) + " MHz" : std::string("N/A"); };
+      for (const char* title : {"Applications Clocks", "Default Applications Clocks"}) {
+        std::printf("    %s\n", title);
+        std::printf("        %-47s: %s\n", "Graphics", mhz(d.sm_clock_max_mhz).c_str());
+        std::printf("        %-47s: %s\n", "Memory", mhz(d.mem_clock_max_mhz).c_str());
+      }
+      std::printf("    Max Customer Boost Clocks\n");
+      std::printf("        %-47s: %s\n", "Graphics", mhz(d.sm_clock_max_mhz).c_str());
     }
     if (want(kSecPids)) {
       if (d.proc_count == 0) {
@@ -959,9 +1031,10 @@ int parse_display(const std::string& spec, unsigned* out) {
                 {"POWER", kSecPower},             {"CLOCK", kSecClock},
                 {"COMPUTE", kSecCompute},         {"PIDS", kSecPids},
                 {"PERFORMANCE", kSecPerformance}, {"PAGE_RETIREMENT", kSecRetired},
-                {"ROW_REMAPPER", kSecRemap},      {"ACCOUNTING", kSecAccounting}};
+                {"ROW_REMAPPER", kSecRemap},      {"ACCOUNTING", kSecAccounting},
+                {"SUPPORTED_CLOCKS", kSecSupportedClocks}};
   static const char* const kNoData[] = {
-      "SUPPORTED_CLOCKS", "ENCODER_STATS", "SUPPORTED_GPU_TARGET_TEMP", "VOLTAGE",
+      "ENCODER_STATS", "SUPPORTED_GPU_TARGET_TEMP", "VOLTAGE",
       "FBC_STATS", "RESET_STATUS", "GSP_FIRMWARE_VERSION"};
   unsigned mask = 0;
   for (const std::string& raw : split_fields(spec)) {
@@ -980,7 +1053,7 @@ int parse_display(const std::string& spec, unsigned* out) {
     std::fprintf(stderr,
                  "vgpu smi: '%s' is not a -d section. Use MEMORY, UTILIZATION, ECC, TEMPERATURE,\n"
                  "          POWER, CLOCK, COMPUTE, PIDS, PERFORMANCE, PAGE_RETIREMENT,\n"
-                 "          ROW_REMAPPER or ACCOUNTING, comma-separated.\n",
+                 "          ROW_REMAPPER, ACCOUNTING or SUPPORTED_CLOCKS, comma-separated.\n",
                  raw.c_str());
     return 2;
   }
@@ -1325,7 +1398,7 @@ void print_smi_usage(FILE* to) {
       "  -d, --display=SECTIONS      With -q, only these sections, comma-separated: MEMORY,\n"
       "                              UTILIZATION, ECC, TEMPERATURE, POWER, CLOCK, COMPUTE,\n"
       "                              PIDS, PERFORMANCE, PAGE_RETIREMENT, ROW_REMAPPER,\n"
-      "                              ACCOUNTING\n"
+      "                              ACCOUNTING, SUPPORTED_CLOCKS\n"
       "  -x, --xml-format            The verbose report as XML\n"
       "      --query-gpu=FIELDS      Chosen fields per GPU (see --help-query-gpu); needs --format\n"
       "      --query-compute-apps=FIELDS\n"

@@ -27,6 +27,7 @@
 #include <vector>
 #include <thread>
 
+#include "vgpu/clock_table.hpp"
 #include "vgpu/host_cpus.hpp"
 #include "vgpu/nvlink_traffic.hpp"
 #include "vgpu/profile.hpp"
@@ -1931,11 +1932,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedMemoryClocks(nvmlDevice_t device,
                                                             unsigned int* clocks) {
   NVML_DEV(device);
   NVML_ARG(count);
-  std::vector<unsigned int> list = nvml_facts(*d).memory_clocks_mhz;
-  if (list.empty()) {
-    if (!d->mem_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
-    list = {d->mem_clock_max_mhz};
-  }
+  const std::vector<unsigned int> list = vgpu::memory_clock_list(nvml_facts(*d), d->mem_clock_max_mhz);
+  if (list.empty()) return NVML_ERROR_NOT_SUPPORTED;
   const unsigned int need = static_cast<unsigned int>(list.size());
   if (!clocks || *count < need) {
     *count = need;
@@ -1953,26 +1951,11 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedGraphicsClocks(nvmlDevice_t devic
   NVML_ARG(count);
   if (!d->sm_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
   const vgpu::NvmlClass& n = nvml_facts(*d);
-  const std::vector<unsigned int>& mem = n.memory_clocks_mhz;
-  std::vector<unsigned int> list;
-  if (mem.empty() || !n.graphics_step_tenths_mhz) {
-    if (memory_mhz != d->mem_clock_max_mhz) return NVML_ERROR_INVALID_ARGUMENT;
-    for (unsigned int mhz = d->sm_clock_max_mhz; mhz >= 210; mhz -= 15) list.push_back(mhz);
-    if (list.empty()) list.push_back(d->sm_clock_max_mhz);
-  } else {
-    // As measured: a memory clock the GPU does not list is INVALID_ARGUMENT for 0 and NOT_FOUND otherwise, and
-    // the lowest memory clock lists only the idle range.
-    if (std::find(mem.begin(), mem.end(), memory_mhz) == mem.end())
-      return memory_mhz == 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_FOUND;
-    const bool lowest = memory_mhz == *std::min_element(mem.begin(), mem.end());
-    const unsigned long top10 = static_cast<unsigned long>(d->sm_clock_max_mhz) * 10;
-    for (unsigned long off = 0; off <= top10; off += n.graphics_step_tenths_mhz) {
-      const unsigned int mhz = static_cast<unsigned int>((top10 - off) / 10);
-      if (mhz < n.graphics_list_floor_mhz) break;
-      if (lowest && n.idle_graphics_max_mhz && mhz > n.idle_graphics_max_mhz) continue;
-      list.push_back(mhz);
-    }
-  }
+  const std::vector<unsigned int> list =
+      vgpu::graphics_clock_list(n, d->sm_clock_max_mhz, d->mem_clock_max_mhz, memory_mhz);
+  // As measured: a memory clock a GPU with a clock table does not list is INVALID_ARGUMENT for 0, else NOT_FOUND.
+  if (list.empty())
+    return !n.memory_clocks_mhz.empty() && memory_mhz != 0 ? NVML_ERROR_NOT_FOUND : NVML_ERROR_INVALID_ARGUMENT;
   const unsigned int need = static_cast<unsigned int>(list.size());
   if (!clocks || *count < need) {
     *count = need;

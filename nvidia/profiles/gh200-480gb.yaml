@@ -41,6 +41,7 @@ telemetry:
   memory_temperature: false    # most real runs report no memory sensor
   # The Hopper die reaches its Grace CPU over NVLink-C2C; the PCIe link the
   # driver reports is x1.
+  nvlink: "NVLink4 x18"        # data sheet: NVLink generation 4, 18 links to other GPUs
   pcie_link: "Gen4 x1"         # most common link on real cards (365 runs in the benchmark database)
 
 # What CUDA reports of the card beyond its limits (cudaDeviceProp, cuDeviceGetAttribute).
@@ -74,8 +75,10 @@ numerics:
   tensor_sum_wgmma_fp8_out_bits: 13  # fraction bits an f32 result keeps
   tensor_sum_wgmma: hopper          # sequential | hopper: wgmma with f16, bf16 and tf32 operands (dense)
 provenance:
+  documented: [telemetry.nvlink]
   inferred: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_fp8, numerics.tensor_sum_wgmma_fp8, numerics.tensor_sum_wgmma_fp8_chunk, numerics.tensor_sum_wgmma_fp8_grid, numerics.tensor_sum_wgmma_fp8_out_bits, numerics.tensor_sum_wgmma, layout.gpcs, layout.tpcs, layout.sms_per_tpc]
 evidence:
+  telemetry.nvlink: "NVIDIA GH200 Grace Hopper Superchip data sheet and architecture whitepaper: fourth-generation NVLink, 18 links, to other GPUs where the system joins them (GH200 NVL2 and NVL32). The simulator takes two of them as joined, as it does for the H100. Not measured by us."
   layout: "the H100 SXM5's figures (8 GPCs, 66 TPCs, 132 SMs, NVIDIA Hopper Architecture In-Depth): the GH200's GPU has the same SM count and NVIDIA gives no separate GPC count for it. The spread of the TPCs over the GPCs is derived (even, larger first), never published. No card of ours has run a cluster occupancy query on this part, so nothing here is measured (nvidia/docs/clusters.md)."
   numerics: "not run on this model. Inferred from the same compute capability (9.0) as the cards that were run on 2026-11-15: an H100 PCIe (nvidia/profiles/h100-pcie.yaml). docs/matrix-numerics.md"
   numerics.tensor_sum_fp8: "inferred, NOT run by us on a card. ptxas turns an FP8 mma.sync for sm_90 into a conversion to f16 and HMMA (the SASS shows F2FP.F16.E4M3.UNPACK_B), so the device's f16 rule sums the products. The 5,000 e4m3 and 5,000 e5m2 vectors with an f16 accumulator that Khattak and Mikaitis (arXiv 2512.07004) recorded on an H100 and on an H200 are reproduced by it; their f32-accumulator sets were recorded through wgmma with a zero accumulator and say nothing about mma.sync. The f32-accumulator form of mma.sync (the f32 FADD of C after the two HMMAs) is **inferred, sm_100 data only**: it rests on the 5,000 e4m3 and 5,000 e5m2 f32-accumulator vectors recorded on a B200 and on the SASS of nvcc 13.0.88; no Hopper mma.sync f32-accumulator vectors exist. docs/numerics/fp8-vectors.md, docs/matrix-numerics.md"

@@ -83,11 +83,9 @@ cpu = min(os.sched_getaffinity(0))
 check("GPUs near a CPU the process may use", lib("nvmlSystemGetTopologyGpuSet", u(cpu), ref(n), arr) == SUCCESS and n.value == 2, n.value)
 check("a CPU that does not exist", lib("nvmlSystemGetTopologyGpuSet", u(100000), ref(n), arr) == INVALID_ARGUMENT)
 
-# Two GPUs are NVLink peers where the profile names its NVLinks under telemetry (nvlink_pair_links): the H100 does,
-# the GH200 profile does not, so its GPUs are joined by PCIe alone even though each reports its ports.
 CAPS = {"READ": 0, "WRITE": 1, "NVLINK": 2, "ATOMICS": 3, "PCI": 4}
 want = {"READ": 1, "WRITE": 1, "NVLINK": 5, "ATOMICS": 5, "PCI": 5} if GEFORCE else \
-       {"READ": 0, "WRITE": 0, "NVLINK": 0 if profile == "nvidia/h100" else 5, "ATOMICS": 0, "PCI": 0}
+       {"READ": 0, "WRITE": 0, "NVLINK": 0 if links else 5, "ATOMICS": 0, "PCI": 0}
 for name, idx in CAPS.items():
     st = ctypes.c_int(-1)
     rc = lib("nvmlDeviceGetP2PStatus", h0, h1, ctypes.c_int(idx), ref(st))

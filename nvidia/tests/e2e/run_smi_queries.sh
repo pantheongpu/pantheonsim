@@ -53,6 +53,22 @@ expect "-q names the brand" "Product Brand : NVIDIA" "$(grep -m1 'Product Brand'
 expect "-q names the architecture" "Product Architecture : Turing" \
   "$(grep -m1 'Product Architecture' <<< "$q" | tr -s ' ' | sed 's/^ //')"
 
+# Clocks, infoROM and accounting, as a real RTX 3060 answers them (and a datacenter part with no card behind it).
+rtx() { VGPU_GPU=nvidia/rtx3060 VGPU_DEVICE_COUNT=1 VGPU_TELEMETRY_PATH=/nonexistent-so-idle "$vgpu" smi "$@" 2>&1; }
+expect "infoROM versions of the RTX 3060" "G001.0000.03.03, 2.0, [N/A], [N/A]" \
+  "$(rtx --query-gpu=inforom.img,inforom.oem,inforom.ecc,inforom.pwr --format=csv,noheader)"
+expect "a GeForce card has no application clocks" "[N/A], [N/A], Disabled, 4000" \
+  "$(rtx --query-gpu=clocks.applications.gr,clocks.default_applications.mem,accounting.mode,accounting.buffer_size --format=csv,noheader)"
+expect "a datacenter card's application clocks are its maximum clocks" "yes" \
+  "$( [[ "$(smi -i 0 --query-gpu=clocks.applications.graphics --format=csv,noheader)" == "$(smi -i 0 --query-gpu=clocks.max.graphics --format=csv,noheader)" ]] && echo yes || echo no)"
+clocks=$(rtx -q -d SUPPORTED_CLOCKS)
+expect "the card's five memory clocks" "7501 7301 5001 810 405" \
+  "$(awk '$1 == "Memory" { print $3 }' <<< "$clocks" | xargs)"
+expect "graphics clocks listed per memory clock" "233 233 233 227 3" \
+  "$(awk '$1 == "Memory" { if (n != "") print n; n = 0 } $1 == "Graphics" { n++ } END { print n }' <<< "$clocks" | xargs)"
+expect "-q has the infoROM image and no application clocks" "G001.0000.03.03 / N/A" \
+  "$(rtx -q | awk -F': ' '/Image Version/ { print $2 }') / $(rtx -q -d CLOCK | grep -A1 '^    Applications Clocks' | awk -F': ' '/Graphics/ { print $2 }')"
+
 # topo -m: the matrix scripts split on tabs. Links go through the host, so
 # every pair is PHB on a profile without NVLinks.
 topo=$(smi topo -m)

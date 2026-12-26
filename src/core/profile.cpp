@@ -583,6 +583,7 @@ DeviceProfile DeviceProfile::from_yaml(const std::string& src, const std::string
       }
       return out;
     };
+    p.nvml.low_memory_graphics_max_mhz = static_cast<uint32_t>(opt_int(n, "low_memory_graphics_max_mhz", origin, 0));
     p.nvml.memory_clocks_mhz = ints("memory_clocks_mhz");
     p.nvml.pstates = ints("pstates");
     p.nvml.graphics_step_tenths_mhz = static_cast<uint32_t>(opt_int(n, "graphics_step_tenths_mhz", origin, 0));

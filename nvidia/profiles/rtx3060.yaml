@@ -92,6 +92,7 @@ nvml:
   graphics_list_floor_mhz: 405
   graphics_floor_mhz: 210
   idle_graphics_max_mhz: 420
+  low_memory_graphics_max_mhz: 2100  # the list at 810 MHz starts at 2100 (227 clocks); read with nvidia-smi, driver 610.88
   # Also read from the card through NVML 13.0 (WSL driver 596.36): the overclocking offset ranges
   # (nvmlDeviceGetClockOffsets: graphics -1000..1000 MHz, memory -2000..6000 MHz), the fan range
   # (nvmlDeviceGetMinMaxFanSpeed: 30..100 percent), the video clock's range in performance states

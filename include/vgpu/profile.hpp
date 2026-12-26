@@ -106,6 +106,7 @@ struct NvmlClass {
   // zero where no card of the model was read, and those entry points then say
   // NOT_SUPPORTED. Memory clocks and P-states in the order NVML lists them.
   std::vector<uint32_t> memory_clocks_mhz;
+  uint32_t low_memory_graphics_max_mhz = 0;  // the top graphics clock at the second lowest memory clock; 0 = no cap
   std::vector<uint32_t> pstates;
   // The graphics clocks run from the profile's sm_clock_max_mhz down in steps of
   // graphics_step_tenths_mhz / 10 MHz to graphics_list_floor_mhz; the lowest
