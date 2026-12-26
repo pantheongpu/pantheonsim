@@ -1932,6 +1932,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedMemoryClocks(nvmlDevice_t device,
                                                             unsigned int* clocks) {
   NVML_DEV(device);
   NVML_ARG(count);
+  // As the RTX 3060: no buffer but a claimed capacity is refused, and *count is left alone.
+  if (!clocks && *count) return NVML_ERROR_INVALID_ARGUMENT;
   const std::vector<unsigned int> list = vgpu::memory_clock_list(nvml_facts(*d), d->mem_clock_max_mhz);
   if (list.empty()) return NVML_ERROR_NOT_SUPPORTED;
   const unsigned int need = static_cast<unsigned int>(list.size());
@@ -1949,6 +1951,8 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedGraphicsClocks(nvmlDevice_t devic
                                                               unsigned int* clocks) {
   NVML_DEV(device);
   NVML_ARG(count);
+  // As the RTX 3060: no buffer but a claimed capacity is refused, and *count is left alone.
+  if (!clocks && *count) return NVML_ERROR_INVALID_ARGUMENT;
   if (!d->sm_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
   const vgpu::NvmlClass& n = nvml_facts(*d);
   const std::vector<unsigned int> list =
