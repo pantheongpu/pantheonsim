@@ -511,6 +511,16 @@ class MemoryManager {
   uint64_t reserve(uint64_t size, uint64_t alignment);
   // Whether any part of [va, va + size) has a handle mapped into it.
   bool range_mapped(uint64_t va, uint64_t size) const;
+  // The mapping that covers `va` and the reservation it lies in, for the queries that describe a pointer.
+  // False when nothing is mapped there. `id` is never reused; `accessible` is true once some device may read it.
+  struct MappedRange {
+    uint64_t base = 0, size = 0, reservation_base = 0, reservation_size = 0, id = 0;
+    bool accessible = false;
+    uint64_t handle_types = 0;   // cuMemCreate's requestedHandleTypes
+  };
+  bool find_mapping(uint64_t va, MappedRange* out) const;
+  // Whether `va` lies in reserved address space, mapped or not.
+  bool is_reserved(uint64_t va) const;
   // Gives a reservation back. It must have nothing mapped in it.
   void address_free(uint64_t va, uint64_t size);
 
@@ -991,6 +1001,7 @@ class MemoryManager {
     uint32_t read_mask = 0;
     uint32_t write_mask = 0;
     bool restricted = false;
+    uint64_t id = 0;       // see MappedRange
   };
   std::map<uint64_t, Reservation> reserved_;   // by address
   std::map<uint64_t, Mapping> maps_;           // by address

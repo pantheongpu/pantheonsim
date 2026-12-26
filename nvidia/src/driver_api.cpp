@@ -4105,6 +4105,15 @@ static CUresult cuMemGetAddressRange_v2_impl(CUdeviceptr* base, size_t* size, CU
     // A device-heap block is no allocation of the host's: the card answers
     // NOT_FOUND for it.
     if (owner_memory(s, dptr).heap_contains(dptr)) return CUDA_ERROR_NOT_FOUND;
+    // Reserved address space: the range is the one mapping there once it may be accessed, and NOT_FOUND until
+    // then, as for a part with nothing mapped (an RTX 3080 Ti).
+    if (vgpu::MemoryManager& mem = owner_memory(s, dptr); mem.is_reserved(dptr)) {
+      vgpu::MemoryManager::MappedRange m;
+      if (!mem.find_mapping(dptr, &m) || !m.accessible) return CUDA_ERROR_NOT_FOUND;
+      if (base) *base = m.base;
+      if (size) *size = m.size;
+      return CUDA_SUCCESS;
+    }
     if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) return CUDA_ERROR_INVALID_VALUE;
     if (base) *base = b;
     if (size) *size = sz;
@@ -6710,11 +6719,12 @@ static CUresult cuMemcpyPeerAsync_impl(CUdeviceptr dst, CUcontext dctx, CUdevice
 
 namespace {
 
-enum class PtrKind { None, Device, Managed, Pinned, Registered };
+enum class PtrKind { None, Device, Mapped, Managed, Pinned, Registered };
 struct PtrInfo {
   PtrKind kind = PtrKind::None;
   int device = 0;
   uint64_t base = 0, size = 0;   // the allocation holding the pointer
+  vgpu::MemoryManager::MappedRange mapping{};   // for Mapped
 };
 
 PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
@@ -6742,6 +6752,15 @@ PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
     for (int d = 0; d < s.rt->device_count(); ++d) {
       vgpu::MemoryManager& mem = s.rt->device(d).memory();
       uint64_t b = 0, sz = 0;
+      // Memory joined to an address by cuMemMap: what XLA's pool is made of.
+      if (vgpu::MemoryManager::MappedRange m; mem.find_mapping(ptr, &m)) {
+        pi.kind = PtrKind::Mapped;
+        pi.device = d;
+        pi.base = m.base;
+        pi.size = m.size;
+        pi.mapping = m;
+        return pi;
+      }
       if (mem.owns(ptr) && !mem.heap_contains(ptr) && mem.find_allocation(ptr, &b, &sz)) {
         pi = {PtrKind::Device, d, b, sz};
         return pi;
@@ -6782,7 +6801,7 @@ size_t pointer_attribute_size(int attribute) {
     case 11: return sizeof(void*);             // RANGE_START_ADDR
     case 12: return sizeof(size_t);            // RANGE_SIZE
     case 13: return sizeof(int);               // MAPPED
-    case 14: return sizeof(int);               // ALLOWED_HANDLE_TYPES
+    case 14: return sizeof(uint64_t);          // ALLOWED_HANDLE_TYPES
     case 17: return sizeof(void*);             // MEMPOOL_HANDLE
     default: return 0;
   }
@@ -6792,6 +6811,30 @@ size_t pointer_attribute_size(int attribute) {
 // memory that an RTX 3080 Ti's driver gives -- device memory, the same address
 // on both sides -- are kept as they were.
 CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const PtrInfo& pi, void* data) {
+  // Mapped memory, as an RTX 3080 Ti's driver answers for it: it belongs to no context, has a device address
+  // only once access is granted, and its "range" attributes describe the whole reservation.
+  if (pi.kind == PtrKind::Mapped) {
+    switch (attribute) {
+      case 1:   // CONTEXT: none
+      case 17:  // MEMPOOL_HANDLE: none
+        *static_cast<void**>(data) = nullptr;
+        return CUDA_SUCCESS;
+      case 3:
+        if (!pi.mapping.accessible) return CUDA_ERROR_INVALID_VALUE;
+        break;
+      case 4:
+        return CUDA_ERROR_INVALID_VALUE;
+      case 7:
+        *static_cast<unsigned long long*>(data) = pi.mapping.id;
+        return CUDA_SUCCESS;
+      case 11:
+        *static_cast<void**>(data) = reinterpret_cast<void*>(pi.mapping.reservation_base);
+        return CUDA_SUCCESS;
+      case 12:
+        *static_cast<size_t*>(data) = pi.mapping.reservation_size;
+        return CUDA_SUCCESS;
+    }
+  }
   const bool managed = pi.kind == PtrKind::Managed;
   const bool host = pi.kind == PtrKind::Pinned || pi.kind == PtrKind::Registered;
   switch (attribute) {
@@ -6831,6 +6874,10 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
       return CUDA_SUCCESS;
     case 12:  // RANGE_SIZE
       *static_cast<size_t*>(data) = pi.size;
+      return CUDA_SUCCESS;
+    case 14:  // ALLOWED_HANDLE_TYPES: a 64-bit mask, 0 for memory that was not made exportable (an RTX 3080 Ti:
+              // cuMemAlloc, cuMemHostAlloc and mapped memory); mapped memory has its cuMemCreate handle's types
+      *static_cast<uint64_t*>(data) = pi.kind == PtrKind::Mapped ? pi.mapping.handle_types : 0;
       return CUDA_SUCCESS;
     case 13:  // MAPPED: in a valid address range with something behind it
       *static_cast<int*>(data) = 1;
