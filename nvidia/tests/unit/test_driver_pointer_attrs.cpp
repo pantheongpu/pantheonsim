@@ -8,6 +8,7 @@
 //   - a pointer that is none of those: INVALID_VALUE alone, NULL defaults in a batch;
 //   - SYNC_MEMOPS, the one attribute that can be set.
 #include <cuda.h>
+#include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <cstdlib>
@@ -237,6 +238,127 @@ VTEST(sync_memops_is_a_boolean_that_can_be_set_on_an_allocation) {
   VCHECK_EQ(cuPointerSetAttribute(&on, CU_POINTER_ATTRIBUTE_SYNC_MEMOPS, reinterpret_cast<CUdeviceptr>(&on_stack)),
             CUDA_ERROR_INVALID_VALUE);
   VCHECK_EQ(cuMemFree(p), CUDA_SUCCESS);
+}
+
+VTEST(memory_mapped_with_cuMemMap_is_device_memory) {
+  // A reservation of four granules: two mapped as one mapping, the third as another with no access granted, the
+  // fourth not mapped. RANGE_START_ADDR and RANGE_SIZE are documented as the reservation's; the mapping's own
+  // extent is cuMemGetAddressRange's. What the last two granules answer was measured on an A10G.
+  Env e;
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = 0;
+  size_t gran = 0;
+  VCHECK_EQ(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), CUDA_SUCCESS);
+  CUdeviceptr base = 0;
+  VCHECK_EQ(cuMemAddressReserve(&base, 4 * gran, 0, 0, 0), CUDA_SUCCESS);
+  CUmemGenericAllocationHandle two = 0, one = 0;
+  VCHECK_EQ(cuMemCreate(&two, 2 * gran, &prop, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemCreate(&one, gran, &prop, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base, 2 * gran, 0, two, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base + 2 * gran, gran, 0, one, 0), CUDA_SUCCESS);
+  CUmemAccessDesc access = {};
+  access.location = prop.location;
+  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+  VCHECK_EQ(cuMemSetAccess(base, 2 * gran, &access, 1), CUDA_SUCCESS);
+
+  const CUdeviceptr inside = base + gran + 4096;
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, inside), 0);
+  VCHECK_EQ(get<unsigned int>(CU_POINTER_ATTRIBUTE_MEMORY_TYPE, inside), static_cast<unsigned>(CU_MEMORYTYPE_DEVICE));
+  VCHECK_EQ(get<CUdeviceptr>(CU_POINTER_ATTRIBUTE_DEVICE_POINTER, inside), inside);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_IS_MANAGED, inside), 0);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_MAPPED, inside), 1);
+  VCHECK(get<void*>(CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, inside) == reinterpret_cast<void*>(base));
+  VCHECK_EQ(get<size_t>(CU_POINTER_ATTRIBUTE_RANGE_SIZE, inside), 4 * gran);
+  get<void*>(CU_POINTER_ATTRIBUTE_HOST_POINTER, inside, CUDA_ERROR_INVALID_VALUE);
+  const auto id = get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, base);
+  VCHECK_EQ(get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, inside), id);
+  VCHECK(get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, base + 2 * gran) != id);
+
+  CUdeviceptr b = 0;
+  size_t n = 0;
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, inside), CUDA_SUCCESS);
+  VCHECK_EQ(b, base);
+  VCHECK_EQ(n, 2 * gran);
+
+  // Mapped, no access: device memory, with no address to reach it by.
+  const CUdeviceptr closed = base + 2 * gran + 8;
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, closed), 0);
+  get<CUdeviceptr>(CU_POINTER_ATTRIBUTE_DEVICE_POINTER, closed, CUDA_ERROR_INVALID_VALUE);
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, closed), CUDA_ERROR_NOT_FOUND);
+  // Reserved only: no pointer.
+  get<int>(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, base + 3 * gran, CUDA_ERROR_INVALID_VALUE);
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, base + 3 * gran), CUDA_ERROR_NOT_FOUND);
+
+  // The runtime's query says the same: device memory, with a pointer only where access was granted.
+  cudaPointerAttributes attr = {};
+  VCHECK_EQ(cudaPointerGetAttributes(&attr, reinterpret_cast<const void*>(inside)), cudaSuccess);
+  VCHECK_EQ(attr.type, cudaMemoryTypeDevice);
+  VCHECK_EQ(attr.device, 0);
+  VCHECK(attr.devicePointer == reinterpret_cast<void*>(inside) && attr.hostPointer == nullptr);
+  VCHECK_EQ(cudaPointerGetAttributes(&attr, reinterpret_cast<const void*>(closed)), cudaSuccess);
+  VCHECK(attr.type == cudaMemoryTypeDevice && attr.devicePointer == nullptr);
+  VCHECK_EQ(cudaPointerGetAttributes(&attr, reinterpret_cast<const void*>(base + 3 * gran)), cudaSuccess);
+  VCHECK_EQ(attr.type, cudaMemoryTypeUnregistered);
+
+  // The same address mapped again is another buffer: an id is never reused.
+  VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
+  get<int>(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, inside, CUDA_ERROR_INVALID_VALUE);
+  VCHECK_EQ(cuMemMap(base, 2 * gran, 0, two, 0), CUDA_SUCCESS);
+  VCHECK(get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, base) != id);
+
+  VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemUnmap(base + 2 * gran, gran), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(two), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(one), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemAddressFree(base, 4 * gran), CUDA_SUCCESS);
+}
+
+VTEST(allowed_handle_types_are_what_the_memory_was_created_with) {
+  Env e;
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = 0;
+  size_t gran = 0;
+  VCHECK_EQ(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), CUDA_SUCCESS);
+  CUdeviceptr base = 0;
+  VCHECK_EQ(cuMemAddressReserve(&base, 2 * gran, 0, 0, 0), CUDA_SUCCESS);
+  CUmemGenericAllocationHandle none = 0, fd = 0;
+  VCHECK_EQ(cuMemCreate(&none, gran, &prop, 0), CUDA_SUCCESS);
+  prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  VCHECK_EQ(cuMemCreate(&fd, gran, &prop, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base, gran, 0, none, 0), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemMap(base + gran, gran, 0, fd, 0), CUDA_SUCCESS);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), 0);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + gran + 64),
+            static_cast<int>(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+  // cuMemAlloc memory cannot be exported by handle.
+  CUdeviceptr plain = 0;
+  VCHECK_EQ(cuMemAlloc(&plain, 4096), CUDA_SUCCESS);
+  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), 0);
+  VCHECK_EQ(cuMemFree(plain), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(none), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemRelease(fd), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemAddressFree(base, 2 * gran), CUDA_SUCCESS);
+}
+
+VTEST(an_address_of_no_allocation_has_no_range) {
+  // CUDA_ERROR_NOT_FOUND, as an A10G answers: past the end of an allocation, a freed one, and plain host memory.
+  Env e;
+  CUdeviceptr p = 0, b = 0;
+  size_t n = 0;
+  VCHECK_EQ(cuMemAlloc(&p, 4096), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, p + 100), CUDA_SUCCESS);
+  VCHECK_EQ(b, p);
+  VCHECK_EQ(n, size_t{4096});
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, p + 4096 + 65536), CUDA_ERROR_NOT_FOUND);
+  int on_stack = 0;
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, reinterpret_cast<CUdeviceptr>(&on_stack)), CUDA_ERROR_NOT_FOUND);
+  VCHECK_EQ(cuMemFree(p), CUDA_SUCCESS);
+  VCHECK_EQ(cuMemGetAddressRange(&b, &n, p), CUDA_ERROR_NOT_FOUND);
 }
 
 VTEST_MAIN

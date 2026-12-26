@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -3530,6 +3531,238 @@ Desc* make_engine(Desc* owner, const Desc* graph, int64_t index = 0) {
 // attribute that is a descriptor.
 void copy_into(Desc* dst, const Desc* src) { assign(dst, src); }
 
+// ---- a plan as text -----------------------------------------------------------
+//
+// CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: a finalized plan is read as JSON, and an execution plan descriptor
+// given such text instead of an engine configuration is finalized to the same plan (cudnn-frontend's Graph::serialize
+// and deserialize). The header documents the exchange and that the count includes the terminating null; the text itself
+// is the library's own, so this one is not NVIDIA's and neither loads the other's:
+//
+//   {"library":"VirtualGPU","cudnn":CUDNN_VERSION,"plan":DESCRIPTOR}
+//   DESCRIPTOR = {"type":cudnnBackendDescriptorType_t,"finalized":0 or 1,"attributes":[[NAME,TYPE,[VALUE,...]],...]}
+//
+// from the engine configuration down. A value is a number (an integer or an enumerator), a descriptor or null, or the
+// element's bytes in hexadecimal (floats, fractions, booleans, characters). Handles and pointers belong to the process
+// that wrote them and are left out.
+bool is_pointer(cudnnBackendAttributeType_t t) { return t == CUDNN_TYPE_HANDLE || t == CUDNN_TYPE_VOID_PTR; }
+bool as_bytes(cudnnBackendAttributeType_t t) {
+  return t == CUDNN_TYPE_FLOAT || t == CUDNN_TYPE_DOUBLE || t == CUDNN_TYPE_FRACTION || t == CUDNN_TYPE_BOOLEAN || t == CUDNN_TYPE_CHAR;
+}
+
+void write_desc(const Desc* d, std::string* out) {
+  *out += "{\"type\":" + std::to_string(static_cast<int>(d->type)) + ",\"finalized\":" + (d->finalized ? "1" : "0") +
+          ",\"attributes\":[";
+  bool first = true;
+  for (const auto& [name, a] : d->attrs) {
+    if (is_pointer(a.type)) continue;
+    if (!first) *out += ',';
+    first = false;
+    *out += "[" + std::to_string(static_cast<int>(name)) + "," + std::to_string(static_cast<int>(a.type)) + ",[";
+    const size_t size = elem_size(a.type);
+    for (size_t i = 0; i < static_cast<size_t>(a.count); ++i) {
+      if (i) *out += ',';
+      const uint8_t* p = a.bytes.data() + i * size;
+      if (a.type == CUDNN_TYPE_BACKEND_DESCRIPTOR) {
+        const Desc* child = d->desc(name, i);
+        if (child) write_desc(child, out);
+        else *out += "null";
+      } else if (as_bytes(a.type)) {
+        static const char kHex[] = "0123456789abcdef";
+        *out += '"';
+        for (size_t b = 0; b < size; ++b) {
+          *out += kHex[p[b] >> 4];
+          *out += kHex[p[b] & 15];
+        }
+        *out += '"';
+      } else if (size == 8) {
+        int64_t v;
+        std::memcpy(&v, p, sizeof v);
+        *out += std::to_string(v);
+      } else {
+        int32_t v;
+        std::memcpy(&v, p, sizeof v);
+        *out += std::to_string(v);
+      }
+    }
+    *out += "]]";
+  }
+  *out += "]}";
+}
+
+std::string plan_text(const Desc* config) {
+  std::string s = "{\"library\":\"VirtualGPU\",\"cudnn\":" + std::to_string(CUDNN_VERSION) + ",\"plan\":";
+  write_desc(config, &s);
+  return s + "}";
+}
+
+// As much of JSON as that needs: objects in any order of keys, arrays, integers, strings without escapes, and null.
+struct Json {
+  enum class Is { Null, Integer, String, Array, Object } is = Is::Null;
+  int64_t integer = 0;
+  std::string string;
+  std::vector<Json> items;           // an array's, or an object's values
+  std::vector<std::string> keys;     // an object's
+  const Json* at(const char* key, Is want) const {
+    for (size_t i = 0; i < keys.size(); ++i)
+      if (keys[i] == key) return items[i].is == want ? &items[i] : nullptr;
+    return nullptr;
+  }
+};
+
+class JsonReader {
+ public:
+  explicit JsonReader(const std::string& s) : s_(s) {}
+  bool read(Json* out) { return value(out, 0) && (space(), at_ == s_.size()); }
+
+ private:
+  static constexpr int kDeepest = 64;   // a plan nests about ten deep
+  void space() {
+    while (at_ < s_.size() && (s_[at_] == ' ' || s_[at_] == '\n' || s_[at_] == '\t' || s_[at_] == '\r')) ++at_;
+  }
+  bool take(char c) {
+    space();
+    if (at_ >= s_.size() || s_[at_] != c) return false;
+    ++at_;
+    return true;
+  }
+  bool text(std::string* out) {
+    if (!take('"')) return false;
+    const size_t end = s_.find('"', at_);
+    if (end == std::string::npos) return false;
+    *out = s_.substr(at_, end - at_);
+    at_ = end + 1;
+    return out->find('\\') == std::string::npos;
+  }
+  bool value(Json* out, int depth) {
+    if (depth > kDeepest) return false;
+    space();
+    if (at_ >= s_.size()) return false;
+    const char c = s_[at_];
+    if (c == '"') {
+      out->is = Json::Is::String;
+      return text(&out->string);
+    }
+    if (c == '[' || c == '{') {
+      const char close = c == '[' ? ']' : '}';
+      out->is = c == '[' ? Json::Is::Array : Json::Is::Object;
+      ++at_;
+      if (take(close)) return true;
+      do {
+        if (c == '{') {
+          out->keys.emplace_back();
+          if (!text(&out->keys.back()) || !take(':')) return false;
+        }
+        out->items.emplace_back();
+        if (!value(&out->items.back(), depth + 1)) return false;
+      } while (take(','));
+      return take(close);
+    }
+    if (s_.compare(at_, 4, "null") == 0) {
+      at_ += 4;
+      return true;
+    }
+    out->is = Json::Is::Integer;
+    const char* begin = s_.data() + at_;
+    const auto r = std::from_chars(begin, s_.data() + s_.size(), out->integer);
+    if (r.ec != std::errc()) return false;
+    at_ += static_cast<size_t>(r.ptr - begin);
+    return true;
+  }
+  const std::string& s_;
+  size_t at_ = 0;
+};
+
+cudnnStatus_t finalize(Desc* d);
+
+// The descriptor `j` describes, finalized (and so checked) again where it was finalized when it was written.
+std::unique_ptr<Desc> read_desc(const Json& j) {
+  using Is = Json::Is;
+  const Json* type = j.at("type", Is::Integer);
+  const Json* finalized = j.at("finalized", Is::Integer);
+  const Json* attributes = j.at("attributes", Is::Array);
+  if (j.is != Is::Object || !type || !finalized || !attributes || type->integer != static_cast<int32_t>(type->integer)) return nullptr;
+  auto d = std::make_unique<Desc>();
+  d->type = static_cast<cudnnBackendDescriptorType_t>(type->integer);
+  for (const Json& a : attributes->items) {
+    if (a.is != Is::Array || a.items.size() != 3 || a.items[0].is != Is::Integer || a.items[1].is != Is::Integer ||
+        a.items[2].is != Is::Array)
+      return nullptr;
+    if (a.items[0].integer != static_cast<int32_t>(a.items[0].integer) || a.items[1].integer != static_cast<int32_t>(a.items[1].integer))
+      return nullptr;
+    const auto name = static_cast<cudnnBackendAttributeName_t>(a.items[0].integer);
+    const auto at = static_cast<cudnnBackendAttributeType_t>(a.items[1].integer);
+    if (is_pointer(at)) return nullptr;
+    const size_t size = elem_size(at);
+    const std::vector<Json>& values = a.items[2].items;
+    std::vector<uint8_t> bytes(values.size() * size);
+    for (size_t i = 0; i < values.size(); ++i) {
+      const Json& v = values[i];
+      uint8_t* p = bytes.data() + i * size;
+      if (at == CUDNN_TYPE_BACKEND_DESCRIPTOR) {
+        Desc* child = nullptr;
+        if (v.is != Is::Null) {
+          std::unique_ptr<Desc> made = read_desc(v);
+          if (!made) return nullptr;
+          child = made.get();
+          d->owned.push_back(std::move(made));
+        }
+        std::memcpy(p, &child, sizeof child);
+      } else if (as_bytes(at)) {
+        if (v.is != Is::String || v.string.size() != 2 * size) return nullptr;
+        for (size_t b = 0; b < size; ++b) {
+          const char* digits = v.string.data() + 2 * b;
+          const auto r = std::from_chars(digits, digits + 2, p[b], 16);
+          if (r.ec != std::errc() || r.ptr != digits + 2) return nullptr;
+        }
+        if (at == CUDNN_TYPE_BOOLEAN && p[0] > 1) return nullptr;
+      } else if (v.is != Is::Integer) {
+        return nullptr;
+      } else if (size == 8) {
+        std::memcpy(p, &v.integer, sizeof v.integer);
+      } else {
+        const int32_t narrow = static_cast<int32_t>(v.integer);
+        if (narrow != v.integer) return nullptr;
+        std::memcpy(p, &narrow, sizeof narrow);
+      }
+    }
+    d->set(name, at, static_cast<int64_t>(values.size()), bytes.data());
+  }
+  if (finalized->integer && finalize(d.get()) != CUDNN_STATUS_SUCCESS) return nullptr;
+  return d;
+}
+
+// Gives a plan that has text and no engine configuration the configuration the text describes.
+cudnnStatus_t load_plan(Desc* plan) {
+  const char* const kWhat = "cudnnBackendFinalize(execution plan)";
+  const Attr* a = plan->get(CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION);
+  if (!a || a->type != CUDNN_TYPE_CHAR) return CUDNN_STATUS_BAD_PARAM;
+  std::string text(a->bytes.begin(), a->bytes.end());
+  while (!text.empty() && text.back() == '\0') text.pop_back();
+  Json j;
+  if (!JsonReader(text).read(&j) || j.is != Json::Is::Object) {
+    refuse(kWhat, "the plan's text is not a serialized plan");
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+  const Json* library = j.at("library", Json::Is::String);
+  const Json* version = j.at("cudnn", Json::Is::Integer);
+  if (!library || library->string != "VirtualGPU" || !version || version->integer != CUDNN_VERSION)
+    return refuse(kWhat, "the plan's text was written by another cuDNN library or version");
+  const Json* config = j.at("plan", Json::Is::Object);
+  std::unique_ptr<Desc> cfg = config ? read_desc(*config) : nullptr;
+  if (!cfg || cfg->type != CUDNN_BACKEND_ENGINECFG_DESCRIPTOR) {
+    refuse(kWhat, "the plan's text does not describe a plan");
+    return CUDNN_STATUS_BAD_PARAM;
+  }
+  const Desc* engine = cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE);
+  const Desc* graph = engine ? engine->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH) : nullptr;
+  if (graph && engine->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX) == kTf32Engine && !graph_has_tf32_conv(graph))
+    return refuse(kWhat, "the plan's engine needs TF32 tensor cores, which this GPU does not have");
+  Desc* raw = cfg.get();
+  plan->owned.push_back(std::move(cfg));
+  plan->set(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &raw);
+  return CUDNN_STATUS_SUCCESS;
+}
+
 }  // namespace
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
@@ -3606,6 +3839,12 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
   if (!live(desc)) return CUDNN_STATUS_BAD_PARAM;
   auto* d = reinterpret_cast<Desc*>(desc);
   if (trace()) std::fprintf(stderr, "[vgpu][trace] cudnnBackendFinalize(%p, type %d)\n", (void*)d, d->type);
+  return finalize(d);
+}
+
+namespace {
+
+cudnnStatus_t finalize(Desc* d) {
   std::string why;
   switch (d->type) {
     case CUDNN_BACKEND_TENSOR_DESCRIPTOR: {
@@ -3639,6 +3878,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
       if (!d->desc(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
       break;
     case CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR: {
+      if (!d->get(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG) && d->get(CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION))
+        if (const cudnnStatus_t s = load_plan(d); s != CUDNN_STATUS_SUCCESS) return s;
       const Desc* cfg = d->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
       const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
       if (!eng || !eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
@@ -3748,6 +3989,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
   d->finalized = true;
   return CUDNN_STATUS_SUCCESS;
 }
+
+}  // namespace
 
 VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t const desc,
                                                   cudnnBackendAttributeName_t name,
@@ -3876,14 +4119,12 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
       if (!d->get(name)) return give_none();
       break;
     case CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: {
-      // A plan's serialized form: enough to name it (engine 0), not to
-      // rebuild it -- deserializing plans is not supported.
-      static const char kJson[] = "{\"engine\":0,\"library\":\"VirtualGPU\"}";
-      if (count) *count = sizeof kJson;
-      if (values && requested > 0) {
-        const size_t n = std::min<size_t>(static_cast<size_t>(requested), sizeof kJson);
-        std::memcpy(values, kJson, n);
-      }
+      const Desc* cfg = d->finalized ? d->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG) : nullptr;
+      if (!cfg) return CUDNN_STATUS_BAD_PARAM;
+      const std::string text = plan_text(cfg);
+      const size_t size = text.size() + 1;   // the count is that of a null-terminated string
+      if (count) *count = static_cast<int64_t>(size);
+      if (values && requested > 0) std::memcpy(values, text.c_str(), std::min(static_cast<size_t>(requested), size));
       return CUDNN_STATUS_SUCCESS;
     }
     default:

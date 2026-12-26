@@ -453,9 +453,35 @@ VGPU_EXPORT cudaError_t cudaGLSetBufferObjectMapFlags(unsigned int buf, unsigned
   return traced_call("cudaGLSetBufferObjectMapFlags", cudaGLSetBufferObjectMapFlags_traced, buf, flags);
 }
 
+// ---- EGL and VDPAU interop ------------------------------------------------------------------------------------------------
+// The names cuda_egl_interop.h and cuda_vdpau_interop.h declare, which NVIDIA's libcudart exports: a program that names
+// one must start. There is no EGL and no VDPAU on a simulated GPU, so each says so once and answers
+// cudaErrorNotSupported, as the driver's own do (driver_gl.inc). The headers need the graphics libraries' types, so a
+// parameter of one is declared here as a pointer or an integer; none is read.
+#define VGPU_INTEROP_STUB(name, what, params)                                                                         \
+  VGPU_EXPORT cudaError_t name params {                                                                               \
+    return guard(#name, [&](State&) -> cudaError_t { return refuse(#name, "there is no " what " on a simulated GPU"); }); \
+  }
+VGPU_INTEROP_STUB(cudaGraphicsEGLRegisterImage, "EGL", (cudaGraphicsResource_t*, void*, unsigned int))
+VGPU_INTEROP_STUB(cudaEGLStreamConsumerConnect, "EGL", (void*, void*))
+VGPU_INTEROP_STUB(cudaEGLStreamConsumerConnectWithFlags, "EGL", (void*, void*, unsigned int))
+VGPU_INTEROP_STUB(cudaEGLStreamConsumerDisconnect, "EGL", (void*))
+VGPU_INTEROP_STUB(cudaEGLStreamConsumerAcquireFrame, "EGL", (void*, cudaGraphicsResource_t*, cudaStream_t*, unsigned int))
+VGPU_INTEROP_STUB(cudaEGLStreamConsumerReleaseFrame, "EGL", (void*, cudaGraphicsResource_t, cudaStream_t*))
+VGPU_INTEROP_STUB(cudaEGLStreamProducerConnect, "EGL", (void*, void*, int, int))
+VGPU_INTEROP_STUB(cudaEGLStreamProducerDisconnect, "EGL", (void*))
+VGPU_INTEROP_STUB(cudaEGLStreamProducerPresentFrame, "EGL", (void*, ...))   // (the frame is a structure passed by value)
+VGPU_INTEROP_STUB(cudaEGLStreamProducerReturnFrame, "EGL", (void*, void*, cudaStream_t*))
+VGPU_INTEROP_STUB(cudaGraphicsResourceGetMappedEglFrame, "EGL", (void*, cudaGraphicsResource_t, unsigned int, unsigned int))
+VGPU_INTEROP_STUB(cudaEventCreateFromEGLSync, "EGL", (cudaEvent_t*, void*, unsigned int))
+VGPU_INTEROP_STUB(cudaVDPAUGetDevice, "VDPAU", (int*, unsigned int, void*))
+VGPU_INTEROP_STUB(cudaVDPAUSetVDPAUDevice, "VDPAU", (int, unsigned int, void*))
+VGPU_INTEROP_STUB(cudaGraphicsVDPAURegisterVideoSurface, "VDPAU", (cudaGraphicsResource_t*, unsigned int, unsigned int))
+VGPU_INTEROP_STUB(cudaGraphicsVDPAURegisterOutputSurface, "VDPAU", (cudaGraphicsResource_t*, unsigned int, unsigned int))
+#undef VGPU_INTEROP_STUB
+
 // ---- graphics interop -----------------------------------------------------------------------------------------------------
-// OpenGL, Direct3D, EGL and VDPAU resources cannot be registered (the cudaGraphics*Register* calls are in
-// cuda_gl_interop.h and the like, which this does not export), so no cudaGraphicsResource_t is ever valid: every
+// OpenGL, Direct3D, EGL and VDPAU resources cannot be registered, so no cudaGraphicsResource_t is ever valid: every
 // call on one is cudaErrorInvalidResourceHandle. (An RTX 3060 crashes on a garbage handle and was not
 // measured on a null one; both are refused the same way.)
 static cudaError_t cudaGraphicsUnregisterResource_traced(cudaGraphicsResource_t resource) {
@@ -704,9 +730,10 @@ VGPU_EXPORT cudaError_t cudaGraphExecMemcpyNodeSetParamsFromSymbol(cudaGraphExec
 // ---- one call to change any node (CUDA 12.2) --------------------------------------------------------------------------
 // cudaGraphNodeSetParams changes a node of a graph and cudaGraphExecNodeSetParams the node of an instantiated
 // graph, by the union of every node type's parameters. A kernel, copy, fill, host and event node goes to the
-// call that node type already has; the rest -- allocation, free, empty, child graph, external semaphores,
-// conditional -- are cudaErrorNotSupported here (once said). A null node, null parameters and a type that does
-// not exist are cudaErrorInvalidValue, as on an RTX 3060.
+// call that node type already has, and so does a child graph of an instantiated graph; the rest -- allocation,
+// free, empty, external semaphores, conditional, and a child graph before instantiation, for which there is no such
+// call -- are cudaErrorNotSupported here (once said). A null node, null parameters and a type that does not exist
+// are cudaErrorInvalidValue, as on an RTX 3060.
 #if CUDART_VERSION >= 12020
 namespace {
 cudaError_t node_params_dispatch(const char* api, cudaGraphExec_t exec, cudaGraphNode_t node, cudaGraphNodeParams* np) {
@@ -749,12 +776,15 @@ cudaError_t node_params_dispatch(const char* api, cudaGraphExec_t exec, cudaGrap
     case cudaGraphNodeTypeWaitEvent:
       return exec ? cudaGraphExecEventWaitNodeSetEvent(exec, node, np->eventWait.event)
                   : cudaGraphEventWaitNodeSetEvent(node, np->eventWait.event);
-    case cudaGraphNodeTypeGraph: case cudaGraphNodeTypeEmpty: case cudaGraphNodeTypeExtSemaphoreSignal:
+    case cudaGraphNodeTypeGraph:
+      if (exec) return cudaGraphExecChildGraphNodeSetParams(exec, node, np->graph.graph);
+      return refuse(api, "a child graph's node is changed in an instantiated graph only");
+    case cudaGraphNodeTypeEmpty: case cudaGraphNodeTypeExtSemaphoreSignal:
     case cudaGraphNodeTypeExtSemaphoreWait: case cudaGraphNodeTypeMemAlloc: case cudaGraphNodeTypeMemFree:
 #if CUDART_VERSION >= 12030
     case cudaGraphNodeTypeConditional:
 #endif
-      return refuse(api, "only kernel, copy, fill, host and event nodes can be changed this way");
+      return refuse(api, "only kernel, copy, fill, host, event and child graph nodes can be changed this way");
     default:
       return cudaErrorInvalidValue;
   }

@@ -2566,6 +2566,7 @@ static cudaError_t cudaDeviceReset_body(void) {
   for (auto& m : s.modules) m->module_per_device.erase(dev);
   forget_arrays_on(dev);
   s.limits.erase(dev);   // a fresh context starts from the default limits
+  s.kernel_calls.clear();   // known by the kernels' addresses, which the reloaded modules' kernels can take
   try {
     s.rt->device(dev).reset();
   } catch (const std::exception& e) {
@@ -5162,6 +5163,15 @@ static cudaError_t cudaPointerGetAttributes_traced(cudaPointerAttributes* attr, 
         attr->type = cudaMemoryTypeDevice;
         attr->device = static_cast<int>(ord);
         attr->devicePointer = const_cast<void*>(p);
+        return cudaSuccess;
+      }
+      // Memory mapped with cuMemMap is device memory too; until a device is granted access there is no pointer to
+      // reach it by, and devicePointer is documented as NULL then.
+      if (vgpu::MemoryManager::VmmInfo v; ord < static_cast<uint64_t>(st.rt->device_count()) &&
+                                          st.rt->device(static_cast<int>(ord)).memory().vmm_info(a, &v) && v.mapped_size) {
+        attr->type = cudaMemoryTypeDevice;
+        attr->device = static_cast<int>(ord);
+        attr->devicePointer = v.accessible ? const_cast<void*>(p) : nullptr;
         return cudaSuccess;
       }
       if (!quiet())

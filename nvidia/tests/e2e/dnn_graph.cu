@@ -15,6 +15,8 @@
 //     statistics
 //   - statistics generation, the RNG operation, reshape, transpose, slice
 //   - an INT8x4 vectorized convolution
+//   - most of these again, each run by a plan loaded from the text of the
+//     first (CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION)
 //
 // each checked against a reference computed here on the host, and a graph
 // holding an operation the library has no engine for refused rather than run.
@@ -30,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 static int fails = 0;
@@ -129,6 +132,29 @@ static Desc conv_desc(int64_t pad) {
   return cd;
 }
 
+// The text of a finalized plan, its terminating null included.
+static std::vector<char> plan_text(Desc plan) {
+  int64_t n = 0;
+  if (cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, CUDNN_TYPE_CHAR, 0, &n, nullptr) !=
+      CUDNN_STATUS_SUCCESS)
+    return {};
+  std::vector<char> text((size_t)n);
+  if (cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, CUDNN_TYPE_CHAR, n, &n, text.data()) !=
+      CUDNN_STATUS_SUCCESS)
+    return {};
+  return text;
+}
+
+// Finalizes `plan`, a fresh descriptor, from such text.
+static cudnnStatus_t plan_from_text(Desc plan, const std::vector<char>& text) {
+  set(plan, CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, CUDNN_TYPE_CHAR, (int64_t)text.size(), text.data());
+  set(plan, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &H);
+  return cudnnBackendFinalize(plan);
+}
+
+// With this set, run() executes a second plan, finalized from the first one's text after the first is destroyed.
+static bool g_through_text = false;
+
 // Builds the graph, asks the heuristics, and runs the first configuration
 // that makes a plan. 1 ran, 0 no engine was offered, -1 an error.
 static int run(const char* what, const std::vector<Desc>& ops, const std::vector<int64_t>& uids,
@@ -158,6 +184,18 @@ static int run(const char* what, const std::vector<Desc>& ops, const std::vector
       set(plan, CUDNN_ATTR_EXECUTION_PLAN_HANDLE, CUDNN_TYPE_HANDLE, 1, &H);
       set_desc(plan, CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG, cfgs[i]);
       if (cudnnBackendFinalize(plan) == CUDNN_STATUS_SUCCESS) {
+        if (g_through_text) {
+          const std::vector<char> text = plan_text(plan);
+          cudnnBackendDestroyDescriptor(plan);
+          plan = make(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+          s = plan_from_text(plan, text);
+          if (s != CUDNN_STATUS_SUCCESS || text.empty() || text.back() != 0 || plan_text(plan) != text) {
+            std::printf("     %s: the plan did not come back from its text (%d)\n", what, (int)s);
+            cudnnBackendDestroyDescriptor(plan);
+            result = -1;
+            break;
+          }
+        }
         int64_t ws = 0, one = 1;
         cudnnBackendGetAttribute(plan, CUDNN_ATTR_EXECUTION_PLAN_WORKSPACE_SIZE, CUDNN_TYPE_INT64, 1, &one, &ws);
         void* work = nullptr;
@@ -1210,6 +1248,19 @@ static void refusals() {
   cudnnBackendDestroyDescriptor(q);
 }
 
+// Text that is not a plan's makes none.
+static void bad_plan_text() {
+  for (const std::string& t : {std::string(""), std::string("not json"), std::string("{}"), std::string("[1,2"),
+                               std::string(100000, '['), std::string("{\"library\":\"VirtualGPU\",\"plan\":{}}")}) {
+    std::vector<char> text(t.begin(), t.end());
+    text.push_back(0);
+    Desc plan = make(CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR);
+    expect(("a plan from the text '" + t.substr(0, 20) + "' is refused").c_str(),
+           plan_from_text(plan, text) != CUDNN_STATUS_SUCCESS);
+    cudnnBackendDestroyDescriptor(plan);
+  }
+}
+
 int main() {
   if (cudnnCreate(&H) != CUDNN_STATUS_SUCCESS) {
     std::printf("FAIL cudnnCreate\n");
@@ -1228,6 +1279,19 @@ int main() {
   rng();
   data_movement();
   vectorized_conv();
+  // The same graphs once more, each run by a plan made from the first plan's text
+  // (CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION, which cudnn-frontend's serialize and deserialize use).
+  std::printf("through a serialized plan:\n");
+  g_through_text = true;
+  conv_fusions();
+  matmul();
+  reductions();
+  norms();
+  pooling();
+  asymmetric_and_concat();
+  data_movement();
+  g_through_text = false;
+  bad_plan_text();
   refusals();
   cudnnDestroy(H);
   std::printf("%s\n", fails ? "FAIL" : "PASS");

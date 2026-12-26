@@ -511,6 +511,16 @@ class MemoryManager {
   uint64_t reserve(uint64_t size, uint64_t alignment);
   // Whether any part of [va, va + size) has a handle mapped into it.
   bool range_mapped(uint64_t va, uint64_t size) const;
+  // What the mapping API knows of an address inside a reservation.
+  struct VmmInfo {
+    uint64_t reserved_base = 0, reserved_size = 0;   // the reservation around it
+    uint64_t mapped_base = 0, mapped_size = 0;       // the mapping under it; size 0: nothing is mapped there
+    uint64_t mapping_id = 0;     // this mapping's own number, never given to another in the process
+    uint64_t handle = 0;         // the memory mapped there
+    bool accessible = false;     // some device was granted access (cuMemSetAccess)
+  };
+  // False for an address in no reservation.
+  bool vmm_info(uint64_t va, VmmInfo* out) const;
   // Gives a reservation back. It must have nothing mapped in it.
   void address_free(uint64_t va, uint64_t size);
 
@@ -991,6 +1001,7 @@ class MemoryManager {
     uint32_t read_mask = 0;
     uint32_t write_mask = 0;
     bool restricted = false;
+    uint64_t id = 0;        // VmmInfo::mapping_id
   };
   std::map<uint64_t, Reservation> reserved_;   // by address
   std::map<uint64_t, Mapping> maps_;           // by address

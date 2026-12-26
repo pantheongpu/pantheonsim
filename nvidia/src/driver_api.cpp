@@ -27,6 +27,7 @@
 #include <fstream>
 #include <unistd.h>
 #include <iterator>
+#include <link.h>
 #include <sstream>
 #include <memory>
 #include <mutex>
@@ -92,6 +93,9 @@ struct FuncRec {
   unsigned shared_bytes = 0;
   std::vector<uint8_t> params{};   // the parameter buffer, as written
   size_t param_size = 0;         // cuParamSetSize
+  // Whether the kernel launches graphs from the device (launches_graphs), looked up at its first launch. It is kept
+  // here, which goes with the module, and not by the address of `fn`, which a later module's kernel can take.
+  mutable std::optional<bool> graph_launcher{};
 };
 
 // A context-independent code library (CUDA 12+ cuLibrary API): holds PTX
@@ -2764,7 +2768,7 @@ namespace {
 // device function's. Such a kernel runs only in a graph, and this driver has
 // no graphs: an RTX 3060's runtime refused one launched on its own with
 // cudaErrorNotSupported, without running it.
-bool launches_graphs_uncached(const vgpu::ptx::EntryFn& fn) {
+bool launches_graphs(const vgpu::ptx::EntryFn& fn) {
   if (fn.sass)
     for (const std::string& f : vgpu::sass::reachable(*fn.sass, fn.name))
       if (f == "cudaGraphLaunch") return true;
@@ -2781,14 +2785,6 @@ bool launches_graphs_uncached(const vgpu::ptx::EntryFn& fn) {
       }
   }
   return false;
-}
-bool launches_graphs(const vgpu::ptx::EntryFn& fn) {
-  static std::mutex mu;
-  static std::unordered_map<const vgpu::ptx::EntryFn*, bool> known;
-  std::lock_guard<std::mutex> lock(mu);
-  const auto it = known.find(&fn);
-  if (it != known.end()) return it->second;
-  return known[&fn] = launches_graphs_uncached(fn);
 }
 
 constexpr CUresult kUnsupportedLimit = static_cast<CUresult>(215);   // kUnsupportedLimit = cudaErrorUnsupportedLimit
@@ -2989,7 +2985,8 @@ CUresult launch_kernel_common(const char* api_name, CUfunction f, unsigned int g
                                 p.limits.multiprocessors, " SMs = ", resident, ")");
     }
     cfg.nonportable_cluster = func_state(s, rec).non_portable != 0;
-    if (launches_graphs(*rec.fn)) return CUDA_ERROR_NOT_SUPPORTED;
+    if (!rec.graph_launcher) rec.graph_launcher = launches_graphs(*rec.fn);
+    if (*rec.graph_launcher) return CUDA_ERROR_NOT_SUPPORTED;
     // On a stream that is capturing (a CUDA graph PyTorch is recording; the
     // capture itself is the runtime's) the launch belongs to the graph: it
     // becomes a kernel node and runs, repeated with these arguments, at each
@@ -4105,7 +4102,22 @@ static CUresult cuMemGetAddressRange_v2_impl(CUdeviceptr* base, size_t* size, CU
     // A device-heap block is no allocation of the host's: the card answers
     // NOT_FOUND for it.
     if (owner_memory(s, dptr).heap_contains(dptr)) return CUDA_ERROR_NOT_FOUND;
-    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) return CUDA_ERROR_INVALID_VALUE;
+    // Memory mapped with cuMemMap: the mapping that holds the address. Reserved space with nothing mapped, or
+    // mapped with no access granted yet, is NOT_FOUND, and so is an address that is no allocation at all (an A10G).
+    if (vgpu::MemoryManager::VmmInfo v; owner_memory(s, dptr).vmm_info(dptr, &v)) {
+      if (!v.mapped_size || !v.accessible) return CUDA_ERROR_NOT_FOUND;
+      if (base) *base = v.mapped_base;
+      if (size) *size = v.mapped_size;
+      return CUDA_SUCCESS;
+    }
+    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) {
+      // Pinned and registered host memory: what a card answers is not recorded, so this stays an error of its own.
+      void* host = nullptr;
+      if (host_range_at(pinned(s), reinterpret_cast<void*>(dptr), &host) ||
+          host_range_at(registrations(s), reinterpret_cast<void*>(dptr), &host))
+        return CUDA_ERROR_INVALID_VALUE;
+      return CUDA_ERROR_NOT_FOUND;
+    }
     if (base) *base = b;
     if (size) *size = sz;
     return CUDA_SUCCESS;
@@ -6705,8 +6717,9 @@ static CUresult cuMemcpyPeerAsync_impl(CUdeviceptr dst, CUcontext dctx, CUdevice
 /* ---- what a pointer is ----
  * cuPointerGetAttribute, cuPointerGetAttributes and cuPointerSetAttribute. A
  * pointer here is device memory (a live allocation in one device's window),
- * managed memory, pinned host memory, or registered host memory; anything else
- * is not a CUDA pointer, which these answer as the documentation says. */
+ * or a cuMemMap mapping of it), managed memory, pinned host memory, or registered
+ * host memory; anything else is not a CUDA pointer, which these answer as the
+ * documentation says. */
 
 namespace {
 
@@ -6714,7 +6727,9 @@ enum class PtrKind { None, Device, Managed, Pinned, Registered };
 struct PtrInfo {
   PtrKind kind = PtrKind::None;
   int device = 0;
-  uint64_t base = 0, size = 0;   // the allocation holding the pointer
+  uint64_t base = 0, size = 0;   // the allocation holding the pointer; for mapped memory, the reservation
+  bool mapped = false;           // memory mapped with cuMemMap, described by `vmm`
+  vgpu::MemoryManager::VmmInfo vmm{};
 };
 
 PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
@@ -6744,6 +6759,12 @@ PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
       uint64_t b = 0, sz = 0;
       if (mem.owns(ptr) && !mem.heap_contains(ptr) && mem.find_allocation(ptr, &b, &sz)) {
         pi = {PtrKind::Device, d, b, sz};
+        return pi;
+      }
+      // cuMemMap: RANGE_START_ADDR and RANGE_SIZE are documented as the reservation's (cuMemAddressReserve), the
+      // mapping's own extent being cuMemGetAddressRange's to tell. Reserved space with nothing mapped is no pointer.
+      if (vgpu::MemoryManager::VmmInfo v; mem.owns(ptr) && mem.vmm_info(ptr, &v)) {
+        if (v.mapped_size) pi = {PtrKind::Device, d, v.reserved_base, v.reserved_size, true, v};
         return pi;
       }
     }
@@ -6794,6 +6815,11 @@ size_t pointer_attribute_size(int attribute) {
 CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const PtrInfo& pi, void* data) {
   const bool managed = pi.kind == PtrKind::Managed;
   const bool host = pi.kind == PtrKind::Pinned || pi.kind == PtrKind::Registered;
+  const auto refused = [&] {
+    report("cuPointerGetAttribute", "attribute " + std::to_string(attribute) + " is not implemented" + (attribute == 14 ? " for host memory" : "") +
+                                        " (P2P tokens, legacy IPC capability and pool handle are not modelled)");
+    return CUDA_ERROR_INVALID_VALUE;
+  };
   switch (attribute) {
     case 1:   // CONTEXT: the context the memory was allocated or registered in
       *static_cast<void**>(data) = reinterpret_cast<void*>(pointer_context(s, pi.device, pi.base));
@@ -6802,6 +6828,8 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
       *static_cast<unsigned int*>(data) = host ? 1 : 2;
       return CUDA_SUCCESS;
     case 3:   // DEVICE_POINTER: the address kernels reach it by, which under UVA is its own
+      // Mapped memory no device was granted yet is reached by none (an A10G).
+      if (pi.mapped && !pi.vmm.accessible) return CUDA_ERROR_INVALID_VALUE;
       *static_cast<CUdeviceptr*>(data) = ptr;
       return CUDA_SUCCESS;
     case 4:   // HOST_POINTER: none for device memory, which the host cannot address
@@ -6812,13 +6840,14 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
       *static_cast<int*>(data) = s.sync_memops.count(pi.base) ? 1 : 0;
       return CUDA_SUCCESS;
     case 7:   // BUFFER_ID: unique over the process and never reused. A device allocation's
-              // base is both, as the address space of a device is handed out once.
+              // base is both, as the address space of a device is handed out once. A mapping has a number
+              // of its own (small, so never a base): its address can be mapped again.
       if (pi.kind != PtrKind::Device) {
         report("cuPointerGetAttribute", "CU_POINTER_ATTRIBUTE_BUFFER_ID is implemented for device "
                                         "memory only");
         return CUDA_ERROR_INVALID_VALUE;
       }
-      *static_cast<unsigned long long*>(data) = pi.base;
+      *static_cast<unsigned long long*>(data) = pi.mapped ? pi.vmm.mapping_id : pi.base;
       return CUDA_SUCCESS;
     case 8:   // IS_MANAGED
       *static_cast<int*>(data) = managed ? 1 : 0;
@@ -6835,11 +6864,14 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
     case 13:  // MAPPED: in a valid address range with something behind it
       *static_cast<int*>(data) = 1;
       return CUDA_SUCCESS;
+    case 14: {  // ALLOWED_HANDLE_TYPES: the CUmemAllocationHandleType bits the memory can be exported as. Only
+                // cuMemCreate takes any; memory made another way has none (CU_MEM_HANDLE_TYPE_NONE).
+      if (host) return refused();
+      *static_cast<int*>(data) = pi.mapped ? s.rt->device(pi.device).memory().handle_types(pi.vmm.handle) : 0;
+      return CUDA_SUCCESS;
+    }
     default:
-      report("cuPointerGetAttribute", "attribute " + std::to_string(attribute) +
-                                          " is not implemented (P2P tokens, legacy IPC capability, "
-                                          "allowed handle types and pool handle are not modelled)");
-      return CUDA_ERROR_INVALID_VALUE;
+      return refused();
   }
 }
 
@@ -7422,10 +7454,35 @@ static CUresult cuIpcOpenEventHandle_impl(CUevent* ev, CUipcEventHandle handle) 
 
 static CUresult cuGetExportTable_impl(const void** table, const void* uuid);
 VGPU_EXPORT CUresult cuGetExportTable(const void** table, const void* uuid) { return traced("cuGetExportTable", cuGetExportTable_impl, table, uuid); }
+
+// The path of a shared libcudart this process has loaded that is not VirtualGPU's (which exports vgpu_driver_dlsym_v1), or
+// an empty string.
+static std::string foreign_shared_runtime() {
+  std::vector<std::string> paths;
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* out) {
+        const std::string path = info->dlpi_name ? info->dlpi_name : "";
+        if (path.compare(path.rfind('/') + 1, 12, "libcudart.so") == 0) static_cast<std::vector<std::string>*>(out)->push_back(path);
+        return 0;
+      },
+      &paths);
+  for (const std::string& path : paths) {
+    void* lib = dlopen(path.c_str(), RTLD_LAZY | RTLD_NOLOAD);
+    if (!lib) continue;
+    const bool ours = dlsym(lib, "vgpu_driver_dlsym_v1") != nullptr;
+    dlclose(lib);
+    if (!ours) return path;
+  }
+  return {};
+}
+
 static CUresult cuGetExportTable_impl(const void** table, const void* uuid) {
   if (!table || !uuid) return CUDA_ERROR_INVALID_VALUE;
-  // Only a statically linked CUDA runtime asks for these: the shared runtime
-  // never touches them, because VirtualGPU's libcudart answers instead. A
+  // Only NVIDIA's own CUDA runtime asks for these: the shared runtime
+  // normally never touches them, because VirtualGPU's libcudart answers
+  // instead. NVIDIA's is there when a program links it statically, or when it
+  // asks for the libcudart.so.N of another CUDA major version than the one
+  // VirtualGPU was built with, which the loader then finds elsewhere. A
   // static runtime is NVIDIA's own, living inside the binary and reaching the
   // driver through this undocumented table -- it gets a little further and
   // then refuses with cudaErrorSoftwareValidityNotEstablished, which reaches
@@ -7437,6 +7494,15 @@ static CUresult cuGetExportTable_impl(const void** table, const void* uuid) {
   static std::once_flag warned;
   if (!nvrtc_probe) std::call_once(warned, [] {
     if (std::getenv("VGPU_QUIET") && std::getenv("VGPU_QUIET")[0] == '1') return;
+    if (const std::string runtime = foreign_shared_runtime(); !runtime.empty()) {
+      std::fprintf(stderr,
+                   "[vgpu] NVIDIA's own CUDA runtime is loaded, %s, and it cannot run on a simulated driver: the next\n"
+                   "       CUDA call fails with error 103, \"integrity checks failed\". VirtualGPU's runtime is called\n"
+                   "       libcudart.so.N, N being the major version of the CUDA toolkit it was built with. Build it with\n"
+                   "       the major version this program asks for, and keep its library directory first in LD_LIBRARY_PATH.\n",
+                   runtime.c_str());
+      return;
+    }
     // Two very different callers reach here, and telling someone to rebuild
     // their program when it was a profiler asking sends them somewhere useless.
     std::fprintf(stderr,
