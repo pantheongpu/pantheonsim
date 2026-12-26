@@ -1,0 +1,54 @@
+name: CuPy
+
+# CuPy runs on the simulator only when built from source against the shared CUDA
+# runtime (scripts/build-cupy.sh). Building it takes a while, so this runs when
+# that script or its check changes, weekly, and by hand.
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - action.yml
+      - scripts/build-cupy.sh
+      - tests/cupy/**
+      - .github/workflows/cupy.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cupy:
+    name: CuPy ${{ matrix.cupy }} on a simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    strategy:
+      fail-fast: false
+      matrix:
+        cupy: ['13.6.0', '14.3.0']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/pr-guard
+
+      - name: A Python that pip may install into
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: PantheonSim, with CuPy
+        uses: ./
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: '12.9'
+          cupy: ${{ matrix.cupy }}
+
+      - name: Use it on the simulated GPU
+        run: vgpu run --preload --gpu nvidia/h100 python tests/cupy/check.py

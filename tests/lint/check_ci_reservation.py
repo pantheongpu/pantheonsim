@@ -65,22 +65,24 @@ def check_action(text):
     if re.search(r"uses:\s*actions/cache@", text):
         errs.append("action.yml: a combined actions/cache step saves only when the whole job succeeds")
     pins = re.findall(r"uses:\s*actions/cache/(restore|save)@(\S+)(.*)", text)
-    kinds = sorted(k for k, _, _ in pins)
-    if kinds != ["restore", "save"]:
-        errs.append(f"action.yml: wants one actions/cache/restore and one actions/cache/save, has {kinds}")
     for k, ref, rest in pins:
         if not re.fullmatch(r"[0-9a-f]{40}", ref) or not re.search(r"#\s*v\d", rest):
             errs.append(f"action.yml: actions/cache/{k} is not pinned by commit SHA with a version comment")
+    # Two things are cached, the simulator's build and the CuPy wheel: each with its own restore and
+    # save, the save right after its build, so a caller's failing test does not throw the build away.
+    cached = [("Build the simulator", "steps.cache.outputs.cache-hit != 'true'"),
+              ("Build CuPy", "steps.cupy-cache.outputs.cache-hit != 'true'")]
+    for k in ("restore", "save"):
+        n = sum(p[0] == k for p in pins)
+        if n != len(cached):
+            errs.append(f"action.yml: wants {len(cached)} actions/cache/{k} steps, has {n}")
     sl = steps(text, 4)
-    b = [i for i, s in enumerate(sl) if "Build the simulator" in s.split("\n")[0]]
-    sv = [i for i, s in enumerate(sl) if "actions/cache/save@" in s]
-    if b and sv:
-        if sv[0] != b[0] + 1:
-            errs.append("action.yml: the save step is not right after the build step")
-        if "steps.cache.outputs.cache-hit != 'true'" not in sl[sv[0]]:
-            errs.append("action.yml: the save step is not guarded by cache-hit != 'true'")
-    else:
-        errs.append("action.yml: no build step or no save step")
+    for name, guard in cached:
+        b = [i for i, s in enumerate(sl) if s.split("\n")[0].strip().endswith(name)]
+        if not b or b[0] + 1 >= len(sl) or "actions/cache/save@" not in sl[b[0] + 1]:
+            errs.append(f"action.yml: the step after '{name}' does not save it")
+        elif guard not in sl[b[0] + 1]:
+            errs.append(f"action.yml: the save after '{name}' is not guarded by cache-hit != 'true'")
     return errs
 
 

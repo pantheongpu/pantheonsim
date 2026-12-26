@@ -41,7 +41,7 @@ current sources.)
 
 ### Blocked or out of scope
 
-- Static-cudart binaries (undocumented `cuGetExportTable`): blocked, also blocks CuPy, `simpleCUFFT_callback` and cuQuantum Python
+- Static-cudart binaries (undocumented `cuGetExportTable`): blocked, also blocks CuPy's pip wheels (a source build runs: `scripts/build-cupy.sh`), `simpleCUFFT_callback` and cuQuantum Python
   ([nvidia/docs/dark-api.md](nvidia/docs/dark-api.md)).
 - Nsight Systems and Nsight Compute as NVIDIA ships them; OptiX (`rt_virus`); counters that need a timing model
   (`%pm0`-`%pm7`, stall reasons, hit rates). See [docs/status.md](docs/status.md), [nvidia/docs/cupti.md](nvidia/docs/cupti.md).

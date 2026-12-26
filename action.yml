@@ -29,6 +29,15 @@ inputs:
       repository, e.g. `7.1`, or `none` to use a ROCm the job has already
       installed. Left empty, it is `7.1` for an AMD GPU and `none` for an NVIDIA one.
     default: ''
+  cupy:
+    description: >
+      A CuPy version such as `14.3.0` to build from source against the shared CUDA
+      runtime and install with `python3 -m pip`; CuPy's pip wheels do not run on the
+      simulator. Needs an NVIDIA GPU, a `cuda-toolkit` version such as `12.9`, and a
+      `python3` that pip may install into (actions/setup-python or a virtual
+      environment). The wheel is cached. Run programs with `vgpu run --preload`.
+      Left empty, nothing is built.
+    default: ''
   library-path:
     description: >
       `true` puts the simulator's libraries on LD_LIBRARY_PATH for the rest of
@@ -456,6 +465,59 @@ runs:
           amd/*) VGPU_GPU="$GPU" VGPU_DEVICE_COUNT="$COUNT" "$BUILD/bin/rocm-smi" ;;
           *)     VGPU_GPU="$GPU" VGPU_DEVICE_COUNT="$COUNT" "$BUILD/bin/nvidia-smi" -L ;;
         esac
+
+    # CuPy links the CUDA runtime statically, which cannot run on a simulated driver
+    # (nvidia/docs/dark-api.md), so it is built here from source. Its kernels are compiled
+    # for the simulated GPU, so the cache key names the GPU.
+    - name: Prepare CuPy ${{ inputs.cupy }}
+      id: cupy
+      if: inputs.cupy != ''
+      shell: bash
+      env:
+        CUPY: ${{ inputs.cupy }}
+        GPU: ${{ inputs.gpu }}
+        TOOLKIT: ${{ steps.want.outputs.cuda }}
+      run: |
+        [[ "$CUPY" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::cupy must be a version like 14.3.0, not '$CUPY'"; exit 1; }
+        [[ "$GPU" != amd/* ]] || { echo "::error::cupy needs an NVIDIA GPU, not '$GPU'"; exit 1; }
+        [[ "$TOOLKIT" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "::error::cupy needs a cuda-toolkit version such as 12.9, not '$TOOLKIT'"; exit 1; }
+        # Said before the build, which takes minutes, rather than by pip after it.
+        python3 -c 'import os, sys, sysconfig
+        managed = os.path.exists(os.path.join(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED"))
+        sys.exit(managed and sys.prefix == sys.base_prefix)' ||
+          { echo "::error::cupy: pip may not install into this python3. Run actions/setup-python or make a virtual environment before this action."; exit 1; }
+        python=$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+        script=$(sha256sum "${GITHUB_ACTION_PATH}/scripts/build-cupy.sh" | cut -c1-12)
+        . /etc/os-release
+        echo "key=pantheonsim-cupy-$CUPY-cuda$TOOLKIT-$ID$VERSION_ID-py$python-${GPU//\//-}-$script" >> "$GITHUB_OUTPUT"
+        echo "CUDA_PATH=/usr/local/cuda-$TOOLKIT" >> "$GITHUB_ENV"
+
+    - name: Restore the CuPy wheel
+      id: cupy-cache
+      if: inputs.cupy != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/pantheonsim-cupy/*.whl
+        key: ${{ steps.cupy.outputs.key }}
+
+    - name: Build CuPy
+      if: inputs.cupy != '' && steps.cupy-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        CUPY: ${{ inputs.cupy }}
+      run: '"${GITHUB_ACTION_PATH}/scripts/build-cupy.sh" "$CUPY" "$RUNNER_TEMP/pantheonsim-cupy"'
+
+    - name: Save the CuPy wheel
+      if: inputs.cupy != '' && steps.cupy-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/pantheonsim-cupy/*.whl
+        key: ${{ steps.cupy.outputs.key }}
+
+    - name: Install CuPy
+      if: inputs.cupy != ''
+      shell: bash
+      run: python3 -m pip install "$RUNNER_TEMP"/pantheonsim-cupy/cupy-*.whl
 
     - name: Transparent huge pages
       shell: bash
