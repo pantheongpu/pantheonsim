@@ -85,13 +85,13 @@ class PowerValue(ctypes.Structure):
     _fields_ = [("version", ctypes.c_uint), ("scope", ctypes.c_ubyte), ("mw", ctypes.c_uint)]
 
 
-pv = PowerValue(version(PowerValue, 1), 0, hi.value)
+pv = PowerValue(version(PowerValue, 2), 0, hi.value)
 rc = lib("nvmlDeviceSetPowerManagementLimit_v2", h1, ref(pv))
 if rc is not None:
     check("the versioned setter", rc == SUCCESS and val("nvmlDeviceGetPowerManagementLimit", h1) == (SUCCESS, hi.value), rc)
     pv.version = 5
     check("with a wrong version", lib("nvmlDeviceSetPowerManagementLimit_v2", h1, ref(pv)) == VERSION_MISMATCH)
-    pv.version, pv.scope = version(PowerValue, 1), 1
+    pv.version, pv.scope = version(PowerValue, 2), 1
     check("a scope that does not exist", lib("nvmlDeviceSetPowerManagementLimit_v2", h1, ref(pv)) == INVALID_ARGUMENT)
 
 # ---- clock locks and offsets (the profiles with a clock table: the RTX 3060) -----------------------------------------------------------

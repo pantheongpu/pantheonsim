@@ -204,8 +204,8 @@ if hasattr(lib, "nvmlDeviceGetTemperatureV"):
     check("a wrong struct version is ARGUMENT_VERSION_MISMATCH",
           lib.nvmlDeviceGetTemperatureV(ctypes.c_void_p(h1), ctypes.byref(t)) == 25)
     t.version, t.sensorType = ctypes.sizeof(Temperature) | (1 << 24), 7
-    check("a sensor other than the GPU's is NOT_SUPPORTED",
-          lib.nvmlDeviceGetTemperatureV(ctypes.c_void_p(h1), ctypes.byref(t)) == NOT_SUPPORTED)
+    check("a sensor other than the GPU's is INVALID_ARGUMENT, as on the card",
+          lib.nvmlDeviceGetTemperatureV(ctypes.c_void_p(h1), ctypes.byref(t)) == INVALID_ARGUMENT)
     check("a bogus handle is INVALID_ARGUMENT",
           lib.nvmlDeviceGetTemperatureV(ctypes.c_void_p(0xdeadbeef), ctypes.byref(t)) == INVALID_ARGUMENT)
 else:

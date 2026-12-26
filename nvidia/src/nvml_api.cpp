@@ -485,7 +485,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetTemperatureV(nvmlDevice_t device, nvmlTemp
   const auto* d = sample(device);
   if (!d || !temperature) return bad(device);
   if (temperature->version != nvmlTemperature_v1) return NVML_ERROR_ARGUMENT_VERSION_MISMATCH;
-  if (temperature->sensorType != NVML_TEMPERATURE_GPU) return NVML_ERROR_NOT_SUPPORTED;
+  if (static_cast<int>(temperature->sensorType) != NVML_TEMPERATURE_GPU) return NVML_ERROR_INVALID_ARGUMENT;
   temperature->temperature = static_cast<int>(d->temperature_c);
   return NVML_SUCCESS;
 }
