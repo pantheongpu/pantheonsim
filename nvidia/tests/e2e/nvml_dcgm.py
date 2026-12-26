@@ -61,6 +61,7 @@ def violation(h, policy):
     return rc, v.violationTime
 
 
+NOT_FOUND = 6
 assert lib.nvmlInit_v2() == SUCCESS
 handles = []
 for i in range(2):
@@ -92,17 +93,23 @@ b0, b1 = u("nvmlDeviceGetBoardId", h0)[1], u("nvmlDeviceGetBoardId", h1)[1]
 check("each GPU is its own board", b0 != b1, (b0, b1))
 check("the bus is PCIe", u("nvmlDeviceGetBusType", h0) == (SUCCESS, 2), u("nvmlDeviceGetBusType", h0))
 buf = ctypes.create_string_buffer(16)
-check("a virtual device has no infoROM", lib.nvmlDeviceGetInforomVersion(h0, 0, buf, 16) == NOT_SUPPORTED)
+geforce = gpu == "nvidia/rtx3060"
+rc = lib.nvmlDeviceGetInforomVersion(h0, 0, buf, 16)
+if geforce:  # the one profile that records the card's infoROM versions
+    check("the infoROM version is the card's", (rc, buf.value) == (SUCCESS, b"2.0"), (rc, buf.value))
+else:
+    check("no infoROM versions recorded for this model", rc == NOT_SUPPORTED, rc)
 
 # Clocks.
 _, mem_max = u("nvmlDeviceGetMaxClockInfo", h0, ctypes.c_int(2))
 _, sm_max = u("nvmlDeviceGetMaxClockInfo", h0, ctypes.c_int(1))
 n = ctypes.c_uint(0)
 rc = lib.nvmlDeviceGetSupportedMemoryClocks(h0, ctypes.byref(n), None)
-check("memory clocks: asking for the size says how many", (rc, n.value) == (INSUFFICIENT_SIZE, 1), (rc, n.value))
-mem = (ctypes.c_uint * 1)()
+clocks = [7501, 7301, 5001, 810, 405] if geforce else [mem_max]
+check("memory clocks: asking for the size says how many", (rc, n.value) == (INSUFFICIENT_SIZE, len(clocks)), (rc, n.value))
+mem = (ctypes.c_uint * len(clocks))()
 rc = lib.nvmlDeviceGetSupportedMemoryClocks(h0, ctypes.byref(n), mem)
-check("the one memory clock is the profile's", (rc, mem[0]) == (SUCCESS, mem_max), (rc, mem[0], mem_max))
+check("the memory clocks are the profile's", (rc, list(mem)) == (SUCCESS, clocks), (rc, list(mem)))
 n = ctypes.c_uint(0)
 rc = lib.nvmlDeviceGetSupportedGraphicsClocks(h0, ctypes.c_uint(mem_max), ctypes.byref(n), None)
 count = n.value
@@ -110,15 +117,19 @@ check("graphics clocks: the size comes back", rc == INSUFFICIENT_SIZE and count 
 gfx = (ctypes.c_uint * count)()
 rc = lib.nvmlDeviceGetSupportedGraphicsClocks(h0, ctypes.c_uint(mem_max), ctypes.byref(n), gfx)
 steps = {gfx[i] - gfx[i + 1] for i in range(count - 1)}
-check("graphics clocks run from the maximum down in 15 MHz steps",
-      rc == SUCCESS and gfx[0] == sm_max and steps == {15} and gfx[count - 1] >= 210, (rc, gfx[0], sm_max, steps))
+check("graphics clocks run from the maximum down in the model's steps",
+      rc == SUCCESS and gfx[0] == sm_max and steps == ({7, 8} if geforce else {15}) and gfx[count - 1] >= (405 if geforce else 210),
+      (rc, gfx[0], sm_max, steps))
 rc = lib.nvmlDeviceGetSupportedGraphicsClocks(h0, ctypes.c_uint(mem_max + 1), ctypes.byref(n), gfx)
-check("a memory clock the card does not have is refused", rc == INVALID_ARGUMENT, rc)
-check("application clock is the maximum", u("nvmlDeviceGetApplicationsClock", h0, ctypes.c_int(1)) == (SUCCESS, sm_max))
+check("a memory clock the card does not have is refused", rc == (NOT_FOUND if geforce else INVALID_ARGUMENT), rc)
+app = u("nvmlDeviceGetApplicationsClock", h0, ctypes.c_int(1))
+check("application clocks: the maximum, and none on a GeForce card",
+      app[0] == NOT_SUPPORTED if geforce else app == (SUCCESS, sm_max), app)
 check("a clock by id: current is the live clock",
       u("nvmlDeviceGetClock", h0, ctypes.c_int(1), ctypes.c_int(0)) == u("nvmlDeviceGetClockInfo", h0, ctypes.c_int(1)))
-check("a clock by id: customer boost is the maximum",
-      u("nvmlDeviceGetClock", h0, ctypes.c_int(1), ctypes.c_int(3)) == (SUCCESS, sm_max))
+boost = u("nvmlDeviceGetClock", h0, ctypes.c_int(1), ctypes.c_int(3))
+check("a clock by id: customer boost is the maximum, and none on a GeForce card",
+      boost[0] == NOT_SUPPORTED if geforce else boost == (SUCCESS, sm_max), boost)
 
 # Clock events and violation time: nothing before a throttle, time in the right
 # policy after one, and only on the throttled GPU.

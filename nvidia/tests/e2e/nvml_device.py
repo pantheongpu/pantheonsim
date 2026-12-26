@@ -96,6 +96,11 @@ if rc is not None:
 # ---- inforom ------------------------------------------------------------------------------------------------------
 if f["table"]:
     rc, s = lib("nvmlDeviceGetInforomImageVersion", h1, buf, u(96)), buf.value
+    check("inforom image version was read from the card", rc == SUCCESS and s == b"G001.0000.03.03", (rc, s))
+    check("inforom OEM object 2.0", lib("nvmlDeviceGetInforomVersion", h1, ctypes.c_int(0), buf, u(96)) == SUCCESS and buf.value == b"2.0")
+    check("no ECC inforom object on a GeForce", lib("nvmlDeviceGetInforomVersion", h1, ctypes.c_int(1), buf, u(96)) == NOT_SUPPORTED)
+    check("an inforom object that does not exist", lib("nvmlDeviceGetInforomVersion", h1, ctypes.c_int(4), buf, u(96)) == INVALID_ARGUMENT)
+    check("inforom image in a short buffer", lib("nvmlDeviceGetInforomImageVersion", h1, buf, u(4)) == INSUFFICIENT_SIZE)
     check("inforom checksum", val("nvmlDeviceGetInforomConfigurationChecksum", h1) == (SUCCESS, 0))
 else:
     check("no inforom recorded", lib("nvmlDeviceGetInforomImageVersion", h1, buf, u(96)) == NOT_SUPPORTED)
@@ -104,6 +109,29 @@ else:
 n = u(0)
 rc = lib("nvmlDeviceGetSupportedMemoryClocks", h1, ref(n), None)
 if f["table"]:
+    check("supported memory clocks: the sizing call", rc == INSUFFICIENT_SIZE and n.value == 5, (rc, n.value))
+    mem = (ctypes.c_uint * 8)()
+    n = u(8)
+    rc = lib("nvmlDeviceGetSupportedMemoryClocks", h1, ref(n), mem)
+    check("the card's five memory clocks", rc == SUCCESS and list(mem)[:5] == [7501, 7301, 5001, 810, 405], (rc, list(mem)))
+    n = u(3)
+    check("a buffer for 3 of 5", lib("nvmlDeviceGetSupportedMemoryClocks", h1, ref(n), mem) == INSUFFICIENT_SIZE and n.value == 5)
+    n = u(9)
+    check("NULL buffer claiming room is invalid", lib("nvmlDeviceGetSupportedMemoryClocks", h1, ref(n), None) == INVALID_ARGUMENT)
+    top = f["sm_max"] * 10
+    want = [(top - 75 * k) // 10 for k in range(0, 400) if (top - 75 * k) // 10 >= 405]
+    g = (ctypes.c_uint * 400)()
+    n = u(400)
+    rc = lib("nvmlDeviceGetSupportedGraphicsClocks", h1, u(7501), ref(n), g)
+    check("graphics clocks: 7.5 MHz steps from the maximum to 405", rc == SUCCESS and list(g)[:n.value] == want, (rc, n.value, want[:3]))
+    n = u(400)
+    rc = lib("nvmlDeviceGetSupportedGraphicsClocks", h1, u(405), ref(n), g)
+    check("only the idle range at the lowest memory clock", rc == SUCCESS and list(g)[:n.value] == [420, 412, 405], (rc, list(g)[:n.value]))
+    n = u(1)
+    check("graphics clocks in a short buffer", lib("nvmlDeviceGetSupportedGraphicsClocks", h1, u(7501), ref(n), g) == INSUFFICIENT_SIZE and n.value == len(want))
+    n = u(400)
+    check("a memory clock the GPU lacks: not found", lib("nvmlDeviceGetSupportedGraphicsClocks", h1, u(12345), ref(n), g) == NOT_FOUND)
+    check("memory clock 0: invalid", lib("nvmlDeviceGetSupportedGraphicsClocks", h1, u(0), ref(n), g) == INVALID_ARGUMENT)
     ps = (ctypes.c_int * 16)()
     check("supported P-states are 8 5 3 2 0", lib("nvmlDeviceGetSupportedPerformanceStates", h1, ps, u(16)) == SUCCESS and list(ps)[:5] == [8, 5, 3, 2, 0])
     check("P-states in a short buffer", lib("nvmlDeviceGetSupportedPerformanceStates", h1, ps, u(6)) == INSUFFICIENT_SIZE)
@@ -130,6 +158,10 @@ for t in range(4):
     rc, c = val("nvmlDeviceGetClock", h1, ctypes.c_uint, ctypes.c_int(t), ctypes.c_int(0))
     rc2, c2 = val("nvmlDeviceGetClockInfo", h1, ctypes.c_uint, ctypes.c_int(t))
     check(f"clock type {t}, id 0 is the clock info", rc == rc2 == SUCCESS and c == c2, (rc, c, rc2, c2))
+if f["table"]:  # the GeForce card: no application or customer boost clocks
+    check("application clock ids are not supported", val("nvmlDeviceGetClock", h1, ctypes.c_uint, ctypes.c_int(0), ctypes.c_int(1))[0] == NOT_SUPPORTED)
+    check("applications clock: not supported", lib("nvmlDeviceGetApplicationsClock", h1, ctypes.c_int(0), ref(u())) == NOT_SUPPORTED)
+    check("customer boost clock: not supported", lib("nvmlDeviceGetMaxCustomerBoostClock", h1, ctypes.c_int(0), ref(u())) == NOT_SUPPORTED)
 check("the counting enumerator is not supported", val("nvmlDeviceGetClock", h1, ctypes.c_uint, ctypes.c_int(4), ctypes.c_int(0))[0] == NOT_SUPPORTED)
 x = ctypes.c_int()
 check("auto boost: not supported", lib("nvmlDeviceGetAutoBoostedClocksEnabled", h1, ref(x), ref(ctypes.c_int())) == NOT_SUPPORTED)

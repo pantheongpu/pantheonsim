@@ -16,11 +16,11 @@
 nvmlDeviceGetAPIRestriction	3	3		
 nvmlDeviceGetAccountingBufferSize	0	0	a00f0000	
 nvmlDeviceGetAccountingMode	0	0		
-nvmlDeviceGetAccountingPids	0	3		accounting mode is off by default and the simulator then refuses
-nvmlDeviceGetAccountingStats	6	3		accounting mode is off by default and the simulator then refuses
+nvmlDeviceGetAccountingPids	0	0		
+nvmlDeviceGetAccountingStats	6	6		
 nvmlDeviceGetAdaptiveClockInfoStatus	0	0	01000000	
 nvmlDeviceGetAddressingMode	3	3		
-nvmlDeviceGetApplicationsClock	3	0		the simulator answers the maximum clock
+nvmlDeviceGetApplicationsClock	3	3		
 nvmlDeviceGetArchitecture	0	0	07000000	
 nvmlDeviceGetAttributes	3	3		
 nvmlDeviceGetAttributes_v2	3	3		
@@ -58,7 +58,7 @@ nvmlDeviceGetCurrentClockFreqs	0	0
 nvmlDeviceGetCurrentClocksEventReasons	0	0		
 nvmlDeviceGetCurrentClocksThrottleReasons	0	0		
 nvmlDeviceGetDecoderUtilization	0	0		
-nvmlDeviceGetDefaultApplicationsClock	3	0		the simulator answers the maximum clock
+nvmlDeviceGetDefaultApplicationsClock	3	3		
 nvmlDeviceGetDefaultEccMode	3	3		
 nvmlDeviceGetDetailedEccErrors	3	3		
 nvmlDeviceGetDeviceHandleFromMigDeviceHandle	2	2		
@@ -114,8 +114,8 @@ nvmlDeviceGetHostVgpuMode	3	3
 nvmlDeviceGetHostname_v1	3	3		
 nvmlDeviceGetIndex	0	0		
 nvmlDeviceGetInforomConfigurationChecksum	0	0		
-nvmlDeviceGetInforomImageVersion	0	3	473030312e303030302e30332e303300	a virtual device has no infoROM
-nvmlDeviceGetInforomVersion	0	3	322e30	a virtual device has no infoROM
+nvmlDeviceGetInforomImageVersion	0	0	473030312e303030302e30332e303300	
+nvmlDeviceGetInforomVersion	0	0	322e30	
 nvmlDeviceGetIrqNum	0	0		
 nvmlDeviceGetJpgUtilization	0	0		
 nvmlDeviceGetLastBBXFlushTime	3	3		
@@ -124,7 +124,7 @@ nvmlDeviceGetMPSComputeRunningProcesses_v2	0	0
 nvmlDeviceGetMPSComputeRunningProcesses_v3	0	0		
 nvmlDeviceGetMarginTemperature	3	3		
 nvmlDeviceGetMaxClockInfo	0	0		
-nvmlDeviceGetMaxCustomerBoostClock	3	0		the simulator answers the maximum clock
+nvmlDeviceGetMaxCustomerBoostClock	3	3		
 nvmlDeviceGetMaxMigDeviceCount	0	0		
 nvmlDeviceGetMaxPcieLinkGeneration	0	0		
 nvmlDeviceGetMaxPcieLinkWidth	0	0		

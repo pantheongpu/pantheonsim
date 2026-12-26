@@ -1897,78 +1897,127 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetBusType(nvmlDevice_t device, nvmlBusType_t
   return NVML_SUCCESS;
 }
 // A virtual device has no infoROM, as it has no VBIOS and no serial number.
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomVersion(nvmlDevice_t, nvmlInforomObject_t, char*,
-                                                     unsigned int) {
-  REQUIRE_INIT(); return NVML_ERROR_NOT_SUPPORTED;
+// The infoROM versions are the profile's `nvml:` facts; a profile without them has none to report. The RTX
+// 3060 has the OEM object only (objects 1 to 3 are not supported there).
+static nvmlReturn_t inforom_text(const std::string& s, char* out, unsigned int length) {
+  if (s.empty()) return NVML_ERROR_NOT_SUPPORTED;
+  if (length <= s.size()) return NVML_ERROR_INSUFFICIENT_SIZE;
+  std::memcpy(out, s.c_str(), s.size() + 1);
+  return NVML_SUCCESS;
 }
-VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomImageVersion(nvmlDevice_t, char*, unsigned int) {
-  REQUIRE_INIT(); return NVML_ERROR_NOT_SUPPORTED;
+VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomVersion(nvmlDevice_t device, nvmlInforomObject_t object, char* version,
+                                                     unsigned int length) {
+  NVML_DEV(device);
+  NVML_ARG(version);
+  const int o = static_cast<int>(object);
+  if (o < 0 || o >= 4) return NVML_ERROR_INVALID_ARGUMENT;
+  if (o != 0) return NVML_ERROR_NOT_SUPPORTED;
+  return inforom_text(nvml_facts(*d).inforom_oem, version, length);
+}
+VGPU_EXPORT nvmlReturn_t nvmlDeviceGetInforomImageVersion(nvmlDevice_t device, char* version, unsigned int length) {
+  NVML_DEV(device);
+  NVML_ARG(version);
+  return inforom_text(nvml_facts(*d).inforom_image, version, length);
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceValidateInforom(nvmlDevice_t) {
   REQUIRE_INIT(); return NVML_ERROR_NOT_SUPPORTED;
 }
 /* clocks */
 
-// The simulated memory clock does not step: one supported memory clock, the
-// profile's, and graphics clocks from the profile's maximum down in the 15 MHz
-// steps real boards use, to the 210 MHz floor they idle at.
+// Where the profile has the card's clock table (`nvml.memory_clocks_mhz`), it is what is listed. Elsewhere there
+// is one memory clock, the profile's maximum, and graphics clocks from the maximum down in 15 MHz steps to 210 MHz.
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedMemoryClocks(nvmlDevice_t device,
                                                             unsigned int* count,
                                                             unsigned int* clocks) {
-  REQUIRE_INIT();
-  std::lock_guard<std::recursive_mutex> lock(g_mu);
-  refresh();
-  const auto* d = sample(device);
-  if (!d || !count) return bad(device);
-  if (!d->mem_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
-  const unsigned int have = *count;
-  *count = 1;
-  if (!clocks || have < 1) return NVML_ERROR_INSUFFICIENT_SIZE;
-  clocks[0] = d->mem_clock_max_mhz;
+  NVML_DEV(device);
+  NVML_ARG(count);
+  std::vector<unsigned int> list = nvml_facts(*d).memory_clocks_mhz;
+  if (list.empty()) {
+    if (!d->mem_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
+    list = {d->mem_clock_max_mhz};
+  }
+  const unsigned int need = static_cast<unsigned int>(list.size());
+  if (!clocks || *count < need) {
+    *count = need;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  std::copy(list.begin(), list.end(), clocks);
+  *count = need;
   return NVML_SUCCESS;
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetSupportedGraphicsClocks(nvmlDevice_t device,
                                                               unsigned int memory_mhz,
                                                               unsigned int* count,
                                                               unsigned int* clocks) {
-  REQUIRE_INIT();
-  std::lock_guard<std::recursive_mutex> lock(g_mu);
-  refresh();
-  const auto* d = sample(device);
-  if (!d || !count) return bad(device);
+  NVML_DEV(device);
+  NVML_ARG(count);
   if (!d->sm_clock_max_mhz) return NVML_ERROR_NOT_SUPPORTED;
-  if (memory_mhz != d->mem_clock_max_mhz) return NVML_ERROR_INVALID_ARGUMENT;
-  constexpr unsigned int kFloor = 210, kStep = 15;
-  const unsigned int top = d->sm_clock_max_mhz;
-  const unsigned int n = top > kFloor ? (top - kFloor) / kStep + 1 : 1;
-  const unsigned int have = *count;
-  *count = n;
-  if (!clocks || have < n) return NVML_ERROR_INSUFFICIENT_SIZE;
-  for (unsigned int i = 0; i < n; ++i) clocks[i] = top - i * kStep;
+  const vgpu::NvmlClass& n = nvml_facts(*d);
+  const std::vector<unsigned int>& mem = n.memory_clocks_mhz;
+  std::vector<unsigned int> list;
+  if (mem.empty() || !n.graphics_step_tenths_mhz) {
+    if (memory_mhz != d->mem_clock_max_mhz) return NVML_ERROR_INVALID_ARGUMENT;
+    for (unsigned int mhz = d->sm_clock_max_mhz; mhz >= 210; mhz -= 15) list.push_back(mhz);
+    if (list.empty()) list.push_back(d->sm_clock_max_mhz);
+  } else {
+    // As measured: a memory clock the GPU does not list is INVALID_ARGUMENT for 0 and NOT_FOUND otherwise, and
+    // the lowest memory clock lists only the idle range.
+    if (std::find(mem.begin(), mem.end(), memory_mhz) == mem.end())
+      return memory_mhz == 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_FOUND;
+    const bool lowest = memory_mhz == *std::min_element(mem.begin(), mem.end());
+    const unsigned long top10 = static_cast<unsigned long>(d->sm_clock_max_mhz) * 10;
+    for (unsigned long off = 0; off <= top10; off += n.graphics_step_tenths_mhz) {
+      const unsigned int mhz = static_cast<unsigned int>((top10 - off) / 10);
+      if (mhz < n.graphics_list_floor_mhz) break;
+      if (lowest && n.idle_graphics_max_mhz && mhz > n.idle_graphics_max_mhz) continue;
+      list.push_back(mhz);
+    }
+  }
+  const unsigned int need = static_cast<unsigned int>(list.size());
+  if (!clocks || *count < need) {
+    *count = need;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
+  }
+  std::copy(list.begin(), list.end(), clocks);
+  *count = need;
   return NVML_SUCCESS;
 }
-// The application clocks are the maximum clocks, which is what a card nobody
-// has set application clocks on runs at; so are the customer boost maximum.
+// The application clocks are the maximum clocks, which is what a card nobody has set application clocks on runs
+// at; so is the customer boost maximum. A GeForce card has neither (the RTX 3060 answers NOT_SUPPORTED).
 static nvmlReturn_t max_clock_of(nvmlDevice_t device, nvmlClockType_t type, unsigned int* mhz) {
   return nvmlDeviceGetMaxClockInfo(device, type, mhz);
 }
+static nvmlReturn_t application_clock_of(nvmlDevice_t device, nvmlClockType_t type, unsigned int* mhz) {
+  NVML_DEV(device);
+  NVML_ARG(mhz);
+  if (consumer(*d))
+    return static_cast<int>(type) < 0 || static_cast<int>(type) > 4 ? NVML_ERROR_INVALID_ARGUMENT
+                                                                  : NVML_ERROR_NOT_SUPPORTED;
+  return max_clock_of(device, type, mhz);
+}
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetApplicationsClock(nvmlDevice_t device, nvmlClockType_t type,
                                                         unsigned int* mhz) {
-  REQUIRE_INIT(); return max_clock_of(device, type, mhz);
+  REQUIRE_INIT(); return application_clock_of(device, type, mhz);
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDefaultApplicationsClock(nvmlDevice_t device,
                                                                nvmlClockType_t type,
                                                                unsigned int* mhz) {
-  REQUIRE_INIT(); return max_clock_of(device, type, mhz);
+  REQUIRE_INIT(); return application_clock_of(device, type, mhz);
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMaxCustomerBoostClock(nvmlDevice_t device,
                                                             nvmlClockType_t type,
                                                             unsigned int* mhz) {
-  REQUIRE_INIT(); return max_clock_of(device, type, mhz);
+  REQUIRE_INIT(); return application_clock_of(device, type, mhz);
 }
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetClock(nvmlDevice_t device, nvmlClockType_t type,
                                             nvmlClockId_t id, unsigned int* mhz) {
   REQUIRE_INIT();
+  // A GeForce card has no application or customer boost clock to ask for by id either.
+  unsigned int idx;
+  if (id != NVML_CLOCK_ID_CURRENT && index_of(device, &idx)) {
+    NVML_DEV(device);
+    if (consumer(*d)) return NVML_ERROR_NOT_SUPPORTED;
+  }
   return id == NVML_CLOCK_ID_CURRENT ? nvmlDeviceGetClockInfo(device, type, mhz)
                                      : max_clock_of(device, type, mhz);
 }
@@ -2126,11 +2175,12 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingPids(nvmlDevice_t device, unsign
   unsigned int idx;
   const auto* d = sample(device);
   if (!d || !count || !index_of(device, &idx)) return bad(device);
-  if (!g_accounting[idx]) return NVML_ERROR_NOT_SUPPORTED;   // "or accounting mode is disabled"
-  const unsigned int have = d->proc_count;
+  // As measured: with accounting off the card answers an empty list, not NOT_SUPPORTED as nvml.h says, and the
+  // sizing call (no list) is INSUFFICIENT_SIZE with the count.
+  const unsigned int have = g_accounting[idx] ? d->proc_count : 0;
   if (!pids || *count < have) {
     *count = have;
-    return have ? NVML_ERROR_INSUFFICIENT_SIZE : NVML_SUCCESS;
+    return NVML_ERROR_INSUFFICIENT_SIZE;
   }
   for (unsigned int i = 0; i < have; ++i) pids[i] = d->procs[i].pid;
   *count = have;
@@ -2144,7 +2194,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAccountingStats(nvmlDevice_t device, unsig
   unsigned int idx;
   const auto* d = sample(device);
   if (!d || !stats || !index_of(device, &idx)) return bad(device);
-  if (!g_accounting[idx]) return NVML_ERROR_NOT_SUPPORTED;
+  if (!g_accounting[idx]) return NVML_ERROR_NOT_FOUND;   // as measured: with accounting off no pid is found
   for (unsigned int i = 0; i < d->proc_count; ++i) {
     if (d->procs[i].pid != pid) continue;
     std::memset(stats, 0, sizeof *stats);

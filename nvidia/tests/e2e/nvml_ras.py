@@ -147,7 +147,7 @@ check("accounting buffer: 4000 records", val("nvmlDeviceGetAccountingBufferSize"
 check("accounting is off", val("nvmlDeviceGetAccountingMode", h1, ctypes.c_int) == (SUCCESS, 0))
 pids = (ctypes.c_uint * 16)()
 n = u(16)
-check("with accounting off: no list", lib("nvmlDeviceGetAccountingPids", h1, ref(n), pids) == NOT_SUPPORTED)
+check("with accounting off: an empty list", lib("nvmlDeviceGetAccountingPids", h1, ref(n), pids) == SUCCESS and n.value == 0, n.value)
 
 
 class Acct(ctypes.Structure):
@@ -156,7 +156,7 @@ class Acct(ctypes.Structure):
 
 
 st = Acct()
-check("with accounting off no statistics", lib("nvmlDeviceGetAccountingStats", h1, u(1), ref(st)) == NOT_SUPPORTED)
+check("with accounting off no pid is found", lib("nvmlDeviceGetAccountingStats", h1, u(1), ref(st)) == NOT_FOUND)
 check("enable accounting (the root override)", lib("nvmlDeviceSetAccountingMode", h1, ctypes.c_int(1)) == SUCCESS)
 check("accounting is on", val("nvmlDeviceGetAccountingMode", h1, ctypes.c_int) == (SUCCESS, 1))
 
@@ -207,7 +207,7 @@ if cudart is not None:
         child.kill()
 check("disable accounting", lib("nvmlDeviceSetAccountingMode", h1, ctypes.c_int(0)) == SUCCESS)
 n = u(16)
-check("disabled: no list again", lib("nvmlDeviceGetAccountingPids", h1, ref(n), pids) == NOT_SUPPORTED)
+check("disabled: an empty list again", lib("nvmlDeviceGetAccountingPids", h1, ref(n), pids) == SUCCESS and n.value == 0, n.value)
 
 
 class PDetail(ctypes.Structure):
