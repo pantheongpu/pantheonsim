@@ -101,6 +101,29 @@ bool is_c2c(cufftType t) { return t == CUFFT_C2C || t == CUFFT_Z2Z; }
 bool is_r2c(cufftType t) { return t == CUFFT_R2C || t == CUFFT_D2Z; }
 bool is_c2r(cufftType t) { return t == CUFFT_C2R || t == CUFFT_Z2D; }
 
+// The work area a plan reports. The transforms run on the host and use none, but
+// programs size their memory by this figure (CuPy allocates it from its pool), so
+// it follows what cuFFT 11 reports on an RTX 3080 Ti:
+//  - real transforms: the half spectrum, complex, times the batch (measured
+//    exact for 1D lengths without large prime factors);
+//  - complex transforms: one complex element per batch while every length is
+//    short (4096, or 2048 in double), and the size of the data beyond that. An
+//    approximation: cuFFT's own threshold also depends on the factors.
+// Multi-GPU plans were not measured and report 0.
+size_t work_bytes(const Plan& p) {
+  if (p.gpus.size() > 1 || p.n.empty()) return 0;
+  const size_t element = 2 * (size_t)p.prec / 8, limit = p.prec == 64 ? 2048 : 4096;
+  size_t total = 1;
+  bool large = false;
+  for (size_t d = 0; d < p.n.size(); ++d) {
+    const bool halved = d + 1 == p.n.size() && !is_c2c(p.type);
+    total *= halved ? (size_t)p.n[d] / 2 + 1 : (size_t)p.n[d];
+    large = large || (size_t)p.n[d] > limit;
+  }
+  if (is_c2c(p.type) && !large) total = 1;
+  return total * element * (size_t)p.batch;
+}
+
 size_t logical_elems(const std::vector<int>& n) {
   size_t p = 1;
   for (int d : n) p *= (size_t)d;
@@ -264,7 +287,7 @@ int store_type(cufftType t);
 bool jm_has(const JitModule* m, bool load);
 bool jm_run(const JitModule& m, bool load, void* data, const std::vector<uint64_t>& offs,
             std::vector<char>& vals, size_t bytes, size_t shared, cudaStream_t stream);
-void zero_work(cufftHandle h, size_t* work);
+void report_work(cufftHandle h, size_t* work);
 cufftResult jit_prepare(Plan& p);
 
 // Every plan entry point lands here. `prec` is 0 to take it from the type; only
@@ -314,9 +337,8 @@ cufftResult make_plan(cufftHandle h, int rank, const I* n, const std::type_ident
   }
   if (!p.jit.empty())
     if (const cufftResult r = jit_prepare(p)) return r;
-  // Everything is computed on the host, so no plan needs a work area.
   if (work)
-    for (size_t g = 0; g < std::max<size_t>(1, p.gpus.size()); ++g) work[g] = 0;
+    for (size_t g = 0; g < std::max<size_t>(1, p.gpus.size()); ++g) work[g] = work_bytes(p);
   g_plans[h] = p;
   return CUFFT_SUCCESS;
 }
@@ -604,7 +626,7 @@ VGPU_EXPORT cufftResult cufftXtGetSizeMany(cufftHandle plan, int, long long*, lo
                                            long long, long long, cudaDataType, long long,
                                            size_t* work, cudaDataType) {
   if (!find(plan)) return CUFFT_INVALID_PLAN;
-  zero_work(plan, work);
+  report_work(plan, work);
   return CUFFT_SUCCESS;
 }
 
@@ -618,41 +640,41 @@ VGPU_EXPORT cufftResult cufftXtExec(cufftHandle plan, void* input, void* output,
   return exec(plan, input, output, direction);
 }
 
-/* ---- work area: everything is computed on the host, so there is none ---- */
+/* ---- work area: see work_bytes ---- */
 
 // A multi-GPU plan's work sizes are an array, one per GPU (cuFFT docs, "Plan
 // Specification and Work Areas").
 namespace {
-void zero_work(cufftHandle h, size_t* work) {
+void report_work(cufftHandle h, size_t* work) {
   if (!work) return;
   const Plan* p = find(h);
   const size_t count = p && p->gpus.size() > 1 ? p->gpus.size() : 1;
-  for (size_t g = 0; g < count; ++g) work[g] = 0;
+  for (size_t g = 0; g < count; ++g) work[g] = p ? work_bytes(*p) : 0;
 }
 }  // namespace
 
 VGPU_EXPORT cufftResult cufftGetSize(cufftHandle handle, size_t* work) {
   if (!find(handle)) return CUFFT_INVALID_PLAN;
-  zero_work(handle, work);
+  report_work(handle, work);
   return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftGetSize1d(cufftHandle h, int, cufftType, int, size_t* w) {
-  zero_work(h, w); return CUFFT_SUCCESS;
+  report_work(h, w); return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftGetSize2d(cufftHandle h, int, int, cufftType, size_t* w) {
-  zero_work(h, w); return CUFFT_SUCCESS;
+  report_work(h, w); return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftGetSize3d(cufftHandle h, int, int, int, cufftType, size_t* w) {
-  zero_work(h, w); return CUFFT_SUCCESS;
+  report_work(h, w); return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftGetSizeMany(cufftHandle h, int, int*, int*, int, int, int*, int, int,
                                          cufftType, int, size_t* w) {
-  zero_work(h, w); return CUFFT_SUCCESS;
+  report_work(h, w); return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftGetSizeMany64(cufftHandle h, int, long long*, long long*, long long,
                                            long long, long long*, long long, long long, cufftType,
                                            long long, size_t* w) {
-  zero_work(h, w); return CUFFT_SUCCESS;
+  report_work(h, w); return CUFFT_SUCCESS;
 }
 VGPU_EXPORT cufftResult cufftEstimate1d(int, cufftType, int, size_t* w) { if (w) *w = 0; return CUFFT_SUCCESS; }
 VGPU_EXPORT cufftResult cufftEstimate2d(int, int, cufftType, size_t* w) { if (w) *w = 0; return CUFFT_SUCCESS; }
