@@ -275,6 +275,7 @@ e2e_fft_layouts	yes	no	yes	yes	3	1	no	no			e2e	1.5	2.19	0.95	1.81		asan,build+un
 e2e_fft_legacy_callbacks	yes	no	yes	yes	1	1	no	no			e2e	1.24	0.96	0.78	1.41		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
 e2e_fft_lto_callbacks	yes	no	yes	yes	2	3	no	no			e2e							asan,build+unit,ml,tsan		3 file(s) read, none starts a thread	
 e2e_fft_multigpu	yes	no	yes	yes	3	1	no	no			e2e	1.61	1.4	1.11	1.86		asan,build+unit,ml,tsan			4 file(s) read, none starts a thread	
+e2e_fft_work_sizes	yes	no	yes	yes	1	1	no	no			e2e	1.38	11.66	4.94	1.66		asan,build+unit,ml,tsan			4 file(s) read, none starts a thread	1 file(s) read, none starts a thread; times copied from e2e_fft_inplace_real, not measured
 e2e_float_half_forms	yes	no	yes	yes	2	3	no	no			e2e	10.02	22.63	9.2	18.92		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
 e2e_fp8_b200_card	yes	no	yes	yes	3	3	no	no			e2e	1.76	2.71	1.34	2.52		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
 e2e_fp8_h100_card	yes	no	yes	yes	2	2	no	no			e2e	1.76	2.71	1.34	2.52		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
