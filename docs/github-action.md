@@ -81,6 +81,7 @@ and 4 when the program did not run at all (`vgpu test --help`).
 | `count` | `1` | How many GPUs |
 | `cuda-toolkit` | `apt` for NVIDIA, `none` for AMD | `apt` installs Ubuntu's toolkit; a version like `12.6` or `13.0` installs that `nvcc` from NVIDIA; `none` uses one the job already installed |
 | `rocm` | `7.1` for AMD, `none` for NVIDIA | The ROCm version whose `hipcc` to install -- `6.4`, `7.0`, `7.1`, `7.2` and `7.2.4` are the releases the action installs from AMD's legacy apt repository and whose programs are checked on the simulator (ROCm 7.14 and 10.x are not in that repository: install one by the routes in [install.md](install.md) and pass `none`); `none` uses one the job already installed |
+| `cupy` | | A CuPy version such as `14.3.0` to build from source and install; needs a `cuda-toolkit` version and a `python3` pip may install into. Run programs with `vgpu run --preload` ([CuPy](../nvidia/docs/jit.md#cupy)) |
 | `library-path` | `true` | Puts the simulator's libraries on `LD_LIBRARY_PATH`, so programs run directly (ctest, scripts) as well as under `vgpu run`. Set `false` when the build links the toolkit's own vendor libraries (see below) |
 | `prebuilt` | `true` | Uses the release's prebuilt simulator when there is one for this runner and toolkit and its sha256 matches; `false` always builds from source |
 | `verify-attestation` | `auto` | Whether a prebuilt simulator must also have a build provenance attestation from this repository's release-binaries workflow, checked with `gh attestation verify` after the sha256. `true` requires it (no `gh`, no token, no attestation or a failed check builds from source). `false` checks the sha256 only. `auto` checks it when `gh` and a token are available and the assets are not from `PANTHEONSIM_PREBUILT_URL`, uses a release before 0.2.2 that has none on its sha256 alone, and refuses the tarball on any other failure. Exact rules in [verify.md](verify.md#in-the-github-action) |
@@ -126,7 +127,7 @@ run in a repository, and the first after each simulator change, is the cold
 one, and `@main` is cold after every commit to the simulator.
 
 A release tag carries the simulator prebuilt for these runners and toolkits
-(`ubuntu-24.04` with CUDA 12.0, 12.6 or 13.0 or for AMD, `ubuntu-22.04` with
+(`ubuntu-24.04` with CUDA 12.0, 12.6, 12.8, 12.9 or 13.0 or for AMD, `ubuntu-22.04` with
 CUDA 12.6 or for AMD), attached by the
 [release-binaries workflow](../.github/workflows/release-binaries.yml) as
 `pantheonsim-<version>-linux-x86_64-<os>-cuda<version>-<source hash>.tar.gz`

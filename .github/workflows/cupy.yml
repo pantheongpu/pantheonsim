@@ -9,6 +9,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - action.yml
       - scripts/build-cupy.sh
       - tests/cupy/**
       - .github/workflows/cupy.yml
@@ -37,21 +38,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard
 
-      - name: PantheonSim
+      - name: A Python that pip may install into
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: PantheonSim, with CuPy
         uses: ./
         with:
           gpu: nvidia/h100
           cuda-toolkit: '12.9'
-
-      - name: Build CuPy from source
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-          PATH="$RUNNER_TEMP/venv/bin:$PATH" scripts/build-cupy.sh '${{ matrix.cupy }}' "$RUNNER_TEMP/cupy"
+          cupy: ${{ matrix.cupy }}
 
       - name: Use it on the simulated GPU
-        env:
-          CUDA_PATH: /usr/local/cuda-12.9
-        run: |
-          pip install -q "$RUNNER_TEMP"/cupy/cupy-*.whl
-          vgpu run --preload --gpu nvidia/h100 python tests/cupy/check.py
+        run: vgpu run --preload --gpu nvidia/h100 python tests/cupy/check.py

@@ -107,7 +107,8 @@ kernel. Passing that self-test needs values that have no public specification
 ([dark-api.md](dark-api.md)). A plain source build fails the same way, because
 CuPy links `libcudart_static.a` by its full path.
 
-A source build that links the shared runtime works:
+In GitHub Actions, the action does all of this: give it `cupy: '14.3.0'` and a `cuda-toolkit` version
+([github-action.md](../../docs/github-action.md)). By hand, a source build that links the shared runtime works:
 
 ```bash
 python3 -m venv venv && . venv/bin/activate

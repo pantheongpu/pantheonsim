@@ -51,6 +51,8 @@ jobs:
         include:
           - { os: ubuntu-24.04, cuda: apt, gpu: nvidia/t4 }
           - { os: ubuntu-24.04, cuda: '12.6', gpu: nvidia/t4 }
+          - { os: ubuntu-24.04, cuda: '12.8', gpu: nvidia/h100 }
+          - { os: ubuntu-24.04, cuda: '12.9', gpu: nvidia/h100 }
           - { os: ubuntu-24.04, cuda: '13.0', gpu: nvidia/h100 }
           - { os: ubuntu-24.04, cuda: none, gpu: amd/mi300x }
           - { os: ubuntu-22.04, cuda: '12.6', gpu: nvidia/t4 }
@@ -122,6 +124,8 @@ jobs:
         include:
           - { os: ubuntu-24.04, cuda: apt, gpu: nvidia/t4, arch: compute_75 }
           - { os: ubuntu-24.04, cuda: '12.6', gpu: nvidia/t4, arch: compute_75 }
+          - { os: ubuntu-24.04, cuda: '12.8', gpu: nvidia/h100, arch: compute_90 }
+          - { os: ubuntu-24.04, cuda: '12.9', gpu: nvidia/h100, arch: compute_90 }
           - { os: ubuntu-24.04, cuda: '13.0', gpu: nvidia/h100, arch: compute_90 }
           - { os: ubuntu-24.04, cuda: none, gpu: amd/mi300x }
           - { os: ubuntu-22.04, cuda: '12.6', gpu: nvidia/t4, arch: compute_75 }
