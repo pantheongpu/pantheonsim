@@ -334,13 +334,13 @@ VTEST(allowed_handle_types_are_what_the_memory_was_created_with) {
   VCHECK_EQ(cuMemCreate(&fd, gran, &prop, 0), CUDA_SUCCESS);
   VCHECK_EQ(cuMemMap(base, gran, 0, none, 0), CUDA_SUCCESS);
   VCHECK_EQ(cuMemMap(base + gran, gran, 0, fd, 0), CUDA_SUCCESS);
-  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), 0);
+  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), uint64_t{0});
   VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + gran + 64),
             static_cast<uint64_t>(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
   // cuMemAlloc memory cannot be exported by handle.
   CUdeviceptr plain = 0;
   VCHECK_EQ(cuMemAlloc(&plain, 4096), CUDA_SUCCESS);
-  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), 0);
+  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), uint64_t{0});
   VCHECK_EQ(cuMemFree(plain), CUDA_SUCCESS);
   VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
   VCHECK_EQ(cuMemRelease(none), CUDA_SUCCESS);
