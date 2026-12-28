@@ -272,6 +272,9 @@ VTEST(memory_mapped_with_cuMemMap_is_device_memory) {
   VCHECK(get<void*>(CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, inside) == reinterpret_cast<void*>(base));
   VCHECK_EQ(get<size_t>(CU_POINTER_ATTRIBUTE_RANGE_SIZE, inside), 4 * gran);
   get<void*>(CU_POINTER_ATTRIBUTE_HOST_POINTER, inside, CUDA_ERROR_INVALID_VALUE);
+  // Mapped memory belongs to no context and to no memory pool.
+  VCHECK(get<CUcontext>(CU_POINTER_ATTRIBUTE_CONTEXT, inside) == nullptr);
+  VCHECK(get<void*>(CU_POINTER_ATTRIBUTE_MEMPOOL_HANDLE, inside) == nullptr);
   const auto id = get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, base);
   VCHECK_EQ(get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, inside), id);
   VCHECK(get<unsigned long long>(CU_POINTER_ATTRIBUTE_BUFFER_ID, base + 2 * gran) != id);
@@ -331,13 +334,13 @@ VTEST(allowed_handle_types_are_what_the_memory_was_created_with) {
   VCHECK_EQ(cuMemCreate(&fd, gran, &prop, 0), CUDA_SUCCESS);
   VCHECK_EQ(cuMemMap(base, gran, 0, none, 0), CUDA_SUCCESS);
   VCHECK_EQ(cuMemMap(base + gran, gran, 0, fd, 0), CUDA_SUCCESS);
-  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), 0);
-  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + gran + 64),
-            static_cast<int>(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
+  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + 64), 0);
+  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, base + gran + 64),
+            static_cast<uint64_t>(CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR));
   // cuMemAlloc memory cannot be exported by handle.
   CUdeviceptr plain = 0;
   VCHECK_EQ(cuMemAlloc(&plain, 4096), CUDA_SUCCESS);
-  VCHECK_EQ(get<int>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), 0);
+  VCHECK_EQ(get<uint64_t>(CU_POINTER_ATTRIBUTE_ALLOWED_HANDLE_TYPES, plain), 0);
   VCHECK_EQ(cuMemFree(plain), CUDA_SUCCESS);
   VCHECK_EQ(cuMemUnmap(base, 2 * gran), CUDA_SUCCESS);
   VCHECK_EQ(cuMemRelease(none), CUDA_SUCCESS);

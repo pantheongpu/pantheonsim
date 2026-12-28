@@ -6803,7 +6803,7 @@ size_t pointer_attribute_size(int attribute) {
     case 11: return sizeof(void*);             // RANGE_START_ADDR
     case 12: return sizeof(size_t);            // RANGE_SIZE
     case 13: return sizeof(int);               // MAPPED
-    case 14: return sizeof(int);               // ALLOWED_HANDLE_TYPES
+    case 14: return sizeof(uint64_t);          // ALLOWED_HANDLE_TYPES
     case 17: return sizeof(void*);             // MEMPOOL_HANDLE
     default: return 0;
   }
@@ -6821,8 +6821,8 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
     return CUDA_ERROR_INVALID_VALUE;
   };
   switch (attribute) {
-    case 1:   // CONTEXT: the context the memory was allocated or registered in
-      *static_cast<void**>(data) = reinterpret_cast<void*>(pointer_context(s, pi.device, pi.base));
+    case 1:   // CONTEXT: the context the memory was allocated or registered in; mapped memory has none (an RTX 3080 Ti)
+      *static_cast<void**>(data) = pi.mapped ? nullptr : reinterpret_cast<void*>(pointer_context(s, pi.device, pi.base));
       return CUDA_SUCCESS;
     case 2:   // MEMORY_TYPE: CU_MEMORYTYPE_HOST (1) for host memory, DEVICE (2) otherwise
       *static_cast<unsigned int*>(data) = host ? 1 : 2;
@@ -6867,9 +6867,14 @@ CUresult pointer_attribute(ShimState& s, int attribute, CUdeviceptr ptr, const P
     case 14: {  // ALLOWED_HANDLE_TYPES: the CUmemAllocationHandleType bits the memory can be exported as. Only
                 // cuMemCreate takes any; memory made another way has none (CU_MEM_HANDLE_TYPE_NONE).
       if (host) return refused();
-      *static_cast<int*>(data) = pi.mapped ? s.rt->device(pi.device).memory().handle_types(pi.vmm.handle) : 0;
+      // A 64-bit mask: an RTX 3080 Ti writes all 8 bytes.
+      *static_cast<uint64_t*>(data) = pi.mapped ? s.rt->device(pi.device).memory().handle_types(pi.vmm.handle) : 0;
       return CUDA_SUCCESS;
     }
+    case 17:  // MEMPOOL_HANDLE: mapped memory is from no pool (an RTX 3080 Ti); not modelled for the rest
+      if (!pi.mapped) return refused();
+      *static_cast<void**>(data) = nullptr;
+      return CUDA_SUCCESS;
     default:
       return refused();
   }
