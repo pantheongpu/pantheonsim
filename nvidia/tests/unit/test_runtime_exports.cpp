@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <list>
 #include <string>
 #include <vector>
 
@@ -437,6 +438,65 @@ VTEST(zz_thread_exit_resets_the_device) {
 }
 #pragma GCC diagnostic pop
 #endif
+
+// A device reset loads every module again, and a kernel can come to sit where another one sat before. What the
+// runtime found out about that one -- here that it launches graphs from the device, which an RTX 3060 refuses
+// outside a graph -- must not be said of the new one.
+struct ResetWrapper {   // __fatBinC_Wrapper_t
+  int magic;
+  int version;
+  const void* data;
+  const void* filename;
+};
+void graph_launcher_stub() {}
+void plain_stub() {}
+
+void register_kernel(const std::string& ptx, void (*stub)()) {
+  vgpu::cuda::FatbinImage image;
+  image.kind = vgpu::cuda::kFatbinPtx;
+  image.arch = 80;
+  image.major = 8;
+  image.minor = 0;
+  image.data = ptx;
+  static std::list<std::string> fatbins;   // the runtime keeps pointing at both
+  static std::list<ResetWrapper> wrappers;
+  fatbins.push_back(vgpu::cuda::write_fatbin({image}));
+  wrappers.push_back({0x466243B1, 1, fatbins.back().data(), nullptr});
+  void** handle = __cudaRegisterFatBinary(&wrappers.back());
+  __cudaRegisterFunction(handle, reinterpret_cast<const char*>(stub), const_cast<char*>("k"), "k", -1, nullptr, nullptr,
+                         nullptr, nullptr, nullptr);
+}
+
+VTEST(zzz_a_kernel_is_not_taken_for_one_loaded_before_a_reset) {
+  register_kernel(R"(
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .func (.param .b32 r) cudaGraphLaunch(.param .b64 g, .param .b64 s);
+.visible .entry k()
+{
+  .reg .b32 %r<2>;
+  .reg .b64 %rd<2>;
+  mov.u64 %rd1, 0;
+  {
+    .param .b64 p0;
+    st.param.b64 [p0], %rd1;
+    .param .b64 p1;
+    st.param.b64 [p1], %rd1;
+    .param .b32 ret0;
+    call.uni (ret0), cudaGraphLaunch, (p0, p1);
+    ld.param.b32 %r1, [ret0];
+  }
+  ret;
+}
+)", &graph_launcher_stub);
+  register_kernel(".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n  ret;\n}\n", &plain_stub);
+  for (int i = 0; i < 40; ++i) {
+    const void* stub = reinterpret_cast<const void*>(i % 2 ? &plain_stub : &graph_launcher_stub);
+    VCHECK_EQ(cudaLaunchKernel(stub, dim3(1), dim3(1), nullptr, 0, nullptr), i % 2 ? cudaSuccess : cudaErrorNotSupported);
+    VCHECK_EQ(cudaDeviceReset(), cudaSuccess);
+  }
+}
 
 }  // namespace
 

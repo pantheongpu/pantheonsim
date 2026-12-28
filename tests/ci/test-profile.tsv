@@ -905,88 +905,89 @@ test_cvt_spec	no	no	no	no			no	no			unit									1 file(s) read, none starts a t
 test_decode_same_bits	no	no	yes	no		1	yes	no			digest	2.18	34.37		2.57		asan,build+unit,ml			pure computation or lint: not looked for	
 test_devrt	yes	no	yes	yes	1	2	no	no			unit	0.0	0.04	0.05	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_driver_abi_sweep	yes	no	yes	yes	2	1	no	no			unit	0.0	0.0	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_gl_stubs	yes	no	yes	yes	3	3	no	no			unit	0.0	0.06	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_launch_ex	yes	no	yes	yes	1	2	no	no			unit	0.0	0.27	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_launch_extra	yes	no	yes	yes	2	1	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_mempool	yes	no	yes	yes	3	3	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_disabled	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_ok	yes	no	yes	yes	2	1	no	no			unit	0.0	0.13	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_all	yes	no	yes	yes	3	3	no	no			unit	0.0	0.12	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_enabled	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_getaccess	yes	no	yes	yes	2	1	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_noenable	yes	no	yes	yes	3	3	no	no			unit	0.0	0.27	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_readonly_read	yes	no	yes	yes	1	2	no	no			unit	0.0	0.26	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_readonly_store	yes	no	yes	yes	2	1	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_ungranted_enabled	yes	no	yes	yes	3	3	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_vmm_ungranted_noenable	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_peer_kernel_without	yes	no	yes	yes	2	1	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_pointer_attrs	yes	no	yes	yes	3	3	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_export_table	yes	no	yes	yes	3	3	no	no			unit									1 file(s) read, none starts a thread	
+test_driver_gl_stubs	yes	no	yes	yes	1	2	no	no			unit	0.0	0.06	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_launch_ex	yes	no	yes	yes	2	1	no	no			unit	0.0	0.27	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_launch_extra	yes	no	yes	yes	3	3	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_mempool	yes	no	yes	yes	1	2	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_disabled	yes	no	yes	yes	2	1	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_ok	yes	no	yes	yes	3	3	no	no			unit	0.0	0.13	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_all	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_enabled	yes	no	yes	yes	2	1	no	no			unit	0.0	0.12	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_getaccess	yes	no	yes	yes	3	3	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_noenable	yes	no	yes	yes	1	2	no	no			unit	0.0	0.27	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_readonly_read	yes	no	yes	yes	2	1	no	no			unit	0.0	0.26	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_readonly_store	yes	no	yes	yes	3	3	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_ungranted_enabled	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_vmm_ungranted_noenable	yes	no	yes	yes	2	1	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_peer_kernel_without	yes	no	yes	yes	3	3	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_pointer_attrs	yes	no	yes	yes	1	2	no	no			unit	0.0	0.24	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_driver_proc_address	yes	no	yes	yes	2	1	no	no			unit	0.04	1.13	0.04	0.05		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_release_at_exit	yes	no	yes	yes	1	2	no	no			unit	0.0	0.13	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_driver_version	yes	no	yes	yes	2	1	no	no			unit	0.0	0.0	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_dsmem	yes	no	yes	yes	3	3	no	no			unit	0.01	0.24	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_dynpar	yes	no	yes	yes	1	2	no	no			unit	0.02	0.97	0.3	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_release_at_exit	yes	no	yes	yes	2	1	no	no			unit	0.0	0.13	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_driver_version	yes	no	yes	yes	3	3	no	no			unit	0.0	0.0	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_dsmem	yes	no	yes	yes	1	2	no	no			unit	0.01	0.24	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_dynpar	yes	no	yes	yes	2	1	no	no			unit	0.02	0.97	0.3	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_e2e_parity	yes	no	yes	yes	1	2	no	no			unit	0.1	5.53	1.04	0.12		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_exact_threads	yes	no	yes	yes	3	3	no	no			unit	0.09	1.88	1.31	0.13		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
 test_exact_threads_fastpath0	yes	no	yes	yes	2	1	no	no			unit	0.21	1.87	2.22	0.47		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
-test_exact_threads_pages0	yes	no	yes	yes	2	1	no	no			unit	0.09	0.78	1.24	0.15		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
+test_exact_threads_pages0	yes	no	yes	yes	3	3	no	no			unit	0.09	0.78	1.24	0.15		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
 test_exact_threads_tier0	yes	no	yes	yes	3	2	no	no			unit	0.14	2.4	1.53	0.34		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
-test_exec	yes	no	yes	yes	3	3	no	no			unit	0.02	0.35	0.14	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_exec2	yes	no	yes	yes	1	2	no	no			unit	0.0	0.19	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_exec	yes	no	yes	yes	1	2	no	no			unit	0.02	0.35	0.14	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_exec2	yes	no	yes	yes	2	1	no	no			unit	0.0	0.19	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_exec3	yes	no	yes	yes	2	1	no	no			unit	0.31	4.57	1.39	0.61		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_f32x2_sass	yes	yes	yes	yes	2	1	no	yes			unit	0.01	0.17	0.07	0.01		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
+test_f32x2_sass	yes	yes	yes	yes	3	3	no	yes			unit	0.01	0.17	0.07	0.01		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
 test_fastpath	yes	no	yes	yes	2	1	no	no			unit	7.04	144.67	49.99	13.94		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_fatbin_zstd_threads	yes	yes	yes	yes	3	3	no	yes			unit	0.01	0.02	0.01	0.01		asan,build+unit,ml,tsan			tests/unit/test_fatbin_zstd_threads.cpp: std::thread	
-test_frag_decode	yes	no	yes	yes	1	2	no	no			unit	0.02	0.17	0.14	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_frag_decode_simd_base	yes	no	yes	yes	2	1	no	no			unit	0.02	0.18	0.13	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_gather_sp10	yes	no	yes	yes	3	3	no	no			unit	0.06	0.55	0.18	0.07		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_fatbin_zstd_threads	yes	yes	yes	yes	1	2	no	yes			unit	0.01	0.02	0.01	0.01		asan,build+unit,ml,tsan			tests/unit/test_fatbin_zstd_threads.cpp: std::thread	
+test_frag_decode	yes	no	yes	yes	2	1	no	no			unit	0.02	0.17	0.14	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_frag_decode_simd_base	yes	no	yes	yes	3	3	no	no			unit	0.02	0.18	0.13	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_gather_sp10	yes	no	yes	yes	1	2	no	no			unit	0.06	0.55	0.18	0.07		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_h264_decode	no	no	yes	no		3	yes	no			digest	0.14	1.49		0.17		asan,build+unit,ml			pure computation or lint: not looked for	
 test_hevc_decode	no	no	yes	no		2	yes	no			digest	3.56	25.68		4.04		asan,build+unit,ml			pure computation or lint: not looked for	
-test_hopper	yes	no	yes	yes	1	2	no	no			unit	0.03	0.27	0.1	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_hopper	yes	no	yes	yes	2	1	no	no			unit	0.03	0.27	0.1	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_blas2	yes	no	yes	yes	2	2	no	no			unit	0.06	1.08	0.24	0.07		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_conv	yes	no	yes	yes	3	3	no	no			unit	0.76	2.71	2.06	0.99		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_dense	yes	no	yes	yes	2	3	no	no			unit	0.45	5.66	3.64	0.52		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_fft	yes	no	yes	yes	1	2	no	no			unit	2.5	11.34	3.59	2.79		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_gemm	yes	no	yes	yes	1	2	no	no			unit	27.13	176.27	100.37	64.42		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
-test_host_heap	yes	yes	yes	yes	2	1	no	yes			unit	0.11	0.15	0.01	0.11		asan,build+unit,ml,tsan			tests/unit/test_host_heap.cpp: fork()	
+test_host_heap	yes	yes	yes	yes	3	3	no	yes			unit	0.11	0.15	0.01	0.11		asan,build+unit,ml,tsan			tests/unit/test_host_heap.cpp: fork()	
 test_host_jacobi	yes	no	yes	yes	2	3	no	no			unit	6.03	30.21	11.22	6.55		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_jpeg	yes	no	yes	yes	3	2	no	no			unit	0.94	4.55	4.57	1.16		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_host_stats	yes	yes	yes	yes	2	3	no	yes			unit	2.99	2.95	0.07	2.97		asan,build+unit,ml,tsan			tests/unit/test_host_stats.cpp: fork()	
 test_host_trsm	yes	no	yes	yes	3	3	no	no			unit	0.57	4.09	1.72	0.68		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_hostmap_cache	yes	yes	yes	yes	3	3	no	yes			unit	0.01	0.32	0.06	0.01		asan,build+unit,ml,tsan			tests/unit/test_hostmap_cache.cpp: std::thread	
-test_imma_frag	yes	no	yes	yes	1	2	no	no			unit	0.05	0.43	0.39	0.05		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_intel_profile	yes	no	yes	yes	2	1	no	no			unit	0.0	0.1	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_jit	yes	yes	yes	yes	3	3	no	yes			unit	4.13	0.01	0.01	5.04		asan,build+unit,ml,tsan			tests/unit/test_jit.cpp: fork()	
-test_jit_cold	yes	no	yes	yes	1	2	no	no			unit	2.62	0.02	0.01	54.31		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_jit_resid	yes	yes	yes	yes	2	1	no	yes			unit	314.72	0.02	0.0			asan,build+unit,tsan			tests/unit/test_jit_resid.cpp: std::thread	
-test_jit_share	yes	no	yes	yes	3	3	no	no			unit	1.62	0.01	0.01	1.85		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_jit_threads	yes	no	yes	yes	1	2	no	no			unit	8.07	0.01	0.01	76.97		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_jit_wait	yes	no	yes	yes	2	1	no	no			unit	1.71	0.03	0.0	1.93		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_lanes512	yes	no	yes	yes	3	3	no	no			unit	0.0	0.03	0.03	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_launch_cache	yes	no	yes	yes	1	2	no	no			unit	0.01	0.4	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_launch_env	yes	no	yes	yes	2	1	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_launch_fp_flush	yes	no	yes	yes	3	3	no	no			unit	0.0	0.07	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_launch_fp_traps	yes	no	yes	yes	1	2	no	no			unit	0.0	0.19	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_launch_inputs	yes	no	yes	yes	2	1	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ldsm_move	yes	no	yes	yes	3	3	no	no			unit	0.02	0.07	0.14	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_leak_check	yes	yes	yes	yes	1	2	no	yes			unit	0.42	0.47	1.65	0.42		asan,build+unit,ml,tsan			tests/unit/test_leak_check.cpp: std::thread	
+test_hostmap_cache	yes	yes	yes	yes	1	2	no	yes			unit	0.01	0.32	0.06	0.01		asan,build+unit,ml,tsan			tests/unit/test_hostmap_cache.cpp: std::thread	
+test_imma_frag	yes	no	yes	yes	2	1	no	no			unit	0.05	0.43	0.39	0.05		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_intel_profile	yes	no	yes	yes	3	3	no	no			unit	0.0	0.1	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_jit	yes	yes	yes	yes	1	2	no	yes			unit	4.13	0.01	0.01	5.04		asan,build+unit,ml,tsan			tests/unit/test_jit.cpp: fork()	
+test_jit_cold	yes	no	yes	yes	2	1	no	no			unit	2.62	0.02	0.01	54.31		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_jit_resid	yes	yes	yes	yes	3	3	no	yes			unit	314.72	0.02	0.0			asan,build+unit,tsan			tests/unit/test_jit_resid.cpp: std::thread	
+test_jit_share	yes	no	yes	yes	1	2	no	no			unit	1.62	0.01	0.01	1.85		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_jit_threads	yes	no	yes	yes	2	1	no	no			unit	8.07	0.01	0.01	76.97		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_jit_wait	yes	no	yes	yes	3	3	no	no			unit	1.71	0.03	0.0	1.93		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_lanes512	yes	no	yes	yes	1	2	no	no			unit	0.0	0.03	0.03	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_launch_cache	yes	no	yes	yes	2	1	no	no			unit	0.01	0.4	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_launch_env	yes	no	yes	yes	3	3	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_launch_fp_flush	yes	no	yes	yes	1	2	no	no			unit	0.0	0.07	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_launch_fp_traps	yes	no	yes	yes	2	1	no	no			unit	0.0	0.19	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_launch_inputs	yes	no	yes	yes	3	3	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ldsm_move	yes	no	yes	yes	1	2	no	no			unit	0.02	0.07	0.14	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_leak_check	yes	yes	yes	yes	2	1	no	yes			unit	0.42	0.47	1.65	0.42		asan,build+unit,ml,tsan			tests/unit/test_leak_check.cpp: std::thread	
 test_libm	yes	no	yes	yes	3	1	no	no			unit	0.15	1.18	0.35	0.14		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_load_batch16	yes	no	yes	yes	2	1	no	no			unit	0.06	0.66	0.36	0.1		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_locallayout	yes	no	yes	yes	3	3	no	no			unit	0.02	0.05	0.04	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_lockstep_fold	yes	no	yes	yes	1	2	no	no			unit	0.01	0.08	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_load_batch16	yes	no	yes	yes	3	3	no	no			unit	0.06	0.66	0.36	0.1		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_locallayout	yes	no	yes	yes	1	2	no	no			unit	0.02	0.05	0.04	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_lockstep_fold	yes	no	yes	yes	2	1	no	no			unit	0.01	0.08	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_lockstep_look	yes	no	yes	yes	3	2	no	no			unit	1.13	1.13	1.13	1.13		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_lockstep_shape	yes	no	yes	yes	2	1	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_lockstep_yield	yes	yes	yes	yes	3	3	no	yes			unit	0.0	0.02	0.01	0.01		asan,build+unit,ml,tsan			tests/unit/test_lockstep_yield.cpp: std::thread	
-test_matrix_exit	yes	no	yes	yes	1	2	no	no			unit	0.03	0.44	0.06	0.03		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_lockstep_shape	yes	no	yes	yes	3	3	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_lockstep_yield	yes	yes	yes	yes	1	2	no	yes			unit	0.0	0.02	0.01	0.01		asan,build+unit,ml,tsan			tests/unit/test_lockstep_yield.cpp: std::thread	
+test_matrix_exit	yes	no	yes	yes	2	1	no	no			unit	0.03	0.44	0.06	0.03		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_memalloc	yes	yes	yes	yes	2	3	no	yes			unit	2.21	10.85	5.83	8.96		asan,build+unit,ml,tsan			tests/unit/test_memalloc.cpp: std::thread	
 test_memcopy_direct	yes	no	yes	yes	1	1	no	no			unit	3.11	18.81	9.13	4.24		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_memcount_forms	yes	no	yes	yes	2	3	no	no			unit	11.34	182.34	20.91	16.98		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_memcount_forms_simd_base	yes	no	yes	yes	3	2	no	no			unit	11.76	115.5	20.86	16.35		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_memcpy_chk	yes	no	yes	yes	2	1	no	no			unit	0.03			0.06		build+unit,ml			1 file(s) read, none starts a thread	
+test_memcpy_chk	yes	no	yes	yes	3	3	no	no			unit	0.03			0.06		build+unit,ml			1 file(s) read, none starts a thread	
 test_memfast	yes	yes	yes	yes	1	1	no	yes			unit	9.92	108.0	24.6	13.22		asan,build+unit,ml,tsan			tests/unit/test_memfast.cpp: std::thread	
-test_memhot_sp8	yes	no	yes	yes	3	3	no	no			unit	0.01	0.03	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_memhot_sp8	yes	no	yes	yes	1	2	no	no			unit	0.01	0.03	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_memo	yes	no	yes	yes	1	2	no	no			unit	0.78	3.28	1.96	0.5		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_memory	yes	yes	yes	yes	1	2	no	yes			unit	0.28	0.58	0.73	1.52		asan,build+unit,ml,tsan			tests/unit/test_memory.cpp: std::thread	
+test_memory	yes	yes	yes	yes	2	1	no	yes			unit	0.28	0.58	0.73	1.52		asan,build+unit,ml,tsan			tests/unit/test_memory.cpp: std::thread	
 test_memrmw	yes	yes	yes	yes	3	3	no	yes			unit	1.09	18.23	2.65	1.6		asan,build+unit,ml,tsan			tests/unit/test_memrmw.cpp: std::thread	
 test_memrmw_lockfree	yes	yes	yes	yes	2	2	no	yes			unit	1.15	62.67	2.64	1.46		asan,build+unit,ml,tsan			tests/unit/test_memrmw_lockfree.cpp: std::thread	
 test_mma_fast	yes	no	yes	yes	2	2	no	no			unit	0.35	3.57	1.32	0.4		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
@@ -997,61 +998,61 @@ test_mma_tiles_simd_avx2	yes	no	yes	yes	3	1	no	no			unit	0.2	2.89	1.1	0.22		asan
 test_mma_tiles_simd_avx512	yes	no	yes	yes	3	2	no	no			unit	0.21	1.75	1.1	0.22		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_mpeg2_decode	no	no	yes	no		1	yes	no			digest	0.18	4.38		0.2		asan,build+unit,ml			pure computation or lint: not looked for	
 test_mufu_model	yes	yes	yes	yes	2	2	no	yes			unit	7.42	18.64	10.74	11.42		asan,build+unit,ml,tsan			tests/unit/test_mufu_model.cpp: std::thread	
-test_mufu_sfu_sim	yes	no	yes	yes	2	1	no	no			unit	0.01	0.04	0.01	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_nccl_symbols	yes	no	yes	yes	3	3	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_newer_cuda_exports	yes	no	yes	yes	1	2	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_mufu_sfu_sim	yes	no	yes	yes	3	3	no	no			unit	0.01	0.04	0.01	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_nccl_symbols	yes	no	yes	yes	1	2	no	no			unit	0.0	0.12	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_newer_cuda_exports	yes	no	yes	yes	2	1	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_npp_simd	yes	no	yes	yes	1	1	no	no			unit	0.09	1.11	0.41	0.11		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_nvcomp_codecs	yes	no	yes	yes	2	1	no	no			unit	1.85	10.63	11.58	2.62		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
 test_nvenc_golden	no	no	yes	no		2	yes	no			digest	0.37	2.79		0.43		asan,build+unit,ml			pure computation or lint: not looked for	
-test_nvenc_h264	no	no	yes	no		1	yes	no			digest	0.01	0.14		0.01		asan,build+unit,ml			pure computation or lint: not looked for	
+test_nvenc_h264	no	no	yes	no		3	yes	no			digest	0.01	0.14		0.01		asan,build+unit,ml			pure computation or lint: not looked for	
 test_nvenc_h264_enc	no	no	yes	no		2	yes	no			digest	0.43	5.59		0.53		asan,build+unit,ml			pure computation or lint: not looked for	
-test_nvenc_hevc	no	no	yes	no		3	yes	no			digest	0.0	0.06		0.01		asan,build+unit,ml			pure computation or lint: not looked for	
+test_nvenc_hevc	no	no	yes	no		2	yes	no			digest	0.0	0.06		0.01		asan,build+unit,ml			pure computation or lint: not looked for	
 test_nvenc_hevc_enc	no	no	yes	no		3	yes	no			digest	0.61	5.24		2.62		asan,build+unit,ml			pure computation or lint: not looked for	
-test_nvlink_traffic	yes	no	yes	yes	2	2	no	no			unit	0.0	0.06	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_pick_cubin	yes	no	yes	yes	3	1	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
-test_profile	yes	no	yes	yes	1	3	no	no			unit	0.02	0.22	0.1	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_profiler_control_driver	yes	yes	yes	yes	2	2	no	yes			unit	0.0	0.1	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
-test_profiler_control_no_device	yes	yes	yes	yes	3	1	no	yes			unit	0.0	0.09	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
-test_profiler_control_runtime	yes	yes	yes	yes	1	3	no	yes			unit	0.0	0.09	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
-test_profiler_control_sticky	yes	yes	yes	yes	2	2	no	yes			unit	0.0	0.21	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
-test_profiling_api	yes	yes	yes	yes	3	1	no	yes			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			tests/unit/test_profiling_api.cpp: std::thread	
-test_ptx	yes	no	yes	yes	1	3	no	no			unit	0.0	0.12	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_approx_forms	yes	no	yes	yes	2	2	no	no			unit	0.01	0.12	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_bitwise_not	yes	no	yes	yes	3	1	no	no			unit	0.0	0.06	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_block_reuse	yes	yes	yes	yes	1	3	no	yes			unit	0.01	0.12	0.04	0.01		asan,build+unit,ml,tsan			tests/unit/test_ptx_block_reuse.cpp: std::thread	
+test_nvlink_traffic	yes	no	yes	yes	3	1	no	no			unit	0.0	0.06	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_pick_cubin	yes	no	yes	yes	1	3	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
+test_profile	yes	no	yes	yes	2	2	no	no			unit	0.02	0.22	0.1	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_profiler_control_driver	yes	yes	yes	yes	3	1	no	yes			unit	0.0	0.1	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
+test_profiler_control_no_device	yes	yes	yes	yes	1	3	no	yes			unit	0.0	0.09	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
+test_profiler_control_runtime	yes	yes	yes	yes	2	2	no	yes			unit	0.0	0.09	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
+test_profiler_control_sticky	yes	yes	yes	yes	3	1	no	yes			unit	0.0	0.21	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_profiler_control.cpp: std::thread	
+test_profiling_api	yes	yes	yes	yes	1	3	no	yes			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			tests/unit/test_profiling_api.cpp: std::thread	
+test_ptx	yes	no	yes	yes	2	2	no	no			unit	0.0	0.12	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_approx_forms	yes	no	yes	yes	3	1	no	no			unit	0.01	0.12	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_bitwise_not	yes	no	yes	yes	1	3	no	no			unit	0.0	0.06	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_block_reuse	yes	yes	yes	yes	2	2	no	yes			unit	0.01	0.12	0.04	0.01		asan,build+unit,ml,tsan			tests/unit/test_ptx_block_reuse.cpp: std::thread	
 test_ptx_exact	yes	no	yes	yes	2	1	no	no			unit	0.16	5.91	2.83	0.27		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_ptx_exact_pages0	yes	no	yes	yes	1	2	no	no			unit	0.14	5.85	2.81	0.29		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_forms	yes	no	yes	yes	2	2	no	no			unit	0.01	0.12	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_indirect_shared	yes	no	yes	yes	3	1	no	no			unit	0.0	0.09	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_forms	yes	no	yes	yes	3	1	no	no			unit	0.01	0.12	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_indirect_shared	yes	no	yes	yes	1	3	no	no			unit	0.0	0.09	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_ptx_int16	yes	no	yes	yes	1	3	no	no			unit	0.09	1.79	0.45	0.23		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_isa95	yes	no	yes	yes	1	3	no	no			unit	0.01	0.09	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_issue_batch_2026_11_06	yes	no	yes	yes	2	2	no	no			unit	0.0	0.17	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_ptx_link	yes	no	yes	yes	3	1	no	no			unit	0.0	0.09	0.02	0.0		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
-test_ptx_lockstep_threads	yes	no	yes	yes	1	3	no	no			unit	0.0	0.17	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_isa95	yes	no	yes	yes	2	2	no	no			unit	0.01	0.09	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_issue_batch_2026_11_06	yes	no	yes	yes	3	1	no	no			unit	0.0	0.17	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_ptx_link	yes	no	yes	yes	1	3	no	no			unit	0.0	0.09	0.02	0.0		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
+test_ptx_lockstep_threads	yes	no	yes	yes	2	2	no	no			unit	0.0	0.17	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_ptx_mem_runs	yes	no	yes	yes	3	3	no	no			unit	9.9	260.05	67.73	17.26		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_ptx_paths	yes	no	yes	yes	1	3	no	no			unit	0.35	4.67	1.73	0.39		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_ras	yes	yes	yes	yes	3	2	no	yes			unit	1.17	1.24	1.17	1.19		asan,build+unit,ml,tsan			tests/unit/test_ras.cpp: std::thread	
 test_redux_ext	yes	no	yes	yes	3	1	no	no			unit	0.09	3.55	1.13	0.09		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_regalloc	yes	no	yes	yes	2	2	no	no			unit	0.01	0.15	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_regs	yes	no	yes	yes	3	1	no	no			unit	0.06	0.45	0.26	0.09		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_robustness	yes	no	yes	yes	1	3	no	no			unit	0.01	0.36	0.08	0.01		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
-test_rubin	yes	no	yes	yes	2	2	no	no			unit	0.0	0.07	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_runtime	yes	no	yes	yes	3	1	no	no			unit	0.0	0.08	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_runtime_capture_gate	yes	yes	yes	yes	1	3	no	yes			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_runtime_capture_gate.cpp: std::thread	
-test_runtime_d2d_scratch	yes	yes	yes	yes	2	2	no	yes			unit	0.04	0.07	0.03	0.19		asan,build+unit,ml,tsan			nvidia/tests/unit/test_runtime_d2d_scratch.cpp: std::thread	
-test_runtime_exports	yes	no	yes	yes	3	1	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
-test_runtime_gl_exports	yes	no	yes	yes	1	3	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_runtime_user_objects	yes	no	yes	yes	2	2	no	no			unit	0.0	0.2	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_access_count	yes	no	yes	yes	3	1	no	no			unit	0.09	0.84	0.16	0.13		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_regalloc	yes	no	yes	yes	3	1	no	no			unit	0.01	0.15	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_regs	yes	no	yes	yes	1	3	no	no			unit	0.06	0.45	0.26	0.09		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_robustness	yes	no	yes	yes	2	2	no	no			unit	0.01	0.36	0.08	0.01		asan,build+unit,ml,tsan			3 file(s) read, none starts a thread	
+test_rubin	yes	no	yes	yes	3	1	no	no			unit	0.0	0.07	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_runtime	yes	no	yes	yes	1	3	no	no			unit	0.0	0.08	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_runtime_capture_gate	yes	yes	yes	yes	2	2	no	yes			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			nvidia/tests/unit/test_runtime_capture_gate.cpp: std::thread	
+test_runtime_d2d_scratch	yes	yes	yes	yes	3	1	no	yes			unit	0.04	0.07	0.03	0.19		asan,build+unit,ml,tsan			nvidia/tests/unit/test_runtime_d2d_scratch.cpp: std::thread	
+test_runtime_exports	yes	no	yes	yes	1	3	no	no			unit	0.0	0.05	0.01	0.0		asan,build+unit,ml,tsan			2 file(s) read, none starts a thread	
+test_runtime_gl_exports	yes	no	yes	yes	2	2	no	no			unit	0.0	0.11	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_runtime_user_objects	yes	no	yes	yes	3	1	no	no			unit	0.0	0.2	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_access_count	yes	no	yes	yes	1	3	no	no			unit	0.09	0.84	0.16	0.13		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs	yes	no	yes	yes	3	1	no	no			unit	0.17	4.21	2.28	0.41		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs_jit	yes	no	yes	yes	3	1	no	no			unit	211.49	2.34	2.27			asan,build+unit,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs_jit_link	yes	no	yes	yes	2	1	no	no			unit	217.0	2.38	2.26			asan,build+unit,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs_lanes_avx2	yes	no	yes	yes	1	2	no	no			unit	0.16	2.33	2.27	0.26		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs_simd_base	yes	no	yes	yes	3	2	no	no			unit	0.18	2.35	2.28	0.32		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_alu_runs_tier0	yes	no	yes	yes	1	1	no	no			unit	0.18	2.61	2.6	0.41		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_atomics	yes	no	yes	yes	1	3	no	no			unit	0.2	0.45	0.48	0.25		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_bar_regs	yes	no	yes	yes	2	2	no	no			unit	0.0	0.05	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_block_reuse	yes	yes	yes	yes	3	1	no	yes			unit	0.01	0.08	0.04	0.02		asan,build+unit,ml,tsan			tests/unit/test_sass_block_reuse.cpp: fork()	
+test_sass_atomics	yes	no	yes	yes	2	2	no	no			unit	0.2	0.45	0.48	0.25		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_bar_regs	yes	no	yes	yes	3	1	no	no			unit	0.0	0.05	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_block_reuse	yes	yes	yes	yes	1	3	no	yes			unit	0.01	0.08	0.04	0.02		asan,build+unit,ml,tsan			tests/unit/test_sass_block_reuse.cpp: fork()	
 test_sass_chain_cont	yes	no	yes	yes	2	3	no	no			unit	0.16	2.2	1.79	0.28		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_chain_cont_jit	yes	no	yes	yes	1	2	no	no			unit	24.73	2.21	1.78	43.08		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_chain_cont_jit_link	yes	no	yes	yes	1	2	no	no			unit	28.52	2.18	1.76	33.07		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
@@ -1059,72 +1060,72 @@ test_sass_chain_cont_jit_link_rule	yes	no	yes	yes	3	1	no	no			unit	27.53	3.72	1.
 test_sass_chain_cont_jit_prewait	yes	no	yes	yes	2	3	no	no			unit	2.6	2.19	1.79	2.9		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_chain_cont_jit_wait	yes	no	yes	yes	2	2	no	no			unit	5.82	3.76	1.79	6.79		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_code_at	yes	no	yes	yes	1	1	no	no			unit	0.05	1.72	0.18	0.13		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_decode	yes	yes	yes	yes	1	3	no	yes			unit	0.03	0.54	0.28	0.04		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
-test_sass_dispatch	yes	yes	yes	yes	2	2	no	yes			unit	0.02	0.2	0.17	0.02		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
-test_sass_dispatch_counts	yes	no	yes	yes	3	1	no	no			unit	0.04	0.52	0.49	0.11		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_dispatch_counts_jit	yes	no	yes	yes	1	3	no	no			unit	60.71	0.51	0.49	82.03		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_dispatch_counts_jit_link	yes	no	yes	yes	2	2	no	no			unit	65.3	0.5	0.48	76.69		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_dispatch_counts_simd_base	yes	no	yes	yes	3	1	no	no			unit	0.05	0.52	0.47	0.11		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_decode	yes	yes	yes	yes	2	2	no	yes			unit	0.03	0.54	0.28	0.04		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
+test_sass_dispatch	yes	yes	yes	yes	3	1	no	yes			unit	0.02	0.2	0.17	0.02		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
+test_sass_dispatch_counts	yes	no	yes	yes	1	3	no	no			unit	0.04	0.52	0.49	0.11		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_dispatch_counts_jit	yes	no	yes	yes	2	2	no	no			unit	60.71	0.51	0.49	82.03		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_dispatch_counts_jit_link	yes	no	yes	yes	3	1	no	no			unit	65.3	0.5	0.48	76.69		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_dispatch_counts_simd_base	yes	no	yes	yes	1	3	no	no			unit	0.05	0.52	0.47	0.11		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_dispatch_counts_tier0	yes	no	yes	yes	1	2	no	no			unit	0.04	1.06	0.53	0.1		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_elect_forms	yes	no	yes	yes	1	3	no	no			unit	0.0	0.05	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_elect_forms_tier0	yes	no	yes	yes	2	2	no	no			unit	0.0	0.11	0.01	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_elect_forms	yes	no	yes	yes	2	2	no	no			unit	0.0	0.05	0.02	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_elect_forms_tier0	yes	no	yes	yes	3	1	no	no			unit	0.0	0.11	0.01	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_generic_mem	yes	no	yes	yes	1	1	no	no			unit	0.31	10.39	3.52	0.36		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_generic_mem_simd_base	yes	no	yes	yes	3	2	no	no			unit	0.31	6.27	3.48	0.36		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_lanes	yes	no	yes	yes	3	1	no	no			unit	0.26	0.53	0.34	0.39		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_ldgsts	yes	no	yes	yes	1	3	no	no			unit	0.03	0.66	0.35	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_lea	yes	no	yes	yes	2	2	no	no			unit	0.04	0.26	0.18	0.05		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_lanes	yes	no	yes	yes	1	3	no	no			unit	0.26	0.53	0.34	0.39		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_ldgsts	yes	no	yes	yes	2	2	no	no			unit	0.03	0.66	0.35	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_lea	yes	no	yes	yes	3	1	no	no			unit	0.04	0.26	0.18	0.05		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_lockfree	yes	yes	yes	yes	1	1	no	yes			unit	2.15	8.98	5.07	2.55		asan,build+unit,ml,tsan			tests/unit/test_sass_lockfree.cpp: std::thread	
-test_sass_mem_rows	yes	no	yes	yes	3	1	no	no			unit	0.13	0.57	0.52	0.2		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_mem_rows_simd_base	yes	no	yes	yes	1	3	no	no			unit	0.09	0.61	0.35	0.14		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_mem_rows	yes	no	yes	yes	1	3	no	no			unit	0.13	0.57	0.52	0.2		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_mem_rows_simd_base	yes	no	yes	yes	2	2	no	no			unit	0.09	0.61	0.35	0.14		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sass_mma_tiles	yes	no	yes	yes	3	2	no	no			unit	6.92	97.85	28.1	7.58		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_ok_cache	yes	yes	yes	yes	2	2	no	yes			unit	0.1	0.63	0.3	0.11		asan,build+unit,ml,tsan			tests/unit/test_sass_ok_cache.cpp: fork()	
-test_sass_s2r_fill	yes	no	yes	yes	3	1	no	no			unit	0.01	0.19	0.15	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_store_gate	yes	no	yes	yes	1	3	no	no			unit	0.0	0.14	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_store_gate_jit	yes	no	yes	yes	2	2	no	no			unit	11.48	0.11	0.03	26.67		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_store_gate_jit_link	yes	no	yes	yes	3	1	no	no			unit	11.93	0.11	0.03	13.24		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_store_gate_tier0	yes	no	yes	yes	1	3	no	no			unit	0.0	0.07	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_uldc_indexed	yes	no	yes	yes	2	2	no	no			unit	0.0	0.04	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_sass_uniform_switch	yes	no	yes	yes	3	1	no	no			unit	0.0	0.08	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_ok_cache	yes	yes	yes	yes	3	1	no	yes			unit	0.1	0.63	0.3	0.11		asan,build+unit,ml,tsan			tests/unit/test_sass_ok_cache.cpp: fork()	
+test_sass_s2r_fill	yes	no	yes	yes	1	3	no	no			unit	0.01	0.19	0.15	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_store_gate	yes	no	yes	yes	2	2	no	no			unit	0.0	0.14	0.05	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_store_gate_jit	yes	no	yes	yes	3	1	no	no			unit	11.48	0.11	0.03	26.67		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_store_gate_jit_link	yes	no	yes	yes	1	3	no	no			unit	11.93	0.11	0.03	13.24		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_store_gate_tier0	yes	no	yes	yes	2	2	no	no			unit	0.0	0.07	0.03	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_uldc_indexed	yes	no	yes	yes	3	1	no	no			unit	0.0	0.04	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sass_uniform_switch	yes	no	yes	yes	1	3	no	no			unit	0.0	0.08	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sched	yes	yes	yes	yes	2	2	no	yes			unit	0.17	1.18	0.83	0.11		asan,build+unit,ml,tsan			tests/unit/test_sched.cpp: fork()	
 test_sector_kernels	yes	no	yes	yes	1	1	no	no			unit	2.96	49.01	6.52	5.21		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_sector_kernels_simd_base	yes	no	yes	yes	2	1	no	no			unit	2.39	22.56	4.93	4.63		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_simd	yes	yes	yes	yes	2	1	no	yes			unit	6.11	27.37	17.3	7.76		asan,build+unit,ml,tsan			tests/unit/test_simd.cpp: std::thread	
-test_simd_dispatch	yes	no	yes	yes	1	3	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_simd_dispatch_simd_avx2	yes	no	yes	yes	2	2	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_simd_dispatch_simd_avx512	yes	no	yes	yes	3	1	no	no			unit	0.0	0.02	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_simd_dispatch_simd_base	yes	no	yes	yes	1	3	no	no			unit	0.0	0.0	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_simd_dispatch_simd_empty	yes	no	yes	yes	2	2	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_simd_dispatch_simd_off	yes	no	yes	yes	3	1	no	no			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch	yes	no	yes	yes	2	2	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch_simd_avx2	yes	no	yes	yes	3	1	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch_simd_avx512	yes	no	yes	yes	1	3	no	no			unit	0.0	0.02	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch_simd_base	yes	no	yes	yes	2	2	no	no			unit	0.0	0.0	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch_simd_empty	yes	no	yes	yes	3	1	no	no			unit	0.0	0.01	0.0	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_simd_dispatch_simd_off	yes	no	yes	yes	1	3	no	no			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_simd_lanes_avx2	yes	yes	yes	yes	3	2	no	unknown			unit	6.91	27.58	17.11	8.9		asan,build+unit,ml,tsan			no source found for this test's command	
-test_sm89_card_data	yes	no	yes	yes	1	3	no	no			unit	0.5	0.05	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_sm89_card_data	yes	no	yes	yes	2	2	no	no			unit	0.5	0.05	0.02	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_ampere	yes	no	yes	yes	3	2	no	no			unit	0.5	3.36	0.99	0.58		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_ampere_fast	yes	no	yes	yes	2	3	no	no			unit	6.13	41.09	16.05	7.14		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_ampere_fast_simd_avx2	yes	no	yes	yes	2	2	no	no			unit	6.16	30.97	16.1	7.43		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_ampere_fast_simd_avx512	yes	no	yes	yes	1	1	no	no			unit	6.14	41.18	15.86	7.25		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_forms	yes	no	yes	yes	2	3	no	no			unit	0.73	18.01	6.46	0.87		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_tc_fp8	yes	no	yes	yes	2	2	no	no			unit	0.03	0.13	0.07	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_tc_fp8	yes	no	yes	yes	3	1	no	no			unit	0.03	0.13	0.07	0.04		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_fp8_h100_card	yes	no	yes	yes	1	3	no	no			unit	0.25	1.31	0.36	0.27		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_fp8_sm120	yes	no	yes	yes	2	2	no	no			unit	0.25	1.31	0.36	0.27		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_tc_hawkeye	yes	no	yes	yes	3	1	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_tc_hawkeye	yes	no	yes	yes	1	3	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_hopper_fast	yes	no	yes	yes	1	2	no	no			unit	2.71	21.99	9.13	3.12		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_hopper_fast_simd_avx2	yes	no	yes	yes	2	2	no	no			unit	2.85	34.17	9.23	3.13		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tc_hopper_fast_simd_avx512	yes	no	yes	yes	3	3	no	no			unit	2.71	22.39	9.15	3.12		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_tc_monotonicity	yes	no	yes	yes	1	3	no	no			unit	0.02	0.17	0.06	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_tc_monotonicity	yes	no	yes	yes	2	2	no	no			unit	0.02	0.17	0.06	0.02		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tcgen05_fast	yes	no	yes	yes	2	3	no	no			unit	0.26	6.2	1.5	0.3		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tcgen05_tiles	yes	no	yes	yes	3	3	no	no			unit	1.53	25.26	12.14	1.76		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tcgen05_tiles_simd_avx2	yes	no	yes	yes	2	1	no	no			unit	1.5	25.96	12.08	1.77		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tcgen05_tiles_simd_avx512	yes	no	yes	yes	3	2	no	no			unit	1.5	47.62	12.09	1.78		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_telemetry	yes	no	yes	yes	3	2	no	no			unit	2.01	2.23	2.03	2.03		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_tier	yes	yes	yes	yes	2	2	no	yes			unit	0.03	0.73	0.22	0.04		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
-test_tier_lanes_avx2	yes	yes	yes	yes	3	1	no	unknown			unit	0.03	0.78	0.24	0.04		asan,build+unit,ml,tsan			no source found for this test's command	
+test_tier	yes	yes	yes	yes	3	1	no	yes			unit	0.03	0.73	0.22	0.04		asan,build+unit,ml,tsan			src/sass/jit.cpp: fork()	
+test_tier_lanes_avx2	yes	yes	yes	yes	1	3	no	unknown			unit	0.03	0.78	0.24	0.04		asan,build+unit,ml,tsan			no source found for this test's command	
 test_tile_mma	yes	no	yes	yes	3	2	no	no			unit	0.44	3.17	2.43	0.55		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tile_mma_simd_avx2	yes	no	yes	yes	1	1	no	no			unit	0.44	3.17	2.44	0.55		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_tile_mma_simd_avx512	yes	no	yes	yes	2	1	no	no			unit	0.44	3.22	2.45	0.55		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_topology	yes	no	yes	yes	1	3	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_topology	yes	no	yes	yes	2	2	no	no			unit	0.0	0.01	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_unsupported_memo	yes	yes	yes	yes	2	2	no	yes			unit	0.17	7.63	2.27	0.2		asan,build+unit,ml,tsan			tests/unit/test_unsupported_memo.cpp: std::thread	
 test_video_simd	yes	no	yes	yes	3	3	no	no			unit	0.2	1.54	1.8	0.2		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_warp_stride_access	yes	no	yes	yes	2	3	no	no			unit	1.17	3.92	4.19	2.07		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_warp_width	yes	no	yes	yes	2	2	no	no			unit	0.01	0.39	0.07	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_warp_width	yes	no	yes	yes	3	1	no	no			unit	0.01	0.39	0.07	0.01		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_wg_collective	yes	no	yes	yes	2	2	no	no			unit	0.15	8.01	1.96	0.16		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_wgmma_fast	yes	no	yes	yes	2	2	no	no			unit	0.77	9.71	3.92	0.9		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_wgmma_fast_simd_avx2	yes	no	yes	yes	2	3	no	no			unit	0.77	9.76	3.89	0.92		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
@@ -1133,5 +1134,5 @@ test_wgmma_fp8	yes	no	yes	yes	2	1	no	no			unit	0.04	1.36	0.27	0.05		asan,build+u
 test_wmma_generic_fast	yes	no	yes	yes	3	2	no	no			unit	0.67	9.23	3.54	0.77		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_wmma_generic_fast_simd_avx2	yes	no	yes	yes	2	3	no	no			unit	0.63	15.37	3.52	0.77		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_wmma_generic_fast_simd_avx512	yes	no	yes	yes	2	3	no	no			unit	0.63	9.19	3.53	0.76		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
-test_worker_pool	yes	yes	yes	yes	3	1	no	yes			unit	0.29	0.14	0.04	0.4		asan,build+unit,ml,tsan			tests/unit/test_worker_pool.cpp: std::thread	
-test_yamlish	yes	no	yes	yes	1	3	no	no			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
+test_worker_pool	yes	yes	yes	yes	1	3	no	yes			unit	0.29	0.14	0.04	0.4		asan,build+unit,ml,tsan			tests/unit/test_worker_pool.cpp: std::thread	
+test_yamlish	yes	no	yes	yes	2	2	no	no			unit	0.0	0.0	0.01	0.0		asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	

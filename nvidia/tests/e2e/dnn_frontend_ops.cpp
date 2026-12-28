@@ -15,7 +15,8 @@
 //   - bilinear upsampling by 2, the one resampling cuDNN has an engine for
 //     (NHWC, float, window 2, strides 1/2, pre-padding 1/2, post-padding 1):
 //     checked against its formula, and the configurations around it that have
-//     no engine, or an engine whose plan cannot be built (half data).
+//     no engine, or an engine whose plan cannot be built (half data); and the
+//     same from plans saved with Graph::serialize and loaded with deserialize.
 //
 // Each result is checked against a reference computed here from the same
 // rounded inputs. The same program runs against NVIDIA's libcudnn.so.9: where
@@ -436,6 +437,19 @@ static void bilinear_cases(cudnnHandle_t h) {
             err = std::max(err, std::fabs(got[static_cast<size_t>(((n * OH + i) * OW + j) * c.C + ch)] - want));
           }
     expect(name, err < 1e-5, err);
+#ifndef CUDNN_FRONTEND_SKIP_JSON_LIB
+    // The plan saved and loaded: another Graph, given nothing but the bytes, computes the same.
+    std::vector<uint8_t> saved;
+    fe::graph::Graph loaded;
+    const bool ok = g.serialize(saved, false).is_good() && loaded.deserialize(h, saved).is_good();
+    expect(name + ", serialized and deserialized", ok);
+    if (!ok) continue;
+    cudaMemset(dy.p, 0, dy.n);
+    std::vector<uint8_t> again(dy.n);
+    const bool ran = run_plan(loaded, h, v);
+    cudaMemcpy(again.data(), dy.p, again.size(), cudaMemcpyDeviceToHost);
+    expect(name + ", from the deserialized plan", ran && again == raw);
+#endif
   }
   // What has no engine, and what has one whose plan cannot be built.
   const Cfg base{"", 1, 8, 4, 4, fe::PaddingMode_t::EDGE_VAL_PAD};

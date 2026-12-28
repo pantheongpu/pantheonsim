@@ -115,6 +115,12 @@ nvcc -cudart shared my_app.cu -o my_app     # or build inside `vgpu shell`
 CUDA library in `DT_NEEDED` — and says so before the program starts, rather than
 letting it fail later with an error that points nowhere.
 
+A program that links the shared runtime can end up here too: it asks for
+`libcudart.so.N` by name, and VirtualGPU's has the major version of the toolkit it was
+built with. If the two differ, the loader finds NVIDIA's library, where there is one, and
+that fails with the same error 103. The driver names the file it found
+(`test_driver_export_table`); the cure is a VirtualGPU built with the program's CUDA major version.
+
 ## Consequences elsewhere
 
 - **CuPy** (as shipped in its wheels) links the runtime statically and dies

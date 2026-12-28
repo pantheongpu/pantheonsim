@@ -6,6 +6,7 @@
 //   - a parameter that needs padding sits at its aligned offset, not packed against the one before;
 //   - a malformed list (a size short of the parameters, kernelParams as well as extra, no buffer, no size, a key
 //     given twice, an unknown key, no END) is CUDA_ERROR_INVALID_VALUE and runs nothing.
+// And one case of the launch itself: a kernel loaded where an unloaded module's kernel was is judged by its own code.
 #include <cuda.h>
 
 #include <cstdint>
@@ -105,6 +106,44 @@ CUresult launch_extra(CUfunction f, void** extra, void** kernelParams = nullptr)
 }
 
 }  // namespace
+
+// A module's kernel can sit where an unloaded module's kernel sat. What was found out about the old one -- here that
+// it launches graphs from the device, which an RTX 3060 refuses outside a graph -- must not be said of the new one.
+VTEST(a_kernel_is_not_taken_for_one_of_an_unloaded_module) {
+  Env e;
+  const char* launcher = R"(
+.version 8.0
+.target sm_80
+.address_size 64
+.extern .func (.param .b32 r) cudaGraphLaunch(.param .b64 g, .param .b64 s);
+.visible .entry k()
+{
+  .reg .b32 %r<2>;
+  .reg .b64 %rd<2>;
+  mov.u64 %rd1, 0;
+  {
+    .param .b64 p0;
+    st.param.b64 [p0], %rd1;
+    .param .b64 p1;
+    st.param.b64 [p1], %rd1;
+    .param .b32 ret0;
+    call.uni (ret0), cudaGraphLaunch, (p0, p1);
+    ld.param.b32 %r1, [ret0];
+  }
+  ret;
+}
+)";
+  const char* plain = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k()\n{\n  ret;\n}\n";
+  for (int i = 0; i < 40; ++i) {
+    CUmodule m = nullptr;
+    CUfunction f = nullptr;
+    VCHECK_EQ(cuModuleLoadData(&m, i % 2 ? plain : launcher), CUDA_SUCCESS);
+    VCHECK_EQ(cuModuleGetFunction(&f, m, "k"), CUDA_SUCCESS);
+    VCHECK_EQ(cuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, nullptr, nullptr, nullptr),
+              i % 2 ? CUDA_SUCCESS : CUDA_ERROR_NOT_SUPPORTED);
+    VCHECK_EQ(cuModuleUnload(m), CUDA_SUCCESS);
+  }
+}
 
 VTEST(the_extra_buffer_reaches_the_kernel_at_each_parameters_aligned_offset) {
   Env e;

@@ -1345,6 +1345,28 @@ bool MemoryManager::range_mapped(uint64_t va, uint64_t size) const {
   return false;
 }
 
+bool MemoryManager::vmm_info(uint64_t va, VmmInfo* out) const {
+  SharedGuard table_guard(table_lock_.get());
+  const auto after_r = reserved_.upper_bound(va);
+  if (after_r == reserved_.begin()) return false;
+  const auto r = std::prev(after_r);
+  if (va - r->first >= r->second.size) return false;
+  *out = VmmInfo{};
+  out->reserved_base = r->first;
+  out->reserved_size = r->second.size;
+  if (const auto after_m = maps_.upper_bound(va); after_m != maps_.begin()) {
+    const auto m = std::prev(after_m);
+    if (va - m->first < m->second.size) {
+      out->mapped_base = m->first;
+      out->mapped_size = m->second.size;
+      out->mapping_id = m->second.id;
+      out->handle = m->second.handle;
+      out->accessible = m->second.readable || m->second.writable;
+    }
+  }
+  return true;
+}
+
 void MemoryManager::address_free(uint64_t va, uint64_t size) {
   if (memo_sink_) memo_sink_->on_poison("address_free");
   ExclusiveGuard table_guard(table_lock_.get());
@@ -1576,7 +1598,10 @@ void MemoryManager::map(uint64_t va, uint64_t size, uint64_t offset, uint64_t ha
       throw Error::make(Err::InvalidValue, "mapping ", size, " bytes at ", Hex{va},
                         ": it overlaps the mapping at ", Hex{before->first});
   }
-  maps_.emplace(va, Mapping{size, offset, handle, false, false});
+  static std::atomic<uint64_t> next_mapping_id{1};
+  Mapping mapping{size, offset, handle, false, false};
+  mapping.id = next_mapping_id.fetch_add(1, std::memory_order_relaxed);
+  maps_.emplace(va, mapping);
   ++h->second.mapped;
 }
 

@@ -2539,6 +2539,97 @@ VTEST(cp_async_zero_fills_past_the_source_size) {
   VCHECK_EQ(e.mem.load_scalar(out + 4, 4), uint64_t{0});       // past it: zero-filled
 }
 
+// Eight threads each copy 16 bytes of their own; `extra` is what follows the
+// size. Every shared byte starts as 0xAA. Returns what each thread read back.
+// %p1 is "the thread's id is odd", %r5 the id, %rd8 a 64-bit cache policy.
+static std::vector<uint8_t> cp_async_16(const std::string& hint, const std::string& extra, Env& e) {
+  const std::string ptx = std::string(kHeader) + R"(
+.visible .entry k(.param .u64 src, .param .u64 out)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<12>;
+    .shared .align 16 .b8 tile[128];
+    ld.param.u64 %rd1, [src];
+    cvta.to.global.u64 %rd2, %rd1;
+    ld.param.u64 %rd3, [out];
+    cvta.to.global.u64 %rd4, %rd3;
+    mov.u32 %r5, %tid.x;
+    shl.b32 %r2, %r5, 4;
+    mul.wide.u32 %rd5, %r5, 16;
+    add.s64 %rd6, %rd2, %rd5;
+    add.s64 %rd7, %rd4, %rd5;
+    mov.u64 %rd8, 5;
+    mov.u32 %r1, tile;
+    add.u32 %r1, %r1, %r2;
+    mov.u32 %r6, 0xAAAAAAAA;
+    st.shared.u32 [%r1], %r6;
+    st.shared.u32 [%r1+4], %r6;
+    st.shared.u32 [%r1+8], %r6;
+    st.shared.u32 [%r1+12], %r6;
+    and.b32 %r7, %r5, 1;
+    setp.eq.u32 %p1, %r7, 1;
+    cp.async.cg.shared.global)" + hint + " [%r1], [%rd6], 16" + extra + R"(;
+    cp.async.wait_all;
+    ld.shared.u32 %r10, [%r1];
+    ld.shared.u32 %r11, [%r1+4];
+    ld.shared.u32 %r12, [%r1+8];
+    ld.shared.u32 %r13, [%r1+12];
+    st.global.u32 [%rd7], %r10;
+    st.global.u32 [%rd7+4], %r11;
+    st.global.u32 [%rd7+8], %r12;
+    st.global.u32 [%rd7+12], %r13;
+    ret;
+}
+)";
+  auto m = ptx::parse(ptx);
+  const uint64_t src = e.mem.alloc(128), out = e.mem.alloc(128);
+  for (int i = 0; i < 128; ++i) e.mem.store_scalar(src + i, 1, static_cast<uint64_t>(i + 1));
+  LaunchConfig cfg;
+  cfg.block = {8, 1, 1};
+  exec::launch(m.entries[0], cfg, {arg_u64(src), arg_u64(out)}, e.mem, e.prof);
+  std::vector<uint8_t> got(128);
+  for (int i = 0; i < 128; ++i) got[i] = static_cast<uint8_t>(e.mem.load_scalar(out + i, 1));
+  return got;
+}
+
+VTEST(cp_async_ignore_src_is_a_predicate_and_copies_zeros_where_it_is_true) {
+  // PTX ISA 9.7.10.28.3.1: the optional predicate in src-size's place says
+  // whether the source is ignored; ignored, zeros are copied. It was read as
+  // the 32-bit register with the predicate's number, a size made of nothing.
+  Env e;
+  const auto got = cp_async_16("", ", %p1", e);
+  for (int t = 0; t < 8; ++t)
+    for (int i = 0; i < 16; ++i) VCHECK_EQ(int(got[16 * t + i]), t % 2 ? 0 : 16 * t + i + 1);
+}
+
+VTEST(cp_async_copies_any_src_size_up_to_the_copy_size) {
+  // src-size is any integer up to cp-size, not a power of two: thread t copies
+  // t bytes (0 to 7), then an immediate of 13.
+  Env e;
+  const auto by_thread = cp_async_16("", ", %r5", e);
+  for (int t = 0; t < 8; ++t)
+    for (int i = 0; i < 16; ++i) VCHECK_EQ(int(by_thread[16 * t + i]), i < t ? 16 * t + i + 1 : 0);
+  const auto imm = cp_async_16("", ", 13", e);
+  for (int t = 0; t < 8; ++t)
+    for (int i = 0; i < 16; ++i) VCHECK_EQ(int(imm[16 * t + i]), i < 13 ? 16 * t + i + 1 : 0);
+}
+
+VTEST(cp_async_cache_policy_is_a_hint_and_not_a_size) {
+  // The 64-bit operand of .L2::cache_hint, alone or after src-size or
+  // ignore-src, changes no byte. Without the qualifier it is no operand of
+  // cp.async, and two of src-size and ignore-src are one too many.
+  Env e;
+  const auto alone = cp_async_16(".L2::cache_hint", ", %rd8", e);
+  for (int i = 0; i < 128; ++i) VCHECK_EQ(int(alone[i]), i + 1);
+  const auto with_pred = cp_async_16(".L2::cache_hint", ", %p1, %rd8", e);
+  for (int i = 0; i < 128; ++i) VCHECK_EQ(int(with_pred[i]), (i / 16) % 2 ? 0 : i + 1);
+  const auto with_size = cp_async_16(".L2::cache_hint", ", 4, %rd8", e);
+  for (int i = 0; i < 128; ++i) VCHECK_EQ(int(with_size[i]), i % 16 < 4 ? i + 1 : 0);
+  VCHECK_CONTAINS(std::string(VCAPTURE(Error, cp_async_16("", ", %rd8", e)).what()), "src-size is a 32-bit integer");
+  VCHECK_CONTAINS(std::string(VCAPTURE(Error, cp_async_16("", ", 4, %p1", e)).what()), "one of src-size and ignore-src");
+}
+
 VTEST(movmatrix_transposes_the_warps_8x8_tile) {
   // Element (r,c) = r*8+c, so the transpose is unmistakable: after it, the
   // lane holding row r must hold what column r held.

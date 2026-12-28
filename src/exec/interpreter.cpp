@@ -13031,6 +13031,8 @@ class Interpreter {
     Lanes _s_size;
     const Lanes* size_lanes = nullptr;
     if (op.have_src_size) size_lanes = &read_operand(w, ctx, ins, op.src_size, _s_size);
+    // ignore-src: the lanes whose predicate is true read nothing and copy zeros.
+    const Mask ignored = op.have_ignore_src ? read_pred(w, ins, op.ignore_src) : Mask{0};
 
     for (uint32_t lane = 0; lane < W_; ++lane) {
       if (!(m & (Mask{1} << lane))) continue;
@@ -13043,12 +13045,15 @@ class Interpreter {
       // tile that runs off the end of a tensor is handled without a branch.
       uint64_t readable = op.bytes;
       if (size_lanes) readable = std::min<uint64_t>((*size_lanes)[lane], op.bytes);
+      if (ignored >> lane & 1) readable = 0;
       // Fault now if the destination could not take the write: the instruction
       // that named the address is far more useful to report than the wait that
       // happens to drain it.
       check_shared(ctx, ins, static_cast<int>(lane), pc.dst, op.bytes);
       for (uint64_t off = 0; off < readable;) {
-        const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(8, readable - off));
+        // Whole powers of two: a src-size of 3, 5, 6 or 7 is read in pieces, each
+        // aligned as the source (which is aligned to cp-size) makes it.
+        const uint32_t chunk = static_cast<uint32_t>(std::bit_floor(std::min<uint64_t>(8, readable - off)));
         const uint64_t v = load_routed(w, ctx, ins, lane, src + off, chunk);
         std::memcpy(pc.data.data() + off, &v, chunk);
         off += chunk;

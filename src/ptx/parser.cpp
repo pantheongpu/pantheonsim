@@ -1541,6 +1541,12 @@ class Parser {
     return Reg{name, it->second, wide};
   }
 
+  // Whether an interned register was declared .pred.
+  bool is_pred_reg(const Reg& r) const {
+    const auto it = cur_fn_->reg_decls.find(r.name);
+    return it != cur_fn_->reg_decls.end() && it->second.kind == Type::Kind::Pred;
+  }
+
   // Register operand. Inline asm may declare locals without the '%' sigil
   // (".reg .f16 low;"), so a bare identifier that was declared as a register
   // is accepted too.
@@ -5898,7 +5904,7 @@ class Parser {
         g.keep = static_cast<uint32_t>(imm->value);
         ins.op = g;
       } else {
-        // cp.async.<ca|cg>.shared.global [dst], [src], cp-size{, src-size};
+        // cp.async.<ca|cg>.shared.global{.L2::cache_hint} [dst], [src], cp-size{, src-size | ignore-src}{, cache_policy};
         bool cg = false, ca = false, shared_seen = false, global_seen = false;
         for (size_t i = 2; i < parts.size(); ++i) {
           const std::string& p = parts[i];
@@ -5926,10 +5932,31 @@ class Parser {
         // .cg exists only for 16-byte copies; .ca covers 4, 8 and 16. Saying so
         // beats copying the right bytes under a modifier that cannot mean this.
         if (cg && op.bytes != 16) return unsupported("cp.async.cg is 16 bytes only");
-        if (peek_punct(",")) {
+        // What follows the size is told apart by its type: src-size is a 32-bit
+        // integer, ignore-src a predicate, cache_policy a 64-bit register. The
+        // last goes with .L2::cache_hint and is a hint, read by nothing.
+        bool policy_seen = false;
+        while (peek_punct(",")) {
           next();
-          op.have_src_size = true;
-          op.src_size = parse_operand();
+          if (policy_seen) return unsupported("cp.async takes nothing after its cache_policy");
+          Operand extra = parse_operand();
+          const auto* r = std::get_if<RegOperand>(&extra);
+          if (r && is_pred_reg(r->reg)) {
+            if (op.have_src_size || op.have_ignore_src)
+              return unsupported("cp.async takes one of src-size and ignore-src");
+            op.have_ignore_src = true;
+            op.ignore_src = r->reg;
+          } else if (r && r->reg.wide) {
+            if (opcode.find(".L2::cache_hint") == std::string::npos)
+              return unsupported("cp.async with a 64-bit operand '" + r->reg.name +
+                                 "' and no .L2::cache_hint: src-size is a 32-bit integer");
+            policy_seen = true;
+          } else {
+            if (op.have_src_size || op.have_ignore_src)
+              return unsupported("cp.async takes one of src-size and ignore-src");
+            op.have_src_size = true;
+            op.src_size = extra;
+          }
         }
         ins.op = op;
       }
