@@ -139,7 +139,9 @@ In a browser: [pantheonsim.com/play](https://pantheonsim.com/play/). In GitHub A
   command for your system. On Ubuntu 22.04 that means `sudo apt-get install g++-12`; then
   run `export CXX=g++-12`, `make clean` and `make build`.
 - **Your CUDA program fails with a message about the static runtime.** It was
-  built without `-cudart shared`. Rebuild with it. Programs that link the CUDA
+  built without `-cudart shared`. Rebuild with it. If the message names a
+  `libcudart.so` file instead, the program asks for another CUDA major version
+  than the simulator was built with: build the simulator with that one. Programs that link the CUDA
   runtime statically, such as CuPy, cannot be simulated yet
   ([docs/status.md](status.md)).
 - **An AMD program says it carries code for the wrong GPU** (`hipErrorNoBinaryForGpu`).
