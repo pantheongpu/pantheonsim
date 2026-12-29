@@ -25,7 +25,8 @@
 #if defined(NVML_CC_GPU_ATTESTATION_REPORT_SIZE)
 #define VGPU_NVML_12_4 1
 #endif
-#if defined(NVML_DEVICE_ARCH_BLACKWELL)
+// Not NVML_DEVICE_ARCH_BLACKWELL: CUDA 12.6 already defines it.
+#if defined(NVML_255_MASK_NUM_ELEMS)
 #define VGPU_NVML_12_8 1
 #endif
 #if defined(NVML_DEVICE_UUID_ASCII_LEN)
