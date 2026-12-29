@@ -81,3 +81,12 @@ evidence:
   numerics.tensor_sum_m8n8k4: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_m8n8k4 of nvidia/profiles/a10g.yaml): ptxas emulates mma.m8n8k4 as f32 products added in order with C last on sm_80 and later; no card of this model was run, and the emulation is the cubin's (nvcc 13.0.88), not the hardware's. An f32 accumulator only. docs/numerics/m8n8k4-and-sparse.md"
   numerics.tensor_sum_sparse: "inferred from the A10G (sm_86, measured 2026-11-23, see numerics.tensor_sum_sparse of nvidia/profiles/a10g.yaml): the Ampere rule over the stored products; no card of this model was run. docs/numerics/m8n8k4-and-sparse.md"
   telemetry.nvlink: "NVIDIA A100 Tensor Core GPU Architecture whitepaper and the A100 data sheet: third-generation NVLink, 12 links, 600 GB/s per GPU on the SXM4 board. Not measured by us: no NVLink counter was read on a card, and the simulator keeps the counters at zero."
+
+# Facts only NVML reports. Sources are per line; none reaches the execution engine.
+nvml:
+  brand: nvidia
+  nvlink_links: 12              # A100 SXM4: 12 third-generation NVLink ports (600 GB/s total)
+  nvlink_version: 3
+  mig: true                    # supports Multi-Instance GPU (datasheet)
+  nvenc: false                 # no NVENC engines (datasheet: NVDEC and NVJPG only)
+  nvdec: true                 # has NVDEC engines (datasheet)

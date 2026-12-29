@@ -86,6 +86,47 @@ struct TelemetryClass {
   uint32_t nvlink_count = 0;
 };
 
+// Facts about the card that NVML reports and that no other API does, taken from
+// the vendor's public datasheets and, for the RTX 3060, read from the card
+// through NVIDIA's own NVML (each profile's yaml says which). Presentation only,
+// like TelemetryClass: nothing here reaches the execution engine. Zero or empty
+// means "not recorded", which NVML renders as NOT_SUPPORTED rather than as a
+// guess.
+struct NvmlClass {
+  std::string brand;                   // "geforce" | "nvidia" (nvmlDeviceGetBrand)
+  uint32_t fans = 0;                   // fans on the board; 0 when passive or not recorded
+  uint32_t nvlink_links = 0;           // NVLink ports the part has (not links that are cabled)
+  uint32_t nvlink_version = 0;         // NVLink generation of those ports
+  uint32_t c2c_links = 0;              // NVLink-C2C links to a Grace CPU
+  bool mig = false;                    // supports Multi-Instance GPU
+  bool nvenc = false;                  // has NVENC engines
+  bool nvdec = false;                  // has NVDEC engines
+  // The clock and performance-state tables nvmlDeviceGetSupported*Clocks and
+  // nvmlDeviceGetMinMaxClockOfPState answer from. Read from a card; empty or
+  // zero where no card of the model was read, and those entry points then say
+  // NOT_SUPPORTED. Memory clocks and P-states in the order NVML lists them.
+  std::vector<uint32_t> memory_clocks_mhz;
+  uint32_t low_memory_graphics_max_mhz = 0;  // the top graphics clock at the second lowest memory clock; 0 = no cap
+  std::vector<uint32_t> pstates;
+  // The graphics clocks run from the profile's sm_clock_max_mhz down in steps of
+  // graphics_step_tenths_mhz / 10 MHz to graphics_list_floor_mhz; the lowest
+  // memory clock offers only those at or below idle_graphics_max_mhz. A
+  // performance state's range reaches down to graphics_floor_mhz.
+  uint32_t graphics_step_tenths_mhz = 0;
+  uint32_t graphics_list_floor_mhz = 0;
+  uint32_t graphics_floor_mhz = 0;
+  uint32_t idle_graphics_max_mhz = 0;
+  // Overclocking offset ranges (nvmlDeviceGetClockOffsets), the fan speed range
+  // in percent, the video clock's range, and the inforom versions. All read from a
+  // card; zero or empty where none was.
+  int32_t gpc_offset_min_mhz = 0, gpc_offset_max_mhz = 0;
+  int32_t mem_offset_min_mhz = 0, mem_offset_max_mhz = 0;
+  uint32_t fan_min_percent = 0, fan_max_percent = 0;
+  uint32_t video_clock_floor_mhz = 0, video_clock_max_mhz = 0;
+  std::string inforom_oem, inforom_image;
+  bool recorded = false;               // the profile has an nvml: section at all
+};
+
 // What CUDA reports of an NVIDIA device beyond its limits (cudaDeviceProp,
 // cudaDeviceGetAttribute, cuDeviceGetAttribute), where it is a fact of the
 // card and not of its compute capability. Each profile's `cuda:` section says
@@ -396,6 +437,7 @@ struct DeviceProfile {
   bool verified = false;  // true once hardware characterization confirms values
   Limits limits;
   TelemetryClass telemetry;
+  NvmlClass nvml;
   CudaClass cuda;
   GpuLayout layout;
   XeClass xe;                // Intel only; empty elsewhere

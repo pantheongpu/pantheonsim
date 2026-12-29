@@ -90,3 +90,12 @@ evidence:
   numerics.cublaslt_outer_vector_refused: "card: NVIDIA B200 (this model), RunPod secure pod, 1 GPU; driver: 595.112.07; toolkit: CUDA 13.0.48 (nvidia/cuda:13.0.0-devel-ubuntu24.04); date: 2026-12-17. nvidia/tools/h100_probes/lt_rowwise_sweep.cu (cublasLt 13.0 of the toolkit) swept E4M3 x E4M3 into BF16 over the 576 cells of the H100 sweep: the tensor-wise control was accepted in all 576 and the outer-vector matmul (scale mode 3 for A and B) got AlgoGetHeuristic status 15 in all 576, whatever m, lda, k and n (nvidia/tests/data/card/b200/probes/lt_rowwise_sweep.txt.gz; replayed row by row by e2e_lt_h100_rules other). NOT measured: other types, E5M2, B transposed, mixed or block scale modes, batches, cuBLAS 13.3 (the 13.3 wheel download timed out, so the run used 13.0)."
   numerics.tensor_sum_tcgen05: "inferred, NOT run by us on a card, and no recorded vectors of tcgen05.mma exist. Xie et al. (arXiv 2511.10909, MMA-Sim) give tcgen05.mma .kind::f16 and .kind::tf32 on Blackwell F = 25 and chunks of 32 bytes of operands (16 products, tf32 8), the accumulator joining the chunk: the numbers of the mma.sync rule that 20,000 vectors recorded by Khattak and Mikaitis on a B200 reproduce (numerics.tensor_sum). Khattak and Mikaitis's B200TCRN.m (final f32 rounding to nearest) is a variant for which no vectors exist; it is not used. Dense forms only. docs/matrix-numerics.md"
   telemetry.nvlink: "NVIDIA publishes 1.8 TB/s of fifth-generation NVLink per Blackwell GPU (DGX B200 and HGX B200 data sheets); the 18 links are that bandwidth divided by the 100 GB/s of a fifth-generation link, derived and not read from a page that says 18. No card of ours has run."
+
+# Facts only NVML reports. Sources are per line; none reaches the execution engine.
+nvml:
+  brand: nvidia
+  nvlink_links: 18              # B200: 18 fifth-generation NVLink ports (1.8 TB/s total)
+  nvlink_version: 5
+  mig: true                    # supports Multi-Instance GPU (datasheet)
+  nvenc: false                 # no NVENC engines (datasheet: NVDEC and NVJPG only)
+  nvdec: true                 # has NVDEC engines (datasheet)

@@ -316,9 +316,9 @@ mode = ctypes.c_int(-1)
 check("accounting is off by default",
       lib.nvmlDeviceGetAccountingMode(h, ctypes.byref(mode)) == SUCCESS and mode.value == 0)
 n = ctypes.c_uint(0)
-check("with it off, pids and stats are NOT_SUPPORTED",
-      lib.nvmlDeviceGetAccountingPids(h, ctypes.byref(n), None) == NOT_SUPPORTED
-      and lib.nvmlDeviceGetAccountingStats(h, 1, ctypes.byref(AccountingStats())) == NOT_SUPPORTED)
+check("with it off, no pids are listed and none is found",
+      lib.nvmlDeviceGetAccountingPids(h, ctypes.byref(n), None) == 7
+      and lib.nvmlDeviceGetAccountingStats(h, 1, ctypes.byref(AccountingStats())) == 6)
 check("turn it on", lib.nvmlDeviceSetAccountingMode(h, 1) == SUCCESS
       and lib.nvmlDeviceGetAccountingMode(h, ctypes.byref(mode)) == SUCCESS and mode.value == 1)
 pids = (ctypes.c_uint * 8)()

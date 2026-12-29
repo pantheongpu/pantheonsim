@@ -36,7 +36,7 @@ smi -q -d BOGUS >/dev/null; expect "an unknown -d section is refused" "2" "$?"
 smi -d MEMORY >/dev/null; expect "-d without -q is refused" "2" "$?"
 q=$(smi -q -i 0)
 expect "the full -q report has compute mode, ECC mode and processes" "1 1 1" \
-  "$(grep -c 'Compute Mode' <<< "$q") $(grep -c 'ECC Mode' <<< "$q") $(grep -c 'Processes' <<< "$q")"
+  "$(grep -c 'Compute Mode' <<< "$q") $(grep -c 'ECC Mode' <<< "$q") $(grep -c '^    Processes' <<< "$q")"
 expect "-x alone is the XML report" '<?xml version="1.0" ?>' "$(smi -x | head -1)"
 
 # --- device selection everywhere ---

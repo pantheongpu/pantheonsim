@@ -2,6 +2,13 @@
 // the state are vgpu/mig.hpp's; a MIG device handle answers the ordinary
 // device queries through sample() there.
 //
+// A card whose partitioning is not simulated (mig_gpu says NOT_SUPPORTED)
+// answers as the RTX 3060 did through NVIDIA's NVML 13.0 (WSL, getters only):
+// arguments are checked first; a profile enumeration is NOT_SUPPORTED up to
+// kMigLastProfile and INVALID_ARGUMENT above it; in a placements, capacity,
+// instances or create call only profile 0 is NOT_SUPPORTED; no instance and no
+// MIG device is found.
+//
 // Handles: a tag, the GPU's index, the GPU instance ID and the compute
 // instance ID, packed; an ordinary device handle is index + 1, far below.
 
@@ -75,6 +82,24 @@ const vgpu::mig::GpuProfile* by_nvml_profile(const std::string& id, unsigned nvm
   return nullptr;
 }
 
+// NVML_GPU_INSTANCE_PROFILE_COUNT is 0x11 in CUDA 13.2's nvml.h, and the card
+// answers NOT_SUPPORTED for 0x11 itself: its driver knows one more.
+constexpr unsigned int kMigLastProfile = 0x11;
+nvmlReturn_t no_mig_enumeration(unsigned int profile) {
+  return profile <= kMigLastProfile ? NVML_ERROR_NOT_SUPPORTED : NVML_ERROR_INVALID_ARGUMENT;
+}
+nvmlReturn_t no_mig_profile(unsigned int profile) {
+  return profile == 0 ? NVML_ERROR_NOT_SUPPORTED : NVML_ERROR_INVALID_ARGUMENT;
+}
+#ifdef nvmlGpuInstanceProfileInfo_v2
+// The card takes the v2 and the v3 version word (the two structs have one size)
+// and calls any other INVALID_ARGUMENT.
+bool mig_info_version(unsigned int v) {
+  constexpr unsigned int size = sizeof(nvmlGpuInstanceProfileInfo_v2_t);
+  return v == (size | (2u << 24)) || v == (size | (3u << 24));
+}
+#endif
+
 template <class Info>
 void fill_gi_info(const vgpu::mig::GpuProfile& p, Info* info) {
   info->id = p.id;
@@ -117,12 +142,25 @@ bool mig_device(nvmlDevice_t device, unsigned* gpu, unsigned* gi, unsigned* ci) 
   return true;
 }
 
+// GetGpuInstanceId / GetComputeInstanceId of a device that is not a MIG device:
+// NOT_SUPPORTED on a partitionable card, INVALID_ARGUMENT on the others.
+nvmlReturn_t physical_instance_id(nvmlDevice_t device, const unsigned int* id) {
+  MigGpu g;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED) return NVML_ERROR_INVALID_ARGUMENT;
+  if (r) return r;
+  return id ? NVML_ERROR_NOT_SUPPORTED : NVML_ERROR_INVALID_ARGUMENT;
+}
+
 }  // namespace
 
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMigMode(nvmlDevice_t device, unsigned int* current, unsigned int* pending) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !current || !pending ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+  if (r) return r;
   if (!current || !pending) return NVML_ERROR_INVALID_ARGUMENT;
   *current = *pending = g.state.enabled ? NVML_DEVICE_MIG_ENABLE : NVML_DEVICE_MIG_DISABLE;
   return NVML_SUCCESS;
@@ -130,7 +168,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMigMode(nvmlDevice_t device, unsigned int*
 VGPU_EXPORT nvmlReturn_t nvmlDeviceSetMigMode(nvmlDevice_t device, unsigned int mode, nvmlReturn_t* activation) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return mode > NVML_DEVICE_MIG_ENABLE || !activation ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+  if (r) return r;
   if (mode > NVML_DEVICE_MIG_ENABLE || !activation) return NVML_ERROR_INVALID_ARGUMENT;
   if (g.d->proc_count) return NVML_ERROR_IN_USE;
   *activation = mig_error(vgpu::mig::set_mode(g.id, g.d->uuid, mode == NVML_DEVICE_MIG_ENABLE));
@@ -141,7 +182,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceProfileInfo(nvmlDevice_t device
                                                              nvmlGpuInstanceProfileInfo_t* info) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !info ? NVML_ERROR_INVALID_ARGUMENT : no_mig_enumeration(profile);
+  if (r) return r;
   if (!info) return NVML_ERROR_INVALID_ARGUMENT;
   const auto* p = by_nvml_profile(g.id, profile);
   if (!p) return NVML_ERROR_NOT_SUPPORTED;
@@ -153,7 +197,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceProfileInfoV(nvmlDevice_t devic
                                                               nvmlGpuInstanceProfileInfo_v2_t* info) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !info || !mig_info_version(info->version) ? NVML_ERROR_INVALID_ARGUMENT : no_mig_enumeration(profile);
+  if (r) return r;
   if (!info) return NVML_ERROR_INVALID_ARGUMENT;
   if (info->version != nvmlGpuInstanceProfileInfo_v2) return NVML_ERROR_ARGUMENT_VERSION_MISMATCH;
   const auto* p = by_nvml_profile(g.id, profile);
@@ -168,7 +215,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstancePossiblePlacements_v2(nvmlDevic
                                                                        unsigned int* count) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !count ? NVML_ERROR_INVALID_ARGUMENT : no_mig_profile(profileId);
+  if (r) return r;
   const auto* p = vgpu::mig::find_profile(g.id, profileId);
   if (!p || !count) return NVML_ERROR_INVALID_ARGUMENT;
   const std::vector<unsigned> at = vgpu::mig::free_placements(g.id, vgpu::mig::State{}, *p);
@@ -181,7 +231,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceRemainingCapacity(nvmlDevice_t 
                                                                    unsigned int* count) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !count ? NVML_ERROR_INVALID_ARGUMENT : no_mig_profile(profileId);
+  if (r) return r;
   const auto* p = vgpu::mig::find_profile(g.id, profileId);
   if (!p || !count) return NVML_ERROR_INVALID_ARGUMENT;
   *count = vgpu::mig::remaining(g.id, g.state, *p);
@@ -191,7 +244,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceRemainingCapacity(nvmlDevice_t 
 namespace {
 nvmlReturn_t create_gi(nvmlDevice_t device, unsigned profileId, int start, nvmlGpuInstance_t* out) {
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !out ? NVML_ERROR_INVALID_ARGUMENT : no_mig_profile(profileId);
+  if (r) return r;
   if (!out) return NVML_ERROR_INVALID_ARGUMENT;
   unsigned gi = 0;
   const auto s = vgpu::mig::create_gpu_instance(g.id, g.d->uuid, profileId, start, &gi);
@@ -221,7 +277,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstances(nvmlDevice_t device, unsigned
                                                    nvmlGpuInstance_t* gpuInstances, unsigned int* count) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !gpuInstances || !count ? NVML_ERROR_INVALID_ARGUMENT : no_mig_profile(profileId);
+  if (r) return r;
   if (!gpuInstances || !count) return NVML_ERROR_INVALID_ARGUMENT;
   unsigned n = 0;
   for (const auto& i : g.state.gpu)
@@ -233,7 +292,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceById(nvmlDevice_t device, unsig
                                                       nvmlGpuInstance_t* gpuInstance) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !gpuInstance ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_FOUND;
+  if (r) return r;
   if (!gpuInstance) return NVML_ERROR_INVALID_ARGUMENT;
   for (const auto& i : g.state.gpu)
     if (i.id == id) {
@@ -374,7 +436,13 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceIsMigDeviceHandle(nvmlDevice_t device, unsign
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMaxMigDeviceCount(nvmlDevice_t device, unsigned int* count) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED) {
+    if (!count) return NVML_ERROR_INVALID_ARGUMENT;
+    *count = 0;
+    return NVML_SUCCESS;
+  }
+  if (r) return r;
   if (!count) return NVML_ERROR_INVALID_ARGUMENT;
   *count = vgpu::mig::kComputeSlices;
   return NVML_SUCCESS;
@@ -383,7 +451,10 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetMigDeviceHandleByIndex(nvmlDevice_t device
                                                              nvmlDevice_t* migDevice) {
   REQUIRE_INIT();
   MigGpu g;
-  if (nvmlReturn_t r = mig_gpu(device, &g)) return r;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r == NVML_ERROR_NOT_SUPPORTED)
+    return !migDevice ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_FOUND;
+  if (r) return r;
   if (!migDevice) return NVML_ERROR_INVALID_ARGUMENT;
   const auto all = vgpu::mig::devices(g.id, g.d->uuid);
   if (index >= all.size()) return NVML_ERROR_NOT_FOUND;
@@ -400,7 +471,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetDeviceHandleFromMigDeviceHandle(nvmlDevice
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceId(nvmlDevice_t device, unsigned int* id) {
   REQUIRE_INIT();
   unsigned int idx, gi, ci;
-  if (!mig_device(device, &idx, &gi, &ci)) return NVML_ERROR_NOT_SUPPORTED;
+  if (!mig_device(device, &idx, &gi, &ci)) return physical_instance_id(device, id);
   if (!id) return NVML_ERROR_INVALID_ARGUMENT;
   *id = gi;
   return NVML_SUCCESS;
@@ -408,7 +479,7 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceId(nvmlDevice_t device, unsigne
 VGPU_EXPORT nvmlReturn_t nvmlDeviceGetComputeInstanceId(nvmlDevice_t device, unsigned int* id) {
   REQUIRE_INIT();
   unsigned int idx, gi, ci;
-  if (!mig_device(device, &idx, &gi, &ci)) return NVML_ERROR_NOT_SUPPORTED;
+  if (!mig_device(device, &idx, &gi, &ci)) return physical_instance_id(device, id);
   if (!id) return NVML_ERROR_INVALID_ARGUMENT;
   *id = ci;
   return NVML_SUCCESS;
@@ -436,4 +507,51 @@ VGPU_EXPORT nvmlReturn_t nvmlDeviceGetAttributes_v2(nvmlDevice_t device, nvmlDev
       return NVML_SUCCESS;
     }
   return NVML_ERROR_NOT_FOUND;
+}
+
+// ---- The entry points nvidia-smi and mig-parted do not use -------------------
+
+#if VGPU_NVML_13_0
+VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstanceProfileInfoByIdV(nvmlDevice_t device, unsigned int profileId,
+                                                                  nvmlGpuInstanceProfileInfo_v2_t* info) {
+  REQUIRE_INIT();
+  MigGpu g;
+  const nvmlReturn_t r = mig_gpu(device, &g);
+  if (r && r != NVML_ERROR_NOT_SUPPORTED) return r;
+  if (!info || !mig_info_version(info->version)) return NVML_ERROR_INVALID_ARGUMENT;
+  if (r) return r;
+  const auto* p = vgpu::mig::find_profile(g.id, profileId);
+  if (!p) return NVML_ERROR_NOT_SUPPORTED;
+  fill_gi_info(*p, info);
+  std::snprintf(info->name, sizeof info->name, "MIG %s", p->name);
+  return NVML_SUCCESS;
+}
+#endif
+// Both spellings: the header's own unversioned name is an alias of _v2.
+VGPU_EXPORT nvmlReturn_t nvmlDeviceGetGpuInstancePossiblePlacements(nvmlDevice_t device, unsigned int profileId,
+                                                                    nvmlGpuInstancePlacement_t* placements,
+                                                                    unsigned int* count) {
+  return nvmlDeviceGetGpuInstancePossiblePlacements_v2(device, profileId, placements, count);
+}
+VGPU_EXPORT nvmlReturn_t nvmlComputeInstanceGetInfo(nvmlComputeInstance_t computeInstance,
+                                                    nvmlComputeInstanceInfo_t* info) {
+  return nvmlComputeInstanceGetInfo_v2(computeInstance, info);
+}
+// Choosing where a compute instance goes is not simulated: a real GPU instance
+// answers NOT_SUPPORTED, anything else is an invalid handle.
+VGPU_EXPORT nvmlReturn_t nvmlGpuInstanceGetComputeInstancePossiblePlacements(nvmlGpuInstance_t gpuInstance,
+                                                                             unsigned int,
+                                                                             nvmlComputeInstancePlacement_t*,
+                                                                             unsigned int*) {
+  REQUIRE_INIT();
+  Gi g;
+  if (nvmlReturn_t r = mig_gi(reinterpret_cast<uintptr_t>(gpuInstance), kGiTag, &g)) return r;
+  return NVML_ERROR_NOT_SUPPORTED;
+}
+VGPU_EXPORT nvmlReturn_t nvmlGpuInstanceCreateComputeInstanceWithPlacement(
+    nvmlGpuInstance_t gpuInstance, unsigned int, const nvmlComputeInstancePlacement_t*, nvmlComputeInstance_t*) {
+  REQUIRE_INIT();
+  Gi g;
+  if (nvmlReturn_t r = mig_gi(reinterpret_cast<uintptr_t>(gpuInstance), kGiTag, &g)) return r;
+  return NVML_ERROR_NOT_SUPPORTED;
 }
