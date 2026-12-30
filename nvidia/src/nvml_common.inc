@@ -35,7 +35,8 @@
 #if defined(NVML_DEVICE_HOSTNAME_BUFFER_SIZE)
 #define VGPU_NVML_13_0 1
 #endif
-#if defined(NVML_INIT_FLAG_FORCE_INIT)
+// Not NVML_INIT_FLAG_FORCE_INIT: CUDA 13.1 already defines it.
+#if defined(NVML_GPU_INSTANCE_PROFILE_3_SLICE_GFX)
 #define VGPU_NVML_13_2 1
 #endif
 
