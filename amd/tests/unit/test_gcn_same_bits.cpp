@@ -61,6 +61,9 @@
 // Two more after gfx1030's v_log_f32 became the RX 6800's bits and its v_sin_f32 of a tiny angle did too (test_amd_rdna2_trans_binades, issue #729): lines 15723 (v_log_f32_e32 v13, v13) and 15991 (v_sin_f32_e32 v16, v14) of isa_corpus_gfx1030.txt, the only two (the test reported 2 of 16806 differing).
 // One more after gfx1030's v_cos_f32 became the RX 6800's bits for the operands of exponent fields 111 to 121 (test_amd_rdna2_trans_binades, issue #729): line 15574 (v_cos_f32_e32 v14, v14 of
 // isa_corpus_gfx1030.txt), the only one; recorded from the tree that has it (the CI run of that tree gave 5e70d501 on both test_amd_gcn_same_bits and its simd_base form).
+// Four more after sin and cos of gfx1030 and gfx950 moved to the one rule both cards match (test_amd_rdna2_trans, issue #729): lines 2997 (v_cos_f32_e32
+// v35, v35) and 3490 (v_sin_f32_e32 v37, v35) of isa_corpus_gfx950.txt, and 15574 (v_cos_f32_e32 v14, v14) and 15991 (v_sin_f32_e32 v16, v14) of
+// isa_corpus_gfx1030.txt, the only four; recorded with the values the CI run of that tree printed, the same on this test and its simd_base form.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
