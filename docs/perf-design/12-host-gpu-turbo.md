@@ -1543,13 +1543,13 @@ it is **unknown** (the public CI runs are not available to me).
 | 13.0 build, fdb74b81 tests (control) | `test_decode_same_bits` and `e2e_host_gpu_stub` pass (417 s) |
 | 12.4 build, fdb74b81 tests (steps skipped) | both pass (359 s) |
 | 12.4 build, old engine, the skips removed | FAIL: `mode=elect sum=0`; the four PTX atomic checks (no refusal for either switch); QMMA steps (the program had no QMMA at 12.4 because of its own 12.8 gate) |
-| 12.4 build, this change | `e2e_host_gpu_stub` passes (exit 0) with no step skipped; 44 of 44 SASS, decode and host-GPU logic unit tests pass (`fix124.log`) |
-| 13.0 build, this change (control) | `e2e_host_gpu_stub` passes (375 s), the new test, `test_decode_same_bits`, `test_sass_decode` and `test_host_gpu_logic` pass (`fix130.log`) |
-| 12.8 build (the 12.4 simulator build, nvcc 12.8), this change | `e2e_host_gpu_stub` passes (`fix128.log`) |
-| step 54 with the scan mutated | N1 red counted as an atomic, N2 red without a class, N3 an atomic-float counted as a reduction: each fails step 54 (`mut54.log`) |
+| 12.4 build, this change | `e2e_host_gpu_stub` passes (exit 0) with no step skipped; 44 of 44 SASS, decode and host-GPU logic unit tests pass (`fix124.txt`) |
+| 13.0 build, this change (control) | `e2e_host_gpu_stub` passes (375 s), the new test, `test_decode_same_bits`, `test_sass_decode` and `test_host_gpu_logic` pass (`fix130.txt`) |
+| 12.8 build (the 12.4 simulator build, nvcc 12.8), this change | `e2e_host_gpu_stub` passes (`fix128.txt`) |
+| step 54 with the scan mutated | N1 red counted as an atomic, N2 red without a class, N3 an atomic-float counted as a reduction: each fails step 54 (`mut54.txt`) |
 
-Raw outputs of the rig runs, the SASS words of the ELECT kernels and the PTX spelling of `fatom` are in `data/ci124/` (`orig124.log`: 12.4, old engine, skips removed; `fix124.log`: 12.4 with this change;
-`mut54.log`: the three scan mutations against step 54; `elect_mutations.txt`; `base124.log`: the old tests on 12.4; `fix130.log`: the 13.0 control).
+Raw outputs of the rig runs, the SASS words of the ELECT kernels and the PTX spelling of `fatom` are in `data/ci124/` (`orig124.txt`: 12.4, old engine, skips removed; `fix124.txt`: 12.4 with this change;
+`mut54.txt`: the three scan mutations against step 54; `elect_mutations.txt`; `base124.txt`: the old tests on 12.4; `fix130.txt`: the 13.0 control).
 
 
 ## 29. A program that changes side often while much memory is live (turbo; `VGPU_HOST_GPU_ALT`)

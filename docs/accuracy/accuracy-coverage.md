@@ -34,8 +34,8 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `T` verified against vectors recorded by others on a card | 0 | 5 | 0 | 4 | 12 | 6 | 0 |
 | `S` spec-checked | 0 | 0 | 0 | 0 | 0 | 14 | 0 |
 | `s` partly spec-checked | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| `M` modelled only | 103 | 118 | 84 | 110 | 105 | 120 | 130 |
-| `U` untested | 6 | 7 | 7 | 7 | 7 | 7 | 7 |
+| `M` modelled only | 104 | 119 | 85 | 111 | 106 | 121 | 131 |
+| `U` untested | 5 | 6 | 6 | 6 | 6 | 6 | 6 |
 | `-` not on this architecture | 17 | 14 | 14 | 14 | 2 | 0 | 0 |
 
 ### SASS mnemonics by type (327 rows)
@@ -45,8 +45,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `V` verified against a card | 25 | 1 | 91 | 15 | 80 | 0 | 26 |
 | `v` partly verified against a card | 0 | 0 | 0 | 0 | 0 | 4 | 0 |
 | `T` verified against vectors recorded by others on a card | 0 | 4 | 0 | 6 | 9 | 4 | 0 |
-| `M` modelled only | 134 | 175 | 99 | 128 | 139 | 199 | 202 |
-| `U` untested | 33 | 36 | 32 | 31 | 36 | 49 | 44 |
+| `M` modelled only | 167 | 211 | 131 | 159 | 175 | 248 | 246 |
 | `-` not on this architecture | 135 | 111 | 105 | 147 | 63 | 71 | 55 |
 
 ### AMD instructions (1978 rows)
@@ -186,7 +185,7 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `FRND` | M | M | V | - | V | M | M | float-half-h100, float-half-rtx3060 |
 | `FRND.F16` | - | - | V | - | - | - | - | float-half-h100, float-half-rtx3060 |
 | `FRND.F64` | M | M | V | - | V | M | M | float-half-h100, float-half-rtx3060 |
-| `FSET` | U | U | V | - | V | U | U | float-half-h100, float-half-rtx3060 |
+| `FSET` | M | M | V | - | V | M | M | float-half-h100, float-half-rtx3060 |
 | `FSETP` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
 | `HADD2` | V | M | V | M | V | M | M | float-half-h100, float-half-rtx3060, simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `HADD2.F32` | V | M | V | M | V | M | M | float-half-h100, float-half-rtx3060, simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
@@ -219,10 +218,10 @@ What is proven and what is inferred, so nobody reads more into a letter than it 
 | `I2F.U32` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
 | `I2F.U64` | M | M | V | - | V | M | M | float-half-h100, float-half-rtx3060 |
 | `I2F.U8` | M | M | V | - | V | M | M | float-half-h100, float-half-rtx3060 |
-| `I2I.S16.S32` | U | U | V | U | V | U | U | float-half-h100, float-half-rtx3060 |
-| `I2I.S8.S32` | U | U | V | U | V | U | U | float-half-h100, float-half-rtx3060 |
-| `I2I.U16.S32` | U | U | V | U | V | U | U | float-half-h100, float-half-rtx3060 |
-| `I2I.U8.S32` | U | U | V | U | V | U | U | float-half-h100, float-half-rtx3060 |
+| `I2I.S16.S32` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
+| `I2I.S8.S32` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
+| `I2I.U16.S32` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
+| `I2I.U8.S32` | M | M | V | M | V | M | M | float-half-h100, float-half-rtx3060 |
 | `IADD3` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `IMAD` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |
 | `IMAD.U32` | V | M | V | M | V | M | M | simd-lane-h100, simd-lane-rtx3060, simd-lane-t4 |

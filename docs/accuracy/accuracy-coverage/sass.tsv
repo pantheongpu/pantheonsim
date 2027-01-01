@@ -1,5 +1,5 @@
 key	sm_75	sm_80	sm_86	sm_89	sm_90	sm_100	sm_120	evidence	test source mentions it
-ARRIVES	-	U	U	U	U	U	U		no
+ARRIVES	-	M	M	M	M	M	M		yes
 ATOM	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
 ATOM.BF16x2	-	-	-	-	M	M	M	atomic-subnormal-rtx3060	yes
 ATOM.F16x2	M	M	V	M	M	M	M	atomic-subnormal-rtx3060	yes
@@ -14,16 +14,16 @@ BAR	M	M	M	M	M	M	M		yes
 BGMMA	-	-	-	-	M	-	-		yes
 BMMA	-	M	V	M	M	-	-	bmma-rtx3060	yes
 BMOV	M	M	M	-	M	M	M		yes
-BMSK	U	U	U	U	U	U	U		no
-BPT	U	U	U	U	U	U	U		no
+BMSK	M	M	M	M	M	M	M		yes
+BPT	M	M	M	M	M	M	M		yes
 BRA	M	M	M	M	M	M	M		yes
-BREAK	U	U	U	U	U	U	U		no
+BREAK	M	M	M	M	M	M	M		yes
 BREV	M	M	M	M	M	M	M		yes
-BRX	U	U	U	U	U	U	U		no
+BRX	M	M	M	M	M	M	M		yes
 BSSY	M	M	M	M	M	M	M		yes
 BSYNC	M	M	M	M	M	M	M		yes
 CALL	M	M	M	M	M	M	M		yes
-CCTL	U	U	U	U	U	U	U		no
+CCTL	M	M	M	M	M	M	M		yes
 CS2R	M	M	M	M	M	M	M		yes
 DADD	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 DEPBAR	M	M	M	M	M	M	M		yes
@@ -32,8 +32,8 @@ DMMA	-	M	M	M	M	M	M		yes
 DMUL	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 DSETP	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
 ELECT	-	-	-	-	M	M	M		yes
-ENDCOLLECTIVE	-	-	-	-	U	U	U		no
-ERRBAR	U	U	U	U	U	U	U		no
+ENDCOLLECTIVE	-	-	-	-	M	M	M		yes
+ERRBAR	M	M	M	M	M	M	M		yes
 EXIT	M	M	M	M	M	M	M		yes
 F2F.BF16.F32	-	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 F2F.F16.F32	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
@@ -63,7 +63,7 @@ F2I.U32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
 F2I.U32.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 F2I.U64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 F2I.U64.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
-F2IP	U	U	U	U	U	U	U		no
+F2IP	M	M	M	M	M	M	M		yes
 FADD	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 FADD2	-	-	-	-	-	M	-		yes
 FCHK	M	M	M	-	M	M	M		yes
@@ -71,16 +71,16 @@ FFMA	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-r
 FFMA2	-	-	-	-	-	M	-		yes
 FLO.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 FMNMX	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
-FMNMX3	-	-	-	-	-	U	-		no
+FMNMX3	-	-	-	-	-	M	-		yes
 FMUL	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 FMUL2	-	-	-	-	-	M	-		yes
 FRND	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 FRND.F16	-	-	V	-	-	-	-	float-half-h100,float-half-rtx3060	yes
 FRND.F64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 FSEL	M	M	M	M	M	M	M		yes
-FSET	U	U	V	-	V	U	U	float-half-h100,float-half-rtx3060	no
+FSET	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 FSETP	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
-FSWZADD	-	-	U	-	-	-	-		no
+FSWZADD	-	-	M	-	-	-	-		yes
 HADD2	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 HADD2.F32	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 HFMA2	V	M	V	M	V	M	M	float-half-h100,float-half-rtx3060,simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
@@ -115,11 +115,11 @@ I2F.U64	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 I2F.U8	M	M	V	-	V	M	M	float-half-h100,float-half-rtx3060	yes
 I2FP.F32.S32	-	-	M	M	M	M	M		yes
 I2FP.F32.U32	-	-	M	M	M	M	M		yes
-I2I.S16.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
-I2I.S8.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
-I2I.U16.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
-I2I.U8.S32	U	U	V	U	V	U	U	float-half-h100,float-half-rtx3060	no
-I2IP.S8.S32	U	U	U	-	U	U	U		no
+I2I.S16.S32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2I.S8.S32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2I.U16.S32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2I.U8.S32	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
+I2IP.S8.S32	M	M	M	-	M	M	M		yes
 IABS	M	M	M	M	M	M	M		yes
 IADD	-	-	-	-	-	-	M		yes
 IADD3	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
@@ -153,7 +153,7 @@ ISETP	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 ISETP.S64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 ISETP.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 ISETP.U64	-	-	-	-	-	-	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
-JMP	U	U	U	U	U	U	U		no
+JMP	M	M	M	M	M	M	M		yes
 LD	M	M	M	M	M	M	M		yes
 LD.U16	M	M	M	-	M	M	M		yes
 LD.U8	M	M	M	-	M	M	M		yes
@@ -166,7 +166,7 @@ LDG.S16	M	M	M	-	M	M	M		yes
 LDG.S8	M	M	M	-	M	M	M		yes
 LDG.U16	M	M	M	M	M	M	M		yes
 LDG.U8	M	M	M	M	M	M	M		yes
-LDGDEPBAR	-	U	U	U	U	U	U		no
+LDGDEPBAR	-	M	M	M	M	M	M		yes
 LDGMC	-	-	-	-	M	M	M		yes
 LDGMC.BF16x2	-	-	-	-	M	M	M		yes
 LDGMC.F32	-	-	-	-	M	M	M		yes
@@ -181,13 +181,13 @@ LDS.S8	M	M	M	-	M	M	M		yes
 LDS.U16	M	M	M	M	M	M	M		yes
 LDS.U8	M	M	M	-	M	M	M		yes
 LDSM	M	M	M	M	M	M	M		yes
-LDTM	-	-	-	-	-	U	-		no
+LDTM	-	-	-	-	-	M	-		yes
 LEA	M	M	M	M	M	M	M		yes
 LOP3	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 MATCH	-	M	M	M	M	M	M		yes
 MEMBAR	M	M	M	M	M	M	M		yes
 MOV	M	M	M	M	M	M	M		yes
-MOVM	-	U	U	U	U	U	U		no
+MOVM	-	M	M	M	M	M	M		yes
 MUFU	M	V	V	M	V	M	M	float-half-h100,float-half-rtx3060,mufu-a100,mufu-rtx3060	yes
 NANOSLEEP	M	M	M	M	M	M	M		yes
 NOP	M	M	M	M	M	M	M		yes
@@ -222,17 +222,17 @@ RED	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
 RED.F32	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
 RED.F64	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
 RED.S32	M	M	V	M	-	-	-	atomic-subnormal-rtx3060	yes
-REDAS	-	-	-	-	U	U	U		no
-REDAS.S32	-	-	-	-	U	U	U		no
+REDAS	-	-	-	-	M	M	M		yes
+REDAS.S32	-	-	-	-	M	M	M		yes
 REDUX	-	M	M	M	M	M	M		yes
 REDUX.S32	-	M	M	M	M	M	M		yes
 RET	M	M	M	M	M	M	M		yes
 RPCMOV	-	-	-	-	M	M	M		yes
 S2R	M	M	M	M	M	M	M		yes
-S2UR	U	U	U	U	U	U	U		no
+S2UR	M	M	M	M	M	M	M		yes
 SEL	M	M	M	M	M	M	M		yes
-SGXT	-	-	-	-	-	U	U		no
-SGXT.U32	U	U	U	-	U	U	U		no
+SGXT	-	-	-	-	-	M	M		yes
+SGXT.U32	M	M	M	-	M	M	M		yes
 SHF.S32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 SHF.S64	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
 SHF.U32	V	M	V	M	V	M	M	simd-lane-h100,simd-lane-rtx3060,simd-lane-t4	yes
@@ -241,7 +241,7 @@ SHFL	M	M	M	M	M	M	M		yes
 ST	M	M	M	M	M	M	M		yes
 ST.U16	M	M	M	-	M	M	M		yes
 ST.U8	M	M	M	M	M	M	M		yes
-STAS	-	-	-	-	U	U	U		no
+STAS	-	-	-	-	M	M	M		yes
 STG	M	M	M	M	M	M	M		yes
 STG.U16	M	M	M	M	M	M	M		yes
 STG.U8	M	M	M	-	M	M	M		yes
@@ -252,11 +252,11 @@ STL.U8	M	M	M	M	M	M	M		yes
 STS	M	M	M	M	M	M	M		yes
 STS.U16	M	M	M	M	M	M	M		yes
 STS.U8	M	M	M	-	M	M	M		yes
-STSM	-	-	-	-	U	U	U		no
-STTM	-	-	-	-	-	U	-		no
-SULD	U	U	U	U	U	U	U		no
-SULD.U8	U	U	U	U	U	U	U		no
-SUST	U	U	U	U	U	U	U		no
+STSM	-	-	-	-	M	M	M		yes
+STTM	-	-	-	-	-	M	-		yes
+SULD	M	M	M	M	M	M	M		yes
+SULD.U8	M	M	M	M	M	M	M		yes
+SUST	M	M	M	M	M	M	M		yes
 SYNCS	-	-	-	-	M	M	M		yes
 TEX	M	M	M	V	M	M	V	texture-grad-rtx-pro-6000,texture-grad-sm89	yes
 TEX.F16	M	M	M	V	-	-	-	texture-grad-rtx-pro-6000,texture-grad-sm89	yes
@@ -272,12 +272,12 @@ UBLKRED.F64	-	-	-	-	M	M	M		yes
 UBLKRED.S32	-	-	-	-	M	M	M		yes
 UBLKRED.S64	-	-	-	-	M	M	M		yes
 UBLKRED.U64	-	-	-	-	M	M	M		yes
-UCGABAR	U	U	U	U	U	U	U		no
-UFLO.U32	U	U	U	U	U	U	U		no
-UGETNEXTWORKID	-	-	-	-	-	U	U		no
+UCGABAR	M	M	M	M	M	M	M		yes
+UFLO.U32	M	M	M	M	M	M	M		yes
+UGETNEXTWORKID	-	-	-	-	-	M	M		yes
 UIADD3	M	M	M	M	M	M	M		yes
-UIMAD	U	U	U	U	U	U	U		no
-UIMAD.U32	U	U	U	U	U	U	U		no
+UIMAD	M	M	M	M	M	M	M		yes
+UIMAD.U32	M	M	M	M	M	M	M		yes
 UISETP	M	M	M	M	M	M	M		yes
 UISETP.S64	-	-	-	-	-	-	M		yes
 UISETP.U32	M	M	M	M	M	M	M		yes
@@ -286,24 +286,24 @@ ULDC	M	M	M	M	M	-	-		yes
 ULDC.S8	M	M	M	M	M	-	-		yes
 ULDC.U16	M	M	M	-	M	-	-		yes
 ULDC.U8	M	M	M	M	M	-	-		yes
-ULEA	U	U	U	U	U	U	U		no
-ULOP3	U	U	U	U	U	U	U		no
+ULEA	M	M	M	M	M	M	M		yes
+ULOP3	M	M	M	M	M	M	M		yes
 UMOV	M	M	M	M	M	M	M		yes
-UP2UR	-	-	-	-	-	U	U		no
-UPLOP3	U	U	U	U	U	U	U		no
-UPOPC	U	U	U	U	U	U	U		no
-UPRMT	U	U	U	-	U	U	U		no
+UP2UR	-	-	-	-	-	M	M		yes
+UPLOP3	M	M	M	M	M	M	M		yes
+UPOPC	M	M	M	M	M	M	M		yes
+UPRMT	M	M	M	-	M	M	M		yes
 USEL	M	M	M	M	M	M	M		yes
 USETMAXREG	-	-	-	-	M	M	M		yes
-USHF.S32	U	U	U	U	U	U	U		no
-USHF.S64	U	U	U	-	U	U	U		no
-USHF.U32	U	U	U	U	U	U	U		no
-USHF.U64	U	U	U	U	U	U	U		no
+USHF.S32	M	M	M	M	M	M	M		yes
+USHF.S64	M	M	M	-	M	M	M		yes
+USHF.U32	M	M	M	M	M	M	M		yes
+USHF.U64	M	M	M	M	M	M	M		yes
 UTCATOMSWS	-	-	-	-	-	M	-		yes
-UTCBAR	-	-	-	-	-	U	-		no
+UTCBAR	-	-	-	-	-	M	-		yes
 UTCCP	-	-	-	-	-	M	-		yes
-UTCMMA	U	U	U	U	U	U	U		no
-UTCSHIFT	-	-	-	-	-	U	-		no
+UTCMMA	M	M	M	M	M	M	M		yes
+UTCSHIFT	-	-	-	-	-	M	-		yes
 UTMALDG	-	-	-	-	M	M	M		yes
 UTMAREDG	-	-	-	-	M	M	M		yes
 UTMASTG	-	-	-	-	M	M	M		yes

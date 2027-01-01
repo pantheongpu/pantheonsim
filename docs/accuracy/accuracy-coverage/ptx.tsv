@@ -105,7 +105,7 @@ testp	M	M	V	M	V	M	M	float-half-h100,float-half-rtx3060	yes
 tex	M	M	M	V	M	M	V	texture-grad-rtx-pro-6000,texture-grad-sm89	yes
 tld4	M	M	M	M	M	M	M		yes
 trace	M	M	M	M	M	M	M		yes
-trap	U	U	U	U	U	U	U		no
+trap	M	M	M	M	M	M	M		yes
 txq	M	M	M	M	M	M	M		yes
 vote	M	M	M	M	M	M	M		yes
 wgmma	-	-	-	-	T	M	M	tcpapers-fp8-wgmma-h100,tcpapers-h100	yes
