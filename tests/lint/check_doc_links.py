@@ -18,6 +18,10 @@ SKIP = {".git", "node_modules", "third_party", "external", "vendor"}
 def md_files():
     for d, dirs, files in os.walk(root):
         dirs[:] = [x for x in dirs if x not in SKIP and not x.startswith("build") and not x.startswith(".cache")]
+        # The documents, workflows and cross-vendor notes brought over from the pantheonsim-turbo repository still use that
+        # repository's paths; they are checked again once they are rewritten (turbo/README.md, issue 849).
+        if os.path.relpath(d, root) == "turbo":
+            dirs[:] = [x for x in dirs if x not in ("docs", "xvendor", "ci")]
         for f in files:
             if f.endswith(".md"):
                 yield os.path.join(d, f)

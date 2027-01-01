@@ -1,10 +1,10 @@
 # The card on a bigger card and bigger models, and the stacked tree's first real-card run (round 17, part 6)
 
-Round 15 (`docs/ergo-card.md`, patch 0029) made the host GPU pay for an Ergo-shaped model on an A10G: weights stay on the card and the cuBLAS shim's
+Round 15 (`turbo/docs/ergo-card.md`, patch 0029) made the host GPU pay for an Ergo-shaped model on an A10G: weights stay on the card and the cuBLAS shim's
 16-bit products run there. That was measured against `r14-ergo-fold`, where the host's products were slow. This round asks whether it still pays on the
 stacked tree `r15-ergo-fold` (patches 0001 to 0029, where the host's products are threaded and read in place: 0024, 0027), on a bigger card (L40S, 48 GB)
 and on bigger models. It is also the first time the stacked tree ran on a real card, and that found a crash at start-up, which patch
-`turbo/patches/0035-env-slot.patch` fixes (section 3). **The proxies are not Ergo** (`docs/ergo-proxy.md`). Raw data: `docs/ergo-bigcard-data/`.
+`turbo/patches/0035-env-slot.patch` fixes (section 3). **The proxies are not Ergo** (`turbo/docs/ergo-proxy.md`). Raw data: `docs/ergo-bigcard-data/`.
 Scripts: `scripts/r17/`.
 
 **The host is AVX2 only** (EPYC 7R13, no AVX-512; g7e with an AVX-512 CPU had no capacity), like the A10G rig of round 15. Nothing here says how the card
@@ -293,7 +293,7 @@ The model stops after 2 tokens on the simulator in every mode (known, part 3's s
 | warm decode tok/s (8 tokens) | 0.1077 | 0.1273 | 0.1273 | 0.1272 | 0.1277 |
 
 Every variant wrote the same text. **On a 16-bit Ollama model of several GB the card gives 7 to 10% in warm prefill and nothing else**: decode is Ollama's
-own PTX kernels (0.13 tok/s in every turbo variant, 76% interpreter per `docs/ergo-ptx.md`), which no card run here takes. Of the 660 products of the logged
+own PTX kernels (0.13 tok/s in every turbo variant, 76% interpreter per `turbo/docs/ergo-ptx.md`), which no card run here takes. Of the 660 products of the logged
 run 522 went to the card and **138 stayed on the host, the largest ones (8192 x 180 x 2048 and 2048 x 180 x 8192), refused with "an operand is not inside
 one device allocation"** (`ollama-smollm2_1.7b-instruct-fp16-card-use.txt`): the products that would gain most are the ones the card does not get. The
 products that did go are slow there for their size (8192 x 25 x 2048 at 8.2 ms where the sweep's 4096 x 32 x 4096, a little more work, takes 0.7 ms). Both

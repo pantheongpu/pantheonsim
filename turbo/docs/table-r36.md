@@ -7,7 +7,7 @@ Branch `r36-table`. No patch. Scripts: `scripts/r36-table/`. Data: `docs/table-r
 
 - **A10G: no row's median loses to DEFAULTS=0**, on main 5b92e55dc (patch 0155 included). No launch failed and no image was refused in any row
   that reports counts, so the FIRSTFWD cut of patch 0155 works on driver 620 (`cut_refused=0 cut_fallback=0`).
-- **The RTX PRO 6000's qwen3.5:4b decode loss (-6.1%, docs/retime-r35.md) comes, on the 3080 Ti, from running without GRAPHPRED** (patch 0148), which
+- **The RTX PRO 6000's qwen3.5:4b decode loss (-6.1%, turbo/docs/retime-r35.md) comes, on the 3080 Ti, from running without GRAPHPRED** (patch 0148), which
   became a default after that table's build. With GRAPHPRED=0 a loss comes back (-3.8% tok/s); with today's defaults decode is 7.4% faster than
   DEFAULTS=0. That it is the same cause on the RTX PRO 6000 is inferred here: this part did not re-time that card. No patch 0157 was needed.
 - **Open:** a CPU trial cannot stop inside a kernel launch, so an under-priced first launch still costs up to 0.4 s in some 3080 Ti runs (section 4).
@@ -23,7 +23,7 @@ Branch `r36-table`. No patch. Scripts: `scripts/r36-table/`. Data: `docs/table-r
 Release builds without LTO, CUDA 13.0, torch 2.14.1+cu130, Ollama 0.21 (granite, smollm2) and 0.40.21 (qwen3.5:4b, llama3.1:8b).
 
 Variants: `native` (no simulator), `dflt` and `dflt2` (nothing set; the A/A pair), `d0` (`VGPU_HOST_GPU_DEFAULTS=0`), `cpu` (turbo with no card). 2 warm
-rounds, 5 kept, order rotated and reversed per round. Requests and metrics are docs/retime-r35.md's: Ollama decode and prefill come from the warm
+rounds, 5 kept, order rotated and reversed per round. Requests and metrics are turbo/docs/retime-r35.md's: Ollama decode and prefill come from the warm
 step, whole s is the first request from a fresh server, programs are the process's wall time. The Ollama 0.40 rows run with `ROUTE_DIR=off`.
 
 - Torch rows: `dflt`, `dflt2` and `d0` keep one route directory per variant over the rounds. `first` and `first2` get a new directory every run.
@@ -141,7 +141,7 @@ dflt 118.6, dflt2 119.1, d0 108.0 and 107.1.
 | b5ac3f111 | DEFAULTS=0 | 13.2 | 0 / 62,438 | 0 |
 | 5b92e55dc's code (patch 0155) | defaults, 4 runs | 12.2-12.6 | 9,781-12,633 / rest | 0 |
 
-Part S timed mini-B with the fix on this card, later runs included: docs/cutload-r36.md section 3.
+Part S timed mini-B with the fix on this card, later runs included: turbo/docs/cutload-r36.md section 3.
 
 Not run on this card: granite, smollm2, vadd, sgemm (one smoke run each only), mini-h2048, resnet50, the 1,024-token decode, CPU-only.
 
@@ -149,5 +149,5 @@ Not run on this card: granite, smollm2, vadd, sgemm (one smoke run each only), m
 
 - The RTX PRO 6000 (this part had none), L4, L40S, T4 on this build.
 - qwen3.5:35b-a3b and Qwen4 (too large for both cards).
-- `VGPU_HOST_GPU_CONVHOT` (patch 0153, docs/resnet-r36.md): merged into the PR branch after these builds, so the resnet50 row is without it.
+- `VGPU_HOST_GPU_CONVHOT` (patch 0153, turbo/docs/resnet-r36.md): merged into the PR branch after these builds, so the resnet50 row is without it.
 - Why mini-h2048's route takes four runs to settle, and why native smollm2 varies.

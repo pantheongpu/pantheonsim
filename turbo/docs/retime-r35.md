@@ -18,7 +18,7 @@ Build: origin/r34-pr **f46778bad** (the merged round 34 code, 0090 defaults), Re
 
 Variants: `native` (the program on the card, no simulator), `dflt` (the 0090 defaults, nothing set), `dflt2` (the same again: the A/A pair),
 `d0` (`VGPU_HOST_GPU_DEFAULTS=0`, the control), `cpu` (turbo with no card, `VGPU_ENTERPRISE_NVIDIA_DEV=/nonexistent`: every kernel in the
-simulator, cuBLAS host-computed). Rows and methods as round 34 part V (`docs/cards-r34.md` section 1, `scripts/r34-cards/run.sh` unchanged):
+simulator, cuBLAS host-computed). Rows and methods as round 34 part V (`turbo/docs/cards-r34.md` section 1, `scripts/r34-cards/run.sh` unchanged):
 - mini-B, mini-h2048 (mini-Ergo, torch) and granite3.1-moe:1b (Ollama 0.21): 2 warm + 5 kept rounds, own route directory per variant, order
   rotated and reversed per round.
 - llama3.1:8b, qwen3.5:4b (Ollama 0.40.21, `ROUTE_DIR=off`): 7 rounds, 5 kept. Page metrics: decode and prefill = the warm step (10 warm
@@ -31,7 +31,7 @@ simulator, cuBLAS host-computed). Rows and methods as round 34 part V (`docs/car
   d0: 3 runs (15-55 min each).
 - CPU-only: Ollama one first request (66a, 8 new tokens) per model; mini rows 1 warm + 3 kept; programs one run.
 - Tie-aware verify (`scripts/r34-keepfix/tieverify.py`): mini-B and mini-h2048 via `scripts/r34-cards/tv.sh` (native once, dflt and d0, 2 warm +
-  5 kept each); Qwen4 every simulated run against native's first run at `--tol 24` (Qwen4's own spread, docs/qwen4speed-r34.md 4.2).
+  5 kept each); Qwen4 every simulated run against native's first run at `--tol 24` (Qwen4's own spread, turbo/docs/qwen4speed-r34.md 4.2).
 
 One overlap: 16:28-16:37 UTC a `nice -n 19` tar of the built tree ran on the RTX rig (part I's copy) during its Ollama llama3.1:8b rounds; those
 rows' ranges are as tight as the others (e.g. warm prefill [3599, 3632]).
@@ -98,7 +98,7 @@ bimodal, ranges [11.9, 17.0] tok/s; its round 34 A/A was 8.8% too) and four Olla
    one of two levels (6.88-6.94 or 7.10-7.17 ms/token), every d0 run at 6.60-6.73. Its prefill is +148% and its whole warm run 14.8 s against 23.8
    (`rtx/std/oll/table.md`), so the defaults are much better per run; the decode-only loss is not on the A10G (+11%), L4 (+7%) or L40S (+13%).
    Not investigated (part G is a measurement; candidate for a follow-up: which default costs 0.4 ms per decode token on sm_120).
-2. RTX mini-h2048 decode: 32.4 against 37.9 (-14%), the same router choice as round 34's L4/L40S rows (docs/cards-r34.md item 2): the whole run
+2. RTX mini-h2048 decode: 32.4 against 37.9 (-14%), the same router choice as round 34's L4/L40S rows (turbo/docs/cards-r34.md item 2): the whole run
    is 17% faster under the defaults (3.77 vs 4.42 s), it picks the CPU policy (CPU-only decode is 35.0). Not a loss of the product objective.
 3. sgemm 4096 wall: RTX 0.664 against 0.648 (-2.3%, A/A 0.5%), L40S -1.0% (A/A 1.5%): the defaults' first runs pay the route directory's card
    trial (max 1.38 s / 1.28 s), the kept medians are 6-16 ms over; as round 34's L40S item 3.

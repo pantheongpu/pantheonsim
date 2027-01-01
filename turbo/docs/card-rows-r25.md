@@ -1,6 +1,6 @@
 # Card rows, round 25 (patch 0058)
 
-Turbo mode with a host GPU, RTX PRO 6000 (sm_120, g7e.4xlarge, eu-central-1), on the round 23 rows of `docs/card-rows.md`. Patch 0058 is a turbo-overlay
+Turbo mode with a host GPU, RTX PRO 6000 (sm_120, g7e.4xlarge, eu-central-1), on the round 23 rows of `turbo/docs/card-rows.md`. Patch 0058 is a turbo-overlay
 patch on 0050 and 0053; `engine/` is untouched.
 
 ## Summary
@@ -37,7 +37,7 @@ Rig: RTX PRO 6000 (sm_120), g7e.4xlarge, eu-central-1, vCPUs 0-15 pinned. Run wi
 median of 5 alternating rounds, with the lowest and highest in brackets. More than 1.00x is faster than the denominator.
 
 The full table was run first with a third piece in 0058: 0053's torch.cat also with a card
-(`card-rows-r25-data/table-with-cat/TABLE.md`, every row of `docs/card-rows.md`). That run showed mini-h8192-p256 decode at 7.79 tok/s against
+(`card-rows-r25-data/table-with-cat/TABLE.md`, every row of `turbo/docs/card-rows.md`). That run showed mini-h8192-p256 decode at 7.79 tok/s against
 8.46 (0.92x) and h4096-p256 decode at 0.96x. Switching each piece off in turn (`card-rows-r25-data/dev/p8.jsonl`, 3 rounds) pinned the loss on
 torch.cat: 8.46 with `VGPU_HOST_GPU_TURBO_CAT=0`, 7.82 to 7.91 with either of the other two pieces off. torch.cat was dropped. The rows that piece
 could touch, and the task's rows, were then run again on the final `fin` (`card-rows-r25-data/table/`):

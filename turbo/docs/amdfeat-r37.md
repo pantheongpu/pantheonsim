@@ -84,7 +84,7 @@ Every live allocation is cut in 64 KiB chunks. Each chunk is in exactly one of t
 * An allocation that holds a module is never Card. The module's variables are one group with one of the same three states.
 * Host accesses are seen through the memory manager's `CardGate`, the hook the NVIDIA path uses, so any reader gets the right bytes.
 
-**A hang now ends the program.** Without RESIDENT the simulator has every byte and a hung or failed launch is run again there (`docs/amdwatch-r36.md`). With it, once
+**A hang now ends the program.** Without RESIDENT the simulator has every byte and a hung or failed launch is run again there (`turbo/docs/amdwatch-r36.md`). With it, once
 the card holds bytes of its own, a hang, a failed launch or a failed copy ends the program with one message and status 124, as on the NVIDIA path. A failure before
 that point is still recovered.
 

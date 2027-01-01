@@ -2,16 +2,16 @@
 
 Rounds 10 to 13 made five turbo changes for an Ergo-shaped decode, each on its own branch and each measured against a tree without the others. This round
 merges them into one tree (branch `r14-ergo-fold`) and measures every proxy and component program once more, on one rig, on two builds: `origin/main`
-(`2a3f1617`, patches 0001 to 0018) and the folded tree (patches 0001 to 0023). **The proxies are not Ergo** (`docs/ergo-proxy.md`); nothing here is a
+(`2a3f1617`, patches 0001 to 0018) and the folded tree (patches 0001 to 0023). **The proxies are not Ergo** (`turbo/docs/ergo-proxy.md`); nothing here is a
 measurement of the real model. Raw data: `docs/ergo-combined-data/`. Scripts: `scripts/r14/`.
 
 | Patch | Branch | What | Its own page |
 | --- | --- | --- | --- |
-| `0019-tier-uniform-loads` | `r10-moe-profile` | both modes: `LDCU`, `IADD.64` and four more forms run in the SASS tier (sm_100 and later code) | `docs/ergo-proxy.md`, section 5 |
-| `0020-offload-policy` | `r12-offload-policy` | turbo with a card: small launches stay in the simulator | `docs/ergo-proxy-offload.md` |
-| `0021-cublas-gemv` | `r13-moe` | turbo: half/bfloat16 `cublasGemmEx` with n = 1 as a streamed matrix-vector product | `docs/ergo-moe.md` |
-| `0022-sdpa-window` | `r13-swa` | turbo: cuDNN attention with a band mask computes only the kept keys | `docs/ergo-swa.md` |
-| `0023-fp4-unpack` | `r13-fp4` | turbo: the MXFP4 unpack as a 256-entry table | `docs/ergo-fp4.md` |
+| `0019-tier-uniform-loads` | `r10-moe-profile` | both modes: `LDCU`, `IADD.64` and four more forms run in the SASS tier (sm_100 and later code) | `turbo/docs/ergo-proxy.md`, section 5 |
+| `0020-offload-policy` | `r12-offload-policy` | turbo with a card: small launches stay in the simulator | `turbo/docs/ergo-proxy-offload.md` |
+| `0021-cublas-gemv` | `r13-moe` | turbo: half/bfloat16 `cublasGemmEx` with n = 1 as a streamed matrix-vector product | `turbo/docs/ergo-moe.md` |
+| `0022-sdpa-window` | `r13-swa` | turbo: cuDNN attention with a band mask computes only the kept keys | `turbo/docs/ergo-swa.md` |
+| `0023-fp4-unpack` | `r13-fp4` | turbo: the MXFP4 unpack as a 256-entry table | `turbo/docs/ergo-fp4.md` |
 
 `r11-l40s` (documents and data only) and, through the branches above, `r9-ergo-proxy` and `r11-a10g` are in the fold too.
 
@@ -36,7 +36,7 @@ measurement of the real model. Raw data: `docs/ergo-combined-data/`. Scripts: `s
 | | |
 | --- | --- |
 | Rig | AWS g5.4xlarge `i-0xxxxxxxxxxxxxxxx` (us-west-2): AMD EPYC 7R32, 16 vCPU = 8 cores x 2 threads, AVX2 + FMA + F16C (**no AVX-512**), 62 GB, one NVIDIA A10G (23028 MiB), driver 620.70.06, Ubuntu 24.04.5, kernel 7.0.0-1018-aws |
-| Builds | `base` = `origin/main` `2a3f1617`; `fold` = `r14-ergo-fold` (merge commits `7ee6bf5a` to `2266c0a3`, then `a1144b51`). Both built natively on the rig the same way (`docs/ergo-proxy-a10g.md`): nvcc 13.2, g++ 13.3, `cmake -B build -DVGPU_LTO=OFF`, Release, `vgpu-enterprise` and the shims. Two shim targets were left out of both builds: `vgpucupti` (as in round 11) and `vgpunccl` (it does not compile against this machine image's NCCL header; not needed here) |
+| Builds | `base` = `origin/main` `2a3f1617`; `fold` = `r14-ergo-fold` (merge commits `7ee6bf5a` to `2266c0a3`, then `a1144b51`). Both built natively on the rig the same way (`turbo/docs/ergo-proxy-a10g.md`): nvcc 13.2, g++ 13.3, `cmake -B build -DVGPU_LTO=OFF`, Release, `vgpu-enterprise` and the shims. Two shim targets were left out of both builds: `vgpucupti` (as in round 11) and `vgpunccl` (it does not compile against this machine image's NCCL header; not needed here) |
 | License | test key, `--machines any`, expires 2026-12-30 |
 | Programs | mini-Ergo: `scripts/ergo-proxy/mini_ergo.py`, torch 2.14.1+cu130. Ollama v0.21.0. `moe_ergo` and `swa_decode` built `nvcc -O2 -arch=sm_90`, `bench_fp4` `-arch=sm_120a` (commands in `scripts/r14/pinned.sh`) |
 | Method | 5 rounds; every round runs each (build, mode) once, in an order that rotates from round to round; the cell is the median, the range in brackets |
@@ -48,7 +48,7 @@ measurement of the real model. Raw data: `docs/ergo-combined-data/`. Scripts: `s
 
 ## The folded tree
 
-* Six merges with merge commits, history kept. Conflicts were in `turbo/README.md`, `docs/upstream-sync.md` and `docs/turbo-cpu-results.md` only (each branch
+* Six merges with merge commits, history kept. Conflicts were in `turbo/README.md`, `turbo/docs/upstream-sync.md` and `turbo/docs/turbo-cpu-results.md` only (each branch
   added a row at the same place); both sides kept everywhere. No file of `engine/` is touched.
 * Patches 0001 to 0023 apply in order with no change to any patch. 0019 and 0023 both edit `src/sass/tier.cpp` and `src/sass/exec.cpp`; 0023 applies after
   0019 with a line offset. None had to be regenerated.
@@ -148,7 +148,7 @@ Notes on the table:
   with the card present is slower than without it (first round: A 25.3 against 45.6, B 28.2 against 39.9, larger 8.8 against 12.6 tokens/s). I did not
   break that down (the driver start and the card bookkeeping are the candidates). For config A it leaves turbo with the card below simple with a warm cache
   (25.3 against 30.4) and level with simple on a first run (25.3 against 24.9).
-* `moe_ergo` ran 1 layer (the program's default; `docs/ergo-moe.md` used 4). The ratio here, 10.8x, is larger than that page's 6.8x: a different CPU
+* `moe_ergo` ran 1 layer (the program's default; `turbo/docs/ergo-moe.md` used 4). The ratio here, 10.8x, is larger than that page's 6.8x: a different CPU
   (EPYC 7R32, AVX2 path, against a Sapphire Rapids), where the exact host GEMM it replaces is slower relative to the new path. Not profiled.
 * `bench_fp4` kernel seconds are the medians and ranges `ab-builds.py` prints (it keeps no per-run file). The folded build is 6% faster on the decode GEMV in
   simple mode too: that is patch 0019 on sm_120 code, not 0023.

@@ -81,7 +81,7 @@ Against other modes the text differs, before and after alike:
 | simple, RTX PRO 6000 | Erikssen. She had lost her husband to the same stretch of coast three |
 
 Tie-aware check against simple mode (`tieverify.py`): with its default tolerance (4 ulps) the verdict is BAD. The first token already differs, where simple mode's own
-top two are 0.75 apart (6 ulps). With 24 ulps (3 logits), the spread `docs/keepfix-r34.md` section 4 measured between two native forms of this model, it is a tie.
+top two are 0.75 apart (6 ulps). With 24 ulps (3 logits), the spread `turbo/docs/keepfix-r34.md` section 4 measured between two native forms of this model, it is a tie.
 Turbo has "E" at 18.25 where simple mode has 20.875, 2.6 logits lower. So this check does not show that the text is right; it shows a difference no larger
 than that spread. None of the three texts is the real card's greedy one ("Elise Halvorsen").
 
@@ -99,7 +99,7 @@ Commit 3e1496e16 against 53f9e0177, clean Release builds, rig as above, no card 
 | 140 files, `VGPU_HOST_GPU_DEFAULTS=0` | 0 differ |
 | 140 files, sm_120 programs, RTX PRO 6000 profile | 1 differs: `heat2d.simple.d2h` |
 
-`heat2d` computes with `malloc` memory it never filled (`docs/spmv-r37.md`). Run again by hand, the tree without the patch alone gave 8 different results in 12 runs; with
+`heat2d` computes with `malloc` memory it never filled (`turbo/docs/spmv-r37.md`). Run again by hand, the tree without the patch alone gave 8 different results in 12 runs; with
 each large `malloc` a fresh zeroed mapping, all 48 runs (both trees, simple and turbo) give one result. So the difference is the program's own.
 
 The 140 files contain no Triton FP8 matmul: they show that nothing else moved. The FP8 path's own proof is section 3.

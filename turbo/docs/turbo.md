@@ -11,7 +11,7 @@ This page is the design, written before the change. `turbo/README.md` is the sho
 
 ## The problem
 
-`engine/` is a git subtree of the public repository (`docs/upstream-sync.md`). Until now it contained host-GPU offload, because
+`engine/` is a git subtree of the public repository (`turbo/docs/upstream-sync.md`). Until now it contained host-GPU offload, because
 it was public. When the public repository deletes turbo, the next `git subtree pull` would delete it from `engine/` too
 (files that only turbo used) or drop its hunks from shared files (`host_gpu.cpp`, `host_gpu.hpp`, `runtime.cpp`, the tests,
 the CMake registration). Keeping turbo inside `engine/` as a local edit would mean a conflict on every pull, in the
@@ -44,20 +44,20 @@ turbo/
                              (code, tests, probes, design notes and measurement data): 514 files, 5 MB; plus the 24 CPU-turbo files
   patches/0001-restore-turbo.patch    the reverse of what the removal changed in code, tests, tools, CMakeLists.txt
   patches/0002-enterprise-gate.patch  the enterprise hook (below): host-GPU offload only under `vgpu-enterprise --mode turbo`
-  patches/0003 to 0007 (cpu-turbo-*)  CPU turbo (`docs/turbo-cpu.md`; one line per patch in `docs/upstream-sync.md`)
+  patches/0003 to 0007 (cpu-turbo-*)  CPU turbo (`turbo/docs/turbo-cpu.md`; one line per patch in `turbo/docs/upstream-sync.md`)
   manifest.sha256            sha256 of every file the first layer restores or patches, as public had it
   tools/apply.sh             engine/ + files/ + patches/ into a directory (stage 1: public turbo only)
   tools/check.sh             proves the layer rebuilds public turbo exactly (text and git only; also a ctest)
   tools/make-layer.sh        regenerates files/, patches/0001 and the manifest from two public commits
   tools/refresh.sh           the same from a resolved tree, after a pull broke the layer
 cmake/pantheonsim.cmake      applies turbo/ to a copy of engine/ in the build tree (engine-src/), configure time, stamped
-docs/turbo.md                this page
-docs/turbo/removed-public-text.md   the public documentation text that described turbo, as it was
+turbo/docs/turbo.md                this page
+turbo/docs/turbo/removed-public-text.md   the public documentation text that described turbo, as it was
 .github/workflows/turbo.yml  layer check, build, the engine's turbo unit tests
 ```
 
 Documentation edits of the public removal (README, `cli.md`, `config.md`, `CHANGELOG`) are not patched: documentation is
-not part of the build. The removed text is kept in `docs/turbo/removed-public-text.md`; the turbo design note and data
+not part of the build. The removed text is kept in `turbo/docs/turbo/removed-public-text.md`; the turbo design note and data
 are in `turbo/files/docs/`.
 
 ## The build
@@ -100,7 +100,7 @@ environment by hand gets turbo from the engine binary, exactly as anyone can alr
 ## What a card validation of the ported turbo needs
 
 Nothing about turbo or exact mode changed in behaviour, so the public measurements still describe them. The A10G run of
-2026-11-18 (`docs/turbo-card-run.md`) covered the first layer (turbo only, `e41b1914`). The layer now also restores exact mode
+2026-11-18 (`turbo/docs/turbo-card-run.md`) covered the first layer (turbo only, `e41b1914`). The layer now also restores exact mode
 and its shared machinery (514 files); that version has been built by CI only (see the pull request), and a card run of it needs
 the owner's approval again. The checks, in order, each on a machine with the NVIDIA card being simulated (or any card for turbo, which takes any
 profile):

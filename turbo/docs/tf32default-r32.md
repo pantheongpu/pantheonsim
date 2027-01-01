@@ -1,7 +1,7 @@
 # Round 32 part E: should the TF32-only exact rule be a default? (no patch)
 
 Branch `r32-tf32default`, off origin/main 181180b5 (round 31 merged). The question (ROUND32.md, part E): `VGPU_HOST_GPU_LIBS_SAME_TF32` (0114,
-docs/same35-r31.md) makes qwen3.5:35b-a3b native's text on the card path. Round 31 measured it only on mini-B on the RTX PRO 6000. Should it become a
+turbo/docs/same35-r31.md) makes qwen3.5:35b-a3b native's text on the card path. Round 31 measured it only on mini-B on the RTX PRO 6000. Should it become a
 0090 default (patch 0121), given that no A10G row may get more than 1% worse?
 
 **Answer: no. It stays off and there is no patch 0121.** The steady-state rows are within noise except granite3.1-moe:1b: whole run +1.0%

@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Branch `r33-parseahead`, off origin/main 1683816d. This was item 2 of docs/prefill-r31.md's fix list: the parse ahead, or skipping
+Branch `r33-parseahead`, off origin/main 1683816d. This was item 2 of turbo/docs/prefill-r31.md's fix list: the parse ahead, or skipping
 `analyze_registers` for kernels the card runs. Scripts: `scripts/r33-parseahead/` (`sync.sh`, `step0.sh`, `decide.sh`, `ab.sh`, `table.py`,
 `post.sh`). Data: `docs/parseahead-r33-data/`.
 

@@ -54,7 +54,7 @@ by 20 ms and classes each bucket by threads busy; `mainprof.py` / `callers.py` (
 * **Decode is one thread** (mini-B 3.1-3.2 s at every count, 100% of the window at <1.5 threads busy): `axpy_ld_avx512` (turbo_gemm16's
   gemm_nn with one column) 40%, the rest per-launch host work (`step_warp` of tiny grids, `plan_scatter_add`, `__tls_get_addr`, mutexes, malloc).
   Round 30's `VGPU_TURBO_NN_ROWS` (rows of the n = 1 product shared out) was re-checked here: 9.05 / 8.76 tok/s against 10.64 / 10.56 off at
-  8 vCPUs, 10.71 / 10.81 against 10.42 / 10.64 at 4 (same sha): still a loss at 8 (the weights are in cache; docs/cpuamx-r30.md).
+  8 vCPUs, 10.71 / 10.81 against 10.42 / 10.64 at 4 (same sha): still a loss at 8 (the weights are in cache; turbo/docs/cpuamx-r30.md).
 * **Prefill is a chain of short parallel operations issued by one thread.** At 8 vCPUs the program thread is on a CPU 98% of the window
   (1637 of 1677 samples), and the window is 80% "4-8 threads busy": not a serial phase but each operation's own parallel efficiency. The
   program thread's time (callers8.txt): cuBLAS exact products 37% (their own share of the blocks, the operand copies, page faults),

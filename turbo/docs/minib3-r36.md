@@ -11,7 +11,7 @@ Program: `scripts/r34-keepfix/mini_ergo_margin.py`, mini-B's shape (hidden 1024,
   run in a batch of 3.
 - What varies from run to run is which side computes the first few products of each shape while the card's cuBLAS warms up. With every product on the
   card, third runs give one output.
-- No code was changed for mini-B; patch 0180 (section 6) is for vit_b_16's and convnext_tiny's training. It is the same tie as in `docs/keepfix-r34.md`, section 3.
+- No code was changed for mini-B; patch 0180 (section 6) is for vit_b_16's and convnext_tiny's training. It is the same tie as in `turbo/docs/keepfix-r34.md`, section 3.
 - On the tree this was measured on, settled mini-B keeps its kernels in the simulator because the card's trial is ended while the kernels' images load. That costs 0.2 s
   of 5.7 s per settled run and saves 13 to 14 s in each of runs 2 and 3. With image trimming, now a default, it settles on the card and beats native
   (4.36 against 4.89 s; section 5).
@@ -110,7 +110,7 @@ sends the program's launches to the card and drops the router. The router's own 
 admission did not. On sm_120 the layer norm's backward kernel has an `ENDCOLLECTIVE`, which only BIGCARD admits, so each of its launches brought the
 card's memory back: 654 GB in 9 steps of vit_b_16.
 
-`VGPU_HOST_GPU_TORCHHELP=1` (patch 0180, off by default when written, **on by default** since docs/round36.md, "Defaults proved together") turns the three on at the admission, each only where the user did not set it and only with
+`VGPU_HOST_GPU_TORCHHELP=1` (patch 0180, off by default when written, **on by default** since turbo/docs/round36.md, "Defaults proved together") turns the three on at the admission, each only where the user did not set it and only with
 CARDHELP on. Kernels refused before the admission are judged again. (In these programs the admission comes before the first launch, so there were none;
 the stand-in test covers it.)
 

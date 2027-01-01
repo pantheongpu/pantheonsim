@@ -1,8 +1,8 @@
 # Round 36 wave 6 part S6: the sm_100+ cut on by the driver's version
 
 Machine: AWS g7e.4xlarge, RTX PRO 6000 Blackwell 96 GB (sm_120), us-east-2, torch 2.14.1+cu130, nothing else on it. Patch 0182, rule in
-`turbo/files/include/vgpu/host_gpu_r36_cutver.hpp`, scripts `scripts/r36-w6-cutver/`, numbers `docs/cutver-r36-data/`. Background: `docs/cutdrv-r36.md` (part B4),
-`docs/cut120-r36.md` (part N).
+`turbo/files/include/vgpu/host_gpu_r36_cutver.hpp`, scripts `scripts/r36-w6-cutver/`, numbers `docs/cutver-r36-data/`. Background: `turbo/docs/cutdrv-r36.md` (part B4),
+`turbo/docs/cut120-r36.md` (part N).
 
 **Results**
 
@@ -103,7 +103,7 @@ merge was proved again against that r36-pr2. "Name in the list" is the same tree
 | resnet50 | 23.5 | 25.7 | **21.1** | 36.3 |
 
 - Tokens pass against native, 0 BAD, and resnet50 has the same bytes with the name and without.
-- `DEFAULTS=0` printed no `host_gpu_cutver:` line and made no cut. Its slow second run (mini-h2048 634 s) was there before this part: part N saw 654 s (`docs/cut120-r36.md`).
+- `DEFAULTS=0` printed no `host_gpu_cutver:` line and made no cut. Its slow second run (mini-h2048 634 s) was there before this part: part N saw 654 s (`turbo/docs/cut120-r36.md`).
 
 On the final code (1 round, `final-tree.jsonl`): mini-B 65.0 -> 52.8 s, mini-h2048 46.9 -> 41.2 s.
 

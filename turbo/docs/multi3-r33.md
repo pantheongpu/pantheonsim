@@ -11,7 +11,7 @@ can show is the no-peer-path side of MULTI3, and 0127 on real hardware with the 
 
 ## 1. The change (0127)
 
-docs/multi3-r32.md section 2 found a host where `cuDeviceCanAccessPeer` said 1 both ways and the grant (`cuMemSetAccess` to the peer) returned 0. After
+turbo/docs/multi3-r32.md section 2 found a host where `cuDeviceCanAccessPeer` said 1 both ways and the grant (`cuMemSetAccess` to the peer) returned 0. After
 that, every copy between granted windows returned wrong bytes with no error, and a revoke and regrant wedged a card. 0111 (a) trusted the driver's answer.
 
 With `VGPU_HOST_GPU_MULTI3=1` and the grant on, `r29m3_pair_p2p` now checks a pair the first time it would be a peer pair (driver answer, or

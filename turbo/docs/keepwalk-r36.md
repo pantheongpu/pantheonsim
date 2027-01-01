@@ -2,7 +2,7 @@
 
 server1, RTX 3080 Ti 12 GB, driver 595.99.02, simulated `nvidia/rtx3080ti`. **There was no 48 GB card this round: no Qwen4 number here, those are deferred.**
 Data: `keepwalk-r36-data/`; scripts: `scripts/r36-keepwalk/`. The torch rows of `dec-*.jsonl` were taken before patch 0155, when the driver refused torch's
-card images (docs/cutload-r36.md); the rows of sections 1 (`cg-mix`) and 3 (`ch-krent`) after it, on a build with its
+card images (turbo/docs/cutload-r36.md); the rows of sections 1 (`cg-mix`) and 3 (`ch-krent`) after it, on a build with its
 fallback but not yet its call-graph fix (torch modules loaded whole).
 
 ## 1. The keep walk (patch 0154, `VGPU_HOST_GPU_KEEPHUGE`, off)
@@ -39,7 +39,7 @@ little to work on. A 48 GB card with a freshly started host could look different
 
 ## 2. The heap's MADV_DONTNEED (no change)
 
-docs/qwen4b-r35.md counted it as 16% of a Qwen4 decode token's samples. Here the calls number 54,590 a run for llama3.1:8b (3.3 GiB of 64 KiB chunks) and 35,331
+turbo/docs/qwen4b-r35.md counted it as 16% of a Qwen4 decode token's samples. Here the calls number 54,590 a run for llama3.1:8b (3.3 GiB of 64 KiB chunks) and 35,331
 for qwen3.5:4b (2.2 GiB). That is about one release of the model beyond the heap's 1 GiB pool, so probably unloading and not decode. This is inferred from the
 counts; the calls were not timed. walkbench: 3.5-3.7 us per 64 KiB chunk, 0.26-0.31 us per chunk when 2 MiB go back in one call, but rewriting a chunk given back
 alone costs 24-25 us against 3.7 us in place. Giving back 2 MiB at once is the thing to try if a 48 GB run shows the calls during decode.

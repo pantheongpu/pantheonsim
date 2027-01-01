@@ -25,7 +25,7 @@ alone and against the same model run natively on the card.
     in `train-*.jsonl` and are not in the table.
   - `native`: Ollama on the card with no PantheonSim.
 
-  Every simulator variant sets `VGPU_MEMO=0` (the wrapper turns the result cache on when no card is used: docs/card-ceiling-r26.md) and
+  Every simulator variant sets `VGPU_MEMO=0` (the wrapper turns the result cache on when no card is used: turbo/docs/card-ceiling-r26.md) and
   `VGPU_QUIET=0` (the summary lines at exit). Every process is pinned to vCPUs 0-15.
 - **One run** (`scripts/r28-models/oll28.py`) does the following:
   1. starts a fresh `ollama serve`;

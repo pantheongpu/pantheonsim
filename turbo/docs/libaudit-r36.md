@@ -1,6 +1,6 @@
 # Library calls the turbo layer computes on the host (round 36 part J5)
 
-Patch 0174, `VGPU_HOST_GPU_LIBS2_MORE=1`, off by default when written, on since docs/round36.md, "Defaults proved together". Measured on one A10G (sm_86, driver 620.70, 8 vCPUs), PyTorch with CUDA 13, 2026-12-23. "Native" is the same
+Patch 0174, `VGPU_HOST_GPU_LIBS2_MORE=1`, off by default when written, on since turbo/docs/round36.md, "Defaults proved together". Measured on one A10G (sm_86, driver 620.70, 8 vCPUs), PyTorch with CUDA 13, 2026-12-23. "Native" is the same
 program on the real driver. Everything below is measured unless a sentence says it is inferred.
 
 ## What was asked and what came out

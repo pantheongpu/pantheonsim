@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Why: patch 0031 (`docs/ergo-ptxjit.md`) took the decode step's matrix-vector kernel out of the interpreter and left prefill alone. In a
+Why: patch 0031 (`turbo/docs/ergo-ptxjit.md`) took the decode step's matrix-vector kernel out of the interpreter and left prefill alone. In a
 prefill request the interpreter runs llama.cpp's `mul_mat_q` (the matrix product over Q8_0 weights, 62% of granite3.1-moe:1b's prefill
 warp instructions and 75% of smollm2:latest's), `quantize_mmq_q8_1` (4 to 9%) and a set of small element-wise kernels. This page
 applies 0031's method to those kernels: patch `turbo/patches/0040-ptx-prefill-kernels.patch`, code
@@ -237,6 +237,6 @@ interpreter plus per-launch cost; not measured separately here.
   by the unit test only.
 - `mmq_x` values that occurred on the models: 32, 40, 48, 80 and 112 (check mode) and 96 and 128 (the profiles before). The others are covered by the unit test (128, 24, 8) or by nothing but their fingerprints
   and the shared code.
-- At 8 threads the base tree does not repeat its own bits between runs on granite (`docs/ergo-ptx.md`), so the full-text proof is at one
+- At 8 threads the base tree does not repeat its own bits between runs on granite (`turbo/docs/ergo-ptx.md`), so the full-text proof is at one
   thread; at 8 threads the proof is check mode (per launch).
 - Other cards than `nvidia/a10g`, other models and longer prompts: not run. Timings are from one rig.

@@ -2,9 +2,9 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Round 12 (`docs/ergo-proxy-offload.md`) ended with a policy that keeps the model proxies off the host GPU, because sending their small kernels there cost
+Round 12 (`turbo/docs/ergo-proxy-offload.md`) ended with a policy that keeps the model proxies off the host GPU, because sending their small kernels there cost
 more than it saved. This round asks what the card can still do for an Ergo-shaped model, and adds patch `turbo/patches/0029-card-resident.patch` (nothing in
-`engine/` is edited). **The proxies are not Ergo** (`docs/ergo-proxy.md`). Raw data: `docs/ergo-card-data/`. Scripts: `scripts/r15/`.
+`engine/` is edited). **The proxies are not Ergo** (`turbo/docs/ergo-proxy.md`). Raw data: `docs/ergo-card-data/`. Scripts: `scripts/r15/`.
 
 Rig: `i-0xxxxxxxxxxxxxxxx` (us-west-2, g5.4xlarge: NVIDIA A10G, driver 620.70.06, AMD EPYC 7R32 with AVX2 only, 16 vCPU, Linux 7.0.0-1018-aws, CUDA 13.2
 toolkit). `base` is `r14-ergo-fold` as it is (patches up to 0023), `card` is the same tree with 0029. Both were built on the rig from a clean copy.
@@ -45,7 +45,7 @@ What the numbers say:
   kernels are 0.55 s of simulator time in a 17 s run; the time is in the cuBLAS shim, which computes PyTorch's linear layers on the host. With 0029 the
   874 half/bfloat16 products run on the card in 0.69 s in all (0.17 s of that is the kernels; the rest is the one push of the weights and the driver's start).
 * The decode gain is against an **AVX2 host**. On this CPU the matrix-vector path of patch 0021 does not make decode faster than simple mode (1.88 against
-  1.85 tok/s). Round 13 measured 6.8x for that path on an AVX-512 machine (`docs/ergo-moe.md`); I did not measure the card against such a host, and the
+  1.85 tok/s). Round 13 measured 6.8x for that path on an AVX-512 machine (`turbo/docs/ergo-moe.md`); I did not measure the card against such a host, and the
   cost constants of section 4 are this rig's.
 * Prefill of 32 tokens gains little because the run pays the push of 2.2 GiB of weights once (about 0.55 s of a 3.1 s prefill). With 256 prompt tokens the same push is a smaller part and prefill is 1.29x.
 * The small configuration is unchanged within noise in decode: its products are under the size test and stay on the host (45 "small", 284 sent, 95 MiB

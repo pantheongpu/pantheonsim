@@ -3,8 +3,8 @@
 Branch `r17-fp4mt` (off `r15-ergo-fold`, patches 0001 to 0029), patch `turbo/patches/0030-fp4-direct.patch`, files
 `turbo/files/include/vgpu/sass/fp4_direct.hpp` (finding the kernel, the launch) and `turbo/files/include/vgpu/simd/turbo_fp4_gemv.hpp` (the host function),
 test `turbo/files/tests/unit/test_turbo_fp4_gemv.cpp`, programs and drivers in `scripts/r17/`. Raw data: `docs/ergo-fp4mt-data/`.
-Read first: `docs/ergo-fp4.md` (patch 0023, the kernel and its table unpack), `docs/ergo-mt.md` (patch 0024, reading device memory in place and the thread pool) and
-`docs/real-models.md` on `r16-real` (where the time of a real Ergo layer goes).
+Read first: `turbo/docs/ergo-fp4.md` (patch 0023, the kernel and its table unpack), `turbo/docs/ergo-mt.md` (patch 0024, reading device memory in place and the thread pool) and
+`turbo/docs/real-models.md` on `r16-real` (where the time of a real Ergo layer goes).
 
 Why: with rounds 13 to 15 in, the routed MXFP4 experts are nearly all of a real Ergo layer in turbo (7.7 s of 8.0 s per 4-layer group at one thread, 1.15 s of 1.47 s at 16).
 They run as SASS in the simulator, about 1,250 warp instructions per output row. This part runs a launch of that kernel as one host function.
@@ -31,7 +31,7 @@ Routed-expert stage of a 4-layer group (`scripts/r17/fp4_layer.cu experts=256 la
 * What is left of the stage at 8 or 16 threads is one third not the products: 0.013 to 0.014 s per group are the stage's other kernels (`relu^2`, RMS norm, the weighted sum:
   small launches), still in the simulator.
 * The products themselves read 1.07 GiB in 0.1275 s at one thread: 16.8 G weights/s, 8.4 GB/s of packed weights, which is the order of what one thread of this machine
-  reads from memory at all (`docs/ergo-mt.md` measured 9 to 11 GB/s on the same CPU model). More speed at one thread is not to be had from the arithmetic.
+  reads from memory at all (`turbo/docs/ergo-mt.md` measured 9 to 11 GB/s on the same CPU model). More speed at one thread is not to be had from the arithmetic.
 * The second hardware thread of a core adds nothing (16 threads are 10% slower than 8), as for every other path measured on this CPU.
 * **Not built: the prefill kernel** (`bench_fp4`'s `mxfp4_gemm`). Its time is unchanged (table below). `scripts/r16/ergo_real.cu` does prefill with the decode kernel, a launch per
   token and product, and those launches are taken.
@@ -44,7 +44,7 @@ Routed-expert stage of a 4-layer group (`scripts/r17/fp4_layer.cu experts=256 la
 | | 4 | 8.468 (8.370 to 8.522) | 0.996 | 0.143 (0.142 to 0.145) | 0.0169 (59x) |
 | | 8 | 4.412 (4.377 to 4.561) | 1.006 | 0.086 (0.086 to 0.087) | 0.0195 (51x) |
 | | 16 | 4.549 (4.538 to 4.549) | 0.999 | 0.083 (0.082 to 0.085) | 0.0182 (55x) |
-| `gemv full 4` (the program of `docs/ergo-fp4.md`; the first of its 4 launches is the checked one) | 1 | 0.493 (0.490 to 0.495) | 0.998 | 0.133 (0.129 to 0.137) | 0.270 |
+| `gemv full 4` (the program of `turbo/docs/ergo-fp4.md`; the first of its 4 launches is the checked one) | 1 | 0.493 (0.490 to 0.495) | 0.998 | 0.133 (0.129 to 0.137) | 0.270 |
 | | 4 | 0.129 (0.128 to 0.139) | 1.000 | 0.038 (0.037 to 0.039) | 0.295 |
 | | 8 | 0.072 (0.068 to 0.075) | 1.000 | 0.022 (0.022 to 0.023) | 0.306 |
 | | 16 | 0.073 (0.073 to 0.074) | 0.986 | 0.023 (0.023 to 0.024) | 0.315 |
@@ -136,7 +136,7 @@ stacked tree: all passed (`test_turbo_bf16` was not built here). The rest of the
 * Synthetic weights. Timing does not depend on the values (no data-dependent branch), but a real model's NaN-free outputs are assumed; a NaN row costs a simulator run.
 * SASS only. A PTX-only binary (what PyTorch wheels fall back to, Ollama) keeps patch 0023's path. Not built.
 * Only this kernel's arithmetic. A dequantising kernel written differently (another sum order, another lane split, f16 activations, per-16 scales) fails step 2 or step 3 and
-  runs as before; nothing is lost, nothing gained. Whether Ergo under PyTorch (Triton kernels) launches anything of this shape was not tested; `docs/real-models.md`'s
+  runs as before; nothing is lost, nothing gained. Whether Ergo under PyTorch (Triton kernels) launches anything of this shape was not tested; `turbo/docs/real-models.md`'s
   layer program does.
 * The prefill kernel `mxfp4_gemm` (shared-memory tiles, `wmma`): not built. Its host version would have to reproduce turbo's tensor-core sum order and needs the tensor mode in the key.
 * The first launch of every key (code, N, K, grid, block, address alignment) runs in the simulator: 0.12 s at one thread for a [4096 x 8192] product. A program that never

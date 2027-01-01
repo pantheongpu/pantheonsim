@@ -8,12 +8,12 @@ A `VGPU_TC_EXACT=1` or `VGPU_MUFU_EXACT=1` set by the user keeps the card's tens
 
 * **Built** (table below): CPU detection and the kernel-table choice, turbo kernels for the tensor sums, packed f16, packed bf16 and the conversions,
   `MUFU` and `FCHK`, the error harness (`tools/turbo-error`), the benchmark programs (`bench_turbo.cu`, `turbo/tools/cpu-bench.sh`).
-* **Verified**: on Zen 5 and Sapphire Rapids by hand (speed and error, `docs/turbo-cpu-results.md`); in CI the `turbo` workflow holds every kernel to its
+* **Verified**: on Zen 5 and Sapphire Rapids by hand (speed and error, `turbo/docs/turbo-cpu-results.md`); in CI the `turbo` workflow holds every kernel to its
   documented error bound at every level the runner's CPU has and prints the worst errors, and `workloads` compares the verdicts of the Pantheon workloads in both modes.
 * **Measured and not built**: AMX (section "AMX: measured, not built" below). There is no `amx` level any more and turbo never asks Linux for the tile permission.
 * **Left**: item 8 (FP8, FTZ/SAT, directed rounding, NaN canonicalisation);
-  the 256-bit tile kernels, the 64H and half-precision `MUFU` forms and the PTX interpreter paths stay exact; the AMD (gfx) paths have their own inventory and one built item (`docs/turbo-amd.md`);
-  the speed of whole programs in turbo is measured for 15 programs only (`bench-modes`, weekly: 0.99x to 13x, `docs/turbo-cpu-results.md`, "Whole programs").
+  the 256-bit tile kernels, the 64H and half-precision `MUFU` forms and the PTX interpreter paths stay exact; the AMD (gfx) paths have their own inventory and one built item (`turbo/docs/turbo-amd.md`);
+  the speed of whole programs in turbo is measured for 15 programs only (`bench-modes`, weekly: 0.99x to 13x, `turbo/docs/turbo-cpu-results.md`, "Whole programs").
 
 From "Goal" down, the text is the plan as written before the work, from a code inventory of `engine/` and a survey of x86 instruction sets; its
 "estimated" counts are counts read from the code.
@@ -23,14 +23,14 @@ From "Goal" down, the text is the plan as written before the work, from a code i
 | infra | CPU detection (cpuid, xgetbv; no system call), four `install_*` hooks, `make_turbo`, table choice, wrapper notice | done; tested on Zen 5 and on Sapphire Rapids (three levels: `avx2`, `avx512`, `bf16`) | `0003`, `turbo.hpp`, `lanes_turbo.cpp`, `src/mode.cpp` |
 | harness | `tools/turbo-error`: case registry, special-value generators, ulp / relative / class metrics, a bound per case, `--force-level` | done; run on Zen 5 | `tools/turbo-error/` |
 | 1, 2 | Tensor sums: the sequential sum on `vfmadd231ps` (AVX-512 without repacking, AVX2 variant), `vdpbf16ps` for bf16, `tile_f32`/`tile_f32c` at AVX-512; the 256-bit tile kernels are not replaced (the fused form measured 0.73x to 1.0x of the exact one on Zen 5) | done; measured on Zen 5 and Sapphire Rapids (on Zen 5 the 256-bit tile blocks stay exact) | `0004`, `lanes_turbo_tensor.cpp` |
-| 3 | Packed f16 `HADD2/HMUL2/HFMA2` on F16C + FMA | done. An AVX512-FP16 form (`vfmadd231ph`) was measured in round 4 and not kept: 1.6x to 2.0x as a kernel, under 1% in the engine (`docs/turbo-cpu-results.md`) | `lanes_turbo_half.cpp` |
+| 3 | Packed f16 `HADD2/HMUL2/HFMA2` on F16C + FMA | done. An AVX512-FP16 form (`vfmadd231ph`) was measured in round 4 and not kept: 1.6x to 2.0x as a kernel, under 1% in the engine (`turbo/docs/turbo-cpu-results.md`) | `lanes_turbo_half.cpp` |
 | 4 | bf16 `HFMA2.BF16`: AVX2, AVX-512 and AVX512-BF16 targets | done | `0005`, `lanes_turbo_bf16.cpp` |
 | 7 | Conversions: `F2FP.PACK_AB` to f16/bf16 (`vcvtps2ph`; `vcvtne2ps2bf16` on AVX512-BF16), `F2F` f32 to f16/bf16 in all four rounding modes (`vcvtps2ph` with the mode as its immediate; integer rounding for bf16), `F2F` f16 to f32 (`vcvtph2ps`) | done (round 2 added the rounding modes and the widening); `F2F` is bit for bit the exact engine. Left exact: `F2F` between f64 and f16/bf16, `F2FP` with a rounding mode or `MERGE_C` (rare forms, no kernel) | `0005`, `0007`, `lanes_turbo_bf16.cpp`, `turbo_bf16.hpp` |
 | 5 | `FCHK` answered from the operand exponents, and "slow" for a denominator whose significand is all ones (the slow division path is skipped where the fast sequence is correctly rounded), in the interpreter's fast path, its general path and the tier | done; changes instruction counters (known difference i); in `turbo-error` as `sfu.fdiv` | `0006`, `fchk_turbo.hpp` |
 | 6 | `MUFU` rcp, rsq, sqrt, ex2, lg2, sin, cos, tanh as host vector kernels (AVX2 and AVX-512), a few ulp from the unit model | done; the 64H forms and half-precision MUFU stay exact | `0006`, `lanes_turbo_sfu.cpp` |
 | 8 | FP8 decode, FTZ/SAT variants, directed rounding, NaN canonicalisation | directed rounding of `F2F` to f16/bf16: done with #7. The rest is not built, on purpose: no workload in the benchmark set or in the 130-program survey spends measurable time there (FP8 forms exist only from sm_89 and take the general path; FTZ, SAT and NaN rules are a few integer operations per vector in kernels that are already native), so there is no ceiling to measure a gain against | |
 | AMX | tensor sums on `tdpbf16ps` / `tdpbssd` | **measured on Sapphire Rapids, not built** (round 4): slower than the AVX-512 kernels in every form the engine can call, and the permission it needs breaks small alternate signal stacks. The detection, the permission request and the `amx` level were removed. Section "AMX: measured, not built" | `turbo/tools/amx-proto/` (the prototype) |
-| phase 0 | `bench_turbo.cu` workloads (tensor, packed f16/bf16, conversions, MUFU, division, ML mix) and `turbo/tools/cpu-bench.sh` (exact against turbo, paired runs, A/A control) | done; baselines and the exact-vs-turbo runs in `docs/turbo-cpu-results.md` | `tools/bench/`, `cpu-bench.py` |
+| phase 0 | `bench_turbo.cu` workloads (tensor, packed f16/bf16, conversions, MUFU, division, ML mix) and `turbo/tools/cpu-bench.sh` (exact against turbo, paired runs, A/A control) | done; baselines and the exact-vs-turbo runs in `turbo/docs/turbo-cpu-results.md` | `tools/bench/`, `cpu-bench.py` |
 
 ## Known turbo differences (decided by the owner, 2026-11-19; list corrected by the review of the same day)
 
@@ -78,7 +78,7 @@ Each kernel's bound is in the comment at the top of its file and held by its tes
 
 ## Results and verification (2026-11-18)
 
-Speed (`docs/turbo-cpu-results.md`: method, machines, noise; A/A control at most 0.7% on server2 and 0.4% on the rig; every workload PASS inside its tolerance).
+Speed (`turbo/docs/turbo-cpu-results.md`: method, machines, noise; A/A control at most 0.7% on server2 and 0.4% on the rig; every workload PASS inside its tolerance).
 Turbo against exact, 19 kernel workloads, one thread, H100 profile:
 
 | Group | Zen 5 (server2) | Sapphire Rapids (rig) |
@@ -92,13 +92,13 @@ Turbo against exact, 19 kernel workloads, one thread, H100 profile:
 
 Accuracy: `turbo_error --force-level all` (75 case runs on Zen 5 at three levels; 100 on Sapphire Rapids at the four levels of that date, the fourth, `amx`, ran the AVX512-BF16 kernels and no longer exists): all within bounds. The engine's tests
 that cover the layer, and the regression set in simple mode, ran on server2 (counts in the pull request). Not measured: the speed or the error of a whole real program in turbo (the numbers above are
-kernels in a loop, so a program gains in proportion to its share of these instructions; the `workloads` workflow runs whole programs in turbo but compares only their verdicts), and the full engine `ctest`. (AMX and AVX512-FP16 were measured later, in round 4: see below and `docs/turbo-cpu-results.md`.)
-Kept current in CI: the error bounds (`turbo` workflow, table in `docs/turbo-cpu-results.md`, "Error bounds") and the speed table (`bench-modes` workflow, on shared runners, with its own noise figure).
+kernels in a loop, so a program gains in proportion to its share of these instructions; the `workloads` workflow runs whole programs in turbo but compares only their verdicts), and the full engine `ctest`. (AMX and AVX512-FP16 were measured later, in round 4: see below and `turbo/docs/turbo-cpu-results.md`.)
+Kept current in CI: the error bounds (`turbo` workflow, table in `turbo/docs/turbo-cpu-results.md`, "Error bounds") and the speed table (`bench-modes` workflow, on shared runners, with its own noise figure).
 
 ## AMX: measured, not built (round 4, 2026-11-19)
 
 Measured on the round 4 rig (c7i.8xlarge, Xeon Platinum 8488C, Sapphire Rapids: `amx_tile amx_bf16 amx_int8`, AVX512-FP16), one pinned core. Tables,
-method and the prototype (`turbo/tools/amx-proto/`): `docs/turbo-cpu-results.md`, "AMX and AVX512-FP16". The reasons, each a measurement:
+method and the prototype (`turbo/tools/amx-proto/`): `turbo/docs/turbo-cpu-results.md`, "AMX and AVX512-FP16". The reasons, each a measurement:
 
 1. **Only one operand type fits.** `tdpbf16ps` does bf16. f16 operands would need AMX-FP16, which this CPU does not have (Granite Rapids does), and tf32 has no
    AMX form at all. The three whole programs measured (`gemm_f16`, `attention_f16`, `conv_f16`) use f16, so AMX cannot touch them.
@@ -122,7 +122,7 @@ method and the prototype (`turbo/tools/amx-proto/`): `docs/turbo-cpu-results.md`
 8. **Share of a program.** In the kernel-in-a-loop workloads the tensor kernel is 58% to 66% of the time; in the whole programs it is 6% to 8% (`gemm_f16`,
    `attention_f16`) or nothing (`conv_f16`). Even the 13% of point 3 would be about 1% of such a program, before the costs of points 3, 5 and 7.
 
-Round 30 part J (patch 0109, `docs/cpuamx-r30.md`) measured AMX again at the other end, for the whole 16-bit cuBLAS products of card-less turbo
+Round 30 part J (patch 0109, `turbo/docs/cpuamx-r30.md`) measured AMX again at the other end, for the whole 16-bit cuBLAS products of card-less turbo
 (`VGPU_TURBO_AMX=1`, off by default, the permission asked only on its first product): within turbo_gemm16's bound and 39% fewer CPU cycles on
 smollm2 prefill, but no wall-time gain on mini-B, smollm2, granite or the Ergo FP4 layer (the products were off the critical path); kept off.
 
@@ -130,7 +130,7 @@ What would change the answer: an executor that runs many warps through the same 
 idle penalty understood. None of these is a kernel-table change.
 
 AVX512-FP16 was measured in the same round for packed f16 `HFMA2` (one `vfmadd231ph`, which gives the exact kernel's bits): 1.6x to 2.0x faster as a kernel, 0.7% to 0.8%
-faster in the engine, which is inside the noise. Not kept either (`docs/turbo-cpu-results.md`).
+faster in the engine, which is inside the noise. Not kept either (`turbo/docs/turbo-cpu-results.md`).
 
 ## Goal
 
@@ -219,8 +219,8 @@ a number in the docs, not a hope.
 
 ## Open questions (as listed in the plan)
 
-Answered since (`docs/turbo-cpu-results.md`): the cost of the Hopper rule (26x to 43x) and the `VGPU_TC_EXACT=0` ratio, the `FCHK` counters (they change:
-known difference i), `vdpbf16ps` against the emulated sums (measured), and the AMD paths (`docs/turbo-amd.md`). Still open: what a customer's CPU offers.
+Answered since (`turbo/docs/turbo-cpu-results.md`): the cost of the Hopper rule (26x to 43x) and the `VGPU_TC_EXACT=0` ratio, the `FCHK` counters (they change:
+known difference i), `vdpbf16ps` against the emulated sums (measured), and the AMD paths (`turbo/docs/turbo-amd.md`). Still open: what a customer's CPU offers.
 
 - The cost of the Hopper rule, and the current `VGPU_TC_EXACT=0` speed-up. Phase 0.
 - How long the `FCHK` slow path is, and whether collapsing it changes instruction counters. Counters differ from exact mode

@@ -5,7 +5,7 @@
 Branch `r30-torchk`, off `r29-fold` 0be1d805. Patch `turbo/patches/0105-torchk.patch` (after 0095), new switch `VGPU_HOST_GPU_LIBQ` (off by
 default) with the sub-switch `VGPU_HOST_GPU_LIBQ_LIB2` (on when LIBQ is on).
 
-Question (ROUND30.md, part F; docs/timing-r29.md on `r29-timing`, finding 1): with TORCHK on (the 0090 default) mini-B decodes at 12.0 tok/s,
+Question (ROUND30.md, part F; turbo/docs/timing-r29.md on `r29-timing`, finding 1): with TORCHK on (the 0090 default) mini-B decodes at 12.0 tok/s,
 with it off at 17.3, same ids, while ResNet-50 and Ollama prefill need TORCHK. Its three sub-switches did not reproduce the gain.
 
 **Result.** TORCHK's mini-B loss has three parts, measured one by one on the A10G:

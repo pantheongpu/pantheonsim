@@ -291,7 +291,7 @@ How to read it:
 
 
 `smollm2:135m`'s decode in the simulator (both modes) is a measurement of 1 or 2 tokens: under the simulator the model stops after one or two
-tokens (round 17, `docs/ergo-ptxjit.md`, "smollm2:135m stops after one token"; round 23 found the cause, llama.cpp's fused gate/up kernel launched in place, not flash attention: `docs/ergo-flash.md`), while the native run decodes the full answer. Its
+tokens (round 17, `turbo/docs/ergo-ptxjit.md`, "smollm2:135m stops after one token"; round 23 found the cause, llama.cpp's fused gate/up kernel launched in place, not flash attention: `turbo/docs/ergo-flash.md`), while the native run decodes the full answer. Its
 native-vs-simulator decode ratio is therefore not comparable; its prefill ratio is.
 
 ## 6. Checks, crash loop and simple-mode proof
@@ -401,7 +401,7 @@ What does show the fault is sm_100+ only is the cubins themselves. `host_gpu_var
 | sm_100, sm_120 | 21 | 2 |
 
 So an sm_86 or sm_89 card's image has only the plain tables, which sp66 already applied. Round 17's `e2e_host_gpu` run on an L40S (sm_89) passed
-in full (`docs/ergo-bigcard.md`); no sm_86 card was used in this round. A card of sm_100 or later (B200, GB200, RTX 50, RTX PRO 6000) needs 0044.
+in full (`turbo/docs/ergo-bigcard.md`); no sm_86 card was used in this round. A card of sm_100 or later (B200, GB200, RTX 50, RTX PRO 6000) needs 0044.
 
 ## 8. What was not tested
 

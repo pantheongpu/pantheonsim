@@ -1,13 +1,13 @@
 # Qwen4-35B-A3B-FP8 in turbo: load time and the small decode ops (round 23, part A)
 
-Round 23. After 0046, `docs/qwen4-fp8.md` left the turbo q4prof decode (0.84-0.89 s/token) spread over many ops: aten::mm 17.9%,
+Round 23. After 0046, `turbo/docs/qwen4-fp8.md` left the turbo q4prof decode (0.84-0.89 s/token) spread over many ops: aten::mm 17.9%,
 aten::mul 14.9%, aten::copy_ 10.3% and fla's linear attention 7.5%. Turbo also loaded the model in 132-145 s, while simple mode took 88-90 s.
 This round finds what those costs are and cuts two of them. Everything is in 0033's layer file `turbo/files/include/vgpu/runtime/turbo_copy.hpp`
 and its test. No engine hunk was needed, so patch number 0048 has no `.patch` file (see "Files").
 
 Measured 2026-12-08 on branch `r23-qwenops`. "Before" is `origin/main` at `4598a7f6`; "after" is this branch.
 Rig: AWS r7i.4xlarge (Xeon 8488C, 16 vCPU, 123 GiB, no GPU), us-east-2. Model `Qwen/Qwen4-35B-A3B-FP8` on the simulated `nvidia/h100`,
-with the same environment as `docs/qwen4-fp8.md`: `scripts/q4fp8/run1.sh`, 16 simulator threads pinned to vCPUs 0-15, `VGPU_ASYNC_LAUNCH=0`,
+with the same environment as `turbo/docs/qwen4-fp8.md`: `scripts/q4fp8/run1.sh`, 16 simulator threads pinned to vCPUs 0-15, `VGPU_ASYNC_LAUNCH=0`,
 Hub kernels on. Raw data is in `qwen4-ops-data/`.
 
 ## Headline
@@ -160,7 +160,7 @@ A longer GEMV pool spin (`VGPU_TURBO_POOL_SPIN_US=200`) gave 0.742 against 0.752
 adopted. The remaining gain here is small M-1 launches on fewer threads, which this round did not measure.
 
 **fla linear attention (`FusedRecurrentFunction`, 64 ms a step).** These are Triton kernels in the PTX interpreter. Host code for them is
-the hybrid translator's job (round 23 part D, `docs/ptx-hybrid.md`), not this part's.
+the hybrid translator's job (round 23 part D, `turbo/docs/ptx-hybrid.md`), not this part's.
 
 **aten::cat in generate() and the FP8 batched kernel** belong to the 0047 agent and were not touched. The q4prof decode's own
 `aten::cat` (34 ms a step) also runs through 0033's `CatVector`. This round's run-based plan serves it too, but it was not tuned for it.
@@ -307,7 +307,7 @@ widening, at about 42 us per 128-column item on one thread.
 | prefill, s | 5.52 (5.50-5.55) | 5.53 (5.47-5.55) | **4.51** (4.46-4.52) |
 | load, s | 96.1 | 96.3 | 96.1 |
 
-**generate(), turbo** (`scripts/r16/qwen_ab.py` and `qwen_run.py` as in `docs/qwen4-fp8b.md`: 8 new tokens, 2 warm;
+**generate(), turbo** (`scripts/r16/qwen_ab.py` and `qwen_run.py` as in `turbo/docs/qwen4-fp8b.md`: 8 new tokens, 2 warm;
 `qwen4-ops-data/fp8/gen-table.txt`):
 
 | | before A | before A' | after |

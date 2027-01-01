@@ -1,6 +1,6 @@
 # The persistent helper without its idle card memory (round 37 part L)
 
-Patch 0206 and the helper's overlay files. Round 36's helper (`VGPU_HOST_GPU_HELPER=1`, patch 0158, `docs/helper-r36.md`) keeps the card's driver up
+Patch 0206 and the helper's overlay files. Round 36's helper (`VGPU_HOST_GPU_HELPER=1`, patch 0158, `turbo/docs/helper-r36.md`) keeps the card's driver up
 between programs. It was off by default for one reason: 250 MiB of the card and 111 MB of host memory held for 60 s after the last program.
 Everything here was measured on one A10G (g5.2xlarge, 8 CPUs, driver 620.70.10, persistence mode on) unless it says otherwise.
 Data: `docs/helperdef-r37-data/`. Scripts: `scripts/r37-helperdef/`.

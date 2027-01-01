@@ -47,7 +47,7 @@ engine is**.
 | `license_*` (`tests/license_tests.sh`) | The license through the wrapper: flag, variable and default path; simple mode needing none; exit 3 for expired, tampered, wrong key, another machine, mode not allowed, malformed, missing, clock set back; this machine in a list accepted; the licensee line on stderr; `--license-info` and `--machine-id`; a missing or read-only state directory not breaking turbo; hostile files (an endless or oversized license, a state file that is a link or a FIFO, a planted temporary link, a relative state path, odd machine-id files); no network (no socket imports, turbo inside an empty network namespace). |
 | `license_unit` (`tests/license_test.cpp`) | The check itself, case by case (signature, machine list, clock guard, versions), what the signature covers (every truncation and one-bit change of a good file), a malformed-input corpus, plus the RFC 8032 vector for the vendored Ed25519. |
 | `vendored_monocypher` | The vendored files match the pinned SHA-256 list. |
-| `user_guide` (`tests/user_guide_test.sh`) | The customer guide (`docs/user-guide.md`) against the code, text only: every wrapper and installer message it quotes exists, every error the wrapper prints has an entry, its flags, `VGPU_` variables, paths and exit codes are the code's, no test-only switch is named, and its distribution table is the `portability` matrix. Its first-run program is compiled and run by `portability`. |
+| `user_guide` (`tests/user_guide_test.sh`) | The customer guide (`turbo/docs/user-guide.md`) against the code, text only: every wrapper and installer message it quotes exists, every error the wrapper prints has an entry, its flags, `VGPU_` variables, paths and exit codes are the code's, no test-only switch is named, and its distribution table is the `portability` matrix. Its first-run program is compiled and run by `portability`. |
 
 Planned:
 
@@ -60,11 +60,11 @@ Planned:
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
-| `build` | pull request (`src/`, `tests/`, `tools/`, `third_party/`, `docs/user-guide.md`, `portability.yml`), manual | Builds the wrapper and runs its unit tests, the license tests and the layer check (`ctest`). Then `tests/sanitize.sh` builds the wrapper, the license check and the signing tool with ASan and UBSan and runs the same wrapper and license tests on them. |
-| `turbo` | pull request when `turbo/`, `engine/`, `cmake/`, the scripts its jobs run or the workflow change; manual | Two jobs in parallel (`docs/ci-review.md`). `unit`, on the runner: the layer rebuilds public turbo exactly (`turbo/tools/check.sh`); builds; the host-GPU unit tests; the CPU-turbo tests; `turbo_error --force-level all` held to the documented bounds; a simple-mode regression of the engine tests that run the patched code; the write-watch tests must have had a watch; the platform probe. `standin`, in the toolchain image: one build with every shim the suites load, the write-watch probe, then every no-card stand-in suite (`scripts/ci/standin-suites.sh`), 3 at a time, a SKIP counted as a failure. No card. |
+| `build` | pull request (`src/`, `tests/`, `tools/`, `third_party/`, `turbo/docs/user-guide.md`, `portability.yml`), manual | Builds the wrapper and runs its unit tests, the license tests and the layer check (`ctest`). Then `tests/sanitize.sh` builds the wrapper, the license check and the signing tool with ASan and UBSan and runs the same wrapper and license tests on them. |
+| `turbo` | pull request when `turbo/`, `engine/`, `cmake/`, the scripts its jobs run or the workflow change; manual | Two jobs in parallel (`turbo/docs/ci-review.md`). `unit`, on the runner: the layer rebuilds public turbo exactly (`turbo/tools/check.sh`); builds; the host-GPU unit tests; the CPU-turbo tests; `turbo_error --force-level all` held to the documented bounds; a simple-mode regression of the engine tests that run the patched code; the write-watch tests must have had a watch; the platform probe. `standin`, in the toolchain image: one build with every shim the suites load, the write-watch probe, then every no-card stand-in suite (`scripts/ci/standin-suites.sh`), 3 at a time, a SKIP counted as a failure. No card. |
 | `workloads` | pull request (the layer, the engine, the build, its own scripts; not docs), manual, weekly | One job per toolchain, everything on one build: determinism, the checked-in HIP programs of ROCm 6.4, 7.0, 7.1 and 7.2 in both modes, then the Pantheon workloads in simple and turbo mode on simulated H100s, verdicts compared per workload: 8 GPUs (CUDA 13.0) on pull requests; the weekly and manual runs do 1, 2 and 8 GPUs on 13.0 and 2 GPUs on 12.0. |
 | `portability` | pull request (it, its scripts, `cmake/`, the user guide), manual, weekly | One job: builds the product once on Rocky Linux 8 (glibc 2.28), checks the symbol versions, and runs that same tarball in nine distribution images (`DISTROS`), one after another. |
-| `release` | a `v*` tag, manual (dry run by default), pull request on `scripts/release/` (always a dry run, publish skipped) | The `portability` build, packed as the customer tarball, installed and run in simple and turbo mode on two distributions, then signed and published as a release of this private repository (`docs/release.md`). |
+| `release` | a `v*` tag, manual (dry run by default), pull request on `scripts/release/` (always a dry run, publish skipped) | The `portability` build, packed as the customer tarball, installed and run in simple and turbo mode on two distributions, then signed and published as a release of this private repository (`turbo/docs/release.md`). |
 | `xvendor-text` | pull request on `xvendor/` or the engine's MUFU table, manual | Text-only checks of the cross-vendor translators. |
 | `bench-modes` | manual, weekly; never on pull requests | `scripts/bench-modes.sh`: 19 kernels in a loop, 15 whole CUDA programs (3 of this repository, 12 of HeCBench fetched at a pinned commit) and 6 whole ROCm programs (`set=hip`, checked-in binaries on a simulated MI300X), fixed work, timed in simple and in turbo (no card), one table per set (simple s, turbo s, speed-up, noise of the run) in the job summary and as an artifact. |
 
@@ -131,16 +131,16 @@ results of the runs are in the pull request that added them (#8) and in "Results
 `workloads` shows that turbo breaks nothing: its programs are time-boxed (about 5 s each), so it compares verdicts and says nothing about speed or error. Two checks give the numbers.
 
 * **Error** (`turbo` workflow, every pull request that touches the layer). `scripts/turbo-error-report.py` runs `turbo_error --force-level all` and fails when a kernel leaves
-  its bound, when a bound in the code is not the one in `docs/turbo-cpu-results.md` ("Error bounds"), or when nothing was checked. The job summary lists, per kernel,
+  its bound, when a bound in the code is not the one in `turbo/docs/turbo-cpu-results.md` ("Error bounds"), or when nothing was checked. The job summary lists, per kernel,
   the bound and the worst error measured on that runner. Measured there: the kernels, on generated inputs. Not measured: the error of a whole program.
 * **Speed** (`bench-modes` workflow, weekly and manual). `scripts/bench-modes.sh` times the 19 `bench_turbo` programs, whose work is fixed and whose result is checked
   against a tolerance, in simple and in turbo: process CPU seconds, one thread, pinned, the two modes alternating, median of 5 pairs. It fails when a program fails its
   tolerance or is more than 10% slower in turbo. The shared runners are not quiet hosts (other jobs, production services), so each run measures its own noise with a
   simple-against-simple control and prints it beside the table: trust a speed-up only well outside that figure, and do not compare two runs closely. The quiet-host
-  numbers are the ones in `docs/turbo-cpu-results.md`; they were taken without the JIT switches the two modes set, so they are not the same experiment.
+  numbers are the ones in `turbo/docs/turbo-cpu-results.md`; they were taken without the JIT switches the two modes set, so they are not the same experiment.
   The result cache is off in both modes here (a repeat of fixed work would be a lookup). The second set (`set: programs`) times 15 whole programs the same way
   (`scripts/bench-programs/programs.txt`); it fails when a program fails its own check in either mode and only reports a program that is slower in turbo.
-  Results: `docs/turbo-cpu-results.md`, "Whole programs".
+  Results: `turbo/docs/turbo-cpu-results.md`, "Whole programs".
 
 ### What is NOT covered, and whether it matters
 
@@ -149,13 +149,13 @@ results of the runs are in the pull request that added them (#8) and in "Results
   edit, and the simple-mode regression above builds exactly those tests from the patched copy. Anything else in `engine/` is byte for byte the public source
   (`turbo/tools/check.sh` proves it). Does not matter beyond the patched paths.
 * **A real GPU.** There is no card in CI, deliberately: the shared runners have none, and cards are rented by the hour. Host-GPU offload is proven by hand on
-  AWS card rigs (`docs/turbo-card-run.md`: one rig per card family, results recorded in the repository; terminate every rig after the run). The
+  AWS card rigs (`turbo/docs/turbo-card-run.md`: one rig per card family, results recorded in the repository; terminate every rig after the run). The
   procedure is the script in `turbo/card-run/`. It matters: turbo with a card is the product's headline path and no workflow guards it, so run it before every release and after a change to `turbo/files/src/runtime/host_gpu.cpp`.
-* **AMX and AVX512-FP16.** Not used, so nothing to test: both were measured on Sapphire Rapids and not built (`docs/turbo-cpu.md`, "AMX: measured, not built").
+* **AMX and AVX512-FP16.** Not used, so nothing to test: both were measured on Sapphire Rapids and not built (`turbo/docs/turbo-cpu.md`, "AMX: measured, not built").
   `test_turbo_core` holds that turbo never requests the AMX tile permission (the AWS burst runners have AMX, so the check is real there; on a kernel before 5.16 it
   prints SKIP).
 * **Workload self-checks that assume bit-exact results.** A workload that fails in turbo only because it compares floats bit for bit is a documented known difference
-  (`docs/turbo-cpu.md`), not a bug; the comparison table lists it as a turbo-only failure and the pull request names it.
+  (`turbo/docs/turbo-cpu.md`), not a bug; the comparison table lists it as a turbo-only failure and the pull request names it.
 * **Profiles other than `nvidia/h100`.** One profile is enough for the turbo code paths: the CPU kernels do not read the profile. A profile changes the
   data the engine reports (memory, identity), which the public repository tests on every profile. A real bug class that needs another profile would be a turbo
   path keyed on compute capability; none exists (the tensor rule is chosen by the instruction's architecture, which `nvidia/h100` and the public matrix cover).

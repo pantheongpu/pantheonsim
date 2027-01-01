@@ -4,7 +4,7 @@ Rig: NVIDIA A10G (sm_86, driver 620.70.10), 8 vCPU, PyTorch 2.14.1+cu130. Base: 
 
 ## 1. What did not finish
 
-`scripts/r37-fwspeed/torch37.py torch gpt` (4 layers, 512 wide, 8 x 256 tokens, AdamW) did not end in 900 s in round 37 (docs/fwspeed-r37.md, section 7), as an A10G on an A10G.
+`scripts/r37-fwspeed/torch37.py torch gpt` (4 layers, 512 wide, 8 x 256 tokens, AdamW) did not end in 900 s in round 37 (turbo/docs/fwspeed-r37.md, section 7), as an A10G on an A10G.
 
 * **As the card itself it ends on the base already**: 20.3 ms a step in 3 of 3 runs. Which change of round 37 did that was not found. It is not `VGPU_HOST_GPU_TORCHFIRST` alone: without
   it the program ends too, in 120 s (1 run). With `VGPU_HOST_GPU_DEFAULTS=0` it still does not end in 150 s (7 runs).

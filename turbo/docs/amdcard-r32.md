@@ -2,7 +2,7 @@
 
 Status (2026-12-17 05:45Z): **built, run and measured** on a rented RunPod pod (`turbo-r32-m1`, 1x AMD Instinct MI350X, gfx950,
 ROCm 7.2.4 image `rocm/dev-ubuntu-24.04:7.2.4-complete`, 27 CPUs of an EPYC 9755 by cgroup quota, $5.49/h; MI300X had no stock).
-This is the plan of `docs/amdcard-r30.md` (written for server2's RX 6800, never run) on gfx942/gfx950 hardware. Branch `r32-amdcard-run`,
+This is the plan of `turbo/docs/amdcard-r30.md` (written for server2's RX 6800, never run) on gfx942/gfx950 hardware. Branch `r32-amdcard-run`,
 scripts in `scripts/r32-amdcard/pod.sh`, raw data in `docs/r32-amdcard-data/`.
 
 ## Answer

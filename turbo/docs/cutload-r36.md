@@ -21,7 +21,7 @@ sm_86 cubins gave the same answers; the narrowing by section kind was run on 2 o
 | every dropped section but `.text.*` SHT_NULL | 200 |
 
 **First cause: an empty `.text.*` section.** The driver's error log is empty in every case. A refused cut does not break the next load on this driver (on
-sm_120 it did, docs/cutfix-r32.md).
+sm_120 it did, turbo/docs/cutfix-r32.md).
 
 Those 8 cubins hold no device functions. Over every kernel of 40 cubins, 1,422 of 1,884 cuts with SHT_NULL were still refused. `cutwhy.cpp` changed one
 record at a time, and in pairs, in 73 refused cuts (`which-record.txt`): symbols, `.debug_frame`, `.nv.info` and the section type changed nothing, and
@@ -68,7 +68,7 @@ mini-B, defaults, one kept route directory per variant, 7 runs in a row:
 mini-B, defaults, route directory off (every run a first run), 5 rounds: old 6.94 s [6.70, 6.98], new 7.11 [6.99, 7.20], new2 7.09 [7.02, 7.34], d0 7.47
 [7.30, 7.50]. **A first run is about 2.5% slower than before**, more than the A/A difference (0.3%): the router now really tries the card.
 
-moeload (7 GiB, docs/keepwalk-r36.md), defaults, one kept route directory, on an earlier build of this branch (SHT_NULL and the fallback, without the
+moeload (7 GiB, turbo/docs/keepwalk-r36.md), defaults, one kept route directory, on an earlier build of this branch (SHT_NULL and the fallback, without the
 call-graph fix, so its torch modules were loaded whole): run 1 22.2 s, runs 2-5 4.29-6.92 s with 5,777-5,786 launches on the card
 and native's output hash. There is no `old` series beside it; round 2 of an earlier `old` series took 22.7 s with 0 launches on the card.
 

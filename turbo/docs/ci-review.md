@@ -105,7 +105,7 @@ fails the job up front, with the reason, when the container has no write watch.
   `engine/**`, so a subtree pull ran no workload.
 * `xvendor-text` was manual only and did not run once in the window.
 * `release` ran only on a tag or by hand, so the pack and install scripts were first exercised at release time (2 of 5 runs failed there).
-* `build` did not trigger on `docs/user-guide.md` or `portability.yml`, which `tests/user_guide_test.sh` reads.
+* `build` did not trigger on `turbo/docs/user-guide.md` or `portability.yml`, which `tests/user_guide_test.sh` reads.
 
 ## 3. Decisions, job by job
 
@@ -139,13 +139,13 @@ Turbo per pull request: 5 jobs -> 2, 4 engine builds -> 2, about 32 -> ~24 runne
 | Job | Decision | Why | Time | Coverage |
 | --- | --- | --- | --- | --- |
 | build + 9 distro jobs | **merge** into one job: build, then each image in a loop | each distro run is 0.4 to 1.4 min (*measured*) behind a 1 min setup and a 28 to 48 min median queue; the artifact upload failed 7 of 9 failed runs | -9 setups and -9 queue hops; runner-min ~same (~25, *estimate*); wall 151 -> ~25 min + one queue (*estimate*) | same 9 images; `tests/user_guide_test.sh` reads the list from `DISTROS:` |
-| triggers | **improve**: + `cmake/**`, `CMakeLists.txt`, `docs/user-guide.md` | the glibc-2.28 pthread bug this workflow found was a cmake change | | |
+| triggers | **improve**: + `cmake/**`, `CMakeLists.txt`, `turbo/docs/user-guide.md` | the glibc-2.28 pthread bug this workflow found was a cmake change | | |
 
 ### Others
 
 | Workflow | Decision | Why |
 | --- | --- | --- |
-| build | **keep**; + triggers on `docs/user-guide.md`, `portability.yml` | 4.9 min, real failures caught (3); the burst runner without cmake is a runner fix, not a workflow one |
+| build | **keep**; + triggers on `turbo/docs/user-guide.md`, `portability.yml` | 4.9 min, real failures caught (3); the burst runner without cmake is a runner fix, not a workflow one |
 | release | **improve**: dry run on pull requests touching `scripts/release/**`, `build-baseline.sh` or the workflow; publish job skipped on PRs | the release path was first exercised at release time |
 | bench-modes | **keep** weekly/manual; artifact retention 90 -> 30 days | a timing on shared runners is not a gate; 2 of its 3 failures were the artifact quota |
 | xvendor-text | **improve**: run on PRs touching `xvendor/**` or the engine's MUFU table | seconds long, never ran |

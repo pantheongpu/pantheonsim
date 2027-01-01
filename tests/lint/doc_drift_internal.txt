@@ -27,3 +27,8 @@ VGPU_PS1 | set by vgpu shell for the rc file it writes, to carry the prompt; not
 --offload-arch | hipcc's flag, shown in an example of compiling for the simulated card
 --stage2 | vgpu shell re-executing itself inside the namespaces it made; not for users
 --rcfile | bash's flag, which vgpu shell passes to the shell it starts
+#
+# Host-GPU mode (Turbo), development aids.
+VGPU_HOSTGPU_CAPTURE_MAX | a development capture of the first launches of each kernel for the host-GPU work (src/runtime/runtime.cpp); not a user setting
+VGPU_HOSTGPU_CAPTURE_MAXBYTES | the size limit of the same development capture
+VGPU_HOSTGPU_CAPTURE_STOP | ends the run after the same development capture

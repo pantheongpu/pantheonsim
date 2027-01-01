@@ -94,7 +94,7 @@ default's at 1.342 s; route3 chose the default anyway (section 3).
 
 ## 3. Why the clang program settled on the default
 
-route3's rule 4 (round 29, docs/router3-r29.md; `r3::choose_steady` and `r3::ratio` in `host_gpu_r29_router3.hpp`): a program whose steady part
+route3's rule 4 (round 29, turbo/docs/router3-r29.md; `r3::choose_steady` and `r3::ratio` in `host_gpu_r29_router3.hpp`): a program whose steady part
 (busy time from the first checkpoint where the tracked allocations reached 95% of their peak, less one-time costs) is under 10% of its whole run
 in every priced run is "mostly its load", and is judged by the steady part. It was made for real Ergo: ~370 s of weights on every policy, then two
 token groups.

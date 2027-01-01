@@ -2,9 +2,9 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Why: after patches 0031 and 0040 (`docs/ergo-ptxjit.md`, `docs/ergo-ptxpre.md`) the largest kernels left in the interpreter on Ollama
+Why: after patches 0031 and 0040 (`turbo/docs/ergo-ptxjit.md`, `turbo/docs/ergo-ptxpre.md`) the largest kernels left in the interpreter on Ollama
 are llama.cpp's flash-attention kernels: in prefill `flash_attn_ext_f16` and `flash_attn_stream_k_fixup` are 44.5% (granite3.1-moe:1b),
-51.0% (smollm2:latest) and 60.2% (smollm2:135m) of the warp instructions still interpreted (`docs/ergo-ptxpre.md`, "What is left"), and in
+51.0% (smollm2:latest) and 60.2% (smollm2:135m) of the warp instructions still interpreted (`turbo/docs/ergo-ptxpre.md`, "What is left"), and in
 decode the one-column `flash_attn_ext_vec` runs on every layer of every token of the two smollm2 models. This page takes them out of the
 interpreter in two parts on one branch: first the decode kernel and its combine step, then the stream-k fixup and the 64-column mma
 kernel of the prefill. Patch `turbo/patches/0049-flash-attn.patch`, code `turbo/files/include/vgpu/exec/ptx_host_kernels_flash.inc`, test
@@ -112,7 +112,7 @@ f16-rounded steps of 16), both consistent** (every pair is two neighbours and ev
 interpreter's mma is turbo's (`tc86::turbo_cpu()`): a `VGPU_TC_EXACT` the user set keeps the card's model and the launch in the
 interpreter, even with `=force`.
 
-Engine files touched (hunks of a few lines, `docs/upstream-sync.md`): `src/exec/interpreter.cpp` (one include after 0046's, `ptxfa::try_launch`
+Engine files touched (hunks of a few lines, `turbo/docs/upstream-sync.md`): `src/exec/interpreter.cpp` (one include after 0046's, `ptxfa::try_launch`
 after `ptxf8::try_launch` in `launch_grid`, `ptxfa::verify_pending` after `ptxf8::verify_pending` in `launch`) and `CMakeLists.txt` (the
 `test_turbo_flash_on` twin). CI: `.github/workflows/turbo.yml`, "CPU turbo tests" (target and `ctest -R`).
 
@@ -189,7 +189,7 @@ A/A control (the same build and settings as `turbo-after`); `turbo-after-off` is
   no change** (6.17): its decode attention is `flash_attn_ext_f16<64, 64, 4, 2>` with 0039's fixup, not covered. **smollm2:135m: 0.434 to
   0.441 (2%)**: its decode is dominated by `mul_mat_vec_f<half, half, 1, 160>` (F16 feed-forward products, no host path).
 * granite's turbo text at 8 threads differs between runs in every variant, before and after alike (2 distinct texts in 5 runs): the thread
-  dependence of Ollama's `topk_moe` launch (`docs/simple-thread-determinism.md`), fixed in the public engine on branch `topk-moe-order`,
+  dependence of Ollama's `topk_moe` launch (`turbo/docs/simple-thread-determinism.md`), fixed in the public engine on branch `topk-moe-order`,
   not yet in this tree's `engine/`.
 
 Flash attention's share of the warp instructions of a whole proof request set (the one-thread base-turbo run with counters on, so every

@@ -80,7 +80,7 @@ row's main number, are within 1% of base on all three rows. (How often read_wmap
 ### Texts
 
 Same text as base on every row. Ollama first-run texts: one text per variant on every model, native's on gemma, llama and qwen; on gpt-oss the
-first-run text differs from native's on base too (as in docs/ollbig-r30.md), and dflt's is base's. Warm decode texts: llama, qwen, gpt-oss 7/7 native's
+first-run text differs from native's on base too (as in turbo/docs/ollbig-r30.md), and dflt's is base's. Warm decode texts: llama, qwen, gpt-oss 7/7 native's
 on every variant. gemma4's 256-token warm decode varies run to run on both arms: native's text in 4/7 runs of base, 2/7 of dflt, 5/7 of dflt2 (the
 A/A), 6/7 of baselat, 7/7 of dlat. The spread between dflt and dflt2 (same build, same settings) is as large as any difference between arms, so it is
 not the switch. Mini rows: the same ids as native on every variant, and the same verify error as base.

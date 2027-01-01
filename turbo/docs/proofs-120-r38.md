@@ -1,7 +1,7 @@
 # What round 37 left open on an sm_120 card (round 38 part E2)
 
 Rig: AWS g7e, RTX PRO 6000 Blackwell Server Edition (96 GB), 16 vCPUs, programs on 8 of them, driver 620.70.10, PyTorch 2.14.1 with CUDA 13.0, 2026-12-28, nothing else on it. The card's own profile. Base: 53f9e0177 (the turbo code of
-79220eba4). "Older head": 7c6f8765b. Background: `docs/headproof-120-r37.md`. Scripts: `scripts/r38-proofs-120/`. Numbers: `docs/proofs-120-r38-data/`.
+79220eba4). "Older head": 7c6f8765b. Background: `turbo/docs/headproof-120-r37.md`. Scripts: `scripts/r38-proofs-120/`. Numbers: `docs/proofs-120-r38-data/`.
 
 | question | answer |
 |---|---|
@@ -45,11 +45,11 @@ Run 3 differs in all four: it is the router's trial of the CPU plan, with 18 or 
 ## 3. The queues
 
 The engine says what it asked the driver for (`VGPU_HOST_GPU_LOG=1`): 2 in PyTorch programs, with a convolution or without, 1 with `QUEUES=1` and on the older head. A plain CUDA program gets 1, with `--preload` and without. A bare Python under
-`--preload` gets 2 although it never loads cuDNN: `--preload` brings in all of the simulator's libraries when the program names none, its cuDNN too. By `docs/queues-r36.md` that costs a process 17 ms on an A10G; it was left as it is.
+`--preload` gets 2 although it never loads cuDNN: `--preload` brings in all of the simulator's libraries when the program names none, its cuDNN too. By `turbo/docs/queues-r36.md` that costs a process 17 ms on an A10G; it was left as it is.
 
 ## 4. The trim guard
 
-**The card test** (`crash.sh`: images made wrong on purpose, `docs/cutguard-r36.md` section 2) passes on the base with the switch set, and on both later trees. Without the guard the program dies of SIGSEGV; with it the output is the good run's, and the next run starts no
+**The card test** (`crash.sh`: images made wrong on purpose, `turbo/docs/cutguard-r36.md` section 2) passes on the base with the switch set, and on both later trees. Without the guard the program dies of SIGSEGV; with it the output is the good run's, and the next run starts no
 helper.
 
 **Cost**, seconds of a first run from empty caches, 5 series, median [min, max]; `CUTGUARD` as a default (19730ceb7) against the base:

@@ -2,9 +2,9 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Round 11 (`docs/ergo-proxy-a10g.md`) found that turbo with a real A10G decodes the mini-Ergo proxies 3 to 5 times slower than simple mode, while prefill
+Round 11 (`turbo/docs/ergo-proxy-a10g.md`) found that turbo with a real A10G decodes the mini-Ergo proxies 3 to 5 times slower than simple mode, while prefill
 gains up to 2.9x. This round finds why, adds a size/cost policy as numbered patch `turbo/patches/0020-offload-policy.patch` (nothing in `engine/` is
-edited), and measures it on the same rig type. **The proxies are not Ergo** (`docs/ergo-proxy.md`). Raw data: `docs/ergo-proxy-offload-data/`.
+edited), and measures it on the same rig type. **The proxies are not Ergo** (`turbo/docs/ergo-proxy.md`). Raw data: `docs/ergo-proxy-offload-data/`.
 Scripts: `scripts/ergo-proxy/` (`r12_mini.py`, `r12_ollama.py`, `r12_table.py`, `r12_logits_diff.py`, `r12_mixed.cu`).
 
 ## 1. The rule before this round
@@ -117,7 +117,7 @@ Variants: `simple`; `turbo_r11` (the round-11 build, no policy); `policy` (this 
   card pays: with the policy the heavy launches still run on the card (0.118 s against the simulator's 1.157 s) and the tiny ones stay in the simulator (0.021 s
   against 0.055 s when each went to the card). Checksums equal in all three.
 * **In none of the proxies did the card pay.** With the policy 0 launches reach it in mini-Ergo A, B and the large config. The prefill gain over simple that
-  remains is turbo's CPU arithmetic (`docs/turbo-cpu.md`), which the card-less runs also have; round 11's "prefill gains from the card" was not the card.
+  remains is turbo's CPU arithmetic (`turbo/docs/turbo-cpu.md`), which the card-less runs also have; round 11's "prefill gains from the card" was not the card.
   Ollama: the runner's counters are lost when it is killed (as in round 11), so whether any Ollama kernel reached the card is still **not shown**.
 * granite text: simple 5 of 5 and round-11 turbo 5 of 5 gave "Once upon a time, in the vast and mystical realm of Eldoria"; with the policy 3 of 5 did, the
   others gave two different openings. Granite's expert logits are near ties, and the policy changes which arithmetic runs (below); one sample per run does

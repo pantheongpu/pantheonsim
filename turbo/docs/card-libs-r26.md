@@ -357,5 +357,5 @@ It also touches:
 
 * `.github/workflows/turbo.yml` (the test)
 * `turbo/README.md` (the 0061 row)
-* `docs/upstream-sync.md`
+* `turbo/docs/upstream-sync.md`
 

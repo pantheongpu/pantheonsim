@@ -86,4 +86,4 @@ between 1,000 and 2,000 modules is there before the patch too and comes once. 12
 - `run_host_gpu_r36_modkey_stub.sh` (the "modkey" stand-in suite, no card): 150 modules must give the card 150 images, and unload at least 64.
 - `run_host_gpu_r36_modkey_card.sh`: the table at the top. Run by hand on a rig.
 
-Not tested: AMD cards, several devices, the helper process. With it, XLA's errors 1 and 700 no longer come (docs/frameworks-r36.md).
+Not tested: AMD cards, several devices, the helper process. With it, XLA's errors 1 and 700 no longer come (turbo/docs/frameworks-r36.md).

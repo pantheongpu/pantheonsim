@@ -1,6 +1,6 @@
 # Round 37 part R: what the engine pull left behind
 
-Branch `r37-leftovers`, off `origin/r37-pr` with part E's pull (`docs/engine-r37.md`). Text work on the laptop only. **Nothing was compiled, configured
+Branch `r37-leftovers`, off `origin/r37-pr` with part E's pull (`turbo/docs/engine-r37.md`). Text work on the laptop only. **Nothing was compiled, configured
 with cmake or run as a test.** Section 4 says what is still unproven.
 
 ## 1. Stale references
@@ -14,11 +14,11 @@ layer puts back, searched as a full path, as the tail of a path, as a directory 
 | `turbo/files/docs/perf-design/07-host-gpu.md` (two places) | `docs/ci-card-check.md` moved | `docs/ci/ci-card-check.md` |
 | `turbo/files/docs/perf-design/08-host-gpu-opt-in-scope.md` | raw data in `data/check/`, deleted | says so, with the `git show` that finds it in the public history |
 | `scripts/r36-issue4/b64.py` | reads `docs/perf-design/data/sp54/progs2.txt`, deleted | the 10 rows it uses are in `scripts/r36-issue4/progs2.txt`, read from beside the script |
-| `docs/turbo-enterprise-features.md`, `docs/upstream-sync.md` | name `engine/docs/design/local-card-oracle*.md` and `host-gpu-mode.md`, gone since the pull of 2026-12-04 | say so, with the commit that still has them |
+| `turbo/docs/turbo-enterprise-features.md`, `turbo/docs/upstream-sync.md` | name `engine/docs/design/local-card-oracle*.md` and `host-gpu-mode.md`, gone since the pull of 2026-12-04 | say so, with the commit that still has them |
 
 `scripts/vgpu-run.sh`, also deleted by public, is named nowhere. Two files under `turbo/files/` are in `turbo/manifest.sha256`; their hashes were updated.
 
-`docs/turbo/removed-public-text.md` keeps public text as it was, relative links included, so those links do not resolve from there. Left alone.
+`turbo/docs/turbo/removed-public-text.md` keeps public text as it was, relative links included, so those links do not resolve from there. Left alone.
 
 ## 2. The turbo tests in the engine's CI profile
 

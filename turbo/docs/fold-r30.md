@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Branch `r30-fold`, off `origin/r29-fold` (the round 29 fold, merged again as it moved: last d1030163, its interim `docs/fold-r29.md`; it has not moved since). The finished round 30 parts are merged in
+Branch `r30-fold`, off `origin/r29-fold` (the round 29 fold, merged again as it moved: last d1030163, its interim `turbo/docs/fold-r29.md`; it has not moved since). The finished round 30 parts are merged in
 patch order. The new defaults are set in 0090's list. No pull request was opened from here: main puts this branch into PR #28. Scripts:
 `scripts/r30-fold/`. Data: `docs/fold-r30-data/`. Every number below was measured in this round on the rig named; none is compared with a
 number from another rig or round.
@@ -19,11 +19,11 @@ number from another rig or round.
 | 0107 | H firstfwd | r30-firstfwd 5ba6b7f7 | `VGPU_HOST_GPU_FIRSTFWD` | **on** |
 | 0108 | I moe35 | r30-moe35 3c6813b9 | `VGPU_HOST_GPU_LIBS_SAME`; `VGPU_HOST_GPU_SIM_NAMES` (diagnostic) | off |
 | 0109 | J cpuamx | r30-cpuamx a6e18ead | `VGPU_TURBO_AMX`, `VGPU_TURBO_NN_ROWS` | off |
-| (none) | C autograph | r30-autograph aa5bedff | none: the decides measurement says it cannot pay (`docs/autograph-r30.md`) | - |
-| (none) | D atomics | r30-atomics 340abf9d | none: the brief's premise no longer holds (`docs/atomics-r30.md`) | - |
+| (none) | C autograph | r30-autograph aa5bedff | none: the decides measurement says it cannot pay (`turbo/docs/autograph-r30.md`) | - |
+| (none) | D atomics | r30-atomics 340abf9d | none: the brief's premise no longer holds (`turbo/docs/atomics-r30.md`) | - |
 
-Each part's own document has its A/B, its proofs and its recommendation: `docs/launch-r30.md`, `docs/ollbig-r30.md`, `docs/load-r30.md`, `docs/router-r30.md`, `docs/torchk-r30.md`, `docs/firstfwd-r30.md`,
-`docs/moe35-r30.md`, `docs/cpuamx-r30.md`, `docs/autograph-r30.md`, `docs/atomics-r30.md`.
+Each part's own document has its A/B, its proofs and its recommendation: `turbo/docs/launch-r30.md`, `turbo/docs/ollbig-r30.md`, `turbo/docs/load-r30.md`, `turbo/docs/router-r30.md`, `turbo/docs/torchk-r30.md`, `turbo/docs/firstfwd-r30.md`,
+`turbo/docs/moe35-r30.md`, `turbo/docs/cpuamx-r30.md`, `turbo/docs/autograph-r30.md`, `turbo/docs/atomics-r30.md`.
 
 How it was merged (git and text only on the laptop; `turbo/tools/apply.sh` and `check.sh` after each merge, 615 files every time):
 - **Workflow** (`.github/workflows/turbo.yml`): every part branched before the round 29 CI redesign (ci-turbo, 0cba0d48), so every part's
@@ -62,7 +62,7 @@ How it was merged (git and text only on the laptop; `turbo/tools/apply.sh` and `
   scored the card 3.693 from 54 card launches (section 4.3). Unit test `a_cold_score_from_few_units_leaves_the_policy_to_a_trial`
   (test_turbo_router_r30): the same record with a trusted score keeps the default policy, with the score from 54 units it trials the card,
   and a score from 30,018 units still rules the policy out.
-- The round 29 fold's later heads were merged as they came: 0cba0d48 (the CI redesign) at the start, d1030163 (`docs/fold-r29.md`, interim) after part A.
+- The round 29 fold's later heads were merged as they came: 0cba0d48 (the CI redesign) at the start, d1030163 (`turbo/docs/fold-r29.md`, interim) after part A.
 
 ## 2. Defaults (nothing set)
 

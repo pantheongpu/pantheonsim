@@ -1,6 +1,6 @@
 # Round 36 part D4: training 27 to 59 times slower than native, and the fix (patch 0167, VGPU_HOST_GPU_TRAIN)
 
-Part R saw eager resnet18 training at 268-270 ms a step under turbo against 9.6-9.7 ms native (docs/resnet-r36.md) and did not profile it. This part did.
+Part R saw eager resnet18 training at 268-270 ms a step under turbo against 9.6-9.7 ms native (turbo/docs/resnet-r36.md) and did not profile it. This part did.
 
 **One missing call explains it: batch normalization's backward pass had no card path.** `VGPU_HOST_GPU_TRAIN=1` adds it, and also keeps cuDNN plans for
 backward convolutions. A step then takes 1.04 to 1.19 times native's. The switch is off unless set; I recommend turning it on by default (section 6).

@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Why: after patch 0031 (`docs/ergo-ptxjit.md`) the kernels the PTX interpreter still ran in an Ollama `granite3.1-moe:1b` decode step were, by warp
+Why: after patch 0031 (`turbo/docs/ergo-ptxjit.md`) the kernels the PTX interpreter still ran in an Ollama `granite3.1-moe:1b` decode step were, by warp
 instructions, `flash_attn_stream_k_fixup<64, 4, 2>` 39%, `flash_attn_ext_f16<64, 64, 4, 2>` 23%, `mul_mat_vec_f<float, float, 1, 256>` 8.7% and
 `quantize_q8_1` 8.5%. This page runs three of them as host code with the interpreter's result bytes, makes recognising a kernel tolerant of the names a
 rebuild changes (and nothing else), and finds and fixes why 0031 did nothing under the `vgpu-enterprise` wrapper. Patch
@@ -44,7 +44,7 @@ The rule (the same as part 4's, `r19-llamapre`): `VGPU_MEMO` keeps the interpret
 launch and stores nothing (`memo.cpp`: "vmm-or-shared-memory"), so no cache entry can carry a taken launch's missing counters into a later run. It is a
 separate commit on branch `r19-memo-0031` (`aeee56d2`, off `48eb98f2`: `ptx_host_kernels.inc`, a test in `test_turbo_ptx_kernels.cpp` that runs the kernel with
 `VGPU_MEMO=1` on ordinary memory, where it stays, and with a device reservation, where it is taken with the same bytes, and the limits line of
-`docs/ergo-ptxjit.md`), carried into this branch as `83f83719`. 0039's diagnostics are 0031's (`test_turbo_ptx_dec` checks the same two cases).
+`turbo/docs/ergo-ptxjit.md`), carried into this branch as `83f83719`. 0039's diagnostics are 0031's (`test_turbo_ptx_dec` checks the same two cases).
 
 ## What patch 0039 does (turbo only)
 
@@ -196,5 +196,5 @@ derived from round 17's counts, not counted again.
 - **Host-GPU mode** (0029, `VGPU_HOST_GPU`) was not run with this patch.
 - AVX-512 is not used; the AVX2 path ran on this rig, the scalar path only in the unit test (`_on_scalar`). Arm hosts: not built.
 - Only the simulated `nvidia/a10g`, three models and short requests. Timings are from one rig.
-- At more than one thread the base tree does not repeat its own bits (`docs/ergo-ptx.md`), so the text proof is at one thread and the 14-thread proof
+- At more than one thread the base tree does not repeat its own bits (`turbo/docs/ergo-ptx.md`), so the text proof is at one thread and the 14-thread proof
   is check mode.

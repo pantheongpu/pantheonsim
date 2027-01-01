@@ -18,7 +18,7 @@ default are recorded here as it is folded.
 ## Fold decision: part E, the public engine at 8eb0f6e4
 
 Folded. `engine/` moves from 4321d945 to public 8eb0f6e4 (30 commits, the AMD exit fix of pantheonsim#842 included); details in
-`docs/engine-r37.md`. Seven patches were re-fitted (0001, 0010, 0021, 0026, 0034, 0036, 0037); the other 149 are unchanged.
+`turbo/docs/engine-r37.md`. Seven patches were re-fitted (0001, 0010, 0021, 0026, 0034, 0036, 0037); the other 149 are unchanged.
 
 Two changes of meaning came with it:
 - 0001: public's count of NVLink peer traffic is now also made on turbo's card-gate branch, which returned before it.
@@ -38,7 +38,7 @@ against the old engine, and the AMD exit time (#42).
 
 ## Fold decision: part R, leftovers of the engine pull
 
-Folded (patch 0210, `docs/leftovers-r37.md`). Four stale references fixed, `scripts/r36-issue4/b64.py` reads its 10 rows from beside
+Folded (patch 0210, `turbo/docs/leftovers-r37.md`). Four stale references fixed, `scripts/r36-issue4/b64.py` reads its 10 rows from beside
 itself, and the layer's 220 tests have rows in `turbo/files/tests/ci/test-profile-turbo.tsv`, which patch 0210 makes the engine's reader
 take as well. turbo-lint now fails when a turbo test has no row; `python3 -I scripts/ci/turbo-test-profile.py` writes the file again and is
 run after every fold that adds a test. Nothing was built for this part. Not added to CI yet: the check of the list against ctest's own
@@ -46,20 +46,20 @@ run after every fold that adds a test. Nothing was built for this part. Not adde
 
 ## Fold decision: the engine pull is proven (part H, job 1)
 
-`docs/engineproof-r37.md`. Old = main 9b78cfb09, new = 40a79acae, both built from empty on an A10G rig: unit tests 207 of 207 on both,
+`turbo/docs/engineproof-r37.md`. Old = main 9b78cfb09, new = 40a79acae, both built from empty on an A10G rig: unit tests 207 of 207 on both,
 stand-in suites 21 of 21 on both, the 140 files 0 different (unset and DEFAULTS=0). Process exit on a simulated MI300X with turbo on
 (#42), median of 5: 1.229 s -> 0.465 s (one product), 1.604 s -> 0.844 s (a small training loop).
 
 The 140 files do not reach what public changed on purpose, so 27 to 30 PyTorch library results a card were compared too: H100 and A10G
 none differ; L4 and L40S 1 of 30 (a TF32 product on the profiles' new threshold); MI300X 17 of 27 and MI350X 21 of 27 (19 in turbo).
-The AMD changes are wider than `docs/engine-r37.md` says: public #834 changes most f16, bf16 and f32 products on MI300X as well. This
+The AMD changes are wider than `turbo/docs/engine-r37.md` says: public #834 changes most f16, bf16 and f32 products on MI300X as well. This
 belongs in the release notes. Not tested: FP8 attention on H100, the new cuBLASLt refusals, the cuBLAS orders, NVLink counts on a real card.
 
 Coverage gap found: before this round nothing in CI ran a real card under another architecture's profile (see part D below).
 
 ## Fold decision: patch 0199, kernels shaped by the simulated architecture stay off a card of another one (part D)
 
-Folded, no switch: a correctness fix for the defaults. `docs/torchfirst-a10g-r37.md`.
+Folded, no switch: a correctness fix for the defaults. `turbo/docs/torchfirst-a10g-r37.md`.
 
 The fault, on main since 6b270fbe6 (2026-11-18, when turbo first gave the card its own image; every round since; no public release has
 it): when a real card runs under another architecture's profile, a kernel whose host side sizes its work for the simulated architecture
@@ -110,7 +110,7 @@ or the simpler form), still being decided on short programs. With the first deco
 
 ## Fold decision: patch 0207, reading the environment is safe while the program changes it (part M)
 
-Folded, no switch. `docs/setenv-r37.md`. glibc's getenv takes no lock; when a program calls setenv with a new name on another thread
+Folded, no switch. `turbo/docs/setenv-r37.md`. glibc's getenv takes no lock; when a program calls setenv with a new name on another thread
 the array of variables is reallocated and the engine's and turbo's own getenv calls and environ walks read freed memory. On main a
 PyTorch program doing so died in 7 to 17 of 60 runs by mode (36 of 37 stacks in the engine or turbo); with 0207 0 to 3 of 120, and
 all 5 remaining crashes are PyTorch's own getenv, as on a real GPU without the simulator. A CUDA program without PyTorch: 28 of 60 -> 0
@@ -145,7 +145,7 @@ fold: CI is its first build. Plain mini-h2048 after an empty compile cache still
 
 ## Fold decision: patch 0208, a card library's own libraries are NVIDIA's, not the simulator's (part N)
 
-Folded, no switch: a correctness fix like 0195. `docs/libresolve-r37.md`. On main, three cases where a library loaded on the card side
+Folded, no switch: a correctness fix like 0195. `turbo/docs/libresolve-r37.md`. On main, three cases where a library loaded on the card side
 found the simulator's copy of a library it asks for: cuDNN 9.24 (PyTorch cu130) asking for libcublasLt.so.13 with CUDA_HOME at a CUDA
 12 toolkit, the program aborts, 3 of 3; cuDNN 9.28 (PyTorch cu129) asking for libnvrtc.so.12, its compiled engines dropped, values
 right; cuSOLVER of CUDA 13 asking for cuBLAS, refused on the card and solved on the host, values right. With 0208 turbo loads
@@ -190,7 +190,7 @@ suites 23 of 23 with none skipped, and the 140 files 0 different against b142d47
 
 ## Fold decision: real AMD card verification (part U, r37-amdverify 3a2709ea2)
 
-Folded: the write-up (`docs/amdverify-r37.md`), its data and scripts. The two fixes were folded earlier (07780593a).
+Folded: the write-up (`turbo/docs/amdverify-r37.md`), its data and scripts. The two fixes were folded earlier (07780593a).
 Everything is from one MI350X (gfx950, ROCm 7.2.4); nothing was checked on an MI300X (gfx942).
 
 - Card path: after the fixes 660 of 660 timed runs pass; checked products differ from the card in 0 words.
@@ -225,7 +225,7 @@ Not tested: LAUNCHPATH with CARDMEM (part C's tree), models over 24 GB, other ca
 
 ## Fold decision: 512-bit kernel on Zen 5 (part T, issue 40, r37-zen5 abe3c4fa9)
 
-Folded: `docs/zen5-r37.md` and its data only. No code change; the 512-bit default stays on Zen 5 and patch number 0213 is unused.
+Folded: `turbo/docs/zen5-r37.md` and its data only. No code change; the 512-bit default stays on Zen 5 and patch number 0213 is unused.
 AWS c8a.4xlarge (EPYC 9R45, family 26, SMT off). AVX2 time over 512-bit time, geometric mean of the 10 programs: 1.077 at 1 thread
 (1.080 in a repeat 83 minutes later), 1.051 at default threads over 41 runs, 1.065 with larger inputs; Sapphire Rapids was 1.115.
 No program is slower beyond the noise. Digests, counters and exit status are equal between the kernels for all 10 programs.
@@ -283,7 +283,7 @@ cardmem suite 3 of 3, the 140 files 0 different unset and with `VGPU_HOST_GPU_DE
 tree): the same, plus the cardmem suite 10 of 10 and the stub suite 3 of 3 on an A10G. NOT built together with patch 0214 (AMD,
 off by default) and the later docs before this fold.
 
-Added after the fold: part B's write-up (`docs/cardmem-120-r37.md`), and the proof of the tree with part V's AMD patch
+Added after the fold: part B's write-up (`turbo/docs/cardmem-120-r37.md`), and the proof of the tree with part V's AMD patch
 (3af2f749d, the same `turbo/` as r37-pr 49c911344; RTX PRO 6000 rig): unit tests 211 of 211, stand-in suites 23 of 23, the 140
 files 0 different with nothing set. Part K's proofs of 0205 alone (ddadba575 against 07780593a, A10G): 210 of 210, 23 of 23,
 140 files 0 different both ways; refused-kernel run 25.7 and 24.7 s. 0197 (test only) steadies the `stub` suite's timing steps:
@@ -304,7 +304,7 @@ is fixed for cuBLAS gemm, gemv and trsm, cuBLASLt and cuFFT: 0 of 40.
 Proofs on exactly 8a7fba991 (r37-pr e783139b3 plus the patch, A10G rig, built from empty): unit tests 212 of 212, stand-in
 suites 24 of 24, the 140 files 0 different unset and with `VGPU_HOST_GPU_DEFAULTS=0`. With both names on (355bfd44c): 211 of 211,
 24 of 24, 0 different both ways. NOT built together with 0205 and CARDMEM's "lazy" part before this fold.
-`docs/spmv-r37.md` at this commit still says both names are defaults; a correction follows with the RTX PRO 6000 results.
+`turbo/docs/spmv-r37.md` at this commit still says both names are defaults; a correction follows with the RTX PRO 6000 results.
 
 ## Fold decision: the cold run left on the CPU (patch 0203) and a dead run stored as a price (patch 0211), part I, r37-coldrun 30084c006
 
@@ -332,7 +332,7 @@ from empty: unit tests 214 of 214 and stand-in suites 25 of 25 on the A10G; the 
 `VGPU_HOST_GPU_DEFAULTS=0` on the RTX PRO 6000 against 49c911344. 49c911344 itself on the A10G: 211 of 211, 23 of 23, 140 files 0
 different both ways. On the card with nothing set (A10G, 5 runs each): mini-B settles at 7.5 s (native 7.0 to 7.1), native's
 tokens 5 of 5; mini-h2048 at 6.4 to 6.5 s (native 6.3), native's tokens in the settled runs. Part K's write-up is
-`docs/helpkeep-r37.md`; HELPKEEP and LAUNCHREP stay off (what HELPKEEP gained was the defect 0205 fixes).
+`turbo/docs/helpkeep-r37.md`; HELPKEEP and LAUNCHREP stay off (what HELPKEEP gained was the defect 0205 fixes).
 
 ## Fold decision: CARDMEM and ROUTE_FIRSTUSE become defaults beside LAUNCHPATH (part C, r37-settle-def aa7566ccd)
 
@@ -482,7 +482,7 @@ r37-pr gained after 07ca6ea87 (0204, TORCHFIRST default, merge sort) before this
 ## Fold decision: JAX, TensorFlow and CuPy speed under FRAMEWORKS=1 (part G, r37-fwspeed 7393f73ce, patch 0201)
 
 Folded as built, OFF: everything sits behind `VGPU_HOST_GPU_FWSPEED`, which acts only under `VGPU_HOST_GPU_FRAMEWORKS=1`, and
-FRAMEWORKS stays off by default (PyTorch rows incomplete; no card of another architecture). Write-up: docs/fwspeed-r37.md.
+FRAMEWORKS stays off by default (PyTorch rows incomplete; no card of another architecture). Write-up: turbo/docs/fwspeed-r37.md.
 
 A10G, FRAMEWORKS=1, third of 3 runs, native / turbo ms a step, on b339459a8: JAX MLP with native's saved autotuner picks
 1.655 / 1.702; TF MLP 3.522 / 3.527; CuPy mix 6.217 / 7.224; all 18 runs with native's bits, no launch in the simulator. Earlier
@@ -503,7 +503,7 @@ PyTorch rows, the convolution nets and transformers.
 
 UNBACK (card memory released when the program frees it) is now in both default lists, the seventh default of the round, and
 `VGPU_HOST_GPU_QUEUES` defaults to `auto` (two driver queues when the convolution fix is active). CUTGUARD stays built and off:
-it never acts on an A10G and needs an sm_100+ card before it can be a default. Write-up: docs/queues-r37.md.
+it never acts on an A10G and needs an sm_100+ card before it can be a default. Write-up: turbo/docs/queues-r37.md.
 
 A10G, 95323f374 against r37-pr ac803c8a3: convnext_tiny training 77.07 ms a step [77.01, 77.13] against 80.84 (native 75.20);
 mini-B 44.17 and 44.09 ms a token (A/A) against 43.81, no change shown, native's tokens in 9 of 9; the 128 MiB allocate/free loop

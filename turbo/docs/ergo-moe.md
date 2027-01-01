@@ -2,7 +2,7 @@
 
 Branch `r13-moe`, patch `turbo/patches/0021-cublas-gemv.patch`, kernel `turbo/files/include/vgpu/simd/turbo_gemv.hpp`, test `turbo/files/tests/unit/test_turbo_gemv.cpp`.
 Program: `scripts/bench-programs/moe_ergo.cu`. Drivers: `scripts/r13/moe_ab.py` (alternating-pair timing), `scripts/r13/moe_prove.sh` (same-bits check). Raw data: `docs/data/r13-moe/`.
-Context: Ergo (`docs/ergo-proxy.md` on branch `r9-ergo-proxy`): 64 layers, hidden 8192, 256 routed experts with sigmoid top-8 and one shared expert, SwiGLU experts.
+Context: Ergo (`turbo/docs/ergo-proxy.md` on branch `r9-ergo-proxy`): 64 layers, hidden 8192, 256 routed experts with sigmoid top-8 and one shared expert, SwiGLU experts.
 
 ## What was asked, what was found
 

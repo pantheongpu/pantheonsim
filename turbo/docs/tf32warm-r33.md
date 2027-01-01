@@ -1,6 +1,6 @@
 # Round 33 part C (patch 0123): a narrower TF32 rule, and a pre-warm for the exact one
 
-Branch `r33-tf32warm` off origin/main 1683816d (round 32 merged). Question (ROUND33.md, part C): docs/tf32default-r32.md section 4 left an
+Branch `r33-tf32warm` off origin/main 1683816d (round 32 merged). Question (ROUND33.md, part C): turbo/docs/tf32default-r32.md section 4 left an
 open item. `VGPU_HOST_GPU_LIBS_SAME_TF32` (0114) gives qwen3.5:35b-a3b native's text, but it costs granite3.1-moe:1b about +60 ms on every
 request and costs 3-10 s on a series' first run. Can a narrower rule keep the 35b bit for bit native and remove that cost? The narrower rule
 keeps "no minimum work, no measured rule", but lets a TF32 product take the old way while the driver starts and the library warms. The

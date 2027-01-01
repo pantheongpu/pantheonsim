@@ -102,7 +102,7 @@ Identical to round 33's MI350X table:
 * rbgemm512 / 1024 / 2048 / 4096: max_rel 1.45e-5 / 2.1e-4 / 2.9e-6 / 1.4e-6.
 * softmax 0, kernel_sums 2.9e-7, gelu_tanh 6.5e-4, rope_fast 0.0255.
 
-These come from the simulator's MFMA and transcendental rounding (docs/mi300x-r32.md 3b), not from the card path. Every run of every row printed PASS. Each
+These come from the simulator's MFMA and transcendental rounding (turbo/docs/mi300x-r32.md 3b), not from the card path. Every run of every row printed PASS. Each
 program's line is the same under amd_wt and amd_def, and under amd_gate0 and amd_gate wherever both ran on the same side. rocBLAS's `worst_rel`
 differs between card and simulator, as it did in round 33.
 

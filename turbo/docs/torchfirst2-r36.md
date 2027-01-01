@@ -1,6 +1,6 @@
 # TORCHFIRST knows the card's architecture (round 36, part T7)
 
-`VGPU_HOST_GPU_TORCHFIRST=1`, patch `turbo/patches/0183-torchfirst2.patch` on top of 0176 (`docs/torchfirst-r36.md`). Same switch, still off unless set.
+`VGPU_HOST_GPU_TORCHFIRST=1`, patch `turbo/patches/0183-torchfirst2.patch` on top of 0176 (`turbo/docs/torchfirst-r36.md`). Same switch, still off unless set.
 Rig: one RTX PRO 6000 (sm_120), 16 vCPU, driver 620.70.10, torch with CUDA 13.0, 2026-12-24. CUTVER is on by default there. All numbers are measured on it unless marked inferred.
 
 Whole-run seconds of runs 1 to 4 added up, from empty route, driver and Triton caches. Median of 3 series; "0176" is the switch before this patch, 2 series.

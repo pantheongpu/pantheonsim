@@ -26,9 +26,9 @@ on the card. The wheels of JAX and TensorFlow for CUDA 12 need a simulator built
 | JAX, next | wrong matmul results: `cp.async` with a predicate as its fourth operand was read as a register | yes | public simulator | right with the switch |
 | JAX, next | the convolution: a cuDNN plan could not be made again from its text | yes | public simulator | done with the switch |
 | JAX, under turbo only | crash in `getenv` while the driver starts | no | turbo, patch 0189 (part A7) | fixed there |
-| JAX and TensorFlow, under turbo only | errors 1 and 700, or silent wrong results, from a module loaded after another was unloaded | no | turbo, patch 0193 (`docs/modkey-r36.md`) | fixed, no switch |
+| JAX and TensorFlow, under turbo only | errors 1 and 700, or silent wrong results, from a module loaded after another was unloaded | no | turbo, patch 0193 (`turbo/docs/modkey-r36.md`) | fixed, no switch |
 | JAX and TensorFlow, under turbo only | their convolutions ran on the host, because cuDNN was looked for beside PyTorch only | no | turbo | found with the switch |
-| JAX, after that | `Check failed: PyGILState_Check()`: cuDNN opened the simulator's cuBLAS (`docs/nsnames-r36.md`) | no | turbo, patch 0195 | fixed, no switch; CUDA 12 PyTorch had it too |
+| JAX, after that | `Check failed: PyGILState_Check()`: cuDNN opened the simulator's cuBLAS (`turbo/docs/nsnames-r36.md`) | no | turbo, patch 0195 | fixed, no switch; CUDA 12 PyTorch had it too |
 | JAX, a convolution training step | "Failed to set CUDA graph child node params" (`cuGraphExecNodeSetParams`) | yes | public simulator | done with the switch |
 | TensorFlow with a simulator built with CUDA 13 | error 103: the wheels ask for `libcudart.so.12`, our library is called `.so.13`, and NVIDIA's own was loaded | yes | public simulator | build the simulator with the CUDA major version of the wheels |
 

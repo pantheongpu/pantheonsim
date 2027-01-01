@@ -21,7 +21,7 @@ Data: `docs/launch-r30-data/decide/`. Script: `scripts/r30-launch/decide.sh`.
 | qwen3.5:4b dflt / ALL | 11.9 / 11.0 | 6.4 | 16 | 4.9 / 2.0 | 10.7 / 1.0 | 0.3 / 0 | 4.0 |
 
 What the measurement shows:
-- **dlsym per launch is already gone.** 0081 LEAN's kept answer is in the 0090 defaults: sym_kept equals the launch count and there are about 0 lookups per token. The 65k figure in docs/start-r29.md predates that default, so there was nothing to build.
+- **dlsym per launch is already gone.** 0081 LEAN's kept answer is in the 0090 defaults: sym_kept equals the launch count and there are about 0 lookups per token. The 65k figure in turbo/docs/start-r29.md predates that default, so there was nothing to build.
 - **cuCtxSetCurrent is cheap per call.** Each costs 0.15 us, so about 0.4 ms/token on mini-B and microseconds on Ollama.
 - **The two cuBLAS waits are the large item, and part F owns it.** 742 of mini-B's 910 syncs per token are the two waits around each cuBLAS call.
 - **The rest of mini-B's stack share is spread thin.** It totals 21 ms/token; the largest leaves are:

@@ -28,12 +28,12 @@ Rules that keep the split clean:
    built in its own tree (`cmake/pantheonsim.cmake`), an `ExternalProject`, not `add_subdirectory`,
    because its CMake assumes it is the top-level project. It keeps its Apache-2.0 `LICENSE` and
    notices; everything outside `engine/` was proprietary until 2027-01-01 and is Apache-2.0 since the move into this repository. Turbo, which the public engine no longer has, is the
-   enterprise-owned layer in `turbo/`, applied to a copy of `engine/` at build time (`docs/turbo.md`).
+   enterprise-owned layer in `turbo/`, applied to a copy of `engine/` at build time (`turbo/docs/turbo.md`).
 2. **Open work keeps flowing in.** Engine work still lands in the public repo first.
    `ENGINE_UPSTREAM` names the upstream commit `engine/` matches; pulling newer work is a
-   deliberate `git subtree pull` (`docs/upstream-sync.md`): pull, run CI, merge. A change made
+   deliberate `git subtree pull` (`turbo/docs/upstream-sync.md`): pull, run CI, merge. A change made
    inside `engine/` that is not in the public repo is a fork and must be recorded in
-   `docs/upstream-sync.md` under "Local changes".
+   `turbo/docs/upstream-sync.md` under "Local changes".
 3. **Enterprise code only adds.** Simple mode must behave exactly like the
    open engine. Any difference belongs behind `--mode turbo`.
 4. **Every result names its mode.** A turbo-mode result must never be mistaken
@@ -55,7 +55,7 @@ starts, so a future engine seam can read the mode without a new command line.
 CMakeLists.txt          top level: builds the wrapper, depends on the open engine
 ENGINE_UPSTREAM         the public-repo commit engine/ matches
 engine/                 the public PantheonSim (git subtree, Apache-2.0)
-turbo/                  the turbo layer put back onto a copy of engine/ at build time (docs/turbo.md)
+turbo/                  the turbo layer put back onto a copy of engine/ at build time (turbo/docs/turbo.md)
 xvendor/                cross-vendor translators and shims (CUDA on AMD, ROCm on NVIDIA)
 cmake/pantheonsim.cmake build the engine in engine/
 src/main.cpp            argument parsing and the exec of the open vgpu binary
@@ -64,12 +64,12 @@ src/license.{hpp,cpp}   the offline license check (docs/license.md)
 tools/sign_license.cpp  makes and signs license files (not shipped)
 third_party/monocypher/ vendored Ed25519 (BSD-2-Clause or CC-0), hashes pinned
 scripts/                compare-modes.sh (manual corpus comparison of two runners), bench-modes.sh
-tests/                  framework-free tests, test-only keys in tests/keys (see docs/testing-and-ci.md)
+tests/                  framework-free tests, test-only keys in tests/keys (see turbo/docs/testing-and-ci.md)
 docs/                   this documentation
 .github/workflows/      CI
 ```
 
-Present: the private turbo layer (`turbo/`, see `docs/turbo.md` and `docs/turbo-cpu.md`), applied to a copy of the engine at build time.
+Present: the private turbo layer (`turbo/`, see `turbo/docs/turbo.md` and `turbo/docs/turbo-cpu.md`), applied to a copy of the engine at build time.
 Planned, not present yet: an extension seam in the open engine (a small, behavior-neutral change to
 pantheonsim that lets the enterprise binary register execution tiers).
 

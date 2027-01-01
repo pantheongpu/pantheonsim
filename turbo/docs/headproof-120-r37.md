@@ -90,7 +90,7 @@ files are lost.
 | 4 threads, 600 rounds (5 runs) | s | | 0.42 to 0.55 | 0.65 to 0.79 |
 
 So until the card would have filled, a program that allocates and frees pays for it: 9 % on a vit_b_16 swap, 3 to 4 % on a resnet50 swap, about twice the time in a loop that does little else. The swapped models gave native's outputs in every run. Stray
-reads behave as in part F's table (`docs/queues-r37.md`): a read after free gives zeros instead of the old bytes, and live allocations keep their data.
+reads behave as in part F's table (`turbo/docs/queues-r37.md`): a read after free gives zeros instead of the old bytes, and live allocations keep their data.
 
 **Rows**, ms, medians of 5 kept runs after 2 warm ones (the minis: after 4), two series of each tree:
 

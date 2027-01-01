@@ -170,7 +170,7 @@ New tests: `test_turbo_prefill_r38` (10 cases, in the CI list `tests/ci/test-pro
 ## 7. What is left
 
 - **The first prompts.** The first prompt of a kind still costs far more than native's (llama3.1:8b about 170 against 29 ms): the simulator's parse and the driver's
-  compile of kernels nobody used before (`docs/newlen-r36.md`). For llama3.1:8b that is now most of what the ten-prompt row is short of.
+  compile of kernels nobody used before (`turbo/docs/newlen-r36.md`). For llama3.1:8b that is now most of what the ten-prompt row is short of.
 - **cuBLAS inside the card graph.** The library calls are still separate queued calls between the segments. Capturing the card's own cuBLAS into one graph would remove
   about 47 launches a pass on 35b.
 - **The first prompt after a load differs from native** (section 5), and mini-B's runs differ from each other: both older than this patch, neither explained.

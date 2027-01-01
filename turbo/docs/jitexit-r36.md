@@ -1,7 +1,7 @@
 # A JIT compile the program does not live long enough to use (round 36 wave 4 part F, issue #4)
 
 `VGPU_TURBO_JITEXIT=1` (patch 0169, off unless set, both modes, no card involved). Part W found that with the wrapper's JIT, programs of 1 to 6 s lose 5 to
-10 % in *every* run (`docs/issue4-r36.md`, branch `r36-issue4`). Rig: c7i.4xlarge (Xeon 8488C, 8 cores / 16 vCPU), no card, simulated RTX 3060, LTO off.
+10 % in *every* run (`turbo/docs/issue4-r36.md`, branch `r36-issue4`). Rig: c7i.4xlarge (Xeon 8488C, 8 cores / 16 vCPU), no card, simulated RTX 3060, LTO off.
 Scripts: `scripts/r36-w4-jitexit/`. Data: `docs/jitexit-r36-data/`.
 
 **Result**, default threads, 114 programs, time without the JIT over time with it: first run 0.976 to 0.992, warm runs 0.992 to 1.027; programs more than 3 % slower on warm runs 30 to 7 (10 when

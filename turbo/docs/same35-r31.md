@@ -36,7 +36,7 @@ are classed in order (78 = 78 and 3,472 = 3,472 lines paired).
 - Native mini-B's own cuBLAS log (`mini-native.cblog`, not kept: 62 MB): 12,903 products, every one f16 / `CUBLAS_COMPUTE_32F` /
   `CUBLAS_DEFAULT_MATH`; no f32 product, no TF32 mode, no direct cuBLASLt call.
 - The 35b's TF32 products differ from the shim's in almost every element (another arithmetic, not a summation order), and that is what tips the
-  router's top-k and then token 14 (docs/moe35-r30.md). mini-B's f16 products differ in the last bit of the f16 result for <0.5% of elements;
+  router's top-k and then token 14 (turbo/docs/moe35-r30.md). mini-B's f16 products differ in the last bit of the f16 result for <0.5% of elements;
   mini-B's output is not native's with or without LIBS_SAME (r30), so sending them to the card buys nothing visible.
 - So the rule: force only the reduced-precision f32 class. It covers 78/78 of the 35b's calls and 0/12,903 of mini-B's. A rule by shape (only the
   router GEMM, 256 x 62 x 2048) would not do: r30's rows show the small 1 x 4 x 2048 products also move the logits (LIBS_WARM=0 alone, which

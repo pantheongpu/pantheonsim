@@ -3,7 +3,7 @@
 Patch 0130 (`VGPU_HOST_GPU_SAFEWARM`, off unless set), overlay file `turbo/files/include/vgpu/host_gpu_r34_safewarm.hpp` (what it does, in its
 header), unit test `test_turbo_safewarm_r34`, stand-in step 10 of `run_host_gpu_warm_exit_stub.sh`. Part D's rig work was stopped before its doc
 was written; this doc is part D's data (`r34-harvest/D`, rig RTX PRO 6000 g7e.4xlarge, Xeon Platinum 8559C, simulated `nvidia/a10g`) and part H's
-re-measure under the tie-aware verify (docs/keepfix-r34.md). Scripts: `scripts/r34-safewarm/` (part D: `decide.sh`, `run.sh`, `run2.sh`,
+re-measure under the tie-aware verify (turbo/docs/keepfix-r34.md). Scripts: `scripts/r34-safewarm/` (part D: `decide.sh`, `run.sh`, `run2.sh`,
 `repeat.sh`, `bis.sh`, `hookrep.sh`, `nothp.py`, `granite.sh`, `sanity.sh`, `proofs.sh`, `one.sh`) and `scripts/r34-keepfix/` (part H).
 
 ## 1. Why
@@ -42,13 +42,13 @@ carry the router's trials). Run totals from an empty route directory (2 warm + 5
 wl0 46.3 s.
 
 Verify, part D's count (final logits > 1e-2 off native's), 20 runs each (`repeat.sh`): defaults 0 (a10g) and 0 (rtx profile); SAFEWARM=1 3 and 4;
-=queue 3 and 1. Part D then bisected those runs (docs/keepfix-r34.md section 7) and stopped on "a stale kept chunk". Part H found no stale chunk:
-every one of those runs is the same argmax tie at decode step 12, where native's own margin is 1-2 fp16 ulps (docs/keepfix-r34.md).
+=queue 3 and 1. Part D then bisected those runs (turbo/docs/keepfix-r34.md section 7) and stopped on "a stale kept chunk". Part H found no stale chunk:
+every one of those runs is the same argmax tie at decode step 12, where native's own margin is 1-2 fp16 ulps (turbo/docs/keepfix-r34.md).
 
 ## 3. Re-measure under the tie-aware verify (part H)
 
 `scripts/r34-keepfix/rot.sh` (each variant its own route directory, 2 training runs, then rounds of one run per variant with the order rotated),
-`tieverify.py` and `table.py`, the clean r34-pr 2fcfdb396 build, simulated a10g. The full tables, with every variant's verdicts: docs/keepfix-r34.md
+`tieverify.py` and `table.py`, the clean r34-pr 2fcfdb396 build, simulated a10g. The full tables, with every variant's verdicts: turbo/docs/keepfix-r34.md
 section 5. Summary (medians [min, max] of the kept runs; vs dflt = change of the median):
 
 | rig, row, rounds | dflt prefill s | sw prefill s | vs dflt | wl0 prefill s | dflt2 (A/A) | sw decode vs dflt | sw verify: ok / tie / BAD | dflt verify | wl0 verify |

@@ -161,7 +161,7 @@ every PantheonSim variant, `HF_DEACTIVATE_ASYNC_LOAD=1`, CUDA 13.0 first on `PAT
   with `/usr/local/cuda-13.5/bin`, and `vgpu-ptxas --version` passes through the first ptxas in `PATH` ("release 13.5"). Triton then writes PTX
   `.version 9.5`, and the front end refuses it: `cuModuleLoadData: VirtualGPU error [ptx-version]: Unsupported .version 9.5; current version is '9.3'`.
 - Transformers' asynchronous weight loader also runs the simulated 80 GiB device out of memory at 48 of 1,389 tensors (round 23 saw the same,
-  `docs/qwen4-qgen.md`). `HF_DEACTIVATE_ASYNC_LOAD=1` avoids it.
+  `turbo/docs/qwen4-qgen.md`). `HF_DEACTIVATE_ASYNC_LOAD=1` avoids it.
 - With `PATH=/usr/local/cuda-13.0/bin:/usr/bin:/bin`, both Triton variables pointing at `build/engine-build/bin/vgpu-ptxas` and the synchronous
   loader, `fin` runs generate() (host alone, `--new 2`: ids [760, 12515], "The sky"), and 0047 recognises the batched builds (its trace prints
   their canonical prints). `scripts/r26/qwen_ab.sh` is the A/B with these settings.

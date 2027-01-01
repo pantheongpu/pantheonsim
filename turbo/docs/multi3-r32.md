@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Branch `r32-multi3-run` off origin/main 181180b5. Plan: docs/multi3-r29.md section 3 (`scripts/r29-multi3/decide.sh`, `ab.sh`) on a rented 2-GPU
+Branch `r32-multi3-run` off origin/main 181180b5. Plan: turbo/docs/multi3-r29.md section 3 (`scripts/r29-multi3/decide.sh`, `ab.sh`) on a rented 2-GPU
 RunPod pod. Outcome: only the no-simulator `peer_probe` ran, on one host. It found a host whose driver reports a working peer path that is not
 there. No MULTI2/MULTI3 timing row was measured. Data: `docs/multi3-r32-data/`.
 
@@ -49,11 +49,11 @@ of a working peer path.
   pair should be **verified**: copy a known pattern (e.g. 4 KiB) card to card through the granted windows, with a bounded wait, and read it
   back. On a mismatch or timeout, revoke, mark the pair `no_p2p`, and count it in the summary line (`grant_bad=`). Not written this round
   (no rig to test it on). It is a follow-up for whoever next has a real NVLink pair, together with the unmeasured section-3 rows of
-  docs/multi3-r29.md.
+  turbo/docs/multi3-r29.md.
 - Bench/fleet note: this host type (RunPod secure 2x A6000, machine 0h0rp8cctyc6) should not be used for any peer-copy work.
 
 ## 4. Not done
 
-Everything in docs/multi3-r29.md sections 3-4 beyond the probe: probe modes C/H/M, `all_reduce` / `p2p_thrasher` rows (native, d0, dflt, dfltb A/A,
+Everything in turbo/docs/multi3-r29.md sections 3-4 beyond the probe: probe modes C/H/M, `all_reduce` / `p2p_thrasher` rows (native, d0, dflt, dfltb A/A,
 m2t, m2tnc, m3, m3t, m3tng, m3tnp), the Ergo split, the proofs. No build of the tree was made. Under the user's rule, the next attempt should
 use an NVLink pair on AWS (p4d/p5) or Lambda, not RunPod.

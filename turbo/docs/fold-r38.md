@@ -138,7 +138,7 @@ So the differences came from the old warm-up, whose products turbo's own kernel 
 An older card simulated (`nvidia/a10g` on the RTX PRO 6000), h8192, which fits, one run each: 17.4 tok/s with SPLIT=1, 17.6 without. Every launch of that first run stayed in the simulator in both, so it says nothing about the split. The too-large h8192x6
 as `nvidia/a10g` with 76,000 MiB held and SPLIT=1, one run, was stopped at 300 s without a rate; the same run without the split was not made. An older simulated card on a newer host card is therefore not shown to work with a model that does not fit.
 
-**K (0228), Ollama with no card.** From part K's report (`docs/cpuollama-r38.md`: 16 vCPUs, its own tree db8bbcf4c), not measured again on the fold. Decode tok/s, base to K's build:
+**K (0228), Ollama with no card.** From part K's report (`turbo/docs/cpuollama-r38.md`: 16 vCPUs, its own tree db8bbcf4c), not measured again on the fold. Decode tok/s, base to K's build:
 
 | model | A10G profile | RTX PRO 6000 profile |
 |---|---|---|

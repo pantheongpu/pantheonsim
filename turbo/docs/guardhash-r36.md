@@ -3,7 +3,7 @@
 AWS g5.2xlarge, A10G 24 GB (sm_86), driver 620.70.10, 8 vCPUs, torch 2.14.1+cu130, simulated `nvidia/a10g`, turbo code of main 5b92e55dc, route directory off
 (every run is a first run). Data: `guardhash-r36-data/`; scripts: `scripts/r36-guardhash/`.
 
-Part S (docs/keepwalk-r36.md section 3) saw moeload (7 GiB of expert weights joined, then 40 steps of 24 matmuls) finish with `KRENT=all` and the guard on, but
+Part S (turbo/docs/keepwalk-r36.md section 3) saw moeload (7 GiB of expert weights joined, then 40 steps of 24 matmuls) finish with `KRENT=all` and the guard on, but
 with a hash that was neither native's nor the defaults'.
 
 **Finding: rounding, not a bug. No code was changed.** KRENT moves one weight conversion to the card; the cuBLAS product that reads it then runs on the card too
@@ -86,7 +86,7 @@ mini-B, 128 prompt and 32 new tokens, 3 runs each, against native (`minib-*` in 
 | DEFAULTS=0 | 3 of 3 | ok, 2 ulps | 0.0024-0.0029 | 14-39 | 11.3-11.4 |
 
 One ulp is one fp16 step at native's top logit. The raw logit bits change from run to run in every simulated variant, DEFAULTS=0 included, so an unstable hash is not
-KRENT's alone. KRENT=all was slower than the defaults here too; the recommendation of docs/keepwalk-r36.md (do not set it) stands.
+KRENT's alone. KRENT=all was slower than the defaults here too; the recommendation of turbo/docs/keepwalk-r36.md (do not set it) stands.
 
 ## 5. Not tested
 

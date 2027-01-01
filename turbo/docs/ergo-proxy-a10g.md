@@ -1,7 +1,7 @@
 # Ergo proxy on a real A10G: simple vs turbo (round 11)
 
-Repeats the round-9 proxy tables (`docs/ergo-proxy.md`) on a machine with a real NVIDIA card, where turbo sends kernels to the card
-(`docs/modes.md`, `docs/turbo-card-run.md`). **The proxies are not Ergo**; read `docs/ergo-proxy.md` for what they stand for and their limits.
+Repeats the round-9 proxy tables (`turbo/docs/ergo-proxy.md`) on a machine with a real NVIDIA card, where turbo sends kernels to the card
+(`docs/modes.md`, `turbo/docs/turbo-card-run.md`). **The proxies are not Ergo**; read `turbo/docs/ergo-proxy.md` for what they stand for and their limits.
 Raw data: `docs/ergo-proxy-a10g-data/`. Scripts: `scripts/ergo-proxy/` (paths changed to `~/r11` and the simulated GPU `nvidia/a10g`).
 
 ## Setup
@@ -69,4 +69,4 @@ Prefill is 2.9x faster in turbo, decode 3.0x slower. Ids are the same in all thr
 * Not shown: that Ollama's kernels reach the card; a decode speed-up from the card for any proxy; anything for the real Ergo (55B active, MXFP4, 256 experts). Round 9's extrapolation (about 400 s per token in the simulator) does not use this data and is not improved by it.
 * Single rig, one A10G, 5 runs per cell except section 3 (1 run). Ranges, not confidence intervals. Rig is idle apart from the run; no pinning.
 
-Follow-up (round 12): `docs/ergo-proxy-offload.md` finds the cause of the decode slowdown (the per-launch bookkeeping of the card's memory, not the copies) and fixes it with an offload policy; decode is then no slower than simple mode on every proxy.
+Follow-up (round 12): `turbo/docs/ergo-proxy-offload.md` finds the cause of the decode slowdown (the per-launch bookkeeping of the card's memory, not the copies) and fixes it with an offload policy; decode is then no slower than simple mode on every proxy.

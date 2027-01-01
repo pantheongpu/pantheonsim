@@ -113,7 +113,7 @@ Tables: `cross-rtx.md`.
 | llama3.1:8b | +61.1%, +59.0% | -1.5%, -0.1% | -6.8%, -7.9% | +1.0% | -0.9% |
 
 The switch's 483a loss on gpt-oss is as large with 0144 as without it, so it does not come from the fill's decompression; part L's guess
-(docs/pickdef-r34.md section 3a) was wrong. The fill's 12-image decompression ran on LOAD's workers, mostly before 483a. That leaves what the
+(turbo/docs/pickdef-r34.md section 3a) was wrong. The fill's 12-image decompression ran on LOAD's workers, mostly before 483a. That leaves what the
 pick changes on the request's own thread as the next suspect, for example the order and size of the lazy loads. It was not traced here. In every
 run 483a is 3.7-4.0 thousand tok/s, about 5 ms, and the switch still makes the whole run 5.6-7.9% shorter.
 

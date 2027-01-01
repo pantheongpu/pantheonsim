@@ -22,7 +22,7 @@ A run with `VGPU_HOST_GPU_LOG=1` on 2 layers (`ergocard-r28-data/diag/d-b2-log.l
 expert kernel (64 launches per layer: 576 = 9 x 64).
 
 What keeps them is **round 18's order switch** (patch 0036, `VGPU_HOST_GPU_FP4_ORDER`). Its default is host first (`kFp4OrderHostDefault = true`,
-docs/card-rule.md section 4, measured on an L4 with bench_fp4). In `try_launch`, a launch of a kernel with the E2M1 unpack and six arguments returns to
+turbo/docs/card-rule.md section 4, measured on an L4 with bench_fp4). In `try_launch`, a launch of a kernel with the E2M1 unpack and six arguments returns to
 the simulator before the card path is asked:
 - the router has nothing to say about it;
 - it is not a refusal, so `host_gpu:` and `host_gpu_refusals:` do not count it;

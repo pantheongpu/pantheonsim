@@ -136,7 +136,7 @@ What each switch does:
 ### 4.2 Text: the tie-aware verify (part H's `scripts/r34-keepfix/tieverify.py`)
 
 Every simulated run diverges from native (if at all) at decode step 2: "Hal" against "March". Native's own top-2 gap there is 0.5 bf16 ulp (16.0
-vs 15.9375). That is a tie (part H, docs/keepfix-r34.md section 4). Every run on the card policy (rounds 3-7 of dflt, dflt2, kr, and ll0 rounds
+vs 15.9375). That is a tie (part H, turbo/docs/keepfix-r34.md section 4). Every run on the card policy (rounds 3-7 of dflt, dflt2, kr, and ll0 rounds
 2-3) is `ok` with **0.0 ulps** at every step: the same logits as native, since every kernel runs on the card.
 
 - `--tol 8` (part H's mini-B tolerance): BAD 12, ok 22, tie 10. The 12 BAD are runs in the simulator: base 2 of 3, d0 3 of 3, dflt/dflt2/kr/ch0

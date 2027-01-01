@@ -4,8 +4,8 @@ Branch `r19-ergoattn` (off `r15-ergo-fold` at 48eb98f2, patches 0001 to 0035), p
 `turbo/files/include/vgpu/simd/turbo_sdpa_exact.hpp` and `turbo/files/nvidia/src/cudnn_sdpa_exact.inc` (attention),
 `turbo/files/include/vgpu/simd/turbo_small_kernels.hpp` and `turbo/files/include/vgpu/sass/small_direct.hpp` (the small kernels), unit test
 `turbo/files/tests/unit/test_turbo_ergo_attn.cpp`, launch-path checks `scripts/r19/sdpa_exact_check.sh` and `scripts/r19/small_check.sh`, programs and
-drivers in `scripts/r19/`. Raw data: `docs/ergo-attn-data/`. Read first: `docs/ergo-swa.md` (patch 0022, the windowed attention planner),
-`docs/ergo-gattn.md` (patch 0026, single-precision attention for large operations), `docs/ergo-fp4mt.md` (patch 0030, the recognise-and-verify pattern
+drivers in `scripts/r19/`. Raw data: `docs/ergo-attn-data/`. Read first: `turbo/docs/ergo-swa.md` (patch 0022, the windowed attention planner),
+`turbo/docs/ergo-gattn.md` (patch 0026, single-precision attention for large operations), `turbo/docs/ergo-fp4mt.md` (patch 0030, the recognise-and-verify pattern
 this part copies for the small kernels).
 
 Why: after patch 0030 the decode step of an Ergo layer group in turbo was 0.141 s at 16 threads, and 47% of it was the attention stage (q/k norm, rotary
@@ -96,7 +96,7 @@ It refuses (and `run_sdpa` runs as before) when a Q, K or V value is not finite,
 
 With patch 0026 switched off (`VGPU_TURBO_GATTN=0`), the exact path also takes the global layer at context 32768 (64 rows of 32,768 keys): one run at
 16 threads, 1.4592 s in `run_sdpa` before, 0.3429 s with 0037, same output hash 1902ae85f85b5798 (`docs/ergo-attn-data/verify.txt`). Patch 0026's path
-does it in 0.033 s with last-bit differences (`docs/ergo-gattn.md`), so it stays first.
+does it in 0.033 s with last-bit differences (`turbo/docs/ergo-gattn.md`), so it stays first.
 
 ## 2. The small kernels, recognised and verified
 
@@ -153,7 +153,7 @@ calling thread: in the simulator each of these launches was a launch's fixed cos
 * CI did not run (no pull request); every test named above was run on the rig only.
 * Prefill was not timed. The attention path takes prefill chunks (the chunk and top-left graphs among the 17 above), with the same bits.
 * AVX2-only hosts: the scalar code is checked for bits (unit test, `sdpa_exact_check.sh`), not timed.
-* The global layer at long context keeps patch 0026's single-precision path and its last-bit differences (`docs/ergo-gattn.md`); with that path off, the
+* The global layer at long context keeps patch 0026's single-precision path and its last-bit differences (`turbo/docs/ergo-gattn.md`); with that path off, the
   exact path gives the same bits as simple mode in 0.34 s instead of 1.46 s (one run).
 * The small kernels' IEEE division and square root (MUFU with FCHK in the simulator, `1.0f / sqrtf(...)` on the host) are proved equal only on the launches
   the simulator ran first and on CHECK=all; a launch of a trusted key with inputs that reach a case the checked launches did not is not compared.

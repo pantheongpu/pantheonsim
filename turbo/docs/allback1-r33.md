@@ -5,7 +5,7 @@ Branch `r33-allback1` off origin/main 1683816d. New switch `VGPU_HOST_GPU_ALLBAC
 
 ## 1. What and why
 
-docs/allback-r32.md section 3: `ALL=1 ALLBACK=cpu` brings mini-B under ALL from 14.3 s to 9.16 s, but the defaults take 6.25 s. The gap is
+turbo/docs/allback-r32.md section 3: `ALL=1 ALLBACK=cpu` brings mini-B under ALL from 14.3 s to 9.16 s, but the defaults take 6.25 s. The gap is
 the first ~480 launches. They run under ALL before 0119's rule (64 changes of side that cost) can act, and they pay the module loads, the card
 images and the first pushes (prefill 3.75 s against 1.29 s).
 

@@ -18,7 +18,7 @@ Milliseconds a token, commit f96085f14 with nothing set, median [min, max] of 5 
 
 Token ids are native's in every kept run. Every launch of these rows ran on the card and none failed. A second patched set of Qwen4 gave 98.16 [97.17, 99.26].
 
-The task's "54 %" for Qwen4 and "55 to 61 %" for the minis were measured before LAUNCHPATH became a default. The Qwen4 row had improved to about 92 % in round 37 (`docs/qwen4bypass-r37.md`) and fell
+The task's "54 %" for Qwen4 and "55 to 61 %" for the minis were measured before LAUNCHPATH became a default. The Qwen4 row had improved to about 92 % in round 37 (`turbo/docs/qwen4bypass-r37.md`) and fell
 back to 77 % when TORCHFIRST became a default.
 
 ## 1. Launch sites in runs TORCHFIRST starts

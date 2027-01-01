@@ -31,7 +31,7 @@ Every number here is **one run**. There are no medians, no A/A pair and no DEFAU
 
 Notes:
 - qwen's native run was the first CUDA program on the fresh rig. The driver JIT-compiled ggml's PTX for sm_120 (66a: 55.5 s), so its
-  66a and 483a numbers are not native's steady figures. The round 30 rig measured 336 and 8676 tok/s for them (docs/ollbig-r30.md).
+  66a and 483a numbers are not native's steady figures. The round 30 rig measured 336 and 8676 tok/s for them (turbo/docs/ollbig-r30.md).
 - qwen's two dflt runs disagree a lot: 16.2 against 61.9 on 66a, and 143 against 986 on 483a. The ref run came right after the
   cold-cache native run. A shared-cache or router effect is possible, but with one run of each this is not settled.
 - The 1899a row is the closest to native: llama is 2.7x off, qwen 3.3x. The first request is the furthest: llama is 23x off.
@@ -67,7 +67,7 @@ By layer (`*.layers`):
 1. **Parse ahead in the simulator's front end** (the largest item: 545 of 710 ms on the first request, 165 of 348 on 483a). On the LOADALL
    workers that already hold each fatbin, run `lazy_function`'s parse and `analyze_registers` for every kernel ahead of time. The launching
    thread then takes the result only when the text is the same byte for byte, under 0074's Store rule. A cheaper alternative: skip
-   `analyze_registers` for kernels the card runs, since the card's own count is what matters there. This was docs/ollbig-r30.md s.9's
+   `analyze_registers` for kernels the card runs, since the card's own count is what matters there. This was turbo/docs/ollbig-r30.md s.9's
    "next step". It is not small: the parse would have to be made thread-safe, and kernels never used cost memory.
 2. **`read_wmap` per launch** (100 ms of 277 ms on the 1899-token prefill, about 25 ms on every request). It walks an `_Rb_tree` of the
    write map on each launch. Caching it by the window's generation, or reading only the window the launch can touch, looks small. It still

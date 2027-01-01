@@ -3,8 +3,8 @@
 Branch `r19-fp4pre` (off `r15-ergo-fold` `48eb98f2`, patches 0001 to 0035), patch `turbo/patches/0038-fp4-gemm-direct.patch`, files
 `turbo/files/include/vgpu/sass/fp4_gemm_direct.hpp` (finding the kernel, the launch) and `turbo/files/include/vgpu/simd/turbo_fp4_gemm.hpp` (the host function),
 test `turbo/files/tests/unit/test_turbo_fp4_gemm.cpp`, programs and drivers in `scripts/r19/`. Raw data: `docs/ergo-fp4pre-data/`.
-Read first: `docs/ergo-fp4.md` (the two MXFP4 kernels, patch 0023), `docs/ergo-fp4mt.md` (patch 0030: the decode kernel on the host, whose method this page repeats)
-and `docs/turbo-cpu.md` ("Known turbo differences", (a) and (b): turbo's tensor-core sum).
+Read first: `turbo/docs/ergo-fp4.md` (the two MXFP4 kernels, patch 0023), `turbo/docs/ergo-fp4mt.md` (patch 0030: the decode kernel on the host, whose method this page repeats)
+and `turbo/docs/turbo-cpu.md` ("Known turbo differences", (a) and (b): turbo's tensor-core sum).
 
 **The weights here are synthetic** (pseudo-random nibbles in tensors of the real Ergo sizes) and **the prefill shape sends every token of a batch to the same 8 experts**
 (section "The programs"). Nothing here is a measurement of a real model.
@@ -80,7 +80,7 @@ Found in the code, not assumed: `frag512_dp`'s loop is `ch` (8-k chunks) then `t
 tile sizes and the warp split do not enter it. So the host can compute Y[m][n] directly, with the same operations in the same order, whatever the tiling.
 Simple mode's sum (the card's model, a chunk summed exactly) is different, and so are the two turbo forms from each other: the checksum of `bench_fp4 gemm full` is
 `1c3d01cc774b7b82` in simple mode, `3b0987457b22ad07` in turbo at the `bf16` level and `e3f8ea28e709dedd` at `avx512` and `avx2` (the same before and after the patch).
-That is turbo's documented difference (a)/(b) in `docs/turbo-cpu.md`, not this patch: the host path reproduces whichever of the three the simulator would have run.
+That is turbo's documented difference (a)/(b) in `turbo/docs/turbo-cpu.md`, not this patch: the host path reproduces whichever of the three the simulator would have run.
 
 ## The host function (`turbo_fp4_gemm.hpp`)
 
@@ -105,7 +105,7 @@ The `bf16` level is turbo's default on this host, so that is the sum the host mu
 
 ## Finding the kernel: the simulator's own run is the proof
 
-As in patch 0030 (`docs/ergo-fp4mt.md`, same section), a launch leaves the simulator only when three things hold:
+As in patch 0030 (`turbo/docs/ergo-fp4mt.md`, same section), a launch leaves the simulator only when three things hold:
 
 1. **Shape of the launch**: seven parameters (four pointers, three 32-bit integers M, N, K), grid (N / 64, M / 32, 1), block (128, 1, 1), K a positive multiple of 64,
    no cluster, no dynamic shared memory, static shared memory at most 48 KiB.
@@ -182,7 +182,7 @@ files), control = a byte copy of the before shim libraries in another directory.
   launch (shown with the swapped kernel). SASS only: a PTX-only binary keeps patch 0023's path. Whether Ergo under PyTorch launches anything of this shape was not tested.
 * The first launch of every key runs in the simulator and is also computed on the host: 7% to 14% slower than before for a program that launches each shape once.
 * The `bf16` level's sum is `vdpbf16ps`'s, which is slower here than the FMA sum. Turbo picks the level for the whole process (tensor-core sums everywhere), so the host path
-  follows it; changing turbo's choice is a different question (its bits differ: `docs/turbo-cpu.md` (b)).
+  follows it; changing turbo's choice is a different question (its bits differ: `turbo/docs/turbo-cpu.md` (b)).
 * The `avx2` level was checked for bits (unit test, check script, every-launch check) but not timed; its dequantisation is the scalar table. An AVX2-only or AMD host was
   not used (the levels were lowered on this host). No other CPU than this Sapphire Rapids. A host that is not x86-64 has no host path (`gemm` returns false).
 * Not measured: host-GPU mode (a launch the card takes never reaches this path), several processes sharing the cores, 16 host threads (this rig has 8 vCPUs), other profiles than

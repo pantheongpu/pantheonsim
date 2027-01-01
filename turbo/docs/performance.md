@@ -7,7 +7,7 @@ that is where the time goes. Figures come from the open repo's own measurements
 (`docs/performance.md` and `docs/perf-design/` there). Treat them as
 comparisons on one machine, not absolute speeds. Only the last section, "Host threads", was
 measured on `vgpu-enterprise` itself; the CPU-turbo measurements are in
-`docs/turbo-cpu-results.md`.
+`turbo/docs/turbo-cpu-results.md`.
 
 ## What speed means here
 
@@ -23,7 +23,7 @@ prediction of GPU speed: the project has no timing model and will not get one.
 | Divergent warps | Time concentrates in the per-warp step function (about half of divergent-kernel time in one profile). |
 | Memory-heavy kernels | Over 90 percent of time is inside the simulator, in the memory paths. |
 | Program start-up | Verifying that a module's SASS is supported is repeated per process. A warm verdict cache removes 12 to 36 percent of instructions in PyTorch workloads (wall time down 10 to 27 percent); it is opt-in or default-on depending on the pinned release. |
-| Build options of the shipped binary | Measured on `vgpu-enterprise` itself (`docs/build-performance.md`): link-time optimisation changes no timing outside the noise (the hot units are compiled outside it on purpose). Profile-guided optimisation makes the trained kernels 15 to 19 percent faster and a held-out program 20 to 26 percent slower, so it is not in the release. All of them leave the result bits as they are. |
+| Build options of the shipped binary | Measured on `vgpu-enterprise` itself (`turbo/docs/build-performance.md`): link-time optimisation changes no timing outside the noise (the hot units are compiled outside it on purpose). Profile-guided optimisation makes the trained kernels 15 to 19 percent faster and a held-out program 20 to 26 percent slower, so it is not in the release. All of them leave the result bits as they are. |
 
 ## Limits to expect
 
@@ -72,7 +72,7 @@ offload (`docs/modes.md`). The open project
 measured the cache at 2x or more on 24 of 39 workloads, the JIT at 1.10x
 geometric mean warm (linking another 1.055x), and the sequential sums at 3.5 to
 4.5x on tensor-core instructions. Those are its numbers on its machine; ours
-are not measured yet (see `docs/plan.md`, step 2). The three do not simply
+are not measured yet (see `turbo/docs/plan.md`, step 2). The three do not simply
 multiply: the cache skips launches the JIT would have sped up.
 
 Host-GPU offload (experimental in the open project, needs the real GPU) is in turbo;

@@ -1,6 +1,6 @@
 # Sliding-window attention for Ergo-shaped decode (round 13, part B)
 
-Ergo (`docs/ergo-proxy.md`) uses grouped-query attention with 64 query heads, 8 key/value heads and head dimension 128, a sliding window of 512 keys in
+Ergo (`turbo/docs/ergo-proxy.md`) uses grouped-query attention with 64 query heads, 8 key/value heads and head dimension 128, a sliding window of 512 keys in
 three of every four layers and global attention in the fourth. A decode step therefore needs, in a local layer, 512 keys out of a context of any length.
 This page measures what the simulator spends on such a layer, and the turbo patch `turbo/patches/0022-sdpa-window.patch` that makes a local layer cost
 what its window costs. **The workload is a hand-written program shaped like one Ergo layer group, not Ergo.** Raw data: `docs/ergo-swa-data/`.
@@ -59,7 +59,7 @@ A kernel that is written to skip (`kernel_skip`, 3.7x faster at 32k) is the kern
 kernel's in the same mode. So the patch only helps where the simulator, not the program, owns the attention: the cuDNN graph API. An Ergo engine that
 uses its own fused window kernel is already as fast as its kernel is, and one that computes the full scores and masks them is not helped by turbo.
 
-**Round 15 follow-up:** the global layer is the subject of patch 0026 (`docs/ergo-gattn.md`), which runs large attention operations in single precision
+**Round 15 follow-up:** the global layer is the subject of patch 0026 (`turbo/docs/ergo-gattn.md`), which runs large attention operations in single precision
 under turbo, with last-bit differences. `same_bits.sh` therefore runs its turbo cases with `VGPU_TURBO_GATTN=0`, so that this page's claim (patch 0022 changes
 no bit) is still what it tests; the program has six more cases since (17), which the script only compares.
 

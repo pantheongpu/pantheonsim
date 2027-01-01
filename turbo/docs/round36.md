@@ -14,7 +14,7 @@ Base for every part: origin/main b5ac3f111 (round 35 merged) or newer: fetch fir
   re-check between rounds; never kill or pause CI or other users' processes. Waiting is fine; report if blocked > 2 h.
 - Everything under ~/r36/<part>/ (server1 user B, server2 user A); shared setup in ~/r36/common on server1 (part P owns it: CUDA 13.0 toolkit
   user-local via runfile --toolkit --toolkitpath, Ollama 0.21 + 0.40 with granite3.1-moe:1b, smollm2:135m, qwen3.5:4b, llama3.1:8b, torch cu130 venv;
-  see docs/srv1-r30.md and scripts/r30-srv1/). Other parts reuse ~/r36/common read-only and build their own tree in ~/r36/<part>.
+  see turbo/docs/srv1-r30.md and scripts/r30-srv1/). Other parts reuse ~/r36/common read-only and build their own tree in ~/r36/<part>.
 - Kill only your own processes by pid; never `pkill -f ollama`. Stop by the end; delete ~/r36/<part> when done except what main asks to keep.
 - No root, nothing system-wide. Disk: server1 725 GB free, server2 2.4 TB.
 - server2 GPU safety: check `journalctl -k --since -1h | grep -i amdgpu` and no D-state processes first; HIP_VISIBLE_DEVICES=0 (RX 6800 only);
@@ -23,11 +23,11 @@ Base for every part: origin/main b5ac3f111 (round 35 merged) or newer: fetch fir
 ## Parts
 | Part | Branch | Patch | Host | Work |
 |---|---|---|---|---|
-| P | r36-table | 0157 (only if a fix is needed) | server1 | Owns ~/r36/common setup. (1) Time the merged round 35 defaults together on the 3080 Ti: native / defaults / DEFAULTS=0 / CPU-only on granite, smollm2, qwen3.5:4b, llama3.1:8b (Ollama), mini-B, mini-h2048, resnet50; 2 warm + 5 kept, A/A row. Find any default that loses (toggle each round 35 default off one at a time where a row loses). (2) The RTX qwen3.5:4b warm decode -6.1% vs DEFAULTS=0 (docs/retime-r35.md): does it show on the 3080 Ti; if yes find the switch and fix. Write docs/table-r36.md + data (also web-table rows in the docs/retime-r35-data/web.tsv format, card RTX 3080 Ti). |
-| Q | r36-coldstart | 0152 | server1, then RunPod 5090 | (3) COLDSTART (docs/coldroute-r35.md): runs 1-3 -47% but runs 4-7 +15% because the default trial pays helper finalization; make the router not price trials that waited on background compiles/helpers so COLDSTART can be a default (on sm_86 and generally); 7-run sequences from empty history, mini-B, mini-h2048, granite, llama. (8) SECONDRUN auto-on with ALL on sm_100+ (docs/secondrun-r35.md): implement; the final check runs on one RunPod RTX 5090 main rents when you ask (have the built tree ready on server1 first; ~1 h budget; first check userfaultfd works on the box: `VGPU` turbo needs it, round 35 part I's Vast box blocked it). |
-| R | r36-resnet | 0153 | server1 | (5) resnet18's remaining gap (LIBS2_PLAN: 2.0 ms/call vs native 1.22, docs/triton-r35.md); profile where the 0.75 ms goes and cut it; same bits. |
-| S | r36-keepwalk | 0154 (+0155) | server1 | (6) The keep walk (docs/qwen4b-r35.md: ~21 s left of Qwen4's cold run, the kernel's 4 KiB page walk) -> a write map per kept range (or equivalent); and the heap MADV_DONTNEED 16% of decode samples. (7) A KRENT guard so KRENT=all cannot stall weight loading (docs/qwen4b-r35.md). No 48 GB card: build and measure with what fits 12 GB (llama3.1:8b Q4, qwen3.5:4b, a torch/transformers model with ~6-8 GB of weights for the load-stall repro); Qwen4 numbers are deferred, say so. |
-| T | r36-rdna2 | 0156 | server2 | (4) AMD offload on RDNA2 (RX 6800): all AMD offload work so far was MI300X/MI350X (docs/amdcard-r32.md, amdroute docs from round 34). Build, run the AMD program set (SGEMM, rocBLAS sgemm, vadd, the round 34 R set) native / card-less / AMD offload (defaults when AMD offload on); correctness first; decide whether AMD offload can be on by default for consumer RDNA2. GPU safety rules above. |
+| P | r36-table | 0157 (only if a fix is needed) | server1 | Owns ~/r36/common setup. (1) Time the merged round 35 defaults together on the 3080 Ti: native / defaults / DEFAULTS=0 / CPU-only on granite, smollm2, qwen3.5:4b, llama3.1:8b (Ollama), mini-B, mini-h2048, resnet50; 2 warm + 5 kept, A/A row. Find any default that loses (toggle each round 35 default off one at a time where a row loses). (2) The RTX qwen3.5:4b warm decode -6.1% vs DEFAULTS=0 (turbo/docs/retime-r35.md): does it show on the 3080 Ti; if yes find the switch and fix. Write turbo/docs/table-r36.md + data (also web-table rows in the docs/retime-r35-data/web.tsv format, card RTX 3080 Ti). |
+| Q | r36-coldstart | 0152 | server1, then RunPod 5090 | (3) COLDSTART (turbo/docs/coldroute-r35.md): runs 1-3 -47% but runs 4-7 +15% because the default trial pays helper finalization; make the router not price trials that waited on background compiles/helpers so COLDSTART can be a default (on sm_86 and generally); 7-run sequences from empty history, mini-B, mini-h2048, granite, llama. (8) SECONDRUN auto-on with ALL on sm_100+ (turbo/docs/secondrun-r35.md): implement; the final check runs on one RunPod RTX 5090 main rents when you ask (have the built tree ready on server1 first; ~1 h budget; first check userfaultfd works on the box: `VGPU` turbo needs it, round 35 part I's Vast box blocked it). |
+| R | r36-resnet | 0153 | server1 | (5) resnet18's remaining gap (LIBS2_PLAN: 2.0 ms/call vs native 1.22, turbo/docs/triton-r35.md); profile where the 0.75 ms goes and cut it; same bits. |
+| S | r36-keepwalk | 0154 (+0155) | server1 | (6) The keep walk (turbo/docs/qwen4b-r35.md: ~21 s left of Qwen4's cold run, the kernel's 4 KiB page walk) -> a write map per kept range (or equivalent); and the heap MADV_DONTNEED 16% of decode samples. (7) A KRENT guard so KRENT=all cannot stall weight loading (turbo/docs/qwen4b-r35.md). No 48 GB card: build and measure with what fits 12 GB (llama3.1:8b Q4, qwen3.5:4b, a torch/transformers model with ~6-8 GB of weights for the load-stall repro); Qwen4 numbers are deferred, say so. |
+| T | r36-rdna2 | 0156 | server2 | (4) AMD offload on RDNA2 (RX 6800): all AMD offload work so far was MI300X/MI350X (turbo/docs/amdcard-r32.md, amdroute docs from round 34). Build, run the AMD program set (SGEMM, rocBLAS sgemm, vadd, the round 34 R set) native / card-less / AMD offload (defaults when AMD offload on); correctness first; decide whether AMD offload can be on by default for consumer RDNA2. GPU safety rules above. |
 
 Each part: report the "decides" measurement before building; same proofs as round 35 (apply, check.sh, unit tests, stand-in suites, 140-file
 proof with switches unset and DEFAULTS=0) run on its host.
@@ -48,7 +48,7 @@ still running go into one follow-up PR from branch `r36-pr2`:
 
 ### CONVHOT on by default (fold decision, 2026-12-23)
 
-`VGPU_HOST_GPU_CONVHOT` (patch 0153, part R) is in the default-on list from this commit. Evidence: A10G (docs/resnet-r36.md) resnet18 1.673 -> 1.462
+`VGPU_HOST_GPU_CONVHOT` (patch 0153, part R) is in the default-on list from this commit. Evidence: A10G (turbo/docs/resnet-r36.md) resnet18 1.673 -> 1.462
 and resnet50 3.891 -> 3.384 ms/call; RTX PRO 6000, sm_120 (part N) resnet18 0.895 -> 0.802 and resnet50 1.975 -> 1.742 ms/call (2,000-call loops,
 medians of 5, A/A pairs, ranges not overlapping); output bytes the same on and off on both cards. On the RTX 3080 Ti's 50-call loop it is 0.4-1.8%
 slower (cause not found). Threads (part N, sm_120, rows counted only when the card's conv library loaded; 3 off + 3 on runs per cell): resnet18 and resnet50 with 1 and 4 threads give the same bytes on and off, 0 of 3,000 calls differ from the single-thread reference; with 4 threads on different inputs the packs are mostly rebuilt, so no gain is expected there. The default was reverted once the same day while those rows were re-checked. Not tested: eager inference; the list change
@@ -57,8 +57,8 @@ turns it off.
 
 ## GRAPHWHOLE on by default (fold decision, 2026-12-23)
 
-Part L's `VGPU_HOST_GPU_GRAPHWHOLE` (patch 0161) is now in the default list. Evidence: the A10G rows in `docs/router-r36.md` and part A4's
-rows on two more cards in `docs/routerconf-r36.md`: on an RTX PRO 6000 and a T4 the CPU trial opens under the old defaults in 20 of 20
+Part L's `VGPU_HOST_GPU_GRAPHWHOLE` (patch 0161) is now in the default list. Evidence: the A10G rows in `turbo/docs/router-r36.md` and part A4's
+rows on two more cards in `turbo/docs/routerconf-r36.md`: on an RTX PRO 6000 and a T4 the CPU trial opens under the old defaults in 20 of 20
 Ollama servers and is cut before it measures anything; with the switch it opens in 0 of 20. qwen3.5:4b decode on the RTX PRO 6000 5.983 ->
 5.867 ms a token, ten prefills on the T4 2.217 -> 2.141 s, ranges not overlapping, texts equal native's; granite and mini-B unchanged;
 proofs with the switch on: 173 of 173 unit tests, 17 of 17 stand-in suites, 140 files 0 different.
@@ -69,7 +69,7 @@ rule (use the teardown price only to choose between sides already measured) is n
 
 ## EVENTTIME on by default (fold decision, 2026-12-23)
 
-Part U's `VGPU_HOST_GPU_EVENTTIME` (patch 0157) is now in the default list. Evidence in `docs/qwen4-r36.md`: trained Qwen4 short run on an
+Part U's `VGPU_HOST_GPU_EVENTTIME` (patch 0157) is now in the default list. Evidence in `turbo/docs/qwen4-r36.md`: trained Qwen4 short run on an
 RTX PRO 6000, 5 kept runs, 106.8 s -> 81.3 s (native 73.5 s), repeated on a later tree and on the long run, same text as native; the
 autotuner makes 76k launches instead of ~270k because event times now cover the card work they follow. It neither causes nor cures the
 slow first run (that is the helper left on after a card trial, patch 0177). Known cost: a program that puts an event around every kernel
@@ -79,14 +79,14 @@ different. Not measured together with GRAPHWHOLE. `VGPU_HOST_GPU_KEEPHUGE` stays
 
 ## PRINTQ and FRONT on by default (fold decision, 2026-12-23)
 
-Part K5's `VGPU_HOST_GPU_PRINTQ` and `VGPU_HOST_GPU_FRONT` (patch 0175) are now in the default list. Evidence in `docs/prefill-r36.md`
+Part K5's `VGPU_HOST_GPU_PRINTQ` and `VGPU_HOST_GPU_FRONT` (patch 0175) are now in the default list. Evidence in `turbo/docs/prefill-r36.md`
 (A10G, medians of 5, A/A beside each): llama3.1:8b prefill 1,903 -> 2,511 tok/s (native 3,890) and decode 84.2 -> 86.2; qwen3.5:4b prefill
 1,720 -> 1,937 and decode 85.5 -> 89.8; granite prefill 4,614 -> 7,390. Every text equals native's; mini-B and resnet50 unchanged. Proofs
 with both set: 177 of 177 unit tests, 18 of 18 stand-in suites, 140 files 0 different. Not built together with patch 0166 before this fold.
 
 ## TRAIN on by default (fold decision, 2026-12-23)
 
-Part D4's `VGPU_HOST_GPU_TRAIN` (patch 0167) is now in the default list. Evidence in `docs/train-r36.md` (A10G, 5 kept runs, A/A beside
+Part D4's `VGPU_HOST_GPU_TRAIN` (patch 0167) is now in the default list. Evidence in `turbo/docs/train-r36.md` (A10G, 5 kept runs, A/A beside
 each): resnet18 training 269.9 -> 11.98 ms a step at batch 8 (native 10.08), 1,351 -> 33.80 at batch 32 (31.84), 7,101 -> 126.3 at batch
 128 (121.0); GPT training unchanged. The worst gradient difference from native is the same with the switch off and on (2.1e-5 for
 resnet18). Inference rows and mini-B unchanged with the same bytes. Proofs with it set: 177 of 177 unit tests, 18 of 18 stand-in suites,
@@ -105,7 +105,7 @@ admission does not bring BIGCARD and the layer-norm backward kernel is refused; 
 ## CARDSTAY and CARDREGS on by default
 
 **`VGPU_HOST_GPU_CARDSTAY`** (part C4, patch 0166) is now in the default list. This replaces the decision above: part P6 ran it on a second card, an A10G
-(`docs/granitetext-r36.md`, section 8; medians, 5 kept runs):
+(`turbo/docs/granitetext-r36.md`, section 8; medians, 5 kept runs):
 
 | | native | off | off (A/A) | on |
 |---|---:|---:|---:|---:|
@@ -222,7 +222,7 @@ ones; new and new2 are the same tree, the A/A):
 |---|---|---|---|---|---|
 | vit_b_16 training, ms a step | 40.68 [40.67, 40.68] | 8,894 | **47.09** [47.04, 47.16] | 46.95 [46.88, 47.10] | 25 losses within 1.5e-7 of native's first run (native's own: 2.4e-7) |
 | convnext_tiny training | 33.02 [33.01, 33.13] | 6,423 | **44.41** [44.20, 44.62] | 44.40 [44.28, 44.47] | within 4.8e-7 (native's own: 4.8e-7) |
-| LSTM_train | 3.89 [3.88, 3.92] | 8,618 | **4.06** [4.05, 4.07] | 4.05 [4.05, 4.09] | not compared here (`docs/minib3-r36.md`) |
+| LSTM_train | 3.89 [3.88, 3.92] | 8,618 | **4.06** [4.05, 4.07] | 4.05 [4.05, 4.09] | not compared here (`turbo/docs/minib3-r36.md`) |
 | resnet50 inference | 5.90 [5.90, 5.90] | 7.99 [7.98, 8.00] | 7.91 [7.85, 7.91] | 7.95 [7.93, 8.00] | not compared |
 | mini-B runs 1 / 2 / 3 / 4, s | 4.9 / 4.9 / 4.9 / 4.9 | 21.3 / 6.3 / 6.3 / 4.8 | 21.3 / 6.4 / 6.4 / 4.9 | - | native's ids in 8 of 8 runs |
 | mini-h2048 runs 1 / 2 / 3 / 4, s | 5.1 / 5.1 / 5.1 / 5.1 | 19.7 / 5.2 / 5.8 / 5.3 | 20.1 / 5.2 / 5.8 / 5.3 | - | native's ids or the known tie, 49 runs |
@@ -236,7 +236,7 @@ ones; new and new2 are the same tree, the A/A):
 mini-B: 2 series; mini-h2048 of new: 6 series of the HELPKEEP tree with HELPKEEP=0 (the same settings); Ollama of new: 1 warm and 1 kept run.
 
 "base" is r36-pr2 `7ab73b8bc` with nothing added. The base rows, and mini-h2048 on the final settings (variant `nohk`, HELPKEEP=0), come from the passes of the
-HELPKEEP tree on the same rig, an hour earlier. The 6.4 to 8.9 s a step of base are from the CONVPLAN rows and `docs/minib3-r36.md`; base was not
+HELPKEEP tree on the same rig, an hour earlier. The 6.4 to 8.9 s a step of base are from the CONVPLAN rows and `turbo/docs/minib3-r36.md`; base was not
 run again on those three programs with CARDSTAY and CARDREGS in the list.
 
 ### HELPKEEP
@@ -291,7 +291,7 @@ DEFAULTS=0, so the run with nothing set does not see the new names; the second r
 
 A module loaded after another was unloaded could run the old module's kernel on the card with no message (the card's tables keyed a module by
 its address, and were not told about unloads): 47 of 48 rounds wrong on the A10G before, 0 of 48 after, native 0. It is a correctness bug in the
-card path since the first host-GPU code, so the fix is always on. Folded ahead of the rest of part C7; docs/modkey-r36.md.
+card path since the first host-GPU code, so the fix is always on. Folded ahead of the rest of part C7; turbo/docs/modkey-r36.md.
 
 ## Fold decision: patch 0190 (part B7), CONVPLAN's plans and the LIBS2 table are bounded; CONVPLAN stays off for one more proof
 
@@ -302,7 +302,7 @@ B7 has proved a tree with it in the list (unit, stand-in, 140 files, and its row
 ## Fold decision: patch 0191 (CUTGUARD), off
 
 Part Z7's guard tries each trimmed kernel image in a helper process before the user's
-process loads it (docs/cutguard-r36.md). It is folded with `VGPU_HOST_GPU_CUTGUARD` off.
+process loads it (turbo/docs/cutguard-r36.md). It is folded with `VGPU_HOST_GPU_CUTGUARD` off.
 Z7 recommends it on wherever the trim is on; it stays off here because a tree with the
 name in the default list has not been proved, and because only driver 620.70.10 and a
 single card were tested. Cost when on: 0.2 to 0.6 s once per program and driver.
@@ -310,7 +310,7 @@ single card were tested. Cost when on: 0.2 to 0.6 s once per program and driver.
 ## Fold decision: patch 0187 (QUEUES), default unchanged
 
 Part X7's `VGPU_HOST_GPU_QUEUES` is folded with the default left at 1 queue
-(docs/queues-r36.md). `auto` (2 queues when cuDNN is loaded) gains 2.5% in one row,
+(turbo/docs/queues-r36.md). `auto` (2 queues when cuDNN is loaded) gains 2.5% in one row,
 convnext_tiny training, and only with CONVPLAN on; it costs every PyTorch process about
 17 ms once. X7 recommends `auto` only together with CONVPLAN as a default, so the
 question is open until CONVPLAN's default is folded, and a tree with both needs its
@@ -318,7 +318,7 @@ own proof first.
 
 ## Fold decision: patch 0183 (TORCHFIRST by the card's architecture), still off
 
-Part T7's rule (docs/torchfirst2-r36.md) removes the 12-14 s loss that 0176 had when an
+Part T7's rule (turbo/docs/torchfirst2-r36.md) removes the 12-14 s loss that 0176 had when an
 older card is simulated on the RTX PRO 6000. `VGPU_HOST_GPU_TORCHFIRST` stays off: T7
 recommends it on for that card, but 0176's A10G rows have not been repeated with 0183,
 and no other card was tested. The second patch (ENDCOLLECTIVE and CALL.ABS admitted in
@@ -329,7 +329,7 @@ when another architecture is simulated; an A10G simulating another card is untes
 
 ## Fold decision: CONVPLAN is a default; patch 0194 (UNBACK) off
 
-`VGPU_HOST_GPU_CONVPLAN` joins the default list (part B7, docs/plancache-r36.md section
+`VGPU_HOST_GPU_CONVPLAN` joins the default list (part B7, turbo/docs/plancache-r36.md section
 10). On the A10G, convnext_tiny training is 88.8 ms a step against 149.2 with it off
 (native 75.6), and no other measured row moves. Part Q6 found it clean when set by hand
 on sm_120. Known cost: in PyTorch's benchmark mode a new shape takes 205 ms a step
@@ -338,7 +338,7 @@ Proofs with it in the list: unit 201/201 and stand-in 20/20 on the tree at 11d26
 0 of 140 files different on the tree at 1d4ab8cdb; the tree with 0183 has only the
 layer checks, so CI is its first build.
 
-`VGPU_HOST_GPU_UNBACK` (patch 0194, docs/unback-r36.md) is folded off. It returns card
+`VGPU_HOST_GPU_UNBACK` (patch 0194, turbo/docs/unback-r36.md) is folded off. It returns card
 memory behind freed allocations (580 MiB against a full card after 1,500 benchmark-mode
 shapes). It stays off until it has rows on a second card, an Ollama server that changes
 models, and a test of a kernel that reads outside every live allocation.
@@ -348,7 +348,7 @@ its own yet.
 
 ## Fold decision: patch 0192 (FRAMEWORKS) off; patch 0195 has no switch
 
-Part C7 (docs/frameworks-r36.md, docs/nsnames-r36.md). `VGPU_HOST_GPU_FRAMEWORKS` is
+Part C7 (turbo/docs/frameworks-r36.md, turbo/docs/nsnames-r36.md). `VGPU_HOST_GPU_FRAMEWORKS` is
 folded off: CuPy 14.3.0 built from source, JAX 0.12.2 and TensorFlow 2.22.1 run C7's
 correctness set on the A10G with it, but only short cases on one card were run and JAX
 and TensorFlow are slower than native for reasons nobody has looked into. Patch 0195 is a
@@ -361,7 +361,7 @@ static CUDA runtime (CuPy wheels) was not built.
 
 ## Fold decision: patch 0185 (CARDMEM), off
 
-Part V7's `VGPU_HOST_GPU_CARDMEM` (docs/gcnfno-r36.md) keeps device-to-device copies,
+Part V7's `VGPU_HOST_GPU_CARDMEM` (turbo/docs/gcnfno-r36.md) keeps device-to-device copies,
 small fills and small reads on the card and drops the runtime's waits around cuSPARSE
 and flat cuBLAS calls. On the A10G: gcn_train 7.25 -> 4.07 ms a step (native 3.78),
 gpt_train 14.0 -> 11.1 (native 10.4), convnext_tiny_train 89.5 -> 81.3 (native 75.9).
@@ -373,7 +373,7 @@ exact mode) appeared twice on V7's first tree and not in 9 later runs; unexplain
 
 ## Fold decision: patch 0184 (LAUNCHPATH), off
 
-Part U7's `VGPU_HOST_GPU_LAUNCHPATH` (docs/launchpath-r36.md) sends each repeated
+Part U7's `VGPU_HOST_GPU_LAUNCHPATH` (turbo/docs/launchpath-r36.md) sends each repeated
 default-stream launch from a cached site. On the RTX PRO 6000, settled Qwen4 goes from
 127.8 to 101.5 ms a token (native 93.0), mini-B from 33.9 to 23.3 (native 19.5).
 It is folded off: it has no rows on an A10G, the 140-file proof and the full unit set

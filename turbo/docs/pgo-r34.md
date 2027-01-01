@@ -65,7 +65,7 @@ Method (`scripts/r34-pgo/cpu.sh`, `cpuab.py`):
 * Rows:
   * `scripts/bench-programs` gemm_f16 / gemm_ldsm_f16 / attention_f16 / conv_f16 (sm_86, nvidia/a10g);
   * the stub at scale 8 (trained);
-  * bench_turbo wmma_f16 / hfma2_f16 / cvt / rcp / ex2 / ml_mix `full` (sm_90, nvidia/h100, as docs/build-performance.md did).
+  * bench_turbo wmma_f16 / hfma2_f16 / cvt / rcp / ex2 / ml_mix `full` (sm_90, nvidia/h100, as turbo/docs/build-performance.md did).
   * Everything except the stub is held out.
 
 Variants (final pass `dec3b`, every build in the same alternation):

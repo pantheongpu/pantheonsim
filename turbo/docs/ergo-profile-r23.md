@@ -5,7 +5,7 @@
 Branch `r23-ergoprof` (off `origin/main` 4598a7f6: turbo patches 0001 to 0044 and 0046, so round 19's 0037 attention and small kernels, 0038
 MXFP4 prefill, 0041/0042 MoE routing are in). **No patch**: measurement only. Scripts: `scripts/r23/`. Raw data: `docs/ergo-profile-r23-data/`
 (`tables.md` and `rank.md` are the generated tables with every cell; `perf/` the perf reports). Method, weights and programs are those of
-`docs/final-stack.md` and `docs/real-models.md`; what is new is a per-kernel timer and a prefill mode (`scripts/r23/ergo_prof.cu`).
+`turbo/docs/final-stack.md` and `turbo/docs/real-models.md`; what is new is a per-kernel timer and a prefill mode (`scripts/r23/ergo_prof.cu`).
 
 ## Rig, build, weights
 
@@ -22,7 +22,7 @@ and `scripts/r18/ergo_prep_ends.py` (19), unchanged.
 
 Settings everywhere: turbo (`VGPU_ENTERPRISE_MODE=turbo VGPU_TC_EXACT=0`), `VGPU_JIT=1 VGPU_JIT_LINK=1 VGPU_JIT_FUSE=1`, 1 simulator thread pinned to
 vCPU 2, 8 on vCPUs 0-7 (one per core), 16 on 0-15. One process per run; every run first makes one uncounted pass (plans, checked first launches),
-then times one pass. Simple mode was not re-measured (`docs/final-stack.md` has it; this page is about what turbo spends).
+then times one pass. Simple mode was not re-measured (`turbo/docs/final-stack.md` has it; this page is about what turbo spends).
 
 ## Programs
 
@@ -48,7 +48,7 @@ then times one pass. Simple mode was not re-measured (`docs/final-stack.md` has 
 * **Checks**. Decode: `ergo_real check=1` once at 16 threads, both contexts: all stages within bound (worst 0.50, the output type's rounding),
   routing 4/4, independent double-precision chain 5.8e-3 / 5.9e-3 relative RMS (`decode-check.jsonl`): round 18's figures. Prefill: `check=1` once
   at 16 threads, both contexts, tokens 0, 256 and 511 of the chunk, every stage of every layer against ergo_real's double-precision references from the
-  device's own inputs (the MXFP4 products with the (K + 64) 2^-23 bound of `docs/ergo-fp4pre.md`, attention over keys lo..position of the device
+  device's own inputs (the MXFP4 products with the (K + 64) 2^-23 bound of `turbo/docs/ergo-fp4pre.md`, attention over keys lo..position of the device
   cache): **ok**, worst 0.5 of the bound, routing 12/12 (`prefill-check.log`). There is no independent chain for prefill.
 * Path counts (`trace-decode.log`, `trace-prefill.log`, `VGPU_TURBO_*_TRACE=1`, 16 threads, both contexts): decode MXFP4 `direct=254 checked=2
   mismatched=0`, small kernels all direct after their checks, attention by patch 0037 (`sdpa-exact`) except the global layer at 32768 (patch 0026,
@@ -437,7 +437,7 @@ closed part of that gap, not all of it.
 * The prefill program is this round's own: real weights and real routing, but the gather/scatter by per-row copies, the padding to 32 rows, and one
   `k_qk` and one `k_combine` launch per token are choices a framework would make differently (its own kernels, which turbo may not recognise at all).
   Only one 512-token chunk was timed per context; a whole 32768-token prompt is 64 chunks whose attention cost grows with the position.
-* No simple-mode runs (the stage costs of simple are in `docs/final-stack.md`), no other profile than `nvidia/b200`, no card, one rig.
+* No simple-mode runs (the stage costs of simple are in `turbo/docs/final-stack.md`), no other profile than `nvidia/b200`, no card, one rig.
 * Prefill has no independent double-precision chain (each stage of three tokens per layer is checked against its own device inputs).
 * The `perf` profiles cover the whole process including the 36 GiB upload; only the relative sizes of the compute functions are used.
 * Layers 8 to 63 were not loaded: the composition assumes layers 4-7 (and 1-3) are typical.

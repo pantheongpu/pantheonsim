@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Branch `r32-prefill2`, off origin/main 181180b5. This is item (1) of docs/prefill-r31.md's fix list: `Runtime::Impl::read_wmap` per launch. Item (2), the
+Branch `r32-prefill2`, off origin/main 181180b5. This is item (1) of turbo/docs/prefill-r31.md's fix list: `Runtime::Impl::read_wmap` per launch. Item (2), the
 parse-ahead on the LOADALL workers, was not built (see "Not done"). Scripts: `scripts/r32-prefill2/` (`sync.sh`, `step0.sh`, `ab.sh`, `table.py`,
 `post.sh`). Data: `docs/prefill2-r32-data/`.
 
@@ -16,7 +16,7 @@ A recorded PTX module's kernels set one byte of the card's write map per 64 KiB 
 for queued ones, `read_wmap` copies the map over every tracked allocation and marks the chunks it names as the card's. With an 8B model resident the
 copy is about 80 KiB, and almost all of it covers the weights, which are never written. The old loop then called `wmap_written_chunks` for every
 allocation of a span that had any set byte, so it visited every cell of every allocation (eight at a time) on every read. llama3.1:8b makes 3,870
-reads in this run (3,614 launches plus 256 settles) and qwen3.5:4b makes 5,247. In docs/prefill-r31.md's profile this loop was 100 of the 277 ms
+reads in this run (3,614 launches plus 256 settles) and qwen3.5:4b makes 5,247. In turbo/docs/prefill-r31.md's profile this loop was 100 of the 277 ms
 of launch time in the 1767-token prefill.
 
 ## The change (off unless `VGPU_HOST_GPU_WMAPSCAN=1`, read through r28_env)
@@ -71,7 +71,7 @@ Reading the table:
 - The gap to native at 1899a goes from 2.7x to 2.1x (llama) and from 3.3x to 2.8x (qwen).
 - What is left in read_wmap (~32 µs a read) is mostly the copy of ~80 KiB, the clear, and the ~180 marks a read on average (689,624 marks over
   3,870 reads on llama). This was not split further: perf did not attach to the runner on this rig (no .perf file, the same symptom as
-  docs/prefill-r31.md's qwen runs).
+  turbo/docs/prefill-r31.md's qwen runs).
 
 ## Proofs
 
@@ -93,7 +93,7 @@ in this round.
 
 ## Not done
 
-- Item (2), the parse-ahead or the skipped `analyze_registers` for card-run kernels (545 of 710 ms of the first request in docs/prefill-r31.md).
+- Item (2), the parse-ahead or the skipped `analyze_registers` for card-run kernels (545 of 710 ms of the first request in turbo/docs/prefill-r31.md).
   It is the larger change: the parse would have to be made thread-safe, and kernels that are never used cost memory. Credits were short, so the
   round stopped after item (1).
 - Warm-prefill rows (thin_oll), gemma4:e4b and gpt-oss:20b, the A10G, and a split of the remaining read_wmap time (perf did not attach).

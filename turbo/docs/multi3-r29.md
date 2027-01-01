@@ -1,11 +1,11 @@
 # Round 29 part G: several host cards on a fast link (patch 0111, switch VGPU_HOST_GPU_MULTI3)
 
 Status: DESIGN DONE, code written (not built yet: no compiles on the laptop), rig scripts ready; waiting for the NVLink rig. Every number below that is
-not marked "measured" is from round 28 (docs/multi2-r28.md, two L4s) or an estimate. Recommended default: off until measured (section 6).
+not marked "measured" is from round 28 (turbo/docs/multi2-r28.md, two L4s) or an estimate. Recommended default: off until measured (section 6).
 
 ## 1. Where round 28 left multi-card turbo
 
-Patch 0082 (`VGPU_HOST_GPU_MULTI2`, docs/multi2-r28.md) makes a copy between two simulated devices card to card (`cuMemcpyPeer`) when the source is on
+Patch 0082 (`VGPU_HOST_GPU_MULTI2`, turbo/docs/multi2-r28.md) makes a copy between two simulated devices card to card (`cuMemcpyPeer`) when the source is on
 its card, and `VGPU_HOST_GPU_MULTI2_PEER=trust` stops a peer link from keeping both devices' launches in the simulator. Measured on 4x L4 (no P2P):
 
 - with the default launch policy nothing changes: the policy's cost test kept every launch in the simulator (`kept_cost=521 of 521`), so every

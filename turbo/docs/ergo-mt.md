@@ -3,7 +3,7 @@
 Branch `r15-mt` (off `r14-ergo-fold`), patch `turbo/patches/0024-mt-view.patch`, files `turbo/files/include/vgpu/simd/turbo_gemv_mt.hpp` and
 `turbo/files/include/vgpu/runtime/turbo_view.hpp`, test `turbo/files/tests/unit/test_turbo_gemv_mt.cpp`. Drivers: `scripts/r15/mt_ab.py` (builds against each
 other at several thread counts), `mt_table.py`, `mt_prove.sh` (same bits), `measure.sh` and `final.sh` (what the rig ran), `membw.cpp` (the machine's read rate).
-Raw data: `docs/ergo-mt-data/`. Read first: `docs/ergo-moe.md` (patch 0021, the matrix-vector product this builds on) and `docs/ergo-fp4.md` (patch 0023).
+Raw data: `docs/ergo-mt-data/`. Read first: `turbo/docs/ergo-moe.md` (patch 0021, the matrix-vector product this builds on) and `turbo/docs/ergo-fp4.md` (patch 0023).
 
 The round asked for two things for the fast paths of round 13: run the per-token experts on several host threads (`VGPU_THREADS`), and read the weights in place
 from simulated device memory instead of copying them out. **The programs here are the hand-written ones of round 13 (`moe_ergo`, `bench_fp4`), not Ergo.**
@@ -20,7 +20,7 @@ from simulated device memory instead of copying them out. **The programs here ar
 
 * Same bits: the new pass gives the bits of patch 0021's copying pass at every thread count (unit test on every dispatch target; program hashes at 1, 4 and 16
   threads). Simple mode is untouched (hash, bytes copied to the host, counters, and its times).
-* The copy was **not** most of what was left at one thread, as `docs/ergo-moe.md` guessed from a profile: reading in place gives 1.06x there. One thread reads memory
+* The copy was **not** most of what was left at one thread, as `turbo/docs/ergo-moe.md` guessed from a profile: reading in place gives 1.06x there. One thread reads memory
   at about 9 GB/s whether the bytes are copied on the way or not (the machine's one-thread read rate is 11.3 GB/s). What the copy cost was the ability to use more than
   one thread: it held the runtime's lock. Threads are where the gain is.
 * The MXFP4 path of patch 0023 needed no change: its kernels are SASS (or PTX) that the engine already spreads over host threads block by block, and their loads read
@@ -65,7 +65,7 @@ Switches, for debugging and measurements only: `VGPU_TURBO_GEMV_VIEW=0` (the cop
 
 A row's result is one call of the same function (`turbo_gemv::pick`) on that row's 16-bit elements and the vector; no sum crosses a row; every row is computed exactly
 once. Which thread does it, how the rows are grouped into calls, and whether the row is read from the chunk or from a one-row buffer change none of the operands.
-So there is nothing new for the "Known turbo differences" list: the differences from the exact path are those of patch 0021 (`docs/ergo-moe.md`), unchanged.
+So there is nothing new for the "Known turbo differences" list: the differences from the exact path are those of patch 0021 (`turbo/docs/ergo-moe.md`), unchanged.
 
 ### What is different from the copying pass, other than time
 
@@ -85,7 +85,7 @@ build that fold: it configures, builds and passes the checks below). **B** = A p
 length (so the environment is the same size; a copy under a shorter path came out 2% slower at one thread in a first try, which is the size of effect an alignment can have here).
 
 Programs: `moe_ergo` built `nvcc -O2 -arch=sm_90 -cudart shared -lcublas`, simulated GPU `nvidia/h100`, the JIT switches of `scripts/r6prove/ab.py`; `bench_fp4` built
-`-arch=sm_120a` (and a PTX-only binary), `nvidia/rtx5090`, no other switch (as in `docs/ergo-fp4.md`). Turbo is `VGPU_ENTERPRISE_MODE=turbo VGPU_TC_EXACT=0`. No license wrapper.
+`-arch=sm_120a` (and a PTX-only binary), `nvidia/rtx5090`, no other switch (as in `turbo/docs/ergo-fp4.md`). Turbo is `VGPU_ENTERPRISE_MODE=turbo VGPU_TC_EXACT=0`. No license wrapper.
 Threads and pinning: `VGPU_THREADS=N` with `taskset`: 1 on vCPU 2; 4 on vCPUs 0-3 (four cores); 8 on vCPUs 0-7 (eight cores); 16 on all (both hardware threads of each core).
 Method (`mt_ab.py`): per program and thread count 5 rounds, each round runs A, B and the control once in an order that rotates; medians; "loop" is the program's own wall
 time around its layer loop or launches, "process" is the whole process.
@@ -122,7 +122,7 @@ Layer loop seconds, median of 5 (`docs/ergo-mt-data/moe_turbo.md` has the ranges
 
 Reading:
 
-* **A does not move with threads** (0.426 to 0.445 s at every count): the copying pass was one thread, as `docs/ergo-moe.md` listed under "Limits". B at one thread is 4% to 7% faster than A
+* **A does not move with threads** (0.426 to 0.445 s at every count): the copying pass was one thread, as `turbo/docs/ergo-moe.md` listed under "Limits". B at one thread is 4% to 7% faster than A
   (the control is within 1.3% of A at one thread, so that is a real but small gain), and scales: against its own one thread 3.4x at 4 threads, 5.9x at 8, 6.4x at 16 (hidden 4096);
   3.6x, 6.3x, 7.1x (hidden 8192).
 * **Where B's time is** (`VGPU_TURBO_GEMV_TRACE=1`, `docs/ergo-mt-data/final/trace.txt`; hidden 4096, grouped + fused): the 112 products take 0.387 s of the 0.404 s loop at 1 thread,
@@ -136,7 +136,7 @@ Reading:
   less in both builds (bf16, one thread: A 0.107 s a layer for layers 1 to 6, 0.073 after; B 0.101 and 0.054). The program checks layer 0 only, so it still prints PASS.
   The bf16 rows above (4 layers) are before the collapse; the fp16 row is partly after it, so its 1.19x at one thread is not comparable with the bf16 1.06x, and its hash proves nothing.
   A first version of this table had a "40 layers" row for the steady state (B/A 0.786, 0.232, 0.140, 0.124 at 1, 4, 8, 16 threads); it is in the raw data and is **not** claimed, for
-  this reason. This is a defect of the round 13 test program, found here; it was not changed (its numbers in `docs/ergo-moe.md` are 4 layers of bf16, and the fp16 row there has the same problem).
+  this reason. This is a defect of the round 13 test program, found here; it was not changed (its numbers in `turbo/docs/ergo-moe.md` are 4 layers of bf16, and the fp16 row there has the same problem).
 
 ### Smaller matrices, and the pool's wait
 
@@ -215,7 +215,7 @@ the three builds are three samples of one thing; kernel-loop seconds, median of 
 * **The second hardware thread of a core gives nothing** to the SASS path (0.074 s at 8, 0.076 s at 16) and 25% to the PTX interpreter (0.207 to 0.166). The default (`VGPU_THREADS` unset)
   is one thread per vCPU, which costs the SASS path nothing in time and 1.6 times the CPU seconds (0.96 s to 1.53 s for `gemv`).
 * The PTX-only binary scales worse at 4 and 8 threads (2.9x, 5.3x). That is the PTX interpreter and its memory look-ups, which are part 2 of this round (`r15-ptx`), not this patch.
-* Rate, decode kernel: 134 M weights in 0.074 s is 1.8 G weights per second on 8 cores (258 M per second on one thread; `docs/ergo-fp4.md` measured 226 M on a smaller rig before patch 0019).
+* Rate, decode kernel: 134 M weights in 0.074 s is 1.8 G weights per second on 8 cores (258 M per second on one thread; `turbo/docs/ergo-fp4.md` measured 226 M on a smaller rig before patch 0019).
   As arithmetic only, not a measurement of Ergo: 55 B active weights at that rate is about 30 s per token for the MXFP4 products alone on this machine, against 213 s at one thread.
 
 Nothing was patched for this path because nothing was found to patch: the task's "threads for the MXFP4 unpack path" was already the engine's behaviour, and this round's contribution is the numbers.

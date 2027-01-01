@@ -36,7 +36,7 @@ Both operands are packed once per product in parallel on the persistent `turbo_g
 AMX-TILE + AMX-BF16 + AVX512-BF16 or without the XCR0 tile bits, and a refused permission all return false and the product keeps the path it had.
 
 The permission (`arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)`) is asked for lazily, once, on the first product the switch takes, never
-otherwise: `test_turbo_core`'s rule (turbo does not ask for it by default) still holds. Its cost (docs/turbo-cpu.md, "AMX: measured, not built",
+otherwise: `test_turbo_core`'s rule (turbo does not ask for it by default) still holds. Its cost (turbo/docs/turbo-cpu.md, "AMX: measured, not built",
 point 7) is unchanged and is the reason this switch must stay opt-in: once granted, a later `sigaltstack` under about 12 KB fails.
 
 **Bits rule:** not the exact path's bits. Within turbo_gemm16's documented bound `|got - sum| <= 4 k 2^-24 sum |a b|` (f32 accumulation in a

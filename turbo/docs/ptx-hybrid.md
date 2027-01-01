@@ -387,7 +387,7 @@ that reads the wrong bytes reads the same wrong bytes twice); before that rule, 
 
 * Other Ollama models, longer prompts or contexts, and multi-prompt sessions (the rule and the checks are per process).
 * Qwen4 itself (does not fit in 32 GiB here); its Triton kernels only as the fla ops at its shapes, from the JIT rather than a pack.
-* PyTorch eager kernels (`docs/ergo-ptxpre.md`'s elementwise and reduction kernels other than the Inductor one in the test).
+* PyTorch eager kernels (`turbo/docs/ergo-ptxpre.md`'s elementwise and reduction kernels other than the Inductor one in the test).
 * A full-corpus pack: the pack here holds the 22 kernels the three models launched; the build-time packaging (CMake, a pinned PTX
   corpus) is not written.
 * AMD (the hybrid is NVIDIA PTX only), other CPUs than this rig's (the pack is x86-64-v3), ARM hosts.

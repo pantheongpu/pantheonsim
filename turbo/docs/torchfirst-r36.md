@@ -161,7 +161,7 @@ card-first one, also with the switch off.
 ## 6. Limits
 
 - One card (A10G). The case the going-back rule is for, a simulated a10g on an sm_120 card with refused kernels in a decode loop (955 to 1,100 s under ALL,
-  `docs/allback-r32.md`), was not run; the T4 row is the only one here where the rule fired.
+  `turbo/docs/allback-r32.md`), was not run; the T4 row is the only one here where the rule fired.
 - A program that links libtorch only after the runtime starts is not recognised; not tested. JAX and other frameworks are not covered.
 - A PyTorch program that only runs tiny kernels gains nothing, and pays the amounts in section 3.
 - Not measured: a first run of a model larger than the card's memory, several GPUs, a server killed during its first run.

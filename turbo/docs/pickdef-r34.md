@@ -18,7 +18,7 @@ of each build on each rig (one hash, the same on both rigs).
 
 ## 1. The change (no patch file)
 
-Patch 0122 (round 33 part B, docs/parseahead-r33.md) already reads `VGPU_HOST_GPU_PARSEAHEAD` through `r28_env`, so the default is one entry in
+Patch 0122 (round 33 part B, turbo/docs/parseahead-r33.md) already reads `VGPU_HOST_GPU_PARSEAHEAD` through `r28_env`, so the default is one entry in
 `kR28DefaultOn` (`turbo/files/include/vgpu/host_gpu_r28_defaults.hpp`). Only the picked-image extract (`_PICK`) is on; its worker pool
 (`VGPU_HOST_GPU_PARSEAHEAD_POOL`) stays off and is read by getenv, not `r28_env`. `VGPU_HOST_GPU_PARSEAHEAD=0`/`off` or
 `VGPU_HOST_GPU_DEFAULTS=0` give round 33's behaviour. Unit cases: `round34_parseahead_default` in `test_turbo_defaults_r28.cpp` (on when not set,
@@ -79,9 +79,9 @@ to do there and the route-directory rows can only differ by noise: they move bot
 -3.8% / -2.9%, overlapping ranges): section 3a settles it.
 
 Texts (RTX): one text per variant on every row; native's on gemma4 (7/7, base and dflt alike; the extra passes ran no native arm), llama and
-qwen. gpt-oss's first-run text differs from native's on base too (as in docs/ollbig-r30.md); dflt's is base's. gpt-oss with a saved route
+qwen. gpt-oss's first-run text differs from native's on base too (as in turbo/docs/ollbig-r30.md); dflt's is base's. gpt-oss with a saved route
 directory: 2 texts over 7 runs on baselat and 3 on dlat, none native's: it varies run to run on both arms. gemma4's warm 256-token decode
-varies run to run on every arm (native's in 4/7 runs of base, 6/7 of dflt, 6/7 of dflt2), as in docs/wmapdef-r33.md.
+varies run to run on every arm (native's in 4/7 runs of base, 6/7 of dflt, 6/7 of dflt2), as in turbo/docs/wmapdef-r33.md.
 
 ### 2b. RTX PRO 6000, mini rows and granite (scripts/r30-fold/ab.sh, vCPUs 0-7; `r29` there is the base build)
 

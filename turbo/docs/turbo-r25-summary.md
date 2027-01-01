@@ -16,10 +16,10 @@ build (and main's, for the bit comparison) run with `VGPU_ENTERPRISE_MODE=simple
 - Everything ran on the same rig as its comparison, one process after another, nothing else running, with an A/A control in every timed A/B.
   The shared CPU fleet drifts between days and rigs, so compare only within one table.
 - **Qwen4-35B-A3B-FP8** (`nvidia/h100`, turbo, 16 threads, pinned to vCPUs 0-15):
-  - `generate()`: `docs/real-models.md`'s method (`scripts/r16/qwen_ab.py`), 34 prompt tokens, a 2-token warm-up, then 8 tokens, Hub kernels
+  - `generate()`: `turbo/docs/real-models.md`'s method (`scripts/r16/qwen_ab.py`), 34 prompt tokens, a 2-token warm-up, then 8 tokens, Hub kernels
     off. 5 rounds of main-a, fold, main-b with the order rotating; main-b is the A/A control.
   - q4prof: `scripts/q4fp8/ab.sh`, Hub kernels on, 4 decode steps, 5 rounds, same rotation.
-- **Ollama** v0.21.0 (`cuda_v13`, `nvidia/a10g`): `scripts/r15/ptx_ollama_ab.py`, with `docs/ergo-flash.md`'s settings (server pinned to
+- **Ollama** v0.21.0 (`cuda_v13`, `nvidia/a10g`): `scripts/r15/ptx_ollama_ab.py`, with `turbo/docs/ergo-flash.md`'s settings (server pinned to
   vCPUs 0-7, `VGPU_THREADS=8`, one-token warm-up, a prefill request, then 16 decode tokens). 5 runs of each variant in rotation: simple-main,
   simple-fold, turbo-main, turbo-fold, and turbo-fold-control (the A/A control). smollm2:135m runs with `GGML_CUDA_DISABLE_FUSION=1`.
 - **Ergo**: `Amazon-FMR/Ergo` 6c3135eb, shards 1-9 and `config.json`. The sha256 of all ten files matches round 16/18's records
@@ -69,7 +69,7 @@ Notes on the table:
   - Ergo decode: simple-main is within 1% of simple-fold.
   - Qwen4: simple-main gave 0.0452 tok/s (`generate()`) and 0.0942 (q4prof), the same within the run-to-run spread.
 - **Whole-model estimates** are composed, not measured.
-  - Decode token = the ends + 47 local + 16 global MoE layers, at layers 4-7's per-layer medians, as in `docs/ergo-profile-r23.md`.
+  - Decode token = the ends + 47 local + 16 global MoE layers, at layers 4-7's per-layer medians, as in `turbo/docs/ergo-profile-r23.md`.
   - Prefill = 63/4 x the 4-layer group, without the ends' prefill. 8-thread and ctx-32768 rows: `tables.md`.
 
 ## Bits
@@ -184,7 +184,7 @@ What this says:
   - Qwen4 every-launch check: FP8 grouped and batched, cat, copy and the PTX hybrid (which took nothing on Qwen4).
   - Ollama: 0031/0039/0049/0051 at 1 thread.
   - Ergo: the first-launch checks and the stage `CHECK`. An every-launch run of the Ergo MXFP4/bf16 paths was not made.
-- **Ollama turbo speeds differ from `docs/ergo-flash.md`**: there, main's granite prefill was 48.9 tok/s on a c7i.2xlarge; here it is 61.5
+- **Ollama turbo speeds differ from `turbo/docs/ergo-flash.md`**: there, main's granite prefill was 48.9 tok/s on a c7i.2xlarge; here it is 61.5
   on an r7i.4xlarge's vCPUs 0-7. Only the ratios within this table count.
 - The Ergo 1-thread rows were not measured this round (8 and 16 were asked for).
 - No card, no other GPU profiles: h100 for Qwen4, a10g for Ollama, b200 for Ergo. AVX-512 hosts only.

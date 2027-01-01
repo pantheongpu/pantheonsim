@@ -178,7 +178,7 @@ run. `rows2.sh` copies the dump away after each run instead.
   (`frameworks-bits.tsv`: switch on, LIBS_SAME=1, LIBS_WARM=0, ALL=1). This is not shown to be a matter of sm_120: E1's
   runs were all first runs, so none of them reached a CPU trial.
 - CuPy: the sum of `cp.linalg.solve` and the sum of `cp.linalg.eigh`'s eigenvalues differ in the last bits, on every
-  setting of the probe and with every launch on the card. `docs/fwspeed-r37.md` has native's bits on the A10G. Cause
+  setting of the probe and with every launch on the card. `turbo/docs/fwspeed-r37.md` has native's bits on the A10G. Cause
   not found.
 
 Smallest JAX program (`jaxmin.py`, one jitted 1024x1024 product): it finishes, with the first result after
@@ -187,7 +187,7 @@ Smallest JAX program (`jaxmin.py`, one jitted 1024x1024 product): it finishes, w
 fails here.
 
 Switch unset (today's default), one run each: JAX mlp, cnn and gpt stop in 3 to 4 s with "Not able to get the
-device_ordinal for ptr"; `docs/frameworks-r36.md` already has this, and it is not a matter of sm_120. The TensorFlow MLP
+device_ordinal for ptr"; `turbo/docs/frameworks-r36.md` already has this, and it is not a matter of sm_120. The TensorFlow MLP
 runs: first result 15.06 s, 3.58 ms a step, 0.62 off native's parameters, 1,299 launches simulated.
 
 Switch off, TensorFlow and CuPy rows (1 warm + 2 kept, 150 s limit; `frameworks-off.tsv`): MLP 1.18 ms a step against 1.05 to
@@ -222,7 +222,7 @@ simulated architecture was run.
 | CuPy | 0 of 497 | 0 of 497 |
 | JAX | 0 of 497 | no wrong value, but 89 pair sorts refused, then the script stops at `jnp.unique` |
 
-JAX's refusals are "Failed to add kernel node to a CUDA graph: CUDA_ERROR_NOT_SUPPORTED". `docs/fwspeed-r37.md` has the
+JAX's refusals are "Failed to add kernel node to a CUDA graph: CUDA_ERROR_NOT_SUPPORTED". `turbo/docs/fwspeed-r37.md` has the
 same message for JAX's stable pair sorts as an h100, before 0201 and in exact mode too: a gap of the simulator, cause not
 found. The JAX cnn above stops with the same message; whether it is the same place was not checked.
 

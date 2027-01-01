@@ -48,11 +48,11 @@ Verify mode at zero tolerance (words that differ between the simulator and the c
 | softmax | 582,118 of 8,528,886 (3.6e-7) |
 | rope_fast | 3,441,408 of 17,057,132 (0.029) |
 
-\* SGEMM 4096 was timed, not verified. In round 32 every output word of rocBLAS sgemm 2048 differed (`docs/amdcard-r32.md`); now none does.
+\* SGEMM 4096 was timed, not verified. In round 32 every output word of rocBLAS sgemm 2048 differed (`turbo/docs/amdcard-r32.md`); now none does.
 
 ## 2. Matrix sums against the card
 
-`libbits.py` of `docs/engineproof-r37.md`, output bytes compared with native ROCm. The card repeats itself on all 27.
+`libbits.py` of `turbo/docs/engineproof-r37.md`, output bytes compared with native ROCm. The card repeats itself on all 27.
 
 | engine and mode | equal, 27 PyTorch cases | equal, 35 type and shape cases (`rbtypes`) |
 |---|---|---|

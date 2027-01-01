@@ -35,7 +35,7 @@ The layer arithmetic is taken from `ErgoForCausalLM` in transformers main (`mode
 - attention: cuDNN scaled-dot-product attention, BF16, 64 query heads on 8 key/value heads; local layers see the last 512 positions, the global layer the whole context;
 - `wo` product (cuBLAS), branch norm, gated residual;
 - router: cuBLAS product with float32 output, top-8 chosen on the host (as `torch.topk` would hand indices back), sigmoid weights;
-- 8 routed experts: the MXFP4 dequantize-and-multiply kernel of `docs/ergo-fp4.md` (`cvt.rn.f16x2.e2m1x2`), up 8192 to 4096, ReLU squared, down 4096 to 8192; shared expert through cuBLAS;
+- 8 routed experts: the MXFP4 dequantize-and-multiply kernel of `turbo/docs/ergo-fp4.md` (`cvt.rn.f16x2.e2m1x2`), up 8192 to 4096, ReLU squared, down 4096 to 8192; shared expert through cuBLAS;
 - combine (routed sum scaled by sqrt(8) + shared), expert-output norm, gated residual.
 
 **The input is not a real token.** Embeddings (shard 1) and layers 0 to 3 were not downloaded, so the hidden state entering layer 4 is a fixed pseudo-random float32 vector (unit RMS), and the key/value cache of every layer is filled with fixed pseudo-random BF16 values up to the context length (512 or 32768) before the token runs. The weights are real; the activations they see are not those of a real prompt. Timing does not depend on the values, except through which 8 experts the router picks (all experts have the same size).
@@ -112,7 +112,7 @@ What is left is one thing: the MXFP4 expert kernel, 7.7 s per group on one threa
 
 ### The same four layers with patch 0030, the direct MXFP4 expert path
 
-`origin/r17-fp4mt` at fa97d3a7 is the fold plus patch 0030 (`docs/ergo-fp4mt.md` on that branch): in turbo, a launch of the MXFP4 kernel whose first launch per key ran in the simulator and agreed is computed on the host directly. Built here as a fourth tree ("fp4mt"; it configures, applies its 26 patches and builds without error), same program binary and weights, `scripts/r16/ergo_fp4mt.sh`, data `real-models-data/ergo-fp4mt/`. 5 alternating pairs of fold-turbo and fp4mt-turbo at 1 (pinned), 8 and 16 simulator threads.
+`origin/r17-fp4mt` at fa97d3a7 is the fold plus patch 0030 (`turbo/docs/ergo-fp4mt.md` on that branch): in turbo, a launch of the MXFP4 kernel whose first launch per key ran in the simulator and agreed is computed on the host directly. Built here as a fourth tree ("fp4mt"; it configures, applies its 26 patches and builds without error), same program binary and weights, `scripts/r16/ergo_fp4mt.sh`, data `real-models-data/ergo-fp4mt/`. 5 alternating pairs of fold-turbo and fp4mt-turbo at 1 (pinned), 8 and 16 simulator threads.
 
 | threads | context | fold-turbo, s per group | fp4mt-turbo, s per group (median of 5, range) | gain | local layer / global layer, s |
 | ---: | ---: | ---: | ---: | ---: | ---: |

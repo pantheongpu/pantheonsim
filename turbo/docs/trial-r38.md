@@ -96,7 +96,7 @@ Profile nvidia/a10g, 98,304 MiB, 2 warm and 10 kept runs, median [worst, best]:
 The programs of 2,402 launches, 4,502 launches (left alone) and 20,000 tiny launches and the training row: medians within 2 % of base (`trial-r38-data/rows.md`). The whole-run times of this table move in steps of 0.05 s (the timer looked
 that often); the next table's are exact.
 
-**It is off by default, because very short PyTorch programs lose by it.** The hold is there on purpose. Round 37's patch 0198 (docs/settle-r37.md, sections 2, 3 and 5) already named "the card's trial was held in the simulator and
+**It is off by default, because very short PyTorch programs lose by it.** The hold is there on purpose. Round 37's patch 0198 (turbo/docs/settle-r37.md, sections 2, 3 and 5) already named "the card's trial was held in the simulator and
 priced so for good" as a defect. It first dropped the mark for every run planned on the CPU side, and found that this cost short programs the start of a driver they do not need, up to 0.06 s of a 0.15 to 0.6 s run. So it kept the mark for programs whose
 kernels take the simulator less than 0.125 s. Step 198 of `run_host_gpu_stub.sh` holds that, and is unchanged. Whole-run time with exact timing, 20 runs a variant from an empty record and history of its own, median of the last 10
 (all, and run by run: `trial-r38-data/short236.md`):

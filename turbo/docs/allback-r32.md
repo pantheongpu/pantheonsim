@@ -7,7 +7,7 @@ by ALL.
 
 ## 1. What and why
 
-docs/sm120-r31.md section 4.2 describes the problem. Under `VGPU_HOST_GPU_ALL`, with a simulated profile of another generation than the card
+turbo/docs/sm120-r31.md section 4.2 describes the problem. Under `VGPU_HOST_GPU_ALL`, with a simulated profile of another generation than the card
 (simulated `nvidia/a10g` on the sm_120 RTX PRO 6000), the card refuses cub's `DeviceSelectSweepKernel` and both `gatherTopK` forms (class never, ENDCOLLECTIVE).
 Every refused launch between two card launches changes side. The section 29 side rule never acts under ALL: `fit_send` ignores
 `side.paying()` while the size policy is active.

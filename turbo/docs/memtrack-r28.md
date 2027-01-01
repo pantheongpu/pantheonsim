@@ -212,7 +212,7 @@ x1.652, decode x1.594, wall x0.944 [1.006]; storm 15.59 s (15.33-16.13), 5 runs.
 
 **Same bytes with the switch.** The default rules choose some routes from measured times (0061's warm race and measured library rule; the gemm
 rule also looks at where the operands are), so two runs of one setting already give different low bits (`det-default-rules.txt`,
-`det-gemm-pinned.txt`; docs/phase-r28.md on r28-phase describes it). With those off (`VGPU_HOST_GPU_ALT=0 GEMM=0 LIBS=0 RATES=0`),
+`det-gemm-pinned.txt`; turbo/docs/phase-r28.md on r28-phase describes it). With those off (`VGPU_HOST_GPU_ALT=0 GEMM=0 LIBS=0 RATES=0`),
 `scripts/r28-memtrack/bits28.sh` compares the last logits of a run with the switch at 1, lazy and exact against a run without it:
 
 | row | 1 | lazy | exact | what ran |

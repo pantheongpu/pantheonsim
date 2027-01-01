@@ -5,7 +5,7 @@
 
 ## What was open
 
-Round 37's two AMD parts ran on an MI350X (gfx950), not on an MI300X; `docs/amdverify-r37.md` and `docs/amdfeat-r37.md` say so. Open for the MI300X (gfx942):
+Round 37's two AMD parts ran on an MI350X (gfx950), not on an MI300X; `turbo/docs/amdverify-r37.md` and `turbo/docs/amdfeat-r37.md` say so. Open for the MI300X (gfx942):
 
 | question | step of `scripts/r38-amdcard/pod.sh` |
 |---|---|

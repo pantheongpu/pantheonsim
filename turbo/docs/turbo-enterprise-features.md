@@ -1,7 +1,7 @@
 # Turbo and Enterprise: what could be only ours
 
 Status: design, 2026-11-18. Nothing here is built, run or measured by this document; it was written from the
-repository and the engine's own documents. It answers `docs/plan.md` item 3: turbo today is the open engine's switches
+repository and the engine's own documents. It answers `turbo/docs/plan.md` item 3: turbo today is the open engine's switches
 (`docs/modes.md`), "a convenience, not a moat". Four candidates were named there: a shared team result cache, an
 approximate-function tier with proven error bounds, a faster JIT, a production-grade host-GPU offload. For each this page says
 what it is, which customer problem it solves, what the engine already has, where the seam is, the main risk, the measurement that
@@ -25,7 +25,7 @@ written as "build if" are proposals for the owner to accept or change, not measu
   that is not a mode (for example `features=cache-sync`) fits the format with no change to the signing code. But `simple` does not
   read the license at all, "even if the file is bad" [D]; any simple-mode feature that is sold has to read the license when it is
   asked for (a flag), and only then. That is a decision for the owner, listed in section 7.
-* **Where code can live** (`docs/turbo.md` on `origin/port-turbo`, read with `git show`; being written by another session). The
+* **Where code can live** (`turbo/docs/turbo.md` on `origin/port-turbo`, read with `git show`; being written by another session). The
   layer design [D]: `engine/` stays an unedited subtree; turbo's restored files (`turbo/files/`) and patches (`turbo/patches/`) are
   applied to a copy of `engine/` in the build tree; one enterprise-owned hook (`0002-enterprise-gate.patch`) lets the engine turn
   turbo on only when `VGPU_ENTERPRISE_MODE=turbo`. So there are three kinds of seam, used below: **(W)** the wrapper in `src/`
@@ -145,14 +145,14 @@ one A10G: a driver start costs 0.15 to 0.24 s per process whatever the program i
 
 **Seam.** The behaviours a customer needs are cancel, recover and isolate. The engine's design keeps the card inside the simulator's
 process because pointers must stay valid at the same addresses. An isolated worker (card calls in a child process that the parent
-can kill and restart) is therefore **(P)**, a large patch to `host_gpu.cpp` (about 2,300 lines in the layer's own count, `docs/turbo.md`),
+can kill and restart) is therefore **(P)**, a large patch to `host_gpu.cpp` (about 2,300 lines in the layer's own count, `turbo/docs/turbo.md`),
 with memory residency across a process boundary (shared memory or copies) as the hard part [I]. A cheaper step is **(P)** plus
 **(W)**: a watchdog and retry at the process level (the wrapper reruns the whole program in `simple` when a turbo run ends
 with status 124 or a card error), which solves "never lose the run" without isolating anything and is pure wrapper. Neither needs
 (E); the layer already carries `host_gpu.cpp`.
 
 **Main risk.** It is the biggest, most card-dependent and least testable of the four: tests need a card (the layer's CI runs only
-unit and stub-driver tests; the card scripts are manual, `docs/turbo.md` section on card validation). Every card, driver and
+unit and stub-driver tests; the card scripts are manual, `turbo/docs/turbo.md` section on card validation). Every card, driver and
 toolkit pairing is a new unknown. It sits on top of a mode whose promise is "may differ". And the gate for W2 (fidelity to a
 chip that does not exist) is not met by running on a different card [I]. It also forks from the open code: every public fix to
 host-GPU exact mode has to be merged into the patch.
@@ -240,7 +240,7 @@ is a different design problem". A cold compile of a unit costs 2.3 s on average 
 verified by instruction words before it loads and is not built for the exact host (`-march=native` is not used; "the cache may be
 shared") [D, 06-tier2-jit.md].
 
-**Seam.** This is where the project's own rule bites: "Bit-exact speed work still lands in the open repo" (`docs/plan.md`). A
+**Seam.** This is where the project's own rule bites: "Bit-exact speed work still lands in the open repo" (`turbo/docs/plan.md`). A
 faster bit-exact JIT built here would either be given away or be a private fork of the hottest code. What can be ours without
 breaking the rule is a **turbo-only** JIT form: generated code that drops exact per-launch counters, or reorders memory
 operations, because turbo does not promise counters or bits. That is **(P)**, a patch inside the JIT generator, with the drift
@@ -322,5 +322,5 @@ JIT object cache, AMD.
 * The hit rate of any real CI series of LLM-generated kernels [U]. All hit numbers above are repeat runs of the same program.
 * Any speed figure for the relaxed arithmetic tier on whole programs [U].
 * Host-GPU behaviour outside the A10G and L4 (and, for exact mode, the RTX 3060), and any run of the ported layer on a card:
-  `docs/turbo.md` says no card run of the layered build has been made [D].
+  `turbo/docs/turbo.md` says no card run of the layered build has been made [D].
 * All efforts; they are inferred from the size of the code and the history of the open project, not from a plan.

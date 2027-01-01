@@ -9,7 +9,7 @@ Numbers are measured there unless marked otherwise. Cold = route directory, hist
 1. RTX PRO 6000, 30 cold mini-B series a side: main left the first run on the CPU in **11 of 30**, with 0203 in **0 of 30**. On the merged tree (with r37-pr bdd9a2f7d and 0211) 7 of 15 against
    0 of 15. A miss costs 4.6 s over the first four runs.
 2. The cause is a rule, not a race: the card's module loads, paid once, were charged to the 3 % the router may spend on a trial, and on this card they do not fit.
-3. The A10G does not have the problem: 0 misses in 70 cold series on main. The "4 in 10" of round 36 was measured on the RTX PRO 6000 (`docs/cutguard-r36.md`, section 3).
+3. The A10G does not have the problem: 0 misses in 70 cold series on main. The "4 in 10" of round 36 was measured on the RTX PRO 6000 (`turbo/docs/cutguard-r36.md`, section 3).
 
 ## 1. The rate
 
@@ -49,7 +49,7 @@ After an over-budget end the router decides with what was recorded. If those lau
 settles on the CPU side. Which it is depends on where in a decode step the window opened, so on milliseconds: 19 to 125 recorded launches ended on the card, 1 to 32 on the CPU.
 All the while the loads that broke the budget were already paid.
 
-Patch 0188 (`docs/firstmove-r36.md`) had taken those loads out of the card's *price*. It left them in the *budget* on purpose, and on the A10G, where it was measured, they fit.
+Patch 0188 (`turbo/docs/firstmove-r36.md`) had taken those loads out of the card's *price*. It left them in the *budget* on purpose, and on the A10G, where it was measured, they fit.
 
 ## 3. The fix
 
@@ -200,7 +200,7 @@ All on the A10G rig, this branch against the r37-pr it was merged with. "Bits" i
 
 **The failed suite is `stub`**, in its exact-mode check of the streak rule: all 6 launches went to the card and the output was right, but 4 instead of 6 were counted under that rule. The whole suite run again, twice on this branch and once on that r37-pr: passed each time.
 The check alone, 300 times on each of the two trees, half of them with 8 busy loops beside it: 6 of 6 in all 600. Part B found the same check failing in 0.2 to 0.6 % of its runs beside other work, by two
-measured times (`docs/cardmem-120-r37.md`), and patch 0197 repeats such a run. The failed run's own log was not kept, so that it was this is likely, not shown. Neither patch has code in exact mode's choice.
+measured times (`turbo/docs/cardmem-120-r37.md`), and patch 0197 repeats such a run. The failed run's own log was not kept, so that it was this is likely, not shown. Neither patch has code in exact mode's choice.
 
 The stand-in suite of 0211 (`run_host_gpu_r37_stopped_stub.sh`) fails on main 9b78cfb09 and passes here.
 

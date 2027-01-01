@@ -95,7 +95,7 @@ number first (`scripts/r28-fold/keepboth.py`).
 The seven parts added later were each merged into `r28-fold` with git first (their branches' docs, scripts, data, overlay files, tests): `.github/workflows/turbo.yml`
 conflicted every time in the unit lists (`resolve_union.py`; `test_turbo_lean_r28`, `test_turbo_bigcard_r28`, `test_turbo_prefill120_r28`, `test_turbo_route2_r28`, `test_turbo_multi2_r28`, `test_turbo_prefill2_r28`, `test_turbo_callabs_r28` and the fold's `test_turbo_defaults_r28` are each once in the target list and once in
 the `-R` regex) and, for r28-bigcard, in the stand-in step list (the union tool appended a second `run_host_gpu_stub.sh'` line after the closing quote; removed by hand);
-`turbo/README.md` and `docs/upstream-sync.md` got rows for 0069, 0081, 0083, 0078, 0082, 0084, 0085 and 0090 (0083's and 0084's README rows are their parts'; 0082's and 0085's branches had
+`turbo/README.md` and `turbo/docs/upstream-sync.md` got rows for 0069, 0081, 0083, 0078, 0082, 0084, 0085 and 0090 (0083's and 0084's README rows are their parts'; 0082's and 0085's branches had
 none, the fold wrote them).
 The README's next number is 0091. For r28-trialcost the union put 0081's and 0083's
 comment lines in the workflow out of order; they were put back by hand.
@@ -116,9 +116,9 @@ Files outside the patches:
   list and was resolved by hand the same way (its graph suite is the last step).
 - `turbo/README.md`: every part's row kept, in number order. Parts P, R, S and T had written no row: rows for 0072, 0074, 0075 and 0076 were added from
   their docs. The "next number" line now says 0091 and names the number kept for an unfinished part (0086, ergocard).
-- `docs/upstream-sync.md`: both rows (0071, 0077) kept; a note on the round 28 stack and the restack tool added.
+- `turbo/docs/upstream-sync.md`: both rows (0071, 0077) kept; a note on the round 28 stack and the restack tool added.
 - `turbo/files/src/runtime/host_gpu_r28_cold_members.inc`: `r28cold_module` calls `r28load_rewrite(...)` where part S's branch calls
-  `ptx_card_rewrite(...)` (part R's request, `docs/load-r28.md`: "One line outside the patch"). The line came in with r28-load's merge; the rest of
+  `ptx_card_rewrite(...)` (part R's request, `turbo/docs/load-r28.md`: "One line outside the patch"). The line came in with r28-load's merge; the rest of
   part S's files are r28-cold 1d800b44's (r28-load carried an older copy of them).
 - `turbo/files/src/runtime/host_gpu_r26_all_members.inc` (0071 edits this layer file in place) and
   `turbo/files/src/runtime/host_gpu_r26_libs_members.inc` (the warm-exit fix of r28-base, which r28-settle had merged): no conflict.
@@ -374,7 +374,7 @@ asserts on the card (error 710) and the program sees 710 as in the simulator; `c
 
 ## 9b. 0086 ergocard, added after the fold (branch r28-fold-ergo)
 
-Part AD's patch (`docs/ergocard-r28.md`, branch r28-ergocard b400c8fe's 0086, cut on r28-foldn 63a86703) was restacked on r28-fold 66fdb87f by part
+Part AD's patch (`turbo/docs/ergocard-r28.md`, branch r28-ergocard b400c8fe's 0086, cut on r28-foldn 63a86703) was restacked on r28-fold 66fdb87f by part
 AD on its own rig (g7e.4xlarge, RTX PRO 6000), since the fold's rig was gone:
 - `parts.txt` gets `0086 ergocard origin/r28-ergocard @63a86703`;
 - `restack.sh prepare / merge / emit` with `OVERLAY_OLD=492b1ced OVERLAY_NEW_PARTS=0070`, as in section 1. 0069 to 0085 come out byte for byte as
@@ -388,10 +388,10 @@ s0086 conflicted in three files (rerere keeps the resolutions):
 
 0090 was applied to the new tip by hand. Its only conflict was the stub-suite context: step 90 now follows step 86. It was emitted again, and the
 change is in context lines only. **ERGOCARD is not in 0090's list**: it matters only with ALL, which stays off. Part AD's router run found that
-route2 does not pick the card for Ergo on its own: it prices whole runs, and Ergo's run is mostly weight loading (`docs/ergocard-r28.md` section 4).
+route2 does not pick the card for Ergo on its own: it prices whole runs, and Ergo's run is mostly weight loading (`turbo/docs/ergocard-r28.md` section 4).
 
 The overlay files `host_gpu_r28_ergocard.hpp`, `host_gpu_r28_ergocard_members.inc`, `test_turbo_r28_ergocard.cpp` and `host_gpu_r28_ergocard.cu` were
-added, along with the unit test in both workflow lists and rows in `turbo/README.md` and `docs/upstream-sync.md`. `apply.sh` gives the scratch
+added, along with the unit test in both workflow lists and rows in `turbo/README.md` and `turbo/docs/upstream-sync.md`. `apply.sh` gives the scratch
 stack's tip file for file.
 
 Checks on the rig, on a clean build of r28-fold-ergo affaffc9 (`scripts/r28-fold/add0086.sh`; `docs/fold-r28-data/add-0086/`):

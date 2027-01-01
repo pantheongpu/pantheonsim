@@ -7,7 +7,7 @@ holds, so following ROUND30-AGENT.md this part stops with this write-up (main ag
 data in `docs/atomics-r30-data/`.
 
 The brief (ROUND30.md, row D): "let kernels kept in the simulator only for atomic/reduction ORDER run on the card (turbo is not bit-exact; verify
-mode checks)". It was motivated by "mini-B warm prefill 1.22 vs 0.053 s native, one atomics-heavy kernel kept in the sim" (docs/start-r29.md
+mode checks)". It was motivated by "mini-B warm prefill 1.22 vs 0.053 s native, one atomics-heavy kernel kept in the sim" (turbo/docs/start-r29.md
 section 6: index_add_ in `sassatom::global_lockfree`).
 
 Rig: AWS g5.2xlarge, NVIDIA A10G (sm_86), 8 vCPUs, us-east-1, driver 620.70.10, CUDA 13.0, torch 2.14.1+cu130. Simulated card `nvidia/a10g`.

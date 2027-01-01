@@ -280,7 +280,7 @@ MXFP4 decode GEMV (`gemv_bench.cpp`, unchanged by 0056), GB/s: B/A 0.976 to 1.01
 
 ## Reproduce
 
-On an r7i.4xlarge (or any AVX-512 BF16 machine) with CUDA 13.0 and the weights as in `docs/real-models.md`:
+On an r7i.4xlarge (or any AVX-512 BF16 machine) with CUDA 13.0 and the weights as in `turbo/docs/real-models.md`:
 
 ```
 bash scripts/r25/ergo_build.sh                       # A = ~/r25/main (main 1ce482ed), B = ~/r25/new (this branch)

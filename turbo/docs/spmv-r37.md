@@ -68,7 +68,7 @@ one run. `scripts/r37-spmv/rows.sh`, `sp37.py`. Taken on the first build (main's
 | cholesky | 0.174 [0.169, 0.174] | 0.264 [0.261, 0.276] | 0.269 | 0.266 | 0.261 [0.261, 0.273] | 0.264 | 1.0 | 1.50 | 1.914 | same, same |
 | conv | 0.064 [0.064, 0.065] | 0.790 [0.743, 0.867] | 0.754 | 0.772 | 0.071 [0.071, 0.072] | 0.072 | 11.1 | 1.11 | 46.9 | same, same |
 
-`to_sparse` differs with the switches unset by order only (docs/spgemm-r36.md). Rows of LIBSTAY alone are in the data (one run each): it carries the SpMV gain without SPARSE.
+`to_sparse` differs with the switches unset by order only (turbo/docs/spgemm-r36.md). Rows of LIBSTAY alone are in the data (one run each): it carries the SpMV gain without SPARSE.
 
 On the tree handed back (355bfd44c, with LAUNCHPATH on by default), both switches 0 against both on, with an empty route directory and an empty program history for every variant (`rows-355bfd44c.tsv`):
 
@@ -118,7 +118,7 @@ Two things remain:
   change every PyTorch program with a linear layer. Not proposed here.
 - **A defect, older than this patch: one library call at the wrong moment sent the rest of the program to the host.** While the driver's start thread loads the card's cuBLAS (for patch 0130's warms from a record), the library is
   "tried and not ok", which the runtime took for "refused": the call got "never in this process" and the shim asked no more. It shows in run 3 above, the trial of the CPU plan, which the router ends after a second or so and which then
-  should have moved to the card, and in every run when the driver is not started ahead (`VGPU_HOST_GPU_PRESTART=0`). Patch 0216, on branch r37-libstart, `docs/libstart-r37.md`.
+  should have moved to the card, and in every run when the driver is not started ahead (`VGPU_HOST_GPU_PRESTART=0`). Patch 0216, on branch r37-libstart, `turbo/docs/libstart-r37.md`.
 
 Before patch 0198 this product went from 0.31 to 2.2 ms from the third run on. With 0198, also as narrowed later, that is gone here too: the trials of the CPU plan (runs 3 and 5) still show 2.1 ms, later runs are at 0.30.
 The card trials (runs 2 and 4) show 0.049 with LIBSTAY. With `VGPU_HOST_GPU_PRESTART=0` set by hand every run stays at 2.2 ms.

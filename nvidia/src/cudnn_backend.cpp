@@ -4495,6 +4495,11 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
       if (!d->get(name)) return give_none();
       break;
     case CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: {
+      if (const std::string j = r36_plan_json(d); !j.empty()) {   // (round 36 part N6, patch 0178: a plan made from the card's configuration gives the card's own text)
+        if (count) *count = static_cast<int64_t>(j.size());
+        if (values && requested > 0) std::memcpy(values, j.data(), std::min<size_t>(static_cast<size_t>(requested), j.size()));
+        return CUDNN_STATUS_SUCCESS;
+      }
       const Desc* cfg = d->finalized ? d->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG) : nullptr;
       if (!cfg) return CUDNN_STATUS_BAD_PARAM;
       const std::string text = plan_text(cfg);

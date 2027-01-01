@@ -7,19 +7,19 @@ Branch `r29-thin`, off `origin/r28-fold-ergo` ac5e121e. Resolved tree = `turbo/t
 
 ## 0. What the brief's numbers are today
 
-- "5.8-7.4 ms of each 10 ms token on qwen3.5:4b" is docs/models-r28.md section 5 (r28-models), measured on the RTX PRO 6000 **before** part N's
+- "5.8-7.4 ms of each 10 ms token on qwen3.5:4b" is turbo/docs/models-r28.md section 5 (r28-models), measured on the RTX PRO 6000 **before** part N's
   graph-edge fix: ggml's sm_120 graphs carried programmatic edges, `not_plain` refused them, and every `cudaGraphLaunch` ran node by node
   (`clone_graph`, `run_graph`, about 812 plain launches a token, 7-9 us each). After the fix (`learned=4 replays=116`) the same row decoded 86.6
   against 43.2 tok/s (first-request decode, 32 tokens). In part AE's later A/B on the same card (ALL + LAUNCHQ + PASSTHRU, route off,
-  docs/prefill2-r28.md) decode is 148-161 tok/s against native 221: a gap of about 1.8 ms on a 4.5 ms token, not 5.8 ms on 10.
+  turbo/docs/prefill2-r28.md) decode is 148-161 tok/s against native 221: a gap of about 1.8 ms on a 4.5 ms token, not 5.8 ms on 10.
 - With the graphs replaying, an Ollama decode token is 3-4 `cudaGraphLaunch`, a few plain launches, the input copies, the logits read and a stream
-  synchronize (docs/lean-r28.md section 1 on the A10G: 4.0 replays and 6.4 launch-path entries a qwen3.5:4b token). So on the graph rows the
+  synchronize (turbo/docs/lean-r28.md section 1 on the A10G: 4.0 replays and 6.4 launch-path entries a qwen3.5:4b token). So on the graph rows the
   per-launch layers (section 1, L1-L6) are paid ~6 times a token, and the graph replay (L7) and the copies and waits (L8) ~4 and ~3 times. The
   per-launch layers are paid on every node where graphs do not replay: `VGPU_HOST_GPU_GRAPH=0`, prefill on cards where llama-server launches
-  plainly (the L4, docs/prefill2-r28.md), PyTorch (mini-B: 1,875 launches a token), and each new token count's first replay.
+  plainly (the L4, turbo/docs/prefill2-r28.md), PyTorch (mini-B: 1,875 launches a token), and each new token count's first replay.
 - "The 18x first-request prefill gap": 18x was the first request of a server (66 tokens in ~3.5 s against 0.19-0.26 s native,
-  docs/prefill120-r28.md section 1). With 0083's bounded parse, PARSE_ONCE and PARSE1 it is 2.5 s on a first run (no LOAD record) and 0.99 s with
-  LOAD's record (docs/prefill2-r28.md, RTX PRO 6000, native 0.354): 7x and 2.8x. What is left in the 0.99 s (part AA's profile with LOAD, before
+  turbo/docs/prefill120-r28.md section 1). With 0083's bounded parse, PARSE_ONCE and PARSE1 it is 2.5 s on a first run (no LOAD record) and 0.99 s with
+  LOAD's record (turbo/docs/prefill2-r28.md, RTX PRO 6000, native 0.354): 7x and 2.8x. What is left in the 0.99 s (part AA's profile with LOAD, before
   PARSE1): the simulator's own PTX front end at each module's first use (~250 ms), the driver's `cuModuleLoadData` (~172 ms), the zstd PARSE1 took
   (342 ms), the rest ~125 ms.
 
@@ -62,7 +62,7 @@ Each removes a whole layer for a launch already known to be card-resident; each 
   (`cudaGraphExecUpdate`, `cudaGraphExec*SetParams`, `cudaGraphNodeSetEnabled`, `cudaGraphInstantiate*`, `cudaGraphExecDestroy`: 15 exports at
   `runtime_api.cpp:9679-13224`; the driver shim's `cuGraphExec*` / `cuGraphInstantiate*` / `cuGraphExecUpdate` in `nvidia/src/driver_graph.cpp` forward to these runtime exports by name (`FORWARD`), except `exec_set_kernel` (:869), which needs its own bump). A counter bumped by each of them, and per exec the counter's value when its replay last matched its plan: equal
   counter and the same plan (not patched, not rebuilt since) means the views and the key match would give the same answer, so `plain()`, `views()`
-  and `keys_match` are skipped. Part Y judged a change count unsafe late in round 28 (docs/lean-r28.md section 6); here it is the whole patch, and
+  and `keys_match` are skipped. Part Y judged a change count unsafe late in round 28 (turbo/docs/lean-r28.md section 6); here it is the whole patch, and
   the bpftrace counts (section 2) say first whether ggml edits its execs every token (then T1 never hits and is dropped).
 - **T2, a kept launch plan (L1-L4 for a plain launch).** Per (stub, device, module generation): `fn`, the device, the shared-memory limit, the
   parameter sizes, the `kernel_calls` flags, the profile check's verdict per shape, the fusion question's answer, and the `Runtime*`. A launch that
@@ -279,7 +279,7 @@ Not tested:
 - Kernels that actually print (ggml's never print on a card they were built for); the stand-in driver has no `printf`, so the deferred lines
   are tested by no suite. CUDA prints them at the next synchronisation, which is where the switch leaves them.
 - The `VGPU_HOST_GPU_VERIFY=1` figure: the switch is off in a verify run (both halves refuse when `verify`), so a verify run is the old path
-  and its error figure is unchanged by construction; no verify run was timed (too slow for these models, docs/models-r28.md).
+  and its error figure is unchanged by construction; no verify run was timed (too slow for these models, turbo/docs/models-r28.md).
 - DEFAULTS=0 with THIN (the old-defaults control has no THIN row), ROUTE_DIR other than `off` (the trap of section 3b), the L40S, AMD,
   multi-device runs (the switch acts only with one simulated device), MEMTRACK on (refused there), and models other than the three.
 - The first request's "later run" row (section 4c: the route trap).

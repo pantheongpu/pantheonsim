@@ -2,8 +2,8 @@
 
 Branch `r17-ri` (off `r15-ergo-fold` bffc61fc), patch `turbo/patches/0033-turbo-copy.patch`, code `turbo/files/include/vgpu/runtime/turbo_copy.hpp`,
 test `turbo/files/tests/unit/test_turbo_copy.cpp`. Scripts: `scripts/r17/ri_ab.py` and `ri_ab_all.sh` (timing), `ri_prove.sh` and `ri_torch_sweep.py` (bits).
-Raw data: `docs/ergo-ri-data/`. Earlier pages: `docs/ergo-launch.md` (which found that one kernel, the `repeat_interleave` of the KV cache, is 49% of the
-mini-Ergo decode's warp instructions), `docs/ergo-proxy.md`, `docs/ergo-combined.md`.
+Raw data: `docs/ergo-ri-data/`. Earlier pages: `turbo/docs/ergo-launch.md` (which found that one kernel, the `repeat_interleave` of the KV cache, is 49% of the
+mini-Ergo decode's warp instructions), `turbo/docs/ergo-proxy.md`, `turbo/docs/ergo-combined.md`.
 
 ## Result in one paragraph
 
@@ -12,20 +12,20 @@ memory ends with the bytes the kernel would have left. The three are TensorItera
 `expand().clone()`, `transpose().reshape()`), the index gather `x[idx]`, and `torch.cat`'s vectorized kernel. **Turbo decode, one host thread: 14.06 to 18.94 tokens/s (1.35x) on
 mini-Ergo A, 4.31 to 7.05 (1.64x) on B', 5.30 to 6.44 (1.22x) on the larger config and 4.11 to 7.43 (1.81x) with a 512-token context; prefill 1.02x to 1.03x; with eight host threads the decode gains 1.12x to 1.25x. Simple mode is unchanged** (the path is turbo
 only; A/A control 0.998 on turbo decode, 1.001 on simple decode, one thread). Same bits: the generated ids and final logits are the same with the path on, off, and with every such launch simulated and compared
-(5,274 launches over four configs, none differing). The proxies are small hand-written models with random weights, not Ergo (`docs/ergo-proxy.md`, "Limits").
+(5,274 launches over four configs, none differing). The proxies are small hand-written models with random weights, not Ergo (`turbo/docs/ergo-proxy.md`, "Limits").
 
 ## Setup
 
 Rig `i-0xxxxxxxxxxxxxxxx` (us-east-2), c7i.4xlarge: 16 vCPU Xeon Platinum 8488C (Sapphire Rapids, 8 cores x 2 threads; vCPU n and n + 8 are one core), 30 GB,
 Ubuntu 24.04.5 (kernel 7.0.0-1021-aws), no GPU. Engine built natively (`cmake -B build -DVGPU_LTO=OFF`, g++ 13.3, CUDA 13.0 packages from NVIDIA's apt
 repository, as the CI toolchain image installs them). A = `r15-ergo-fold` bffc61fc (patches 0001 to 0029: **this is the first build of that stacked tree; it
-built and ran with no change**, and gave the two hashes `docs/ergo-launch.md` records for config A). B = this branch (the rig's tree is an rsync of the commit; the
+built and ran with no change**, and gave the two hashes `turbo/docs/ergo-launch.md` records for config A). B = this branch (the rig's tree is an rsync of the commit; the
 header the build compiled has the same sha256 as the committed one). License: test key, `--machines any`. PyTorch 2.14.1+cu130, simulated GPU `nvidia/rtx5090`,
 `scripts/ergo-proxy/mini_ergo.py`:
 
 * **A**: defaults (hidden 512, 8 layers, 16 experts top-8, prompt 64), `--new 16`;
 * **B'**: `--hidden 1024 --layers 12 --q-heads 16 --kv-heads 2 --head-dim 64 --expert-ff 512 --prompt 128 --new 8`;
-* **larger**: `--hidden 4096 --layers 4 --q-heads 32 --kv-heads 4 --head-dim 128 --experts 64 --topk 8 --expert-ff 512 --dense-ff 4096 --vocab 4096 --window 64 --prompt 32 --new 4 --dtype bfloat16` (the larger config of `docs/ergo-combined.md`);
+* **larger**: `--hidden 4096 --layers 4 --q-heads 32 --kv-heads 4 --head-dim 128 --experts 64 --topk 8 --expert-ff 512 --dense-ff 4096 --vocab 4096 --window 64 --prompt 32 --new 4 --dtype bfloat16` (the larger config of `turbo/docs/ergo-combined.md`);
 * **P512**: A with `--prompt 512 --new 2` (a longer prefill, and decode steps over a 512-token cache).
 
 Timing: `scripts/r17/ri_ab.py` (round 15's `launch_ab.py` with the prefill reported and a result-cache directory per build and mode, emptied before the first

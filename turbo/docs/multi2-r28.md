@@ -11,7 +11,7 @@ this file is measured unless it says "estimate". Recommended default: **off** (b
   (`pick_card`; `CUDA_VISIBLE_DEVICES` and `VGPU_HOST_GPU_DEVICES` choose the cards). A device without a card stays in the simulator. Launches
   of several devices are queued so the cards run at the same time (measured on 4x T4: 34x the simulator, `data/multicard/`).
   Tests: `test_host_gpu_cards`, `run_host_gpu_multi_stub.sh` steps 1-12 (stand-in driver with `STUB_DEVICES` cards).
-- **One simulated device spread over several cards, for cuBLAS products only** (patch 0063, `docs/card-big-r26.md`, `VGPU_HOST_GPU_SPREAD`).
+- **One simulated device spread over several cards, for cuBLAS products only** (patch 0063, `turbo/docs/card-big-r26.md`, `VGPU_HOST_GPU_SPREAD`).
   Allocations holding a product's matrix are backed whole on one card each; launches and card ops are refused while the window is spread; off
   when more than one runtime exists.
 - **What stayed in the simulator** (section 19.7 "What is left"):

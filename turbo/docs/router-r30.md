@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Round 29 (`docs/router3-r29.md`, patch 0091) showed that route3 (`VGPU_HOST_GPU_ROUTE3=1`) picks the right
+Round 29 (`turbo/docs/router3-r29.md`, patch 0091) showed that route3 (`VGPU_HOST_GPU_ROUTE3=1`) picks the right
 policy, but each kept run cost +4% to +13% against the best fixed setting. This part finds that cost, removes
 it behind one switch, `VGPU_HOST_GPU_ROUTE3_ASFIXED` (default off, read through `r28_env`, acts only with
 route3), and measures it on an A10G (g5.2xlarge, us-east-1, CPUs 0-7, profile `nvidia/a10g`).

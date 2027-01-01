@@ -1,6 +1,6 @@
 # The card's cuBLAS and cuDNN kept loaded between programs (round 36 wave 4, part G4)
 
-`VGPU_HOST_GPU_HELPER_LIBS=1` (patch 0170; needs `VGPU_HOST_GPU_HELPER=1`; both off unless set). Part V's helper (docs/helper-r36.md) keeps the
+`VGPU_HOST_GPU_HELPER_LIBS=1` (patch 0170; needs `VGPU_HOST_GPU_HELPER=1`; both off unless set). Part V's helper (turbo/docs/helper-r36.md) keeps the
 driver up between programs, but a program that uses cuBLAS or cuDNN does not use it. Everything here was measured on one A10G (g5.2xlarge, sm_86)
 unless it says otherwise. Data: `docs/helperlibs-r36-data/`. Scripts: `scripts/r36-w4-helperlibs/`.
 

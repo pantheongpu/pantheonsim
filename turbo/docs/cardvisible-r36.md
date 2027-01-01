@@ -132,7 +132,7 @@ Not reproduced on this A10G. Three series of 14 runs from an empty cache each (`
 | off again | 4.789 | 4.774 | 4.783 |
 | COLDSTART | 4.775 | 4.782 | 4.785 |
 
-The 2% seen on the RTX PRO 6000 (docs/coldstart-r36.md) stays unexplained. COLDSTART gains nothing in this series here either: 75.5 to 75.7 s for 14 runs against 75.0 to 75.1 s.
+The 2% seen on the RTX PRO 6000 (turbo/docs/coldstart-r36.md) stays unexplained. COLDSTART gains nothing in this series here either: 75.5 to 75.7 s for 14 runs against 75.0 to 75.1 s.
 
 ## 5. Proofs
 

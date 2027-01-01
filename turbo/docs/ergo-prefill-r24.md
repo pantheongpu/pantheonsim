@@ -3,7 +3,7 @@
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
 Branch `r24-ergo2` (off `r23-ergoprof` 101dbd3a: main + patch 0052). **Patch 0054 has no patch file**: layer files only (`turbo/files/`),
-no engine hunks. Work items (a) to (e) of round 23's ranking (`docs/ergo-profile-r23.md`, "What to make faster next" and "What 0052 does not
+no engine hunks. Work items (a) to (e) of round 23's ranking (`turbo/docs/ergo-profile-r23.md`, "What to make faster next" and "What 0052 does not
 cover"), all under the rule that turbo keeps the simulator's turbo bits. Scripts: `scripts/r24/`. Raw data: `docs/ergo-prefill-r24-data/`.
 
 ## Rig, build, weights

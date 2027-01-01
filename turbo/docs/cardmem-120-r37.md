@@ -1,6 +1,6 @@
 # CARDMEM as a default, measured on an sm_120 card (round 37, part B)
 
-Branch `r37-cardmem-120`. `VGPU_HOST_GPU_CARDMEM` (patch 0185, docs/gcnfno-r36.md) had been measured on an A10G only. Rig here: g7e.2xlarge (RTX PRO 6000, sm_120, 8 vCPUs, 62 GB, driver
+Branch `r37-cardmem-120`. `VGPU_HOST_GPU_CARDMEM` (patch 0185, turbo/docs/gcnfno-r36.md) had been measured on an A10G only. Rig here: g7e.2xlarge (RTX PRO 6000, sm_120, 8 vCPUs, 62 GB, driver
 620.70.10, PyTorch for CUDA 13.0). Scripts `scripts/r37-cardmem-120/`, data `docs/cardmem-120-r37-data/`.
 
 **Recommendation: make it a default**, with the new part `lazy`. The branch as handed over has it OFF, because that decision also needs part C's result; reverting commit 5e1e147ae puts it in both

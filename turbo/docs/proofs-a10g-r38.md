@@ -71,7 +71,7 @@ Two real cards; AMD; the lane with a CUPTI trace attached (this build has no lib
 
 ## 3. FRAMEWORKS
 
-Round 37's four conditions (docs/fwspeed-r37.md, section 7):
+Round 37's four conditions (turbo/docs/fwspeed-r37.md, section 7):
 
 1. **PyTorch rows complete: met.** 7 kept runs, ms a step or token (`torch.tsv`):
 

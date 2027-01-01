@@ -1,9 +1,9 @@
 # The global attention layer of an Ergo-shaped decode, in single precision (round 15, part 4, patch 0026)
 
-After patch 0022 (`docs/ergo-swa.md`) a local layer of the Ergo-shaped layer group costs what its window costs, and the global layer, which reads the
+After patch 0022 (`turbo/docs/ergo-swa.md`) a local layer of the Ergo-shaped layer group costs what its window costs, and the global layer, which reads the
 whole context, was 97% of the group at 32k keys: the cuDNN host path copies K and V out of device memory, turns every element into a double and computes
 the scores and the product with V as double chains. `turbo/patches/0026-sdpa-gattn.patch` gives turbo a path of its own for such an operation:
-blocked, single precision, AVX-512 (or AVX2), over the host's threads. **The workload is the hand-written program of `docs/ergo-swa.md`, shaped like one
+blocked, single precision, AVX-512 (or AVX2), over the host's threads. **The workload is the hand-written program of `turbo/docs/ergo-swa.md`, shaped like one
 Ergo layer group, not Ergo.** Raw data: `docs/ergo-gattn-data/`.
 
 ## Result
@@ -30,7 +30,7 @@ A = `origin/r14-ergo-fold` (patches up to 0023), B = A plus patch 0026.
 * The three local layers are 0.042 to 0.044 s in every turbo column (patch 0022's path, not this patch: a decode step of a local layer is 32,768
   scores, under the size threshold). At 4096 they are now 83% of the group, and nearly all of that is the graph executor's fixed cost.
 * Peak resident memory at 131072: 1.13 GB with the path, 5.67 GB without (`rss-131072.txt`): K and V are no longer held as doubles.
-* The numbers of A are about 15% slower than in `docs/ergo-swa.md` (another, smaller instance); compare within this page.
+* The numbers of A are about 15% slower than in `turbo/docs/ergo-swa.md` (another, smaller instance); compare within this page.
 
 ### Simulator threads (`threads-decode.txt`, vCPUs 0 to 7 allowed, 4 cores x 2 threads), global layer
 
@@ -136,7 +136,7 @@ Reproduce: build A and B, compile `swa_decode` as above, then
 ## Limits and what was not tested
 
 * One program, one shape family (64 q / 8 kv heads, head dimension 128, fp16, batch 1), one host, one simulated profile. Other shapes are in the tests,
-  not in the timings. Not Ergo, and whether the real Ergo's runtime issues cuDNN SDPA is still not known (`docs/ergo-swa.md`).
+  not in the timings. Not Ergo, and whether the real Ergo's runtime issues cuDNN SDPA is still not known (`turbo/docs/ergo-swa.md`).
 * bfloat16 was run through cuDNN in two test graphs and in the unit test, never timed. FP32 attention, FP8, the backward pass, paged or ragged K/V,
   padding, a bias, dropout and a sink all take the exact path as before.
 * Only the cuDNN graph API's SDPA node. Attention written as CUDA kernels, as cuBLAS products, PyTorch's own kernels, and AMD (MIOpen, hipDNN) are not

@@ -8,7 +8,7 @@ has to prove.
 
 ## 1. The pull
 
-`git subtree merge --prefix=engine <public main> --squash`, as in every earlier sync (`docs/upstream-sync.md`). It was clean, and the tree of
+`git subtree merge --prefix=engine <public main> --squash`, as in every earlier sync (`turbo/docs/upstream-sync.md`). It was clean, and the tree of
 `engine/` equals the public commit's tree. `ENGINE_UPSTREAM` names the commit.
 
 What it brings that turbo's code touches or its users can see:
@@ -26,7 +26,7 @@ What it brings that turbo's code touches or its users can see:
 
 ## 2. Carrying the turbo layer over
 
-Round 29's method and scripts (`docs/enginepull-r29.md` section 2, `scripts/r29-enginepull/`): the old stack is replayed commit by commit onto the new
+Round 29's method and scripts (`turbo/docs/enginepull-r29.md` section 2, `scripts/r29-enginepull/`): the old stack is replayed commit by commit onto the new
 engine, and only a patch that no longer applies as written is written again. Of 156 patches, 149 are byte for byte the same and 7 were re-fitted:
 
 | patch | what moved upstream | re-fit |
@@ -65,7 +65,7 @@ full `ctest` of the turbo tree; no workflow here runs it.
 
 Two references to files that public moved or deleted remain: `turbo/files/docs/perf-design/07-host-gpu.md` names `docs/ci-card-check.md` (now
 `docs/ci/ci-card-check.md`), and the finished round 36 script `scripts/r36-issue4/b64.py` reads a deleted data file. (Both, and the missing profile
-rows above, were fixed afterwards by part R: `docs/leftovers-r37.md`.)
+rows above, were fixed afterwards by part R: `turbo/docs/leftovers-r37.md`.)
 
 ## 5. What CI must still prove
 

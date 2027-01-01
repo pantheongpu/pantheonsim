@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-FP8 in turbo: aten::cat in generate()'s decode (patch 0053)
 
-Round 22, the second patch of branch `r22-fp8b` (the first is 0047, `docs/qwen4-fp8b.md`). The task: `docs/qwen4-fp8.md` found
+Round 22, the second patch of branch `r22-fp8b` (the first is 0047, `turbo/docs/qwen4-fp8b.md`). The task: `turbo/docs/qwen4-fp8.md` found
 `aten::cat` at 45% of a `generate()` profile, probably the KV-cache concatenation of each token. Give its kernels a host path in 0033's
 recognise-and-verify style, and measure `generate()`'s decode with both patches.
 
@@ -12,7 +12,7 @@ recognise-and-verify style, and measure `generate()`'s decode with both patches.
   (unit test, 5/5). In Qwen4 it took **no launch**, so it changes nothing there: the decode numbers with and without it are the same
   within noise.
 
-Measured 2026-12-08 on the rig and in the environment of `docs/qwen4-fp8b.md` (AWS r7i.4xlarge, simulated `nvidia/h100`, PyTorch
+Measured 2026-12-08 on the rig and in the environment of `turbo/docs/qwen4-fp8b.md` (AWS r7i.4xlarge, simulated `nvidia/h100`, PyTorch
 2.14.1+cu130, transformers fbdb715c). Runner `scripts/q4fp8b/queue53.sh`; raw data in `qwen4-cat-data/`.
 
 ## Where the 45% was
@@ -29,7 +29,7 @@ Measured 2026-12-08 on the rig and in the environment of `docs/qwen4-fp8b.md` (A
   - 0033's trace (`proof-verify-all.txt`) shows two cat kernels with 1-byte elements (`OpaqueType<1>`, Dims 1 and 2). They moved
     **52.3 GB in 276 launches**, about 190 MB a launch. That is weight-sized: Qwen4's FP8 weights are 1-byte, and decode activations
     are kilobytes.
-  - Round 23's qwenops branch measured 0033's cat plan at about 41 s of Qwen4's load (its `docs/qwen4-ops.md`) and rewrote that plan.
+  - Round 23's qwenops branch measured 0033's cat plan at about 41 s of Qwen4's load (its `turbo/docs/qwen4-ops.md`) and rewrote that plan.
     Model load is qwenops' area, so this branch does not touch it.
 - The "KV cache" guess: the KV cat of the full-attention layers is among the vectorized cats 0033 takes. No cat of this model reaches
   the three kernels 0053 covers (next section). The profiler recorded no shapes for `aten::cat`'s tensor-list argument, so the split by

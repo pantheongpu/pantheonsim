@@ -10,7 +10,7 @@ and data in `docs/ollbig-r30-data/`.
 
 Rig: AWS g7e.4xlarge, eu-north-1. NVIDIA RTX PRO 6000 Blackwell Server (sm_120, 96 GB), 16 vCPUs (Xeon 8559C), 124 GiB, driver 620.70.10,
 CUDA 13.0. Ollama 0.40.21 (`cuda_v13`) with `OLLAMA_VULKAN=0 GGML_VK_VISIBLE_DEVICES=-1`. The simulated card is `nvidia/rtx-pro-6000-server`.
-Models: qwen3.5:4b, llama3.1:8b, gemma4:e4b and gpt-oss:20b, as in docs/models-r28.md.
+Models: qwen3.5:4b, llama3.1:8b, gemma4:e4b and gpt-oss:20b, as in turbo/docs/models-r28.md.
 
 Every number below was measured on this rig in this round. Values are medians of 3 alternating rounds, with [min, max] in the data tables
 (the order is rotated and reversed each round). Runs are one process at a time on vCPUs 0-15. Every simulator row sets `VGPU_QUIET=0
@@ -61,7 +61,7 @@ What it says:
 
    That is router and defaults ground (part G and the fold). It is reported here and not changed. Profile of qwen3.5:4b's warm decode
    (section 3): native 4.8 ms/token, of which driver 3.44 and program 2.08. dall 5.7 ms/token, of which driver 3.66, program 2.16 and stack
-   0.84 (gate reads and writes 0.47, graph key match and replay 0.21). The "5.8-7.4 ms of stack in a 10 ms token" of docs/models-r28.md s.5
+   0.84 (gate reads and writes 0.47, graph key match and replay 0.21). The "5.8-7.4 ms of stack in a 10 ms token" of turbo/docs/models-r28.md s.5
    is not there any more on r29-fold card-first.
 2. **The first request is 5-8x native whenever LOAD has no record of the program**: the first run, `ROUTE_DIR=off`, and any change of the
    runner's command line, which is the record's key (the dlat directory already holds 3 records per model, from different context sizes). With

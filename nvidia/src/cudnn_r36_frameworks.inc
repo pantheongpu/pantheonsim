@@ -83,7 +83,8 @@ struct R36Text {
 };
 
 // The text of a plan (with its terminating zero counted by the caller), "" when it has no configuration.
-static std::string r36_plan_text(const Desc* plan) {
+// (Since the move into one tree the plan text is cudnn_backend.cpp's own plan_text and load_plan; these two are kept for the round's notes.)
+[[maybe_unused]] static std::string r36_plan_text(const Desc* plan) {
   const Desc* cfg = plan->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
   if (!cfg) return "";
   R36Text t;
@@ -93,7 +94,7 @@ static std::string r36_plan_text(const Desc* plan) {
   return s + "\"}";
 }
 // A plan that was given such a text and no configuration gets the configuration in it. False: the text is not one of ours, or is cut short.
-static bool r36_plan_from_text(Desc* plan) {
+[[maybe_unused]] static bool r36_plan_from_text(Desc* plan) {
   const Attr* a = plan->get(CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION);
   if (!a) return false;
   const std::string s(a->bytes.begin(), a->bytes.end()), head = R36Text::kHead;

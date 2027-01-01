@@ -1,7 +1,7 @@
 # Round 36 part E4: the card's conv library refused in a first process (patch 0168)
 
 Part N saw processes in which convolutions ran on the host for the whole process, with the line "the card's conv library is not used (the namespace took
-thread keys outside those set apart for it)" (docs/cut120-r36.md, section 6). It looked tied to an empty Triton/Inductor cache. It is not: the
+thread keys outside those set apart for it)" (turbo/docs/cut120-r36.md, section 6). It looked tied to an empty Triton/Inductor cache. It is not: the
 **driver's compute cache** decides. Everything here was measured on one RTX PRO 6000 (sm_120, driver 620.70.10), torch 2.14.1+cu130, cuDNN 9, 16 vCPU,
 glibc 2.39, unless it says "inferred". `base` is r36-pr2 at 5eaf45945; `0168` is the same tree with the patch.
 

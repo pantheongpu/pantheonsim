@@ -5,7 +5,7 @@ Release builds with `-DVGPU_LTO=OFF`. `engine/` is untouched; the change is `tur
 `turbo/files`.
 
 Summary.
-- **The turbo-only JIT (section 4 of `docs/turbo-enterprise-features.md`) was not built.** Its deciding measurement failed: with the memory counters
+- **The turbo-only JIT (section 4 of `turbo/docs/turbo-enterprise-features.md`) was not built.** Its deciding measurement failed: with the memory counters
   compiled out of the load, store, shared and atomic handlers, today's JIT gets **1.104x** faster in geometric mean over the 22 round-15 programs
   (0.968x to 1.640x), against a bar of about 1.3x. The A/A control is 1.0001x (0.992x to 1.015x). Section 1.
 - **Most of that 1.10x is not the JIT's.** It comes from the counting itself (bank passes of every shared access, sectors of every global access),

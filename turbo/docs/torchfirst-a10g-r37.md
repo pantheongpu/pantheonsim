@@ -131,7 +131,7 @@ The summary has a line when it acted: `host_gpu_archtile: refused_kernels=37 nam
 
 ## 3. Other libraries
 
-- **cuBLAS, cuDNN, cuFFT, cuSOLVER, cuSPARSE: safe.** Turbo runs them as the card's own libraries, in a link namespace of their own on the real driver (`docs/libs2-r28.md`). They ask the real card
+- **cuBLAS, cuDNN, cuFFT, cuSOLVER, cuSPARSE: safe.** Turbo runs them as the card's own libraries, in a link namespace of their own on the real driver (`turbo/docs/libs2-r28.md`). They ask the real card
   for its architecture and load their own image for it, so shape and kernel come from the same place.
 - **CUTLASS, FlashAttention, Triton and nvrtc kernels**: launch bounds and shapes are fixed in the source or the module has one image. (a) covers the rest.
 - **ggml**: section 4.
@@ -210,7 +210,7 @@ Three things are known about it.
 1. *The lazy copy back that avoids it exists and is lost at the start.* MEMTRACK (patch 0072) leaves the chunks on the card until something touches them: the cold run above had 3,408 such
    changes, left 2,170 GiB on the card, brought back 0.8 GiB, and spent 1.5 s on it. CARDHELP turns it on with the card policy. But where the plan starts on the card, `r27_init` applies the
    policy and `r28memtrack_init`, called right after it, reads the unset variables and turns it off again; the log still says `memtrack=1`. Part M5 found this
-   (`docs/torchdec-r36.md`, "Lost at the start"), and `HELPKEEP=1` repairs it; it is off because mini-h2048 then settled in the simulator more often. The 869 s run is what it can cost with the
+   (`turbo/docs/torchdec-r36.md`, "Lost at the start"), and `HELPKEEP=1` repairs it; it is off because mini-h2048 then settled in the simulator more often. The 869 s run is what it can cost with the
    defaults: mini-B on the same tree, held on the card policy with `ROUTE=card`, one run each, the same 45,239 launches on
    the card and 17,424 in the simulator (`amp-t4.jsonl`):
 
@@ -281,7 +281,7 @@ A PyTorch wheel for CUDA 12 was not run: the rig has no CUDA 12 toolkit to build
 
 ## 9. TORCHFIRST on the A10G
 
-`VGPU_HOST_GPU_TORCHFIRST` (patches 0176 and 0183: `docs/torchfirst-r36.md`, `docs/torchfirst2-r36.md`) with 0199 in the tree. Runs 1 to 4 of a program, each series from empty caches, variants in rotated order;
+`VGPU_HOST_GPU_TORCHFIRST` (patches 0176 and 0183: `turbo/docs/torchfirst-r36.md`, `turbo/docs/torchfirst2-r36.md`) with 0199 in the tree. Runs 1 to 4 of a program, each series from empty caches, variants in rotated order;
 seconds of the whole process, median [min, max] over the series. Tree: r37-pr 2cf8caec3 with this part's admission (the code of 60f49bd9c). `enc` is a transformer encoder, `mlp` and `gpt` (6 layers) train, `resnet18`
 infers, `miniB` and `h2048` are the two mini-Ergo programs (`scripts/r36-w5-torchfirst/first36.py`, `scripts/r34-keepfix/mini_ergo_margin.py`).
 

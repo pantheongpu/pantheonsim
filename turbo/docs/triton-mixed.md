@@ -6,7 +6,7 @@ Branch `r19-triton` off `r15-ergo-fold` 48eb98f2. Patch `turbo/patches/0043-ptx-
 
 ## The gap
 
-`docs/real-models.md` part B: with transformers' defaults, Qwen4-35B-A3B's linear-attention layers call the Hub's Triton kernels (`kernels-community/fla`),
+`turbo/docs/real-models.md` part B: with transformers' defaults, Qwen4-35B-A3B's linear-attention layers call the Hub's Triton kernels (`kernels-community/fla`),
 and Triton compiles fla's `l2norm_fwd_kernel` for sm_120 to
 
 ```

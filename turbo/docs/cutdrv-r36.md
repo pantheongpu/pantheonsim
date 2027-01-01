@@ -1,7 +1,7 @@
 # Round 36 wave 4 part B4: the sm_120 cut on six drivers, and mini-h2048's slow third run
 
 Machine: AWS g7e, RTX PRO 6000 Blackwell 96 GB (sm_120), eu-west-2, torch 2.14.1+cu130, nothing else on it. Scripts `scripts/r36-w4-cutdrv/` and
-`scripts/r36-cut120/`, numbers `docs/cutdrv-r36-data/`. Background: `docs/cut120-r36.md` (part N, patch 0163, `VGPU_HOST_GPU_FIRSTFWD_MERC`).
+`scripts/r36-cut120/`, numbers `docs/cutdrv-r36-data/`. Background: `turbo/docs/cut120-r36.md` (part N, patch 0163, `VGPU_HOST_GPU_FIRSTFWD_MERC`).
 
 **Results**
 

@@ -21,7 +21,7 @@ rounds after 2 warm rounds that were not kept (ResNet-50 decide.py: 1 warm round
 
 The question: how much of each token (or iteration) is launch cost that one card graph per repeating stretch of eager launches would remove?
 
-The existing card graphs (round 26, `docs/card-graph-r26.md`; round 28's GRAPHSHAPE and copy nodes) only take a program's own CUDA graphs. An eager
+The existing card graphs (round 26, `turbo/docs/card-graph-r26.md`; round 28's GRAPHSHAPE and copy nodes) only take a program's own CUDA graphs. An eager
 program pays two things per launch:
 - the stack's launch path: shim entry, pass-through check, `try_launch`;
 - the driver's `cuLaunchKernel`.
@@ -67,7 +67,7 @@ A card graph made from a recorded stretch would hold launches only up to the nex
 - Outputs:
   - The eager loops give one hash per variant in every round. tblock's hash equals native's; ResNet-50's equals decide.py's simulated hash.
   - `old` differs: its kernels run in the simulator.
-  - mini rows: 3 shas in 3 rounds per simulated variant, the router's run-to-run choices (as in `docs/start-r29.md`).
+  - mini rows: 3 shas in 3 rounds per simulated variant, the router's run-to-run choices (as in `turbo/docs/start-r29.md`).
 
 ### Segments (per token or iteration)
 

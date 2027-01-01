@@ -53,7 +53,7 @@ Probes on the 16 Mercury images 0132 queues on mini-h2048 ALL+BIGCARD (`q/lnk.tx
   all 16. So no public call makes a finalized image that could be kept and loaded without finalization.
 - **A cache hit already loads at a plain load's rate.** The 16 images (162 MiB) load in 0.855-0.885 s once cached, about 5.3 ms/MiB. Part F
   measured 5-7 ms/MiB for an unfinalized load, so a kept image has no faster form to load.
-- **Round 27 had tried and dropped an own PTX cache** (docs/card-eligible-r27.md section 2): it was no faster warm and 3.7 s slower cold.
+- **Round 27 had tried and dropped an own PTX cache** (turbo/docs/card-eligible-r27.md section 2): it was no faster warm and 3.7 s slower cold.
 
 The history directory (and with it the driver cache) is one per user, shared by every program (patch 0035), so a cross-program cache has
 nothing to add either.

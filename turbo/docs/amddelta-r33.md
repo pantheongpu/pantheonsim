@@ -3,7 +3,7 @@
 Branch `r33-amddelta` off origin/main 1683816d. No engine patch was needed: the change is in the 0110 overlay files, so the 0126 number is
 unused. Built and tested without a card on an AWS c7i.4xlarge. The timed rows ran on a RunPod **MI350X** (gfx950, ROCm 7.2.4, EPYC 9755
 limited to 27 CPUs by cgroup, `VGPU_THREADS=32`), because RunPod had no MI300X in stock. The setup is the same as r32 M1
-(docs/amdcard-r32.md). Scripts: `scripts/r33-amddelta/`. Data: `docs/amddelta-r33-data/`.
+(turbo/docs/amdcard-r32.md). Scripts: `scripts/r33-amddelta/`. Data: `docs/amddelta-r33-data/`.
 
 ## Answer
 
@@ -102,7 +102,7 @@ Copies, amd_delta, per run (amd_wt in brackets):
 | rbgemm512 / 1024 / 2048 / 4096 | 128M / 135M / 163M / 276M | 742,488 / 3,097,773 / 12,582,912 / 50,331,648 | 10,764 / 236,763 / 0 / 0 | 1.45e-5 / 2.1e-4 / 2.9e-6 / 1.4e-6 |
 | softmax / kernel_sums / gelu_tanh / rope_fast | 8.5M / 83K / 8.7M / 17.1M | 582,118 / 924 / 45,052 / 4,898,432 | 0 / 0 / 180 / 5,988 | 0 / 2.9e-7 / 6.5e-4 / 0.0255 |
 
-These are identical to r32 M1's MI350X table: the simulator's MFMA and transcendental rounding (docs/mi300x-r32.md 3b), not the delta path.
+These are identical to r32 M1's MI350X table: the simulator's MFMA and transcendental rounding (turbo/docs/mi300x-r32.md 3b), not the delta path.
 Every run of every row printed PASS. delta_test's checksum (751b9de7468abd1b) is the same native, simulated, write-through, delta and gated.
 
 ## Proofs

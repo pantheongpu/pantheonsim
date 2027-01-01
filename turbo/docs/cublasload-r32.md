@@ -1,6 +1,6 @@
 # Round 32 part B (cublasload): why the card's cuBLAS failed to load in round 31's mini-B rows
 
-Branch `r32-cublasload`, off origin/main 181180b5. Question (ROUND32.md, part B): docs/same35-r31.md section 4 saw
+Branch `r32-cublasload`, off origin/main 181180b5. Question (ROUND32.md, part B): turbo/docs/same35-r31.md section 4 saw
 `host_gpu_libs: loaded=0 ... why=cublasCreate failed` in ab26 mini-B runs on the RTX PRO 6000 under the 0090 defaults. DEFAULTS=0 loaded it, and the
 same build loaded it outside ab26. Which default, which environment difference?
 

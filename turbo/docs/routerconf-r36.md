@@ -1,6 +1,6 @@
 # Round 36 part A4: the router's two switches on two more cards (patch 0161)
 
-`VGPU_HOST_GPU_ROUTE_EXITCOST` and `VGPU_HOST_GPU_GRAPHWHOLE` (docs/router-r36.md) were measured on one A10G and are off by default. This part repeats
+`VGPU_HOST_GPU_ROUTE_EXITCOST` and `VGPU_HOST_GPU_GRAPHWHOLE` (turbo/docs/router-r36.md) were measured on one A10G and are off by default. This part repeats
 the measurement on an RTX PRO 6000 and a T4 to decide whether they can be on. No code was changed.
 
 | card | instance | host CPU | simulated card | driver |
@@ -163,7 +163,7 @@ was refused.
 
 - granite's text equals native's in every run. Ollama 0.21's runner ends without printing the launch summary, so there are no launch counts for it.
 - mini-B: 3 warm and 5 kept runs. On the T4 every launch is on the card (62438/0); on the RTX PRO 6000 a settled run has all 62,438 in the simulator, with and
-  without the switches (the router's choice there, as in docs/retime-r35.md's speeds). The runs of about 11 s are the router's card trial, in all three columns.
+  without the switches (the router's choice there, as in turbo/docs/retime-r35.md's speeds). The runs of about 11 s are the router's card trial, in all three columns.
 - mini-B's output hash varies between turbo runs, today's included. The tie-aware check against native, 5 runs each of today and both: T4 8 ok and 2 ties at 1 ulp
   (one each), RTX PRO 6000 10 ok; 0 BAD.
 - One of the 5 kept "both" runs on the RTX PRO 6000 took 6.86 s: the extra CPU trial of section 3.

@@ -13,11 +13,11 @@ driver 620.70.10, CUDA 13.0 toolkit, ROOT `~/r29` on the instance-store RAID (`/
 - **One simulated device per host card** (patch 0008 era; `turbo/files/docs/perf-design/12-host-gpu-turbo.md` section 19). Turbo makes one
   `Runtime::Impl` per simulated device: its own driver context on host card S, window, residency, module cache, statistics. Every card path
   (ALL, BIGCARD, MEMTRACK, ERGOCARD, ERGO2, the library hand-overs) lives in that per-device runtime, so it already works per device.
-- **MULTI2** (0082, `docs/multi2-r28.md`): card-to-card copies between two devices' windows; with peer trust 2.24x on `all_reduce` (2 L4s).
-- **Part G** (branch `r29-multi3` 73c2a91c, `docs/multi3-r29.md`, never built): NVLink peer grants and pricing (0096), and `ergo_multi.cu`:
+- **MULTI2** (0082, `turbo/docs/multi2-r28.md`): card-to-card copies between two devices' windows; with peer trust 2.24x on `all_reduce` (2 L4s).
+- **Part G** (branch `r29-multi3` 73c2a91c, `turbo/docs/multi3-r29.md`, never built): NVLink peer grants and pricing (0096), and `ergo_multi.cu`:
   ergo_real with its layers split over several devices, the hidden state crossing with `cudaMemcpyPeer`, software E2M1 below sm_100.
 - **The Ergo harness** `scripts/r16/ergo_real.cu`: one decode token through real MoE layers 1-63 (not layer 0, not the head), a pseudo-random
-  cache, its own stage-by-stage check (`docs/ergocard-r28.md`, `docs/ergo2-r29.md`).
+  cache, its own stage-by-stage check (`turbo/docs/ergocard-r28.md`, `turbo/docs/ergo2-r29.md`).
 
 ## 2. Route chosen, and why no turbo patch
 

@@ -2,13 +2,13 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Round 21. `docs/qwen4-profile.md` found one kernel taking 86% of turbo decode: the Triton kernel
+Round 21. `turbo/docs/qwen4-profile.md` found one kernel taking 86% of turbo decode: the Triton kernel
 `w8a8_block_dynamic_fp8_matmul_grouped_kernel` (Hub `kernels-community/finegrained-fp8`, the model's routed experts), run instruction by
 instruction in the PTX interpreter. Patch 0046 runs that kernel as host code in turbo, with the simulator's turbo bits.
 
 Measured 2026-12-08 on branch `r21-fp8` (on `fix-0031-memo` at `560d30a8`; "before" is plain `560d30a8`, "after" is the branch).
 Rig: AWS r7i.4xlarge (Xeon 8488C, 16 vCPU, 123 GiB, no GPU), us-west-2. Model `Qwen/Qwen4-35B-A3B-FP8` on the simulated `nvidia/h100`,
-PyTorch 2.14.1+cu130, transformers fbdb715c, triton 3.8.0, the same environment as `docs/qwen4-profile.md`. Raw data: `qwen4-fp8-data/`.
+PyTorch 2.14.1+cu130, transformers fbdb715c, triton 3.8.0, the same environment as `turbo/docs/qwen4-profile.md`. Raw data: `qwen4-fp8-data/`.
 
 ## Headline
 
@@ -17,7 +17,7 @@ PyTorch 2.14.1+cu130, transformers fbdb715c, triton 3.8.0, the same environment 
 - Prefill 32.8 → **5.03 s**, 6.5x.
 - The 15 runs print the same 6 tokens before and after.
 
-**`generate()` (measured as `docs/real-models.md`'s h100 control):**
+**`generate()` (measured as `turbo/docs/real-models.md`'s h100 control):**
 - Prefill 33.8 → **5.87 s**, 5.8x.
 - **Decode does not change**: 3.25 against 3.24 s/token, 0.308 tok/s.
 - The reason is that `generate()`'s decode runs a different kernel, `w8a8_block_dynamic_fp8_matmul_batched`, which this patch does not
@@ -178,7 +178,7 @@ The A/A control agrees to 0.06% in decode and 0.3% in prefill, so the 5.7x is fa
 These are single runs, not alternated. The 1.3% between them is not attributed to anything, since the path does not run in simple mode.
 **Turbo after is 11.8x simple in decode and 15.6x in prefill** (before: 2.1x and 2.4x).
 
-### `generate()`, as `docs/real-models.md` measures it (raw `qwen4-fp8-data/gen.jsonl`)
+### `generate()`, as `turbo/docs/real-models.md` measures it (raw `qwen4-fp8-data/gen.jsonl`)
 
 **Method**
 - `scripts/r16/qwen_ab.py` running `scripts/r16/qwen_run.py` on `--gpu nvidia/h100`, `--new 8 --warm 2 --use-kernels off`.
@@ -208,7 +208,7 @@ synchronous launches; `qwen4-fp8-data/genprof-fp8.ops.txt`):
   steps, 80 per token. That is why the two methods disagree.
 - Not measured: why transformers picks the batched kernel in one path and the grouped one in the other.
 
-These `generate()` numbers are not comparable with `docs/real-models.md`'s 0.219 tok/s: that was a different build and engine, and
+These `generate()` numbers are not comparable with `turbo/docs/real-models.md`'s 0.219 tok/s: that was a different build and engine, and
 "before" here is already 0.308.
 
 ### After the change: the next cost
@@ -225,7 +225,7 @@ These `generate()` numbers are not comparable with `docs/real-models.md`'s 0.219
 | `aten::cat` | 4.0% | 0.26 ms | 129 |
 | everything else | about 31% | | |
 
-- The expert kernel went from 58.1 ms per call (86% of decode, `docs/qwen4-profile.md`) to 1.65 ms (14%).
+- The expert kernel went from 58.1 ms per call (86% of decode, `turbo/docs/qwen4-profile.md`) to 1.65 ms (14%).
 - The decode token is now spread over PyTorch's many small ops. Derived from the table, not measured separately: the 0.84 s/token
   minus the expert kernel's 0.13 leaves about 0.7 s/token over some 3,000 launches per token, with no single kernel among them.
 - The next single item is `aten::mm`'s 645 dense products per token.

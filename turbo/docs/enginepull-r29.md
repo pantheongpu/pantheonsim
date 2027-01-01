@@ -7,7 +7,7 @@ no card), us-east-1, Ubuntu 24.04, g++-13, CUDA 13.0 toolkit, Ollama 0.21.0 (`OL
 
 ## 1. The pull
 
-`git subtree merge --prefix=engine 4321d945 --squash` (the way of every earlier sync, `docs/upstream-sync.md`): clean, and `engine/` equals the
+`git subtree merge --prefix=engine 4321d945 --squash` (the way of every earlier sync, `turbo/docs/upstream-sync.md`): clean, and `engine/` equals the
 public tree. `ENGINE_UPSTREAM` names it. No public switch had to be set by simple mode or turbo except the one in section 4.
 
 ## 2. Carrying the turbo layer over
@@ -82,7 +82,7 @@ PTX_EXACT on costs card-less turbo prefill 2.0% on both rows against `VGPU_PTX_E
 within 0.1%), and about 1% of the run's wall time; decode does not move. With it off the pulled build is within 0.4% of pre, and texts are equal.
 
 The `DEFAULTS=0` rows have other texts, and smollm2 stops after 2 tokens. That is not the pull: the round 28 recipe runs `DEFAULTS=0` with
-ggml-cuda's fusion off, because without 0076's guard llama.cpp's fused kernels race (`docs/fold-r28.md`). A control (2 rounds each,
+ggml-cuda's fusion off, because without 0076's guard llama.cpp's fused kernels race (`turbo/docs/fold-r28.md`). A control (2 rounds each,
 `ab_d0`): smollm2 gives the same broken text with pre and post; with `GGML_CUDA_DISABLE_FUSION=1` pre and post give equal texts on both rows
 (smollm2's equal to the default run's). Only granite's fused `DEFAULTS=0` text differed between pre and post. That is PTX_EXACT: it runs the racing
 fused kernel's blocks in order, where pre let 16 threads race. Its lower prefill (88.2 against pre's 94.3 in section 4b) probably has the same cause, trials of the racing kernel that fail and run again in order; that was not measured.

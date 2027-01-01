@@ -60,7 +60,7 @@ Before and after alternated within a set. Every run rc 0, no failed card launch.
 | final (merged with r36-pr2 at 577d77207) | 60 / 2 / 3 | 10.07 to 11.85 (10.64) | 60 / 0 / 0 | 10.07 to 10.94 (10.56) |
 
 The rate varies between sets: the "missed" set had none in 20 without the fix. The median first run is hardly changed (10.60 against 10.52 s in "first"); what goes is the slow tail.
-A first run is still about 4.6 s over native: the gate and the simulator's part, not this bug (docs/torchfirst-r36.md).
+A first run is still about 4.6 s over native: the gate and the simulator's part, not this bug (turbo/docs/torchfirst-r36.md).
 
 ## 4. What follows a missed move, without the fix
 

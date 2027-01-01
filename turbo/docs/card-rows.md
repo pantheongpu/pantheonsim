@@ -165,7 +165,7 @@ With a card, the outputs of a mini-Ergo h1024 decode with and without `VGPU_HOST
 
 ## 4. Round 18's PTX rent-or-buy loss (smollm2 warm prefill 368 against 511 tok/s)
 
-Round 18 (`docs/card-rule.md` section 3, build `v5`) tried a rent-or-buy rule for a PTX kernel's first card launch and took it back: it cost
+Round 18 (`turbo/docs/card-rule.md` section 3, build `v5`) tried a rent-or-buy rule for a PTX kernel's first card launch and took it back: it cost
 Ollama's warm prefill 28 %. The cause, measured on `v5` rebuilt here (smollm2, the warm request after a fresh one, two runs each):
 
 | `v5` build | warm prefill tok/s |
@@ -225,7 +225,7 @@ All on `fin`, `scripts/r18/checks.sh` (`card-rows-data/checks/`):
 - The 14 `e2e_host_gpu` FAIL lines on sm_120 (the exact-set gaps, optional in the task) were not worked on.
 - swa was not worked on specifically; its rows are in the table.
 - No B200 or other card: the RTX PRO 6000 only.
-- The crash loop (`docs/card-rule.md` section 6) was not run for this patch.
+- The crash loop (`turbo/docs/card-rule.md` section 6) was not run for this patch.
 - `VGPU_HOST_GPU_START_NICE` had no measured effect (2.8).
 - The cause of PushRent's 5 % on smollm2's warm prefill (section 5).
 - The small-model decode rows (0.95x to 0.96x) were not in the task's list; the fast keep (2.6) took them from 0.67x-0.82x, the rest is not closed.

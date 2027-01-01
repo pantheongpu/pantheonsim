@@ -1,6 +1,6 @@
 # CPU turbo, phase 0: baselines (exact engine, before any turbo kernel exists)
 
-Measured 2026-11-18 by the bench workstream. Plan: `docs/turbo-cpu.md`. Nothing here is an estimate: every number comes from
+Measured 2026-11-18 by the bench workstream. Plan: `turbo/docs/turbo-cpu.md`. Nothing here is an estimate: every number comes from
 `turbo/tools/cpu-bench.sh` runs on the two machines below, and the full tables (including the raw spread of every side) follow.
 
 ## What was measured, and how
@@ -665,7 +665,7 @@ round did not include 0018 and does not measure it. A handler for `VIADD` in the
 `cvt` is the exception (1.10x to 1.11x on A100 and 4090, 1.42x on H100): its time is in `i2f`/`f2f` conversions that turbo does not speed up, and H100's simple mode is slower on the same loop. Not investigated further.
 Not measured: Blackwell profiles (`b200`, `rtx5090`), `sm_86`, any other host CPU.
 
-## Round 13, part A (2026-12-05): Ergo-shaped MoE decode, patch 0021 (`docs/ergo-moe.md`)
+## Round 13, part A (2026-12-05): Ergo-shaped MoE decode, patch 0021 (`turbo/docs/ergo-moe.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (c7i-class, Xeon Platinum 8488C, 16 vCPU), `scripts/bench-programs/moe_ergo.cu`, hidden 4096, ff 4096, 256 experts (8 materialised sets), 4 layers, one vCPU, 5 alternating
 pairs, medians. Loop = the program's wall time around the layers; same bits in simple mode (hash, D2H bytes, counters), last-bit differences in turbo (all runs PASS their check).
@@ -679,7 +679,7 @@ pairs, medians. Loop = the program's wall time around the layers; same bits in s
 | moe_ergo kernels, grouped + fused (5 launches) | hand-written GEMV kernels | 6.173 | 5.607 | 5.594 | 1.00x (turbo 1.10x of simple already) |
 | moe_ergo kernels, per-expert (21 launches) | same, one launch per expert | 6.189 | 5.629 | not run | grouping and fusion: no effect (0.3%) |
 
-## Round 15, part 1 (2026-12-05): the decode products in place and on host threads, patch 0024 (`docs/ergo-mt.md`)
+## Round 15, part 1 (2026-12-05): the decode products in place and on host threads, patch 0024 (`turbo/docs/ergo-mt.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (c7i.4xlarge, Xeon Platinum 8488C, 8 cores / 16 vCPU), turbo, 5 alternating rounds of A (`r14-ergo-fold`, patches to 0023), B (A + 0024) and a control copy of A,
 medians, `VGPU_THREADS` with `taskset` (1: vCPU 2; 4: 0-3; 8: 0-7; 16: all). Same bits as 0021 at every thread count (unit test, `scripts/r15/mt_prove.sh` 8 of 8); simple mode identical in bits and time
@@ -701,9 +701,9 @@ medians, `VGPU_THREADS` with `taskset` (1: vCPU 2; 4: 0-3; 8: 0-7; 16: all). Sam
 | `bench_fp4 gemv`, PTX-only binary | 1 / 4 / 8 / 16 | 1.087 / 0.378 / 0.207 / 0.166 | 1.099 / 0.371 / 0.207 / 0.166 | 1.00 | none: 5.3x on 8 cores | |
 
 The cuBLAS pass now reads matrix at about 80% of the machine's own read rate at every thread count (9.4 of 11.3 GB/s on one thread, 64 of 84.8 on eight): it is bound by memory. The MXFP4 kernels needed
-no patch: the engine's block pool already runs them on `VGPU_THREADS` threads. `moe_ergo`'s fp16 rows and runs longer than 6 layers are not claimed (its activations collapse: `docs/ergo-mt.md`).
+no patch: the engine's block pool already runs them on `VGPU_THREADS` threads. `moe_ergo`'s fp16 rows and runs longer than 6 layers are not claimed (its activations collapse: `turbo/docs/ergo-mt.md`).
 
-## Round 17, part 1 (2026-12-06): the MXFP4 decode kernel on the host, patch 0030 (`docs/ergo-fp4mt.md`)
+## Round 17, part 1 (2026-12-06): the MXFP4 decode kernel on the host, patch 0030 (`turbo/docs/ergo-fp4mt.md`)
 
 c7i.4xlarge (Xeon 8488C, 8 cores x 2), turbo, median of 5 alternating pairs (range), pinned vCPUs, A/A control; before = `r15-ergo-fold`. Synthetic packed tensors of the real
 Ergo sizes (`scripts/r17/fp4_layer.cu`: the routed-expert stage of a 4-layer group, 64 products over 32 different experts, 1.07 GiB of weights per group). Same output bits and
@@ -723,7 +723,7 @@ Ergo sizes (`scripts/r17/fp4_layer.cu`: the routed-expert stage of a 4-layer gro
 The first token of a process (two launches run by the simulator and checked) takes 0.407 s at 1 thread and 0.089 s at 16. At 8 and 16 threads a third of what is left is the
 stage's other small kernels, still simulated.
 
-## Round 19, part 2 (2026-12-07): the MXFP4 prefill kernel on the host, patch 0038 (`docs/ergo-fp4pre.md`)
+## Round 19, part 2 (2026-12-07): the MXFP4 prefill kernel on the host, patch 0038 (`turbo/docs/ergo-fp4pre.md`)
 
 c7i.2xlarge (Xeon 8488C, 4 cores x 2), turbo (`bf16` level unless named), median of 5 alternating pairs (range), pinned vCPUs, A/A control; before = `r15-ergo-fold`.
 `scripts/r19/fp4_prefill.cu`: one layer's routed-expert stage (8 experts, up and down) for a batch of tokens through `mxfp4_gemm`, all tokens to the same 8 experts, synthetic
@@ -746,7 +746,7 @@ at 8 threads 27.06 -> 26.93 s, `bench_fp4 gemm full 1` 2.953 -> 2.962 s, same ha
 | `bench_fp4 gemm full 1` (first launch: simulated and checked) | 1 / 4 / 8 | 0.197 / 0.053 / 0.049 | 1.00 / 0.98 / 1.00 | 0.211 / 0.059 / 0.056 | 0.93x / 0.90x / 0.88x | |
 
 The first iteration of a process (two launches per key simulated and checked) is not in `stage_s`; it is in the data (`first_stage_s`). `avx2` was checked for bits, not timed.
-## Round 19, part 3 (2026-12-07): more of llama.cpp's decode kernels as host code, patch 0039 (`docs/ergo-llamadec.md`)
+## Round 19, part 3 (2026-12-07): more of llama.cpp's decode kernels as host code, patch 0039 (`turbo/docs/ergo-llamadec.md`)
 
 c7i.4xlarge (Xeon 8488C, 8 cores x 2), Ollama v0.21.0 (`cuda_v13`), simulated `nvidia/a10g`, every run through `vgpu-enterprise` with its defaults, server
 pinned to 14 vCPUs, `VGPU_THREADS=14`, median of 5 runs in rotation (range), A/A controls; before = `r15-ergo-fold` `48eb98f2`, after = `r19-llamadec`
@@ -770,12 +770,12 @@ simple against turbo on the ent-perf rig (Xeon Platinum 8488C, one pinned vCPU, 
 Speed-up of turbo: `rope_fast` (`__sinf`, `__cosf`) **1.46x**, `kernel_sums` (`expf`, `logf`) 1.06x, `gelu_tanh` (`tanhf`) 0.99x, `softmax` (`expf`) 0.94x
 (0.93 to 1.00), `rope_precise` (`sinf`, `cosf`) 0.99x, stencil control 1.00x. hipcc emits `v_sin_f32` and `v_cos_f32` only for `__sinf`/`__cosf` or fast math;
 `sinf` and `cosf` compile to a library polynomial that patch 0010 does not reach, and `expf` and `logf` emit one `v_exp_f32` or `v_log_f32` among 14 other
-instructions, so those programs gain nothing that can be claimed. Method, the table and the instruction inventory: `docs/turbo-amd.md`, "Whole ROCm programs".
+instructions, so those programs gain nothing that can be claimed. Method, the table and the instruction inventory: `turbo/docs/turbo-amd.md`, "Whole ROCm programs".
 
 ## AMX and AVX512-FP16 on Sapphire Rapids (round 4, 2026-11-19)
 
 The question: would AMX tile kernels (`tdpbf16ps`, `tdpbssd`) or AVX512-FP16 make turbo's tensor and f16 paths faster? Answer: **no. AMX is slower in every form the engine
-can call (not built); AVX512-FP16 for packed f16 `HFMA2` is faster as a kernel and under 1% in the engine (built, measured, not kept)**. The decision and its reasons are in `docs/turbo-cpu.md`, "AMX: measured, not built"; the numbers are here.
+can call (not built); AVX512-FP16 for packed f16 `HFMA2` is faster as a kernel and under 1% in the engine (built, measured, not kept)**. The decision and its reasons are in `turbo/docs/turbo-cpu.md`, "AMX: measured, not built"; the numbers are here.
 
 Machine: the round 4 rig, c7i.8xlarge (Xeon Platinum 8488C, Sapphire Rapids, KVM, kernel 7.0.0-1017-aws), flags `amx_tile amx_bf16 amx_int8 avx512_fp16`. Every run
 pinned to vCPU 8, its sibling (24) idle. Three other agents were building and measuring on their own cores of the same machine (load 4 to 11), so the machine was not
@@ -1007,7 +1007,7 @@ it that is not speed: it would make packed f16 `HFMA2` bit exact in turbo on suc
 
 Decode of one token through an Ergo-shaped layer group (64 q / 8 kv heads, head dimension 128, fp16, window 512; three local layers and one global), cuDNN
 graph-API scaled-dot-product attention, seconds for the group, median of five alternating pairs, one pinned vCPU, nvidia/h100, no card. Before = build
-without the patch, after = with it, turbo mode; the output bytes are identical in every setting. Details, limits and the plain-kernel control: `docs/ergo-swa.md`.
+without the patch, after = with it, turbo mode; the output bytes are identical in every setting. Details, limits and the plain-kernel control: `turbo/docs/ergo-swa.md`.
 
 | context | local layers (3) before | after | speedup | four layers before | after | speedup |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1026,7 +1026,7 @@ layers get 1% to 2% from turbo and nothing from the window (a masked kernel comp
 The same program and layer group as above on an 8-vCPU Sapphire Rapids rig; before = `r14-ergo-fold` (patches to 0023), after = with patch 0026, turbo mode,
 median of five alternating runs. One thread on one pinned vCPU unless noted. The output is not bit-identical to the exact path (0.17% of output elements
 differ in 17 test graphs, nearly all by one unit in the last place); it does not depend on the thread count or the instruction set. Simple mode is unchanged
-in time and bits. Details, tests, limits: `docs/ergo-gattn.md`.
+in time and bits. Details, tests, limits: `turbo/docs/ergo-gattn.md`.
 
 | context | global layer before | after | speedup | after, 8 threads | four layers before | after | speedup | four layers, simple |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1040,7 +1040,7 @@ A prefill chunk of 16 query rows at 32768: global layer 4.03 s to 0.79 s on one 
 
 Hand-written MXFP4 (E2M1 + E8M0 scale per 32) decode GEMV (1 token, 4096 x 8192) and prefill GEMM (128 tokens), `sm_120a` on `nvidia/rtx5090`, Sapphire Rapids rig (c7i.2xlarge), one thread pinned,
 5 alternating pairs with a control. Kernel-loop seconds, median. Same bits with and without the patch (output hash and counters, simple and turbo, SASS and PTX-only binaries; 19 `bench_turbo` kernels unchanged).
-Method, profile, limits: `docs/ergo-fp4.md`; raw data `docs/ergo-fp4-data/`.
+Method, profile, limits: `turbo/docs/ergo-fp4.md`; raw data `docs/ergo-fp4-data/`.
 
 | Program | simple | turbo, no patch | turbo, patch 0023 | patch / no patch | turbo+patch / simple |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1049,7 +1049,7 @@ Method, profile, limits: `docs/ergo-fp4.md`; raw data `docs/ergo-fp4-data/`.
 | `gemv` decode, PTX-only binary | 1.658 | 1.664 | 1.021 | 0.616 (1.6x) | 1.6x |
 | `gemm` prefill, PTX-only binary (quick) | 0.914 | 0.314 | 0.275 | 0.872 (1.15x) | 3.3x |
 
-## Round 15, part 3 (2026-12-06): per-launch overhead on the mini-Ergo decode, patch 0025 (`docs/ergo-launch.md`)
+## Round 15, part 3 (2026-12-06): per-launch overhead on the mini-Ergo decode, patch 0025 (`turbo/docs/ergo-launch.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (Sapphire Rapids, 8 vCPU), `scripts/ergo-proxy/mini_ergo.py` through PyTorch 2.14.1+cu130 on `nvidia/rtx5090`, 1,210 launches per token. Decode tokens/s, median of
 5 alternating pairs, one host thread pinned to one vCPU; before = `r14-ergo-fold` (a1144b51), after = the same with patch 0025. The patch is on in both modes. Same bits: the hash of
@@ -1067,12 +1067,12 @@ the ids and logits is identical in all 196 runs, and `scripts/r6prove` finds 0 o
 With the default thread count (8 threads on 8 vCPU, noisier): config A 1.070x simple and 1.062x turbo over 7 pairs (control 0.996x and 0.996x), config B' 1.024x and 1.035x.
 The gain is small because launch set-up was 13.6% of the decode's time before the patch (11.6% after): 45% is the kernels' own instructions, 26% the one-row `x @ W`
 products that PyTorch sends through `cublasGemmEx`, 15% PyTorch and the shim.
-## Round 15, part lt (2026-12-06): library matrix products, patch 0027 (`docs/ergo-lt.md`)
+## Round 15, part lt (2026-12-06): library matrix products, patch 0027 (`turbo/docs/ergo-lt.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (Xeon Platinum 8488C, 8 vCPU), one vCPU, `VGPU_THREADS=1`, 5 rounds with an A/A control, medians of the program's own wall time around its calls.
 Simple mode is the same with and without the patch (19 of 19 configurations: checksum, D2H bytes, counters). Block-scaled products give simple mode's bits in turbo; 16-bit
 products may differ in the last bits (every run inside its bound). A dispatch rule keeps wide token batches over operators that fit in cache on the exact path, where it is as fast or faster
-(mini-Ergo prefill: 1.00x). Full tables, the rule's grid, the threaded runs and the limits are in `docs/ergo-lt.md`.
+(mini-Ergo prefill: 1.00x). Full tables, the rule's grid, the threaded runs and the limits are in `turbo/docs/ergo-lt.md`.
 
 | program | what | turbo s, without 0027 | with 0027 | speed-up | control / without |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -1124,7 +1124,7 @@ The gain is the cuBLAS shim's half/bfloat16 products on the card with the weight
 decode gain is against an AVX2 host (patch 0021's matrix-vector path gives nothing on this CPU); not measured against an AVX-512 host. Ollama loses on the
 first requests of a fresh server (the card's start and the first verdict of each kernel) and gains in prefill once warm. Results with products on the
 card differ from the host path in the last bits; simple mode and turbo without a card keep their bits (`scripts/r15/prove_card.sh`: 140 files, 0 different).
-Details, limits and what was not built: `docs/ergo-card.md`; raw data `docs/ergo-card-data/`.
+Details, limits and what was not built: `turbo/docs/ergo-card.md`; raw data `docs/ergo-card-data/`.
 
 ## Host GPU: attention, MXFP4 experts and cuBLASLt sums on the card (round 17, patch 0034)
 
@@ -1151,7 +1151,7 @@ The first eight rows are 0034. The last four are unchanged by it (mini-Ergo does
 or its own kernels) and show that on this fold the card as 0029 uses it loses to the host alone on three of them. The MXFP4 kernel on the card gives the
 simulator's bits (a kernel is trusted after two launches that agreed byte for byte); attention and cuBLASLt sums differ from the host path in the last
 bits; simple mode and turbo without a card keep their bits (`scripts/r17/prove_cardops.sh`: 140 files and 24 program runs, 0 different). Not measured:
-an AVX-512 host, another card, real Ergo shards, a cache that grows per token, Ollama. Details and limits: `docs/ergo-cardops.md`; raw data
+an AVX-512 host, another card, real Ergo shards, a cache that grows per token, Ollama. Details and limits: `turbo/docs/ergo-cardops.md`; raw data
 `docs/ergo-cardops-data/`.
 ## Host GPU on a bigger card and bigger models (round 17, part 6: measurement, and patch 0035)
 
@@ -1180,12 +1180,12 @@ The card pays in decode from hidden 4096 up and more as the model grows; at hidd
 1.34x here because the stacked tree's host path is 4 times faster than the one 0029 was first measured against. A process that sees the card pays about
 1.1 s on its first pass, with or without 0029. The host is AVX2 only; nothing was measured against an AVX-512 host. The cost rule's host rates are 10 to 300
 times below what the stacked tree's host does (not re-fitted here). The cost of a visible card (8 to 13% of decode at small sizes, about 1.5 s per
-process) is the host-GPU mode's own and is there without 0029; it was looked at, not removed (`docs/ergo-bigcard.md` section 9). On the 3.4 GB Ollama model
+process) is the host-GPU mode's own and is there without 0029; it was looked at, not removed (`turbo/docs/ergo-bigcard.md` section 9). On the 3.4 GB Ollama model
 the largest products are refused by the card path (operands not inside one allocation).
 
 Patch 0035 fixes a crash at start-up found in these runs (the host-GPU runtime's `setenv` on its start thread against `getenv` on the main thread):
 4 of 150 fresh card runs died with SIGSEGV before it, 0 of 250 with it; speed unchanged (hidden 4096 decode 10.98 against 10.97 and 11.02 tok/s).
-Details: `docs/ergo-bigcard.md`; raw data `docs/ergo-bigcard-data/`.
+Details: `turbo/docs/ergo-bigcard.md`; raw data `docs/ergo-bigcard-data/`.
 
 ## Error bounds (enforced in CI)
 
@@ -1234,7 +1234,7 @@ correction give the correctly rounded quotient), which is quoted, not proved aga
 | `bf16.f2f_f16_dir` | `F2F` f32 to f16, the same | 0 | bit exact; as above |
 | `bf16.f2f_widen` | `F2F` f16 to f32, all 65536 halves | 0 | bit exact; as above |
 | `sfu.fdiv` | the division idiom under turbo's `FCHK`, against the IEEE quotient | 0 | bit exact; the sign of a zero must match. Sampled here; `test_turbo_sfu.cpp` sweeps every one of the 2^23 denominator significands (below) |
-| `amd.exp` | AMD `v_exp_f32` on the turbo `EX2` kernel, against simple mode (libm `exp2f`) | 4 | no floor and no flush: a lane whose result is a zero, an infinity or a NaN is computed by the exact kernel, so the class, the sign of a zero and those bits are simple mode's (`docs/turbo-amd.md`) |
+| `amd.exp` | AMD `v_exp_f32` on the turbo `EX2` kernel, against simple mode (libm `exp2f`) | 4 | no floor and no flush: a lane whose result is a zero, an infinity or a NaN is computed by the exact kernel, so the class, the sign of a zero and those bits are simple mode's (`turbo/docs/turbo-amd.md`) |
 | `amd.log` | AMD `v_log_f32` on the turbo `LG2` kernel, against simple mode (libm `log2f`) | 4 | as above |
 | `amd.sin` | AMD `v_sin_f32` on the turbo `SIN` kernel, against simple mode (libm `sin` of the angle in a double) | 4 | as above; an angle above 256 turns is also the exact kernel's |
 | `amd.cos` | AMD `v_cos_f32` on the turbo `COS` kernel, same | 4 | as above |
@@ -1273,14 +1273,14 @@ Measured in CI (run 44447183892, a trial of this step through the `turbo` workfl
 An earlier run on server2 (Zen 5, three levels, run 44433266432) gave the same ulp numbers. The tensor and tile bounds are far above what is measured: they are
 the worst case of the summation order, not what these inputs reach. Every later run prints this table in its job summary.
 
-What the bounds do not cover: the accepted differences (a) to (e) in `docs/turbo-cpu.md` (the generators do not reach (a) and (b); (c) is not compared),
+What the bounds do not cover: the accepted differences (a) to (e) in `turbo/docs/turbo-cpu.md` (the generators do not reach (a) and (b); (c) is not compared),
 host-GPU offload (its tolerances are its own tests'), and the error of a whole program, which is the sum of what its kernels do: the 19 `bench_turbo`
 programs each hold their end result to a tolerance (see "What was measured"), and `bench-modes` prints the worst error over tolerance of every turbo run.
 
 ## PTX-only binaries: Ollama (round 15, patch 0028)
 
 Ollama v0.21.0 (PTX-only `ggml-cuda`), `nvidia/a10g`, Sapphire Rapids rig, server pinned to 14 vCPUs, 5 runs of each variant in rotation with an A/A control; tokens/s, median.
-Before = patches 0001 to 0023. Same text, log-probabilities and per-launch counters with and without the patch in each mode at one host thread. Method, profile, limits: `docs/ergo-ptx.md`; raw data `docs/ergo-ptx-data/`.
+Before = patches 0001 to 0023. Same text, log-probabilities and per-launch counters with and without the patch in each mode at one host thread. Method, profile, limits: `turbo/docs/ergo-ptx.md`; raw data `docs/ergo-ptx-data/`.
 
 | Model, phase | simple, before | simple, after | turbo, before (and control) | turbo, patch 0028 (and control) | patch / no patch | turbo+patch / simple |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1293,14 +1293,14 @@ What it is: turbo remembers whole-handle `cuMemMap` mappings in the per-thread l
 lock twice), spaces the host threads' launch counters apart, and pre-decodes `dp4a`, the 32-bit `mov.b32` pack and unpack and `cvt.f32.f16`. Granite decode's profile went from
 46% memory / 45% PTX interpreter to 6% / 76%; what is left is the interpreter itself.
 
-## Round 17, part ri (2026-12-06): PyTorch's pure copy kernels as host memory operations, patch 0033 (`docs/ergo-ri.md`)
+## Round 17, part ri (2026-12-06): PyTorch's pure copy kernels as host memory operations, patch 0033 (`turbo/docs/ergo-ri.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (c7i.4xlarge, Xeon Platinum 8488C), PyTorch 2.14.1+cu130 on `nvidia/rtx5090`, `scripts/ergo-proxy/mini_ergo.py`, 5 alternating pairs
 against `r15-ergo-fold` (patches 0001 to 0029), one host thread pinned to vCPU 2; medians, tokens/s. Turbo only: TensorIterator's same-dtype copy
 (`repeat_interleave`, `expand().clone()`), the index gather `x[idx]` and `torch.cat`'s vectorized kernel are done on the host with the simulator's bytes
 (the first two launches of every kernel are simulated and compared; all 5,274 such launches of the four configs compared equal with `VGPU_TURBO_COPY_VERIFY=all`).
 The same hash before and after in every row; simple mode 0.985x to 1.012x over 16 rows (control: 1.001x simple decode, 0.998x turbo decode). Eight host
-threads, ranges and prefill of every config: `docs/ergo-ri.md`.
+threads, ranges and prefill of every config: `turbo/docs/ergo-ri.md`.
 
 | config | turbo decode, without 0033 | with 0033 | speed-up | turbo prefill | 8 threads, turbo decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1308,14 +1308,14 @@ threads, ranges and prefill of every config: `docs/ergo-ri.md`.
 | mini-Ergo B' | 4.310 | 7.049 | 1.64x | 1.03x | 5.914 to 7.195, 1.22x |
 | larger (hidden 4096, bf16) | 5.296 | 6.441 | 1.22x | 1.03x | 5.742 to 6.445, 1.12x |
 | A with a 512-token context | 4.114 | 7.429 | 1.81x | 1.03x | 8.182 to 10.121, 1.24x |
-## Round 19, part torchmoe (2026-12-07): a PyTorch MoE expert loop's routing on the host (patch 0041) and turbo_gemm16 in place (patch 0042) (`docs/ergo-moe-route.md`)
+## Round 19, part torchmoe (2026-12-07): a PyTorch MoE expert loop's routing on the host (patch 0041) and turbo_gemm16 in place (patch 0042) (`turbo/docs/ergo-moe-route.md`)
 
 Rig `i-0xxxxxxxxxxxxxxxx` (c7i.2xlarge, Xeon Platinum 8488C, 4 cores), PyTorch 2.14.1+cu130 on `nvidia/rtx5090`, `scripts/ergo-proxy/mini_ergo.py`, 5
 alternating pairs against `r15-ergo-fold` 48eb98f2 (patches 0001 to 0035), one host thread pinned to vCPU 2; medians, tokens/s. Turbo only: `nonzero`'s
 cub count, init and one-tile select and `write_indices`, and `index_add_`'s `tma_scatter_add_kernel` and elementwise `ReduceAdd` scatter, are worked out on
 the host with the simulator's bytes (all 18,914 such launches of the four configs compared equal with `VGPU_TURBO_ROUTE_VERIFY=all`), and `turbo_gemm16`
 reads its operators in place. The same hash before and after in every row; simple mode 0.967x to 1.034x over 16 rows (control: 1.002x simple decode,
-1.009x turbo decode). Four host threads, ranges and the split between the two patches: `docs/ergo-moe-route.md`.
+1.009x turbo decode). Four host threads, ranges and the split between the two patches: `turbo/docs/ergo-moe-route.md`.
 
 | config | turbo decode, before | after | speed-up | turbo prefill | 4 threads, turbo decode |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1329,7 +1329,7 @@ reads its operators in place. The same hash before and after in every row; simpl
 Rig `i-0xxxxxxxxxxxxxxxx` (g5.4xlarge: A10G, EPYC 7R32 with AVX2 only, 16 vCPU, Linux 7.0), Ollama 0.21.0, 5 alternating rounds, each run a fresh server
 under `taskset -c 0-15`, medians (lowest to highest). Before = `r15-ergo-fold` in turbo with the card (cuBLAS products there, every PTX kernel in the
 simulator), after = the same with 0032; "again" is before run a second time (A/A); "no card" is before on a machine where the wrapper sees no card.
-`docs/ergo-ocard.md` has the method, the text each variant gave and what is not tested.
+`turbo/docs/ergo-ocard.md` has the method, the text each variant gave and what is not tested.
 
 | workload | simple | turbo, no card | turbo before | turbo before, again | turbo after | after / before | after / no card |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1347,14 +1347,14 @@ What it is: the PTX the card is given reads the module's variables at the simula
 makes only the chunks it wrote the card's; PTX kernels get an instruction count for the size policy, and a kernel follows one that left its result on the
 card. Nearly every launch of both models then runs on the A10G (granite: all 6,015 of a logged run). The numbers are the real card's, not the simulator's
 bits: granite's text is the text Ollama gives on the card with no simulator, in all 5 runs. With 0032 built and `VGPU_HOST_GPU_PTX_CARD=0` the numbers are the
-before column's (`docs/ergo-ocard.md`, section 1); simple mode and card-less turbo keep their bits (140 files, 0 different). One "before, again" run of
+before column's (`turbo/docs/ergo-ocard.md`, section 1); simple mode and card-less turbo keep their bits (140 files, 0 different). One "before, again" run of
 smollm2 is left out: Ollama found no GPU in it and ran on its CPU back end. The
 first time a machine ever loads the rewritten modules the driver compiles them: one smollm2 server with the driver's cache empty took 31.4 s to load
 instead of 3.9 s.
 ## PTX kernels as host code: Ollama decode (round 17, patch 0031)
 
 Same rig type, Ollama build, card and method as the section above (c7i.4xlarge, 14 vCPUs, 5 runs of each variant in rotation, A/A control); tokens/s, median (lowest to highest).
-Before = patches 0001 to 0029 (`r15-ergo-fold`). Method, proofs, profile, limits: `docs/ergo-ptxjit.md`; raw data `docs/ergo-ptxjit-data/`.
+Before = patches 0001 to 0029 (`r15-ergo-fold`). Method, proofs, profile, limits: `turbo/docs/ergo-ptxjit.md`; raw data `docs/ergo-ptxjit-data/`.
 
 | Model, phase | simple, before | simple, after | turbo, before (and control) | turbo, patch 0031 (and control) | patch / no patch | turbo+patch / simple |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -1375,7 +1375,7 @@ and other builds of the kernel get nothing. After the patch the interpreter is 5
 
 Rig c7i.4xlarge (Sapphire Rapids, 16 vCPUs, AVX-512), `nvidia/b200`, turbo, `scripts/r19/ergo_synth.cu` (a 4-layer Ergo group, synthetic tensors of the real sizes),
 decode step, seconds per group, median of 5 alternating pairs (range), A/A control a byte copy of before. Before = `r15-ergo-fold` (patches 0001 to 0035).
-Method, proofs, stage tables, limits: `docs/ergo-attn.md`; raw data `docs/ergo-attn-data/`.
+Method, proofs, stage tables, limits: `turbo/docs/ergo-attn.md`; raw data `docs/ergo-attn-data/`.
 
 | threads (vCPUs) | context | before | control / before | with 0037 | speed-up | attention stage, before -> after |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -1391,7 +1391,7 @@ a threaded, vectorised host function instead of `run_sdpa`'s single-threaded vec
 rotary, relu^2, combine) run as host code once the simulator's run of the same code and shape agreed, as patch 0030 does. Same output hashes as before in all 90 runs,
 same as simple mode's on 17 cuDNN graphs, simple mode unchanged. `fp4_layer.cu` (expert stage alone): 0.0443 -> 0.0273 s at 16 threads (1.62x), 0.1565 -> 0.1362 at
 one. The global layer at 32768 keeps patch 0026's single-precision path (0.033 s at 16 threads); synthetic tensors only, no real model run.
-## Triton's mixed-precision PTX: Qwen4's fla kernels (round 19, patch 0043, `docs/triton-mixed.md`)
+## Triton's mixed-precision PTX: Qwen4's fla kernels (round 19, patch 0043, `turbo/docs/triton-mixed.md`)
 
 Not a turbo speed-up but a gap closed: the Hub's linear-attention kernels (`kernels-community/fla`) could not load before (`fma.rn.f32.bf16`), so the "before" column is
 transformers' PyTorch code for the same ops on the simulated GPU. Qwen4-35B-A3B's shapes, g5.xlarge (EPYC 7R32), 4 threads on vCPUs 0-3, 5 alternating pairs, ms per call, median (range):
@@ -1409,7 +1409,7 @@ tensor-core sums (`VGPU_TC_EXACT=1` gives simple's bits). A/A control within 0.1
 
 c7i.2xlarge (8 vCPUs, Xeon Platinum 8488C), Ollama v0.21.0 `cuda_v13`, `nvidia/a10g`, server started by `vgpu-enterprise` with its defaults (`VGPU_MEMO=1`), pinned to vCPUs 0-7,
 `VGPU_THREADS=8`; 5 runs of each variant in rotation, A/A control; tokens/s, median (lowest to highest). Before = `r15-ergo-fold` at `48eb98f2` (patches 0001 to 0035).
-Method, proofs, profiles, limits: `docs/ergo-ptxpre.md`; raw data `docs/ergo-ptxpre-data/`.
+Method, proofs, profiles, limits: `turbo/docs/ergo-ptxpre.md`; raw data `docs/ergo-ptxpre-data/`.
 
 | Model, phase | simple, before | simple, after | turbo, before (and control) | turbo, patch 0040 (and control) | patch / no patch | turbo+patch / simple |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

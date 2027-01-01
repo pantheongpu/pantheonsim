@@ -1,6 +1,6 @@
 # Round 36 part R: resnet18's gap to native under LIBS2_PLAN (patch 0153, VGPU_HOST_GPU_CONVHOT)
 
-Round 35 left resnet18 (torch.compile, fp16, batch 8, 224x224) at 2.0 ms a call against native 1.22 **on the A10G** (docs/triton-r35.md). This part
+Round 35 left resnet18 (torch.compile, fp16, batch 8, 224x224) at 2.0 ms a call against native 1.22 **on the A10G** (turbo/docs/triton-r35.md). This part
 measured where the rest goes and removes part of it. Every number below is measured unless it says "estimate". Two machines:
 
 | | card | driver | host |

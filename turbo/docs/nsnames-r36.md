@@ -41,7 +41,7 @@ is not used, and the message says why. Nothing happens when no directory of `LD_
 
 ## Open: libnvrtc
 
-(Closed in round 37: patch 0208, `docs/libresolve-r37.md`. It did go wrong, with the cuDNN 9.28 of PyTorch for CUDA 12.9 when `cudnn.benchmark` times every engine.)
+(Closed in round 37: patch 0208, `turbo/docs/libresolve-r37.md`. It did go wrong, with the cuDNN 9.28 of PyTorch for CUDA 12.9 when `cudnn.benchmark` times every engine.)
 
 cuDNN (`libnvrtc.so.%d`, `.12`, `.13`), cuBLASLt and cuFFT have the name of `libnvrtc` in them too, on CUDA 12 and CUDA 13, and the simulator has a library of that name in
 both. A search for it would end the same way. In the traces of the loader taken here (PyTorch for CUDA 12 and 13, JAX) it did not happen: none of these calls had them
@@ -61,6 +61,6 @@ Loading `libnvrtc` ahead would need more keys set apart in every turbo program. 
 - `test_turbo_nsnames_r36`: whether there is anything to do, the places looked at, and the search for the name in a file.
 - `run_host_gpu_r36_nsnames_card.sh`: the program above, 3 runs. It skips without a card, a CUDA 12 PyTorch and a simulator built with CUDA 12. Run by hand on a rig.
 
-Proofs: docs/frameworks-r36.md (unit 203 of 203, stand-in 20 of 20, 140 files 0 different, on c997a5918).
+Proofs: turbo/docs/frameworks-r36.md (unit 203 of 203, stand-in 20 of 20, 140 files 0 different, on c997a5918).
 
 Not tested: a cuDNN 12 whose cuBLAS is missing (only the unit test covers the refusal's parts), the helper process of `VGPU_HOST_GPU_HELPER_LIBS`, other cards.

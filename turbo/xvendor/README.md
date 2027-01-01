@@ -1,7 +1,7 @@
 # xvendor: CUDA on AMD GPUs and ROCm/HIP on NVIDIA GPUs
 
 Status: research prototype, imported 2026-11-18 from a spike run on 2026-11-17. Nothing here is wired into
-`vgpu-enterprise` yet. Scope and milestones: `docs/xvendor-scope.md`.
+`vgpu-enterprise` yet. Scope and milestones: `turbo/docs/xvendor-scope.md`.
 
 | Directory | What it is |
 | --- | --- |

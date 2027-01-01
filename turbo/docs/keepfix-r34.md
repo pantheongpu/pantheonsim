@@ -2,7 +2,7 @@
 
 Branch `r34-keepfix` (on origin/r34-pr c52e71d7b; the rigs ran r34-pr 2fcfdb396). **No patch 0134**: there is no stale-chunk bug to fix. What changed: scripts only
 (`scripts/r34-keepfix/`: the tie-aware verify and the debug hooks used to look for the bug; `scripts/r34-safewarm/`: part D's scripts that were never
-committed), this doc and `docs/safewarm-r34.md` (part D's doc, which did not exist, with part D's data and the re-measure of SAFEWARM below).
+committed), this doc and `turbo/docs/safewarm-r34.md` (part D's doc, which did not exist, with part D's data and the re-measure of SAFEWARM below).
 
 Question (ROUND34.md part H): part D found mini-B (simulated a10g, `VGPU_HOST_GPU_SAFEWARM=1`) giving other token ids in 3-4 of 20 runs, none
 with `VGPU_HOST_GPU_WATCH=0` or `KEEP=0`, none with a check of a kept chunk's host bytes before reuse (`R34D_KEEPCHECK`, lost with part D's build
@@ -89,7 +89,7 @@ Largest difference of a token both lists name, per step 0-7: native greedy vs na
 simulator vs native one-pass 0.9, 0.8, 1.4, 2.4, 2.1, 1.9, 0.6, 1.6. The simulator is as far from native as native's two forms are from each other
 (this FP8 MoE moves its logits by up to 3 with the shape of the same computation: 89 vs 97 rows). Native's own one-pass form picks " March" at
 step 2 and "E" at step 0, where the greedy form picks " Hal" and "El". Every step where the forms disagree has a native gap of at most 0.625
-(5 ulps); every step with a gap of 1.5 or more agrees in all three. So "Elise Marchand" (part A, and docs/qwen4prefill-r29.md under DEFAULTS=0 and
+(5 ulps); every step with a gap of 1.5 or more agrees in all three. So "Elise Marchand" (part A, and turbo/docs/qwen4prefill-r29.md under DEFAULTS=0 and
 VERIFY) is a choice native itself makes in its other form: a tie, as is the simulator's greedy text in this round, "Elskja Mortensdatter" (the
 defaults, one run: step 0 E 19.75 / Marg 19.375 / El 19.125, where native's greedy gap El-Marg is 0.25 = 2 ulps). Part N's warm token (q4n.sh, trained route directory, defaults: id 36 "E" where native and the cold run give 6374 "El") is step 0 of this table:
 native's greedy gap there is El 19.25 over E 18.625 = 0.625 = 5 bf16 ulps (2^-3 at [16, 32)), with Marg 2 ulps behind El, and native's own
@@ -127,7 +127,7 @@ here is `table.py <dir> <dir>/<row>-native.steps [--row mini-h2048]` over it; Qw
 | sw | 10 | 10 / 0 / 0 | 1 | 2 | **0.495** [0.485, 0.764] | **-34.8%** | 25.09 [12.36, 25.61] | +3.3% | **0 (native's bits) x8**, 7.6e-3, 1.01e-2 |
 | wl0 | 10 | 10 / 0 / 0 | 10 | 2 | 0.596 [0.591, 0.800] | -21.5% | 24.60 [14.30, 25.95] | +1.3% | 1.01e-2..1.14e-2 |
 
-(mini-h2048's 1.01e-2 is the level every round has reported for it, with native's ids: docs/cut5090-r33.md, firstfwd-r30.md. The old 1e-2 line
+(mini-h2048's 1.01e-2 is the level every round has reported for it, with native's ids: turbo/docs/cut5090-r33.md, firstfwd-r30.md. The old 1e-2 line
 calls all of them bad; no step of any run differs from native by more than 2 bf16 ulps or picks another token.)
 
 **RTX rig, mini-B, 20 rounds, verify** (a Qwen4 run shared the card and CPUs 8-15 for part of this campaign, so its times are not used):
@@ -163,7 +163,7 @@ calls all of them bad; no step of any run differs from native by more than 2 bf1
 
 - **0 BAD in 332 kept runs** (A10G 150, RTX 182). Every divergence is at decode step 12, with every earlier step within 3 ulps of native: all ties.
 - **WARMLOCK=0** ties 16/20 (A10G) and 5/20 (RTX), with no step before 12 more than 3 ulps off and no run with a large-margin divergence. So the
-  "19/20 bad without the lock, 0/20 with it" of round 33 (docs/allids-r33.md 3, the same 4.49-4.54e-2 in every bad run) was this tie as well. The
+  "19/20 bad without the lock, 0/20 with it" of round 33 (turbo/docs/allids-r33.md 3, the same 4.49-4.54e-2 in every bad run) was this tie as well. The
   lock fixed no wrong arithmetic on mini-B: what it changes is which products of a shape run through which path. While a shape is warming, patch
   0061 sends its products to patch 0029's own GEMM (`lib_warm_fits`), and after the warm to cuBLAS; when the warms finish relative to the program's
   calls decides how many products take each path, and the two round differently. The lock makes that timing steady (likely explanation, not
@@ -173,7 +173,7 @@ calls all of them bad; no step of any run differs from native by more than 2 bf1
 - **SAFEWARM=1**: 0 BAD, 0 ties on the A10G (20/20 ok), 1 tie in 30 on the RTX. On mini-B its products round the same way almost every run
   (9.36e-4 in 18/20 on the A10G), and on mini-h2048 8/10 runs give **native's exact bits**: with every shape warm before the first product, every
   product takes cuBLAS, as native does. Prefill -36% (A10G) and -32% (RTX) against the defaults, faster than WARMLOCK=0. Proposed as the default
-  (docs/safewarm-r34.md 4).
+  (turbo/docs/safewarm-r34.md 4).
 
 ## 6. Proofs and what was not done
 

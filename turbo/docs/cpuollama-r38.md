@@ -35,7 +35,7 @@ A host kernel is taken when the kernel's mangled name and its canonical print (a
 2. **Another weight format.** Those files know Q8_0 and F16 weights. `ollama pull` gives Q4_K_M: Q4_K and Q6_K.
 3. **Another architecture.** The library carries every kernel's PTX once per architecture. nvcc has two code generators: up to sm_90a most kernels
    have the sm_86 body, from sm_100 on every one has another. So `granite3.1-moe:1b` (Q8_0, v0.21.0) fell from 14 to 0.8 tok/s when the simulated
-   card was an RTX PRO 6000 (sm_120): this is the cell `docs/retime-r35.md` dropped as untraced. The K-quant models showed no such drop only
+   card was an RTX PRO 6000 (sm_120): this is the cell `turbo/docs/retime-r35.md` dropped as untraced. The K-quant models showed no such drop only
    because they ran in the interpreter under both profiles.
 
 Where the time was in the base build (one profiled run each, A10G profile, share of the wall time):

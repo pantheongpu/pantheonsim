@@ -1,6 +1,6 @@
 # Round 28 part V: the router's measured shortfalls (patch 0078, `VGPU_HOST_GPU_ROUTE2`)
 
-Turbo with a host GPU only. Patch 0067 (round 27 part J, `docs/route-r27.md`) chooses between today's rules (`default`), card-first (`card`,
+Turbo with a host GPU only. Patch 0067 (round 27 part J, `turbo/docs/route-r27.md`) chooses between today's rules (`default`), card-first (`card`,
 what `VGPU_HOST_GPU_ALL=1` does) and the host alone (`cpu`) per program, by exploring inside a run and by whole-run trials in runs 2 and 3. Rounds
 27 and 28 measured where that loses. This part fixes those cases behind one switch, `VGPU_HOST_GPU_ROUTE2=1` (off by default; with it off 0067
 is unchanged, byte for byte in its table and in its choices).

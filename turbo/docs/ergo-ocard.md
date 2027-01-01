@@ -1,6 +1,6 @@
 # Ollama's own PTX kernels on the host card (round 17, part 4)
 
-Round 15 (`docs/ergo-card.md`) left the card with the cuBLAS products only: every kernel of Ollama (ggml-cuda) stayed in the simulator, because all of its
+Round 15 (`turbo/docs/ergo-card.md`) left the card with the cuBLAS products only: every kernel of Ollama (ggml-cuda) stayed in the simulator, because all of its
 modules are PTX and three things were missing for PTX ("Not built", part (a) there). This round builds them, as patch
 `turbo/patches/0032-ptx-own-kernels.patch` and `turbo/files/include/vgpu/host_gpu_ptxcard.hpp` (nothing in `engine/` is edited). Raw data:
 `docs/ergo-ocard-data/`. Scripts: `scripts/r17/`.
@@ -59,7 +59,7 @@ What the table says:
 
 Ollama 0.21.0's `libggml-cuda.so` registers 27 modules, each PTX only (`.version 9.0`, `.target sm_86`, 49 MB of text in all, the largest 3.5 MB). The
 runtime gives the card such a module as text, which the driver compiles into a module of its own (patch 0019). Four things kept every launch in the simulator;
-the first three are the ones `docs/ergo-card.md` named, the fourth showed up when they were gone:
+the first three are the ones `turbo/docs/ergo-card.md` named, the fourth showed up when they were gone:
 
 1. **Module variables.** The driver gives the card's module its own copy of every `.global` variable, and two copies cannot both be the truth, so a module
    whose code names a variable was refused. ggml's quantisation kernels read 11 constant tables (`ksigns_iq2xs`, `kvalues_iq4nl`, ...) and several modules

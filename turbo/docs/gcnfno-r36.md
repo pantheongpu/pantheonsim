@@ -56,7 +56,7 @@ to run, and the on runs lie in the same range as the off and native ones (squeez
 convnext_tiny_train up to 1.2e-06, 2.5e-06, 2.5e-06). resnet50_train (1.3 off, 1.4 on, against native) is part A7's
 subject and was not repeated.
 
-The 35.7 and 8.79 ms of docs/libaudit-r36.md were measured before CARDSTAY (patch 0166) became a default. That removed most of the gap: with
+The 35.7 and 8.79 ms of turbo/docs/libaudit-r36.md were measured before CARDSTAY (patch 0166) became a default. That removed most of the gap: with
 `VGPU_HOST_GPU_CARDSTAY=0` this base still gives 34.9-35.2 and 8.6-8.7 ms.
 
 ## Where the time went (base, CARDSTAY on)

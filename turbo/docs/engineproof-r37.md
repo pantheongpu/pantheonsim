@@ -1,6 +1,6 @@
 # Round 37 part H: the engine pull (4321d945 to 8eb0f6e4) on a rig
 
-Part E carried the pull as text work (`docs/engine-r37.md`); this is what a machine says about it. Rig: AWS g5.2xlarge, A10G, 8 vCPU, driver 620.70.10, CUDA 13.0.
+Part E carried the pull as text work (`turbo/docs/engine-r37.md`); this is what a machine says about it. Rig: AWS g5.2xlarge, A10G, 8 vCPU, driver 620.70.10, CUDA 13.0.
 "Old" is `origin/main` 9b78cfb09, "new" is `origin/r37-pr` 40a79acae, both built the same way (`scripts/r37-engineproof/build.sh`: Release, LTO off, from an empty directory).
 
 ## Result
@@ -55,7 +55,7 @@ Checked, not only read: with `VGPU_MFMA_MODEL=double`, which gives the new engin
 tanh are left in simple mode and tanh alone in turbo, which are function results and not products. Turbo keeps exp and log on its own kernels there (part E's decision), so those two do not move in turbo.
 Which gfx950 instruction moves tanh was not traced.
 
-No difference is unexplained. One is wider than `docs/engine-r37.md` says: its table gives the AMD changes as MI350X ones, but **#834 changes most f16, bf16 and f32 products on a simulated MI300X
+No difference is unexplained. One is wider than `turbo/docs/engine-r37.md` says: its table gives the AMD changes as MI350X ones, but **#834 changes most f16, bf16 and f32 products on a simulated MI300X
 too**. A user who compares MI300X output with a run before this pull will see it.
 
 Not reached by any of this: FP8 attention on an H100 profile (#835), the new cuBLASLt refusals, the recorded cuBLAS orders of #840, NVLink traffic counts with a real card.

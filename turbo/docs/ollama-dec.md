@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Why: `docs/ergo-flash.md` (0049) left three things in the interpreter on Ollama's decode: (a) granite3.1-moe:1b's decode attention
+Why: `turbo/docs/ergo-flash.md` (0049) left three things in the interpreter on Ollama's decode: (a) granite3.1-moe:1b's decode attention
 `flash_attn_ext_f16<64,64,4,2>`, and `<64,64,32,1>` (both with `np > 1` warps per column), (b) smollm2:135m's F16 matrix-vector products
 `mul_mat_vec_f<half, half, 1, B>`, which are almost all of its decode, and (c) whatever a decode profile of the fold showed next. That
 profile (below) put `rope_norm` next. This patch takes all three out of the interpreter. Patch `turbo/patches/0057-ollama-dec.patch`, code
@@ -23,7 +23,7 @@ AWS rig (us-east-1, c7i.2xlarge, Xeon Platinum 8488C, 8 vCPU, 15 GB). "Before" i
 headers, `-DVGPU_LTO=OFF`; targets `vgpu-enterprise`, `sign-license` and the shims), a test license from `tests/keys`. Ollama v0.21.0
 (`cuda_v13` backend), simulated card `nvidia/a10g`, the server started by `vgpu-enterprise --mode <mode> run`. Requests as in 0049: one-token
 warm-up, a prefill request, a decode request of 16 tokens (4 in the one-thread proof), greedy, Ollama's own rates. smollm2:135m runs with
-`GGML_CUDA_DISABLE_FUSION=1` everywhere (`docs/ergo-flash.md`, last section: without it the model stops after one token). Driver:
+`GGML_CUDA_DISABLE_FUSION=1` everywhere (`turbo/docs/ergo-flash.md`, last section: without it the model stops after one token). Driver:
 `scripts/r25/oll_run.sh <root> proof|check|ab`; tables by `scripts/r23/flash_table.py`.
 
 ## What the fold's decode still interpreted
@@ -101,7 +101,7 @@ Recognised, run and trusted with 0031's, 0039's and 0049's method, unchanged:
   exit. Checks are logged to `VGPU_TURBO_PTX_KERNELS_LOG` (`check-same`, `CHECK-DIFFERENT`).
 * **Not reproduced:** the launch's counters (blocks and warps only); a run that reads counters is a diagnostic.
 
-Engine files touched (hunks of a few lines, `docs/upstream-sync.md`): `src/exec/interpreter.cpp` (the include after 0049's,
+Engine files touched (hunks of a few lines, `turbo/docs/upstream-sync.md`): `src/exec/interpreter.cpp` (the include after 0049's,
 `namespace ptxol { struct Engine; }` after 0051's forward declaration, a friend line after 0051's, `ptxol::try_launch` after
 `ptxfa::try_launch` in `launch_grid`, `ptxol::verify_pending` after `ptxfa::verify_pending` in `launch`) and `CMakeLists.txt` (the
 `test_turbo_oll_on` twin). CI: `.github/workflows/turbo.yml`, "CPU turbo tests" (target and `ctest -R`).
@@ -173,7 +173,7 @@ per-kernel counts in `check-counts.txt`): granite3.1-moe:1b 1,224 launches (360 
 * The "before" rates are not 0049's page's (granite prefill 56.6 here, 48.9 there): `1ce482ed` carries round 24's patches and this is
   another day on another rig of the same type; only ratios within this table are compared.
 * granite's turbo text at 8 threads differs between runs in every variant, before and after alike (1 to 3 distinct texts in 5 runs): the
-  thread dependence of Ollama's `topk_moe` launch (`docs/ergo-flash.md`, `docs/simple-thread-determinism.md`), not this patch; the one-thread
+  thread dependence of Ollama's `topk_moe` launch (`turbo/docs/ergo-flash.md`, `turbo/docs/simple-thread-determinism.md`), not this patch; the one-thread
   proof and the every-launch check above show 0057's launches give the interpreter's bytes.
 
 ## Limits and what was not tested

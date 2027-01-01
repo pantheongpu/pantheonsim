@@ -1,7 +1,7 @@
 # granite's text under Ollama against native's (round 36 part P6)
 
 Part K5 found granite3.1-moe:1b's text different from native's on 4 of its 12 prompts in every simulated variant, unchanged defaults included
-(`docs/prefill-r36.md`). This is why, and what it takes to get native's text.
+(`turbo/docs/prefill-r36.md`). This is why, and what it takes to get native's text.
 
 - **The differing tokens are near-ties; native changes the same ones when only its batch size changes** (section 2).
 - **Two things of ours tip them** (section 3): the occupancy answer for one flash-attention kernel (2 blocks a multiprocessor where the card says 3), a wrong

@@ -1,7 +1,7 @@
 # CPU turbo on the AMD (ROCm/HIP) path
 
 Status (2026-11-23): **inventory done; one target built (patch `0010`); the rest is already native or is listed below with the reason it was left. Whole ROCm programs measured in round 6 (below): only a program that calls `__sinf` or `__cosf` gains, 1.46x; programs that call `expf`, `logf` or `tanhf` are within 6% of simple, and `sinf`/`cosf` programs gain nothing.**
-Companion of `docs/turbo-cpu.md`, which covers the NVIDIA (SASS) executor. Supported ROCm releases are 6.4 and 7.x.
+Companion of `turbo/docs/turbo-cpu.md`, which covers the NVIDIA (SASS) executor. Supported ROCm releases are 6.4 and 7.x.
 
 ## Short answer
 
@@ -25,7 +25,7 @@ there. "Exact" means the same bits as simple mode.
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `v_sin_f32`, `v_cos_f32` | **Not native.** libm `sin`/`cos` of the angle in a double, one call a lane (`gcn_tier_kernels.inc`, `k_fsin_*`, `k_fcos_*`) | 1504 ns, 5 to 8 times an ordinary instruction; glibc's `sin` is 11.9 ns a lane | The turbo `SIN`/`COS` kernels (8 or 16 lanes an instruction; the angle is already in turns in both instruction sets) | 35% of the time of the Pantheon workload `rope_stress`. A bit-exact vector sine was tried upstream and was slower than glibc (18.7 against 11.9 ns a lane), so no exact fix exists | **Built** |
 | 2 | `v_exp_f32`, `v_log_f32` | **Not native.** libm `exp2f`/`log2f`, one call a lane (`k_fexp`, `k_flog`) | Not measured upstream as an instruction | The turbo `EX2`/`LG2` kernels | Low frequency in the measured programs: 6 profile samples in HeCBench `bilateral`, "no program of the set spends measurable time there" (`rounds/10-rounds-sp19-sp27.md`). Upstream left it because a bit-exact port must reproduce glibc on every CPU | **Built** (same adapter as #1, no extra kernel) |
-| 3 | Matrix: `v_mfma_*` (CDNA), `v_wmma_*` (RDNA3/4, gfx1250), sparse and scaled forms | **Native.** Operands decoded to doubles eight lanes at a time (F16C), the whole tile summed in k order with AVX2 multiply and add, four doubles wide (`gcn_matrix_kernels.cpp`, `mfma_math.hpp`). The f64 form is one hardware FMA a term | 348 to 1855 ns for the common MFMA forms (`16x16x16_f16` 582 ns: 4096 multiply-adds), 1242 ns for RDNA3 WMMA | A fused or 512-bit sum would save part of the kernel only | The most frequent expensive instruction: 61% of hipBLASLt's time, 84 to 93% of the tensor workloads. But it is already one host multiply and one add a term. On the NVIDIA side the fused 256-bit tile kernel measured 0.73x to 1.0x of the unfused one on Zen 5 (`docs/turbo-cpu.md`), because the sums are chains of dependent additions | **Not built.** No gain is shown; see "Not built" |
+| 3 | Matrix: `v_mfma_*` (CDNA), `v_wmma_*` (RDNA3/4, gfx1250), sparse and scaled forms | **Native.** Operands decoded to doubles eight lanes at a time (F16C), the whole tile summed in k order with AVX2 multiply and add, four doubles wide (`gcn_matrix_kernels.cpp`, `mfma_math.hpp`). The f64 form is one hardware FMA a term | 348 to 1855 ns for the common MFMA forms (`16x16x16_f16` 582 ns: 4096 multiply-adds), 1242 ns for RDNA3 WMMA | A fused or 512-bit sum would save part of the kernel only | The most frequent expensive instruction: 61% of hipBLASLt's time, 84 to 93% of the tensor workloads. But it is already one host multiply and one add a term. On the NVIDIA side the fused 256-bit tile kernel measured 0.73x to 1.0x of the unfused one on Zen 5 (`turbo/docs/turbo-cpu.md`), because the sums are chains of dependent additions | **Not built.** No gain is shown; see "Not built" |
 | 4 | Packed f16: `v_pk_fma_f16`, `v_pk_add_f16`, `v_pk_mul_f16`, `v_dot2_f32_f16` | **Native.** F16C conversions and the FMA unit, eight lanes at a time (`packed_math.hpp`) | 148 to 261 ns (was 2304 to 3103 before that work) | none needed | 69 to 77% of three Pantheon workloads before the upstream fix, which was bit exact | Nothing to do |
 | 5 | f32 and f64 add, multiply, FMA, min, max, rounding, `v_rcp`, `v_sqrt`, `v_rsq` | **Native.** One IEEE instruction a lane, compiled for AVX2 + FMA (`gcn_tier_kernels.inc`: `vfmadd`, `vdivps`, `vsqrtps`) | an ordinary instruction | none | These are most of every float workload (`v_fma_f32` 72 to 95% of three workloads, `v_fma_f64` 88% of one) and already cost what a host instruction costs plus dispatch | Nothing to do |
 | 6 | Division: `v_div_scale`, `v_div_fmas`, `v_div_fixup` (f32, f64) | **Native where it matters.** A row with no special lane is bit arithmetic and one FMA (`gcn_divide.hpp`, tier rows); a row with one goes lane by lane | 800 to 1200 ns before the tier rows; 0.24% of all the time then | Collapsing the compiler's whole sequence into one `vdivps` | It is about ten instructions, most of them ordinary multiply-adds. Collapsing them needs an idiom recogniser over several instructions and would change the instruction counters, for a quarter of a percent | Not built |
@@ -74,14 +74,14 @@ in both modes and within 4 units of the last place of simple mode's result.
 * Instruction counters do not change: one instruction is still one instruction.
 * Stay exact in turbo: the interpreter's copies of these instructions (a form the tier does not take: an output modifier on gfx9 to gfx11,
   `VGPU_AMD_TIER=0`), `v_sin_f32` and `v_cos_f32` on gfx1030 and gfx950 (the card's
-  measured functions; gfx950 since round 37, `docs/engine-r37.md`), the f16 forms, and everything else in the table above.
+  measured functions; gfx950 since round 37, `turbo/docs/engine-r37.md`), the f16 forms, and everything else in the table above.
 
 ## Results and verification
 
 Run on the shared CI runners (`turbo` workflow, run ids in the pull request). Nothing was built or run on a developer machine, and no AMD card was used.
 
 * **Error** (`turbo_error --force-level all`, cases `amd.*`, about 300,000 operands a case: every special-value class and a random spread): see the
-  "Error bounds" table of `docs/turbo-cpu-results.md`; the measured worst errors are in the job summary of each run.
+  "Error bounds" table of `turbo/docs/turbo-cpu-results.md`; the measured worst errors are in the job summary of each run.
   Measured in run 44471445362 (a runner with AVX-512: every level) and again after the rebase in run 44514222961 (an AVX2-only runner), the same numbers: worst 1 ulp for `amd.exp`, 2 ulp for `amd.log`, `amd.sin` and `amd.cos`, no class change, 303,714 samples a case.
 * **Unit test** `test_turbo_amd` (simple, turbo, turbo at AVX2): the tier runs the turbo kernel in turbo mode and never otherwise; in simple mode the
   four instructions give libm's bits; in turbo an inactive lane is not written and a special lane has simple mode's bits, at every kernel width.

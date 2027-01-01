@@ -25,7 +25,7 @@ With 6,000 allocations of 7 MiB, five alive at a time (`leak-many.md`): off, the
 
 **When the card is full** nothing fails and no value is wrong. The window cannot be backed any further, so every later launch runs in the simulator, for the rest of the process.
 
-PyTorch meets this in benchmark mode, because it empties its memory pool after timing each new shape (`docs/plancache-r36.md`, section 6). So does any program that frees and allocates.
+PyTorch meets this in benchmark mode, because it empties its memory pool after timing each new shape (`turbo/docs/plancache-r36.md`, section 6). So does any program that frees and allocates.
 
 ## 2. The change
 
@@ -47,7 +47,7 @@ fault, as it can natively and as it already could in programs that reserve addre
 
 ## 3. PyTorch in benchmark mode
 
-The small training network of `docs/plancache-r36.md`, benchmark on, CONVPLAN off, one run a cell. Card memory less PyTorch's own pool, MiB:
+The small training network of `turbo/docs/plancache-r36.md`, benchmark on, CONVPLAN off, one run a cell. Card memory less PyTorch's own pool, MiB:
 
 | shapes | 0 | 600 | 1,000 | 1,100 | 1,500 | ms a step: all new shapes / first return / second return |
 |---|---|---|---|---|---|---|
@@ -57,7 +57,7 @@ The small training network of `docs/plancache-r36.md`, benchmark on, CONVPLAN of
 
 - Off, the last 400 new shapes take about 1,000 ms a step, and 8,201 of 26,630 launches ran in the simulator.
 - On, 33 GiB were mapped and given back in 125 waits, 1.06 s in all.
-- With CONVPLAN=1 as well, 600 shapes: 1,530 MiB of card memory (switch off: 13,426, `docs/plancache-r36.md`).
+- With CONVPLAN=1 as well, 600 shapes: 1,530 MiB of card memory (switch off: 13,426, `turbo/docs/plancache-r36.md`).
 - Deterministic, benchmark off, 600 shapes, both switches on: all 1,002 of 1,002 results are native's bytes.
 
 ## 4. Speed
@@ -73,11 +73,11 @@ Median [min, max] of 5 kept runs after 2 warm ones; two sets of each (`rows.md`,
 
 The convnext_tiny difference is 0.3%, and the two ranges overlap (off 148.85 to 149.97, on 149.42 to 150.39).
 
-mini-B: the 20 kept turbo runs give native's logits exactly. One warm run with the switch on took the other token at step 12. That is the known fp16 tie of `docs/minib3-r36.md`, which happens without this patch too.
+mini-B: the 20 kept turbo runs give native's logits exactly. One warm run with the switch on took the other token at step 12. That is the known fp16 tie of `turbo/docs/minib3-r36.md`, which happens without this patch too.
 
 ## 5. Proofs
 
-Trees with this patch and CONVPLAN in the default list (`docs/plancache-r36.md`, section 10). This patch alone is such a tree with `CONVPLAN=0`.
+Trees with this patch and CONVPLAN in the default list (`turbo/docs/plancache-r36.md`, section 10). This patch alone is such a tree with `CONVPLAN=0`.
 
 On `origin/r36-pr2` at fb4de231b (`proofs-tip.md`):
 

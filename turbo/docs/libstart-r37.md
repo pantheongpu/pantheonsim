@@ -32,7 +32,7 @@ Stand-in suite `libstart` (no card): a stand-in cuBLAS whose files take 400 ms e
 ## Rows
 
 `m @ m`, 512 x 512 float32, 8,000 products a process, six processes one after another on one empty record (`product-rows.tsv`; one series each, no repeats). ms a product, and seconds for the whole process. "Both on" is SPARSE and LIBSTAY
-(`docs/spmv-r37.md`).
+(`turbo/docs/spmv-r37.md`).
 
 | case | 07ca6ea87 | with 0216 |
 |---|---|---|

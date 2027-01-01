@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Repeats the round-9 proxy tables (`docs/ergo-proxy.md`) on a rig that has a real NVIDIA card, so turbo sends kernels to it
+Repeats the round-9 proxy tables (`turbo/docs/ergo-proxy.md`) on a rig that has a real NVIDIA card, so turbo sends kernels to it
 (`docs/modes.md`). **The proxies are not Ergo.** Raw data: `docs/ergo-proxy-l40s-data/`. Scripts: `scripts/ergo-proxy/`
 (`run_mini_ergo_card.sh` is new; `ollama_bench.py` and `mini_ergo.py` are the round-9 ones, unchanged).
 
@@ -87,4 +87,4 @@ likely reason the card does not help, not tested by removing cuBLAS.
 * Ollama on turbo did not exercise the card (cuMemMap). The L40S was only used by the PyTorch proxy.
 * Simulated profiles were `a10g` and `rtx5090`, not `l40s`; the card ran the simulator's sm_86 cubin ("card image sm_86 cubin" in the log), not an sm_89 build.
 * No exact-mode (`VGPU_HOST_GPU=exact`) runs, no `--profile`, no `VGPU_THREADS=1`.
-* Extrapolation to the real Ergo from `docs/ergo-proxy.md` still applies; nothing here makes turbo faster on an MoE decode proxy.
+* Extrapolation to the real Ergo from `turbo/docs/ergo-proxy.md` still applies; nothing here makes turbo faster on an MoE decode proxy.

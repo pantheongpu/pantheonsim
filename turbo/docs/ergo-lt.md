@@ -10,12 +10,12 @@ PyTorch 2.14.1+cu130. No GPU: every "exact" number here is the simulator's simpl
 
 ## What round 13 left
 
-`docs/ergo-moe.md` (patch 0021) gave `cublasGemmEx` a turbo path for one shape: half or bfloat16 operands, one column (a decode token), the operator's
+`turbo/docs/ergo-moe.md` (patch 0021) gave `cublasGemmEx` a turbo path for one shape: half or bfloat16 operands, one column (a decode token), the operator's
 rows contiguous, `beta = 0`. Its limits section listed what a framework's layers still ran on the exact host path:
 
 1. `cublasLtMatmul`: what PyTorch's `addmm` calls for `nn.Linear` with a bias. `cublaslt_api.cpp` has its own host product.
 2. More than one column: a batch of token rows through an expert (prefill-shaped MoE). The tensor-core sum model owns n >= 2 in the exact path.
-3. Block-scaled FP4 in cuBLASLt (`docs/ergo-fp4.md`, "Only the hand-written conversion path is faster").
+3. Block-scaled FP4 in cuBLASLt (`turbo/docs/ergo-fp4.md`, "Only the hand-written conversion path is faster").
 
 ## What a framework really calls (measured first)
 

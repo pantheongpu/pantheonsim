@@ -4,7 +4,7 @@ Status: experimental, opt-in (`VGPU_HOST_GPU=turbo`). **Turbo is not promised to
 physically run, including the kernels of a simulated profile of another architecture** (a simulated H100 on an RTX 3060: the card runs what it can, from its own
 image of the program): section 15 says what changed and why; the earlier text of this document describes the rules that `VGPU_HOST_GPU_FIT=0` keeps. Turbo prints a notice
 when it comes on that its results may differ from the simulator's, and they can, by a few bits. `VGPU_HOST_GPU=exact` is unchanged and still bit-exact. Measured on one A10G in *Round sp59*
-([rounds/11-rounds-sp36-sp41.md](rounds/11-rounds-sp36-sp41.md#round-sp59-turbo-host-gpu-mode-on-an-a10g)): over 59 programs of PolyBench/GPU, Rodinia
+([rounds/11-rounds-sp36-sp41.md](rounds/11-rounds-sp36-sp41.md)): over 59 programs of PolyBench/GPU, Rodinia
 and HeCBench the geometric mean speed-up is 1.23x against 1.12x for exact mode (summed wall time 1.75x against 1.20x), every program's output is the
 simulator's, and no kernel was refused for an instruction of no class. Sections 5, 8 and 9 say what the card confirmed and what it changed.
 Round sp66 widened what both modes send (section 10; on an A10G the 45 programs it changes go from 1.20x to 1.60x in turbo mode and 1.08x to 1.12x in exact mode). Tracking issue: pantheonsim #587. Rounds sp75 and sp76 (sections 12 and 13) were run on an A10G on 2026-11-15: a kernel's first launch, a block that outlasts the wait and a launch sampled with the driver up; HeCBench aidw 181.57 s to 44.41 s, the three tensor GEMMs of the CUDA Samples 16 to 209 s to 1.3 to 3.8 s, outputs identical ([data/sp75/card.md](data/sp75/card.md), [data/sp76/card.md](data/sp76/card.md)). Read [09-host-gpu-spike.md](09-host-gpu-spike.md) first: this mode is the same machinery with a wider
@@ -310,7 +310,7 @@ it cannot use:
 The floor is a rule of thumb fitted to this corpus, not a bound: the static estimate of a kernel with a loop was 0.2 to 80 times off.
 `VGPU_HOST_GPU_SAMPLE=0` switches sampling off.
 
-**What the card said** (one A10G, [Round sp60b](rounds/11-rounds-sp36-sp41.md#round-sp60b-host-gpu-mode-the-first-blocks-of-a-launch-timed);
+**What the card said** (one A10G, [Round sp60b](rounds/11-rounds-sp36-sp41.md);
 against the same build with `VGPU_HOST_GPU_SAMPLE=0`): PolyBench SYRK 5.16 s to 1.30 s and SYR2K 9.81 s to 2.37 s in both modes, 2MM 172 s to
 122 s (what is left is its CPU reference), HeCBench black-scholes 25.1 s to 6.1 s, binomial 7.45 s to 1.36 s and shmembench 6.17 s to 0.30 s in
 turbo. Geometric mean over 61 programs, against the simulator: 1.12x to 1.18x in exact mode, 1.14x to 1.27x in turbo. Outputs are the
@@ -348,7 +348,7 @@ COVAR on server3: 66,560 turns left read in 64 warps (exactly the sum of 2048 - 
 R8, UR4` compared with 0, R8 the bound's complement) is not followed: its remainder loop is, but the warps are not in it while the unrolled part runs, so
 such a launch gets no estimate and stays in the simulator (the stand-in test's kernel had this shape and was given `#pragma unroll 1`).
 
-**What the card said** (one A10G, [Round sp61](rounds/11-rounds-sp36-sp41.md#round-sp61-host-gpu-mode-progress-inside-a-block); medians of 3 runs, against
+**What the card said** (one A10G, [Round sp61](rounds/11-rounds-sp36-sp41.md); medians of 3 runs, against
 `VGPU_HOST_GPU_SAMPLE=whole`, the rule of sp60b): COVAR 64.7 s to 41.8 s in exact mode and 64.4 s to 41.9 s in turbo, CORR 64.8 s to 42.0 s and 64.8 s to
 42.1 s (1.54x in both modes; what is left is the programs' CPU reference). Each long kernel's one launch, 24.5 s in the simulator, took 1.67 s on the card
 path, driver start and copies included; the sample cost 10 ms (COVAR) and 14 ms (CORR). In exact mode both kernels are admitted, and the outputs are the
@@ -395,7 +395,7 @@ What it can cost: a launch it sends whose kernel takes longer on the card than i
 launch, as for any kernel); and a launch it sends whose pull happens anyway, because the launch after it is one the card cannot take (a refused kernel
 then pulls everything): the launch's card path against its simulator time, a few microseconds.
 
-**What the card said** (one A10G, [Round sp65](rounds/11-rounds-sp36-sp41.md#round-sp65-host-gpu-mode-a-launch-while-the-card-holds-the-memory); medians of 3
+**What the card said** (one A10G, [Round sp65](rounds/11-rounds-sp36-sp41.md); medians of 3
 runs against `VGPU_HOST_GPU_STREAK=0`): PolyBench LU 11.6 s to 1.5 s in turbo mode and in exact mode with `VGPU_HOST_GPU_DIV=1` (22 GB moved each way
 to 16 MiB), Rodinia gaussian 0.99 s to 0.53 s, GRAMSCHM 271 s to 225 s in turbo (one run; its CPU reference is the rest), HeCBench axpby 1.11x and 1.14x.
 In exact mode without the division LU, gaussian and GRAMSCHM do not change: their short kernel is refused for its code, so the simulator runs it and
@@ -490,7 +490,7 @@ sooner); the four Samples send nothing and stay at the simulator's time; Rodinia
 no program of the integration's keep list is more than 3 % slower, and every output is the one it was.
 
 `VGPU_HOST_GPU_START_REPEATS=0` is the rule before. Numbers, the per-kernel table and the tests:
-[Round sp69](rounds/11-rounds-sp36-sp41.md#round-sp69-host-gpu-the-driver-start-of-a-program-of-many-short-launches).
+[Round sp69](rounds/11-rounds-sp36-sp41.md).
 
 ## 12. A block that outlasts the wait (Round sp75; both modes)
 
@@ -586,7 +586,7 @@ of 30 runs, with the same decisions in both forms).
 **On server3** the round had no card. There, against the stand-in driver, the three GEMMs and aidw's first launch are sent at their
 first launch (their estimates: 0.95, 1.37, 1.42 and 1.9 s at the least, against 5.3, 83, 57 and 78 s taken; the card path needs 0.81, 1.14,
 1.15 and 0.5 s of them), so is immaTensorCoreGemm's (which the summary run did not hold), and the stand-in test's steps 38 to 40 pin it. What the card made of them is above ([data/sp75/card-run.sh](data/sp75/card-run.sh) is the run); the numbers, the census over the corpus
-and the tests are in [Round sp75](rounds/11-rounds-sp36-sp41.md#round-sp75-host-gpu-a-block-that-outlasts-the-wait).
+and the tests are in [Round sp75](rounds/11-rounds-sp36-sp41.md).
 
 ## 13. A kernel's first launch once the driver is up (Round sp76; both modes)
 
@@ -667,7 +667,7 @@ the samples cost).
 the reasons of sections 8 and 12 stand with the driver up as before it. A kernel whose first launch after the start is short and under the
 floor is simulated twice, as ever, and goes by its history at the third launch. And the rule changes nothing for a program that never starts
 the driver: the four programs of pantheonsim #656 that are under the floor in a young process (`initRNG` of the two Monte Carlo Samples,
-warpAggregatedAtomicsCG, Rodinia lavaMD) are where they were ([Round sp76](rounds/11-rounds-sp36-sp41.md#round-sp76-host-gpu-a-kernels-first-launch-once-the-driver-is-up)
+warpAggregatedAtomicsCG, Rodinia lavaMD) are where they were ([Round sp76](rounds/11-rounds-sp36-sp41.md)
 says what a safe rule for each would need).
 
 `VGPU_HOST_GPU_SAMPLE_STARTED=0` is the rule before: no launch is sampled once the driver's start has begun (the benchmark's forms `exactd0`

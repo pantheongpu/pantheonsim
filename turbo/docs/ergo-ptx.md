@@ -1,7 +1,7 @@
 # PTX-only binaries in turbo: Ollama (round 15, patch 0028)
 
 Why: Ollama's `libggml-cuda.so` (llama.cpp's CUDA backend) ships PTX only, so every one of its kernels runs in the PTX interpreter. Rounds 9 and 10
-(`docs/ergo-proxy.md`, sections 1 and 5) measured that turbo gave `granite3.1-moe:1b` nothing (prefill 8.2 tokens/s, decode 0.34 in both modes) and
+(`turbo/docs/ergo-proxy.md`, sections 1 and 5) measured that turbo gave `granite3.1-moe:1b` nothing (prefill 8.2 tokens/s, decode 0.34 in both modes) and
 profiled the decode step as about 48% PTX interpreter and about 40% simulated-memory look-ups. This page finds what the two halves really were on the
 current tree, and gives turbo a fast path for both. Patch `turbo/patches/0028-ptx-fast-path.patch`, tests `turbo/files/tests/unit/test_turbo_mapped_lookup.cpp`
 and `test_turbo_ptx_ops.cpp`, drivers `scripts/r15/ptx_ollama_ab.py` and `scripts/r15/ptx_same_bits.py`. Raw data: `docs/ergo-ptx-data/`.
@@ -45,7 +45,7 @@ ggml's `mul_mat_vec_q` for Q8_0 weights (about 119 warp instructions per warp: 1
 
 All three are gated on `vgpu::simd::turbo::cpu_turbo_enabled()`: in simple mode `mapped_lookups_` is false, the stride is 1 and the four kinds are never decoded, so simple mode runs the
 code it ran before. None of them is a numeric trade: the results and the per-launch counters are the same as without the patch (next section). They are in turbo because the layer's
-rule is that the exact engine changes only upstream; the mapping part and the counter spacing would be equally valid in the public engine (`docs/upstream-sync.md`).
+rule is that the exact engine changes only upstream; the mapping part and the counter spacing would be equally valid in the public engine (`turbo/docs/upstream-sync.md`).
 
 ## Same bits
 

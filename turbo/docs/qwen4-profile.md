@@ -15,7 +15,7 @@ All rows print the same tokens ("The sky appears blue because molecules"). Raw: 
 | turbo, Hub kernels off | 6.43, 5.82, 5.71, 5.61 | 0.170 | 38.0 |
 | turbo, Hub kernels on (0043 lets them load) | 5.40, 5.42, 5.47, 5.36 | 0.185 | 35.8 |
 
-These are not comparable with `docs/real-models.md`'s 0.219 tok/s (`generate()` with asynchronous launches, a different build and engine).
+These are not comparable with `turbo/docs/real-models.md`'s 0.219 tok/s (`generate()` with asynchronous launches, a different build and engine).
 
 ## Split by operation (turbo, Hub kernels on; `turbo-def-torch.ops.txt`)
 
@@ -45,4 +45,4 @@ activation quantisation) runs instruction by instruction: turbo has no host path
   (FP8 E4M3 with 128 x 128 block scales, the activation quantised per 128 the way the kernel does), check the first launch of each shape against the
   simulator, then trust it. Its bits depend on the kernel's mma sum order, which turbo already models for FP8 tensor-core instructions.
 - Not measured, an estimate: a host path at memory speed reads about 3 GB of FP8 expert weights per token, so roughly 0.1 to 0.2 s/token on this host,
-  which would put turbo decode near 1 s/token (about 1 tok/s) against PyTorch on the CPU alone at 0.32 s/token (`docs/real-models.md`).
+  which would put turbo decode near 1 s/token (about 1 tok/s) against PyTorch on the CPU alone at 0.32 s/token (`turbo/docs/real-models.md`).

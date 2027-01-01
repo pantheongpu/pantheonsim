@@ -124,7 +124,7 @@ empties its pool after each timing. The simulator never uses an address twice, a
 | turbo | 1,554 / 11,794 / 22,034 / 22,290 | 1.4 / 101 to 113 |
 
 Once the sum of all allocations passes the card's memory, **no launch goes to the card again**: 229 of 400 ran in the simulator. There is no error and all values are right; it is only about 75 times slower.
-This is patch 0194's subject (`docs/unback-r36.md`).
+This is patch 0194's subject (`turbo/docs/unback-r36.md`).
 
 ## 7. Proofs
 
@@ -176,4 +176,4 @@ All tokens of mini-B and all texts of smollm2 are native's, in every run. Nothin
 **Benchmark mode is the one place where a new shape costs more:** 205 ms a step against 41 with `CONVPLAN=0` (native 188), because the program now really times the card's methods, as it does natively (section 2).
 An evicted shape is also slower on its first return than with the switch on before patch 0190, but quicker than with it off (12.9 against 32.9 ms).
 
-Proofs of that tree: `docs/unback-r36.md`, section 5. All passed with nothing set, with `CONVPLAN=0` and with `DEFAULTS=0`.
+Proofs of that tree: `turbo/docs/unback-r36.md`, section 5. All passed with nothing set, with `CONVPLAN=0` and with `DEFAULTS=0`.

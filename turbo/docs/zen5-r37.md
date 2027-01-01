@@ -1,6 +1,6 @@
 # The 512-bit binary64 kernel on Zen 5 (round 37 part T, issue #40)
 
-**Decision: Zen 5 keeps the 512-bit default. No code change, no patch (0213 is unused).** On the 10 programs of `docs/issue4-r36.md` section 2 the 512-bit
+**Decision: Zen 5 keeps the 512-bit default. No code change, no patch (0213 is unused).** On the 10 programs of `turbo/docs/issue4-r36.md` section 2 the 512-bit
 kernel is 1.077x to 1.080x faster than AVX2 at 1 thread and 1.03x to 1.05x at default threads (1.065x with inputs large enough to time well). No program is slower beyond the noise at either
 thread count. Kernel digests, counters and exit status are the same with both kernels.
 

@@ -77,9 +77,9 @@ Part P's harness (`ab-warm.md`):
 | granite3.1-moe:1b | prefill tok/s | 14500 | 4614 (32%) | 4544 | **7390 (51%)** | 7511 | 6132 | 6421 |
 | | decode tok/s | 414.8 | 342.4 (83%) | 344.0 | 344.7 (83%) | 344.8 | 344.2 | 345.8 |
 
-Texts equal native's in every run of this table. granite is 4614 here and 7137 in docs/table-r36.md because that table ran it with a route directory; the next table is that row's own harness.
+Texts equal native's in every run of this table. granite is 4614 here and 7137 in turbo/docs/table-r36.md because that table ran it with a route directory; the next table is that row's own harness.
 
-granite as docs/table-r36.md runs it (`scripts/r30-fold/ab.sh`, a route directory kept over the rounds; merged tree ac9df9891; `granite-routed-table.md`):
+granite as turbo/docs/table-r36.md runs it (`scripts/r30-fold/ab.sh`, a route directory kept over the rounds; merged tree ac9df9891; `granite-routed-table.md`):
 
 | | native | off | off2 | on |
 |---|---:|---:|---:|---:|

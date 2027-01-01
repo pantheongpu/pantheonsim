@@ -8,7 +8,7 @@ Data: `docs/t4prefill-r35-data/` (bisect/, diag/, t4gp/ = the A/B, gpdconf/ = th
 
 ## 1. Where the 14% goes
 
-docs/cards-r34.md section 4.2 left the T4 qwen3.5:4b warm prefill at ~493 tok/s under the defaults against ~572 under DEFAULTS=0. The ten warm
+turbo/docs/cards-r34.md section 4.2 left the T4 qwen3.5:4b warm prefill at ~493 tok/s under the defaults against ~572 under DEFAULTS=0. The ten warm
 prefills, each timed on its own (tree `fin` = r34-pr f46778bad, one run each, `docs/t4prefill-r35-data/bisect/warm/r0/`):
 
 | variant | the 10 warm prefills, s |

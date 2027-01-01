@@ -6,7 +6,7 @@ Branch `r18-combined` (off `origin/r15-ergo-fold` at `48eb98f2`, turbo patches 0
 (and the earlier rounds' drivers they call, unchanged). Raw data: `docs/final-stack-data/`. Every number below comes from **one build of each tree on one
 machine**, and every number traces to a raw file named next to it.
 
-- **main** = `9c98e79c` (`origin/main` before PR #23: turbo patches 0001 to 0018). The "before" of `docs/real-models.md`.
+- **main** = `9c98e79c` (`origin/main` before PR #23: turbo patches 0001 to 0018). The "before" of `turbo/docs/real-models.md`.
 - **final** = `48eb98f2` (`r15-ergo-fold`, patches 0001 to 0035: the stack PR #23 merged, plus round 17's fold). The final stack.
 
 ## Rig and builds
@@ -20,7 +20,7 @@ patches 0001 to 0035 applied without error.
 
 ## Part a: real Ergo layers 4 to 7
 
-What is loaded and what is not is exactly `docs/real-models.md` part A: `Amazon-FMR/Ergo` revision 6c3135eb, shards 00006 to 00009 (layers 4, 5, 6 local,
+What is loaded and what is not is exactly `turbo/docs/real-models.md` part A: `Amazon-FMR/Ergo` revision 6c3135eb, shards 00006 to 00009 (layers 4, 5, 6 local,
 layer 7 global) and `config.json`, fetched from Hugging Face; **sha256 identical to `docs/real-models-data/meta/ergo_sha256.txt`** for all five files
 (`final-stack-data/ergo/ergo_sha256.txt`). `scripts/r16/ergo_prep.py` gave the same 108-tensor manifest and gate statistics as round 16.
 Program `scripts/r16/ergo_real.cu`, unchanged, built once here (`nvcc -gencode arch=compute_100a,code=sm_100a`, sha256 in `final-stack-data/ergo/bin-sha.txt`)
@@ -148,7 +148,7 @@ Seconds per token for the three parts (median; context 512 unless said):
 
 Ollama v0.21.0 (the release binary `ollama-linux-amd64.tar.zst` from GitHub, sha256 `a7fc4261...`, as the engine's CI pins it), models pulled from the Ollama
 registry by the user (granite3.1-moe:1b `3269ce3e31ea`, smollm2:latest `cef4a1e09247`, both Q8_0). Driver `scripts/r15/ptx_ollama_ab.py` as
-`docs/ergo-ptxjit.md` ran it (`scripts/r18/ollama_all.sh`): a fresh `ollama serve` per run under `vgpu-enterprise --mode simple|turbo run --gpu nvidia/a10g`
+`turbo/docs/ergo-ptxjit.md` ran it (`scripts/r18/ollama_all.sh`): a fresh `ollama serve` per run under `vgpu-enterprise --mode simple|turbo run --gpu nvidia/a10g`
 (the wrapper, with its defaults; test licence), pinned to 14 vCPUs (0-6, 8-14), `VGPU_THREADS=14`; Ollama finds "NVIDIA A10G" and puts every layer on it;
 a one-token load request, a prefill request (long prompt, 1 token), a 16-token decode request, greedy; rates are Ollama's own. 5 runs per variant in rotation,
 `final-turbo-control` is the A/A control. Raw: `final-stack-data/ollama/ab.jsonl`; tables `tables.md` (made by `scripts/r18/ollama_table.py`). All 60 runs ran.
@@ -174,11 +174,11 @@ variant, `final-turbo-memo0` = final turbo with `VGPU_MEMO=0`, **labelled as suc
   defaults, which is round 17's 0031 result again (4.15 and 3.87 tok/s on its rig; 4.39 and 4.05 here).
 - Simple: main and final are the same within the spread (1.07x and 0.98x, ranges overlapping). This profile (sm_86) is not one engine commit #22 changes.
 - Text: smollm2 gives the same 16 tokens in all 30 runs. granite's 16 tokens vary from run to run in **every** variant, simple included (three to four texts
-  per variant, the same handful everywhere): the host-thread variation `docs/ergo-combined.md` found for this model at 16 threads ("The granite text").
+  per variant, the same handful everywhere): the host-thread variation `turbo/docs/ergo-combined.md` found for this model at 16 threads ("The granite text").
 
 ## Part b: the full Qwen4-35B-A3B (FP8) under PyTorch, on nvidia/h100
 
-As `docs/real-models.md` part B's control: `Qwen/Qwen4-35B-A3B-FP8` from Hugging Face at revision `aeea6b31` (the current one; round 16 did not record its
+As `turbo/docs/real-models.md` part B's control: `Qwen/Qwen4-35B-A3B-FP8` from Hugging Face at revision `aeea6b31` (the current one; round 16 did not record its
 revision), 55.18 GiB on the simulated GPU, `scripts/r16/qwen_run.py` and `qwen_ab.py` unchanged (`scripts/r18/qwen_all.sh`): `<build>/vgpu run --gpu nvidia/h100
 --preload python`, `VGPU_ENTERPRISE_MODE` set directly (turbo with `VGPU_TC_EXACT=0`), 16 simulator threads, the same prompt ("Explain in two sentences why the
 sky is blue.", 34 tokens through the chat template, thinking off), greedy, an uncounted 2-token generation first, then 8 timed tokens;
@@ -250,10 +250,10 @@ Final turbo against main simple per token (contexts 512 / 32768): 75x / 79x at o
 
 ## Part c: mini-Ergo A, B' and the larger config
 
-`scripts/ergo-proxy/mini_ergo.py` (PyTorch 2.14.1+cu130, random weights: **a proxy with Ergo's shapes, not Ergo**, `docs/ergo-proxy.md`) under the wrapper
+`scripts/ergo-proxy/mini_ergo.py` (PyTorch 2.14.1+cu130, random weights: **a proxy with Ergo's shapes, not Ergo**, `turbo/docs/ergo-proxy.md`) under the wrapper
 (`vgpu-enterprise --mode simple|turbo run`, its defaults, test licence), through `scripts/r17/ri_ab.py` (`scripts/r18/mini_all.sh`): 5 alternating pairs, the
 order flipping every pair and between the modes, a result-cache directory per build and mode, one host thread on vCPU 2 or eight on vCPUs 0-7. Configs as
-`docs/ergo-ri.md`: **A** (defaults, 16 new tokens), **B'** (hidden 1024, 12 layers, prompt 128, 8 new), **larger** (hidden 4096, 4 layers, 64 experts, bfloat16,
+`turbo/docs/ergo-ri.md`: **A** (defaults, 16 new tokens), **B'** (hidden 1024, 12 layers, prompt 128, 8 new), **larger** (hidden 4096, 4 layers, 64 experts, bfloat16,
 prompt 32, 4 new). An A/A control (the final build against itself) on A at each thread count. Every run of every set ran (no error line).
 
 **Two simulated GPUs, because main and the final stack have different engines.** Main `9c98e79c` carries engine commit #22 (public simple-mode fixes,
@@ -284,8 +284,8 @@ pair of a set starts with empty caches, on both sides alike.)
 - **A/A control**: final against itself 0.986x to 1.017x (decode and prefill, 1 and 8 threads; `aa-A-t1.md`, `aa-A-t8.md`).
 - **Simple keeps its bits**: main and final simple give the same hash in every config (A `39b2056f7e636513`, B' `a9301eaf8a4c32fb`, larger
   `16a47a888b971ca9`). Final simple is nevertheless faster than main simple on A and B' (1.22x and 1.29x decode at one thread): patch 0019 (`LDCU`,
-  `IADD.64` and four more forms in the SASS tier) is in both modes for sm_100 code, as `docs/ergo-combined.md` said.
-- Turbo hashes: A and larger equal between builds; B' differs (`58e9fc66789815bf` main, `b91bcf761e9e5d0e` final), the same pair `docs/ergo-ri.md` recorded
+  `IADD.64` and four more forms in the SASS tier) is in both modes for sm_100 code, as `turbo/docs/ergo-combined.md` said.
+- Turbo hashes: A and larger equal between builds; B' differs (`58e9fc66789815bf` main, `b91bcf761e9e5d0e` final), the same pair `turbo/docs/ergo-ri.md` recorded
   (turbo's low bits; the ids are not compared separately by this driver).
 - **Main turbo is no faster than simple** for these PyTorch decodes (0.98x to 1.06x); final turbo is 1.7x to 3.5x final simple in decode, most on the larger
   config, little in prefill (1.04x to 1.35x).
@@ -391,7 +391,7 @@ Not tested or not real:
 - Qwen4: one prompt, 8 tokens, greedy, text only, the linear-attention layers on transformers' reference code (`use_kernels=False`, the `fma.rn.f32.bf16` PTX
   gap); nvidia/h100 only (rtx-pro-6000 not run this round). The FP8 checkpoint's revision is today's (`aeea6b31`); round 16 did not record its own.
 - mini-Ergo: random-weight proxies; the larger config is one shape. Whether the wrapper's `VGPU_MEMO=1` holds back any other turbo path than 0031 was not
-  checked (mini-Ergo's turbo gains here match `docs/ergo-ri.md`'s, so patch 0033 runs).
+  checked (mini-Ergo's turbo gains here match `turbo/docs/ergo-ri.md`'s, so patch 0033 runs).
 - Ollama: two Q8_0 models, one prompt pair, 16 decode tokens; granite's text varies run to run in every mode (host threads). The PTX-kernel log runs
   (`VGPU_TURBO_PTX_KERNELS_LOG`) were separate, untimed runs.
 - The turbo unit tests and the engine's suites were not run (measurement only; no code changed).

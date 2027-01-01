@@ -67,7 +67,7 @@ Qwen4 load -12%; same outputs).
 ## Proofs
 
 No code changed, so the 140-file proof, the stand-in suite, the unit tests and check.sh were not rerun (they are r30-extras' own, see
-docs/fold-r30.md). Every timed row carries the program's own check: Ergo PASS 42/42 (worst err/bound 0.5 card, 0.666 native, one hash per
+turbo/docs/fold-r30.md). Every timed row carries the program's own check: Ergo PASS 42/42 (worst err/bound 0.5 card, 0.666 native, one hash per
 path), Qwen4 the same text and ids in all 21 runs.
 
 ## Not tested

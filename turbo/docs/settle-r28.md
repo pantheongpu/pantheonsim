@@ -19,7 +19,7 @@ memory at once. The rest of the function works on the keep marks alone, which is
 
 Under today's default policy PyTorch's own kernels run on the card, and a launch on the card leaves every tracked chunk the card's alone (unless its
 module records its stores). So a library call between two such launches pulls all the program's device memory, and the next launch pushes the call's
-result back. Part Q measured it (docs/libs2-r28.md, A10G): `cholesky` 14.1 ms a call with the card default, 18.6 ms with `VGPU_HOST_GPU_LIBS2=1`,
+result back. Part Q measured it (turbo/docs/libs2-r28.md, A10G): `cholesky` 14.1 ms a call with the card default, 18.6 ms with `VGPU_HOST_GPU_LIBS2=1`,
 the factorization itself 0.5 ms; 263.2 MiB came back in a 5-call run against 135.4 MiB with the solver family off.
 
 ## 2. What the switch changes

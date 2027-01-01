@@ -39,7 +39,7 @@ Verify errors come from `scripts/r30-fold/verify.sh`.
 Changes from the srv1/fold set:
 - Card-less qwen35-4b was not run. It had no finish within 1800 s on any card in round 29.
 - `run.sh` first runs one ALL run per mini row (the probe, capped at 1500 s). If it takes more than 120 s, the ALL variant is left out of that
-  row's 5 rounds, and the probe run is its only number. This is the sm_120 side-change ping-pong of docs/sm120-r31.md section 4.
+  row's 5 rounds, and the probe run is its only number. This is the sm_120 side-change ping-pong of turbo/docs/sm120-r31.md section 4.
 
 ## Results: medians of 3 kept rounds [min, max]
 

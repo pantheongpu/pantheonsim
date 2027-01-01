@@ -7,7 +7,7 @@ one-off dump build, `ldlog.cpp` / `sticky.cpp` the stand-alone driver checks). D
 
 ## 1. Cause (traced, reproduced outside the simulator)
 
-docs/sm120-r31.md section 1.2 blamed the patched cut image (the cut with the simulator's variable addresses). It is not the patch and not the
+turbo/docs/sm120-r31.md section 1.2 blamed the patched cut image (the cut with the simulator's variable addresses). It is not the patch and not the
 module that fails:
 
 - A diagnostic build (base + `diag.py`: on a failed card load, dump the image and retry the unpatched one) on mini-B, ALL+BIGCARD, simulated
@@ -77,7 +77,7 @@ A/A: mini-B whole 1.3%, decode 2.8%; mini-h2048 0.0% / 0.4%. Counters (card/sim,
 
 ## 4. Qwen4-35B-A3B-FP8 cold under ALL (scripts/r31-wload/qload.sh: 89-token prompt, 1 warm token, 2 new, page cache dropped per run)
 
-`card` = ROUTE_DIR=off ALL BIGCARD MEMTRACK MEMTRACK_USER, as docs/wload-r31.md. `cardbase` = base,
+`card` = ROUTE_DIR=off ALL BIGCARD MEMTRACK MEMTRACK_USER, as turbo/docs/wload-r31.md. `cardbase` = base,
 `cardfin` = fin. Medians (min-max) of 3 runs, each a cold load, order rotated.
 
 | variant | whole s | load s | prefill tok/s | decode tok/s | peak RSS GiB | 999s | launches in the simulator | side changes, moved | text, ids sha |
@@ -86,7 +86,7 @@ A/A: mini-B whole 1.3%, decode 2.8%; mini-h2048 0.0% / 0.4%. Counters (card/sim,
 | cardbase | 403.8 (393.0-410.5) | 122.0 | 1.39 | 0.0123 (0.0123-0.0125) | 59.7 | 37-45 | 6,576-6,735 (refused_image 6,539-6,690) | 7,943-8,255, 294 GB | same |
 | **cardfin** | **158.2 (153.6-167.2)** | **86.3** | **395.9** | **0.0910 (0.0693-0.0910)** | 57.0 | **0** | **0** | **0** | same |
 
-The fix explains and recovers the Qwen4 slowdown that docs/wload-r31.md found and did not trace. The base build reproduces it here: prefill
+The fix explains and recovers the Qwen4 slowdown that turbo/docs/wload-r31.md found and did not trace. The base build reproduces it here: prefill
 1.4 tok/s, decode 0.012 tok/s, about 400 s per run, and 37-45 module loads fail with 999 in each run. With the fix, all 250,564 launches run on the card, there are
 no failures, and card cuBLAS is loaded (loaded=1, 2,518 calls). Prefill is 396 tok/s, 280x base's. Decode is 0.091 tok/s, 7.4x base's and close to round
 30's 0.097 on r29-fold. The whole run takes 158 s against base's 404 s, and the load takes 86 s against 122 s (native 86 s). Same text and ids in all 9 runs. The native and

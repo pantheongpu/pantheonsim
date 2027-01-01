@@ -32,7 +32,12 @@ def read(p):
         return f.read()
 
 def is_user_doc(rel):
-    return rel.endswith(".md") and not rel.startswith(("docs/perf-design/", "docs/history/"))
+    return rel.endswith(".md") and not rel.startswith(("docs/perf-design/", "docs/history/", "turbo/docs/", "turbo/xvendor/"))
+
+# The documents brought over from the pantheonsim-turbo repository, one per round: a name they give counts as documented, but
+# they are a record of what each round did, so a name the source has since dropped is not a fault in them (turbo/README.md).
+def is_round_doc(rel):
+    return rel.endswith(".md") and rel.startswith(("turbo/docs/", "turbo/xvendor/"))
 
 def is_test(rel):
     return re.search(r"(^|/)tests?(/|$)", rel) is not None
@@ -51,7 +56,7 @@ def load_internal(root):
 
 def run(root):
     internal = load_internal(root)
-    doc_vars, doc_text, other_vars, product_vars = set(), "", set(), {}
+    doc_vars, doc_text, other_vars, product_vars, round_vars = set(), "", set(), {}, set()
     for p in walk(root):
         rel = os.path.relpath(p, root)
         if rel.endswith(".md"):
@@ -59,6 +64,8 @@ def run(root):
                 t = read(p)
                 doc_text += t + "\n"
                 doc_vars |= set(VAR.findall(t))
+            elif is_round_doc(rel):
+                round_vars |= set(VAR.findall(read(p)))
             continue
         if not rel.endswith(SRC_EXT) and os.path.basename(p) not in ("Makefile", "run"):
             continue
@@ -83,9 +90,9 @@ def run(root):
         elif v not in other_vars and v not in internal:
             problems.append("documented variable %s is not used anywhere in the source" % v)
     for v, rel in sorted(product_vars.items()):
-        if v in doc_vars or v in internal:
+        if v in doc_vars or v in internal or v in round_vars:
             continue
-        if any(d.endswith("_") and v.startswith(d) for d in doc_vars):
+        if any(d.endswith("_") and v.startswith(d) for d in doc_vars | round_vars):
             continue
         problems.append("%s (read in %s) is not documented; document it or list it in tests/lint/doc_drift_internal.txt" % (v, rel))
     for v in sorted(internal):

@@ -1,10 +1,10 @@
 # Round 36 wave 7 part Z7: a cut is tried in a helper process first
 
 Machine: AWS g7e.4xlarge, RTX PRO 6000 Blackwell 96 GB (sm_120), driver 620.70.10, torch 2.14.1+cu130, nothing else on it. Patch 0191,
-`turbo/files/include/vgpu/host_gpu_r36_cutguard.hpp`, scripts `scripts/r36-w7-cutguard/`, numbers `docs/cutguard-r36-data/`. Background: `docs/cutver-r36.md` (part S6),
-`docs/cutdrv-r36.md` (part B4).
+`turbo/files/include/vgpu/host_gpu_r36_cutguard.hpp`, scripts `scripts/r36-w7-cutguard/`, numbers `docs/cutguard-r36-data/`. Background: `turbo/docs/cutver-r36.md` (part S6),
+`turbo/docs/cutdrv-r36.md` (part B4).
 
-**Since round 38 the switch is on by default, and a card with no memory left gives no verdict: `docs/proofs-120-r38.md`.**
+**Since round 38 the switch is on by default, and a card with no memory left gives no verdict: `turbo/docs/proofs-120-r38.md`.**
 
 **Results**
 

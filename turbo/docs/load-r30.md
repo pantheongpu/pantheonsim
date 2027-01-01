@@ -6,7 +6,7 @@ unless marked as an estimate. Medians with (min-max). Data: `docs/load-r30-data/
 
 ## 1. Where the load time goes (before building)
 
-Real Ergo group g1 (layers 1-9, 243 tensors, 81.4 GiB on the device; `scripts/r16/ergo_real.cu`, docs/ergo64-r29.md), ctx 512, the program's
+Real Ergo group g1 (layers 1-9, 243 tensors, 81.4 GiB on the device; `scripts/r16/ergo_real.cu`, turbo/docs/ergo64-r29.md), ctx 512, the program's
 check on, page cache dropped before every run, 3 alternating rounds on the fold tree (`scripts/r30-load/decide.sh`, data `ergo-decide/`).
 `card` = `VGPU_HOST_GPU_ROUTE_DIR=off ALL=1 BIGCARD=1 MEMTRACK=1 MEMTRACK_USER=1 ERGOCARD=1` on the 0090 defaults; `d0card` = the same with
 `VGPU_HOST_GPU_DEFAULTS=0` (the control).

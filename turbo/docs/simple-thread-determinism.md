@@ -137,4 +137,4 @@ engine copy; it is not proposed as a patch.
 - A real card was not used; "a card computes read-everything-first" is an argument from the kernel's instruction order, not a measurement.
 - A newer Ollama (with upstream's overlap check) was not run; the upstream PR was found by search and not read.
 - Turbo mode and other models were not run through the per-launch hashes. granite3.1-moe is the only MoE model of the set; `smollm2` has no
-  `topk_moe` launch and wrote one text in all 35 runs of the round 17 A/B (`docs/ergo-ptxjit.md`).
+  `topk_moe` launch and wrote one text in all 35 runs of the round 17 A/B (`turbo/docs/ergo-ptxjit.md`).

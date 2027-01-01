@@ -2,16 +2,16 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Round 22. `docs/qwen4-fp8.md` (patch 0046) ran Triton's `w8a8_block_dynamic_fp8_matmul_grouped_kernel` as host code and made q4prof's decode
+Round 22. `turbo/docs/qwen4-fp8.md` (patch 0046) ran Triton's `w8a8_block_dynamic_fp8_matmul_grouped_kernel` as host code and made q4prof's decode
 5.7x faster, but `generate()`'s decode did not move (3.24 s/token): it runs a different kernel, `w8a8_block_dynamic_fp8_matmul_batched_kernel`,
 80 calls per token at 38 ms each, all in the PTX interpreter. Patch 0047 runs that kernel as host code in turbo, with the simulator's turbo
 bits, reusing 0046's arithmetic.
 
 Measured 2026-12-08 on branch `r22-fp8b` (on enterprise `main` at `4598a7f6`; "before" is plain `4598a7f6`, which has 0046, "after" is the
 branch). Rig: AWS r7i.4xlarge (Xeon 8488C, 16 vCPU, 123 GiB, no GPU), us-west-2. Model `Qwen/Qwen4-35B-A3B-FP8` on the simulated
-`nvidia/h100`, PyTorch 2.14.1+cu130, transformers fbdb715c, triton 3.8.0, the same environment as `docs/qwen4-fp8.md`. Raw data:
+`nvidia/h100`, PyTorch 2.14.1+cu130, transformers fbdb715c, triton 3.8.0, the same environment as `turbo/docs/qwen4-fp8.md`. Raw data:
 `qwen4-fp8b-data/`. Runners: `scripts/q4fp8b/queue.sh` (proof, `generate()` A/B) and `scripts/q4fp8b/queue53.sh` (the rest, run with patch 0053 in the
-build too; 0053 took no launch in these runs, see `docs/qwen4-cat.md`).
+build too; 0053 took no launch in these runs, see `turbo/docs/qwen4-cat.md`).
 
 **Result.** In turbo, `generate()`'s decode goes from 0.304 to 0.779 tokens/s (medians of 5 alternated rounds, about 2.6x; the A/A
 control's two "before" medians differ by 2.4%). Prefill is unchanged, as expected: it runs the grouped kernel. Output is the same: the same ids
@@ -37,7 +37,7 @@ transformers switches the experts' implementation for the decode loop of `genera
   `_optimize_model_for_decode`, so its decode steps keep the model's `grouped_mm` and run the grouped kernel. (Its warm-up does call
   `generate()`, so q4prof also runs the batched kernel, during the warm-up only.)
 
-It is not the `use_kernels` switch: q4prof runs with Hub kernels on and `generate()` (as `docs/real-models.md` measures it) with them off, but
+It is not the `use_kernels` switch: q4prof runs with Hub kernels on and `generate()` (as `turbo/docs/real-models.md` measures it) with them off, but
 that switch only chooses the linear-attention, causal-convolution and gated-norm code; the FP8 linear and expert layers load
 `kernels-community/finegrained-fp8` either way (`integrations/hub_kernels.py`, version 4). Measured, not only read: the trace of the
 `generate()` runs shows the grouped kernel only in the prefill and the autotuner (the proof run: 340 grouped launches, all of them prefill
@@ -135,7 +135,7 @@ assumed here:
 Turbo, `VGPU_THREADS=16`, every run pinned to vCPUs 0-15 (the whole rig), nothing else running. Medians of 5 rounds, the order rotating
 each round (`scripts/r16/qwen_ab.py`), with the range in brackets.
 
-**`generate()`** (`docs/real-models.md`'s method: 34 prompt tokens, a 2-token warm-up, then 8 tokens; Hub kernels off;
+**`generate()`** (`turbo/docs/real-models.md`'s method: 34 prompt tokens, a 2-token warm-up, then 8 tokens; Hub kernels off;
 `qwen4-fp8b-data/gen-ab-0047.jsonl`):
 
 | | decode tok/s | prefill s | wall s |
@@ -146,7 +146,7 @@ each round (`scripts/r16/qwen_ab.py`), with the range in brackets.
 
 - Decode is 2.56x faster than before-A and 2.62x faster than before-B; the ranges do not overlap. That is about 3.3 s to 1.28 s a token.
 - All 15 runs gave the same ids and scores hashes, rc 0.
-- The four-configuration A/B of the next day (`qwen4-cat-data/gen-ab-4cfg.jsonl`, `docs/qwen4-cat.md`) repeats it: before 0.2811 and
+- The four-configuration A/B of the next day (`qwen4-cat-data/gen-ab-4cfg.jsonl`, `turbo/docs/qwen4-cat.md`) repeats it: before 0.2811 and
   0.2903, 0047 0.7536 [0.6333-0.7613].
 
 **q4prof** (`scripts/q4fp8/ab.sh`, Hub kernels on, 4 decode steps; "after" is the branch with 0047 and 0053;
@@ -187,7 +187,7 @@ split is by op. Files: `decode-prof-before.ops.txt`, `decode-prof-0047.ops.txt`.
   for the decoding stage..." (`transformers-switch-message.txt`).
 - After the change, decode has no dominant kernel. The next costs are PyTorch's small ops: `aten::mul`, `aten::mm` and `aten::copy_`
   (round 23's qwenops branch works on those), then `aten::sum` and `aten::any` (4 calls a token at 19 ms each).
-- `aten::cat` is 3.7% of decode: see `docs/qwen4-cat.md`.
+- `aten::cat` is 3.7% of decode: see `turbo/docs/qwen4-cat.md`.
 
 ## Untested
 

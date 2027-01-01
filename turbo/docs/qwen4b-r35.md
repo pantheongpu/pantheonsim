@@ -6,7 +6,7 @@ Branch `r35-qwen4b` off origin/r35-pr (44cefcc5 = r34-pr f46778bad + the round 3
 Scripts `scripts/r35-qwen4b/` (`setup.sh` the rig, `decide.sh` / `screen.sh` / `screen2.sh` / `prof.sh` the screens, `regress.sh`, `run.sh`
 the rows, `proofs.sh`). Data `docs/qwen4b-r35-data/` (no logs).
 
-Question (ROUND35.md part B): part N (docs/qwen4speed-r34.md) left ~45 s of simulator time on a cold Qwen4 run: a fill (10 s), two cat kernels
+Question (ROUND35.md part B): part N (turbo/docs/qwen4speed-r34.md) left ~45 s of simulator time on a cold Qwen4 run: a fill (10 s), two cat kernels
 (14 s), the batched FP8 matmul under the size floor (9 s). Why does each stay in the simulator? Send them to the card when it pays.
 
 ## 1. Rig and method

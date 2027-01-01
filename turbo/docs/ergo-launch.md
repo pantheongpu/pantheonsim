@@ -4,7 +4,7 @@
 
 Branch `r15-launch` (off `r14-ergo-fold` a1144b51), patch `turbo/patches/0025-launch-setup.patch`, test `turbo/files/tests/unit/test_turbo_launch_setup.cpp`.
 Scripts: `scripts/r15/launch_ab.py` (alternating-pair timing), `scripts/r15/launch_overhead.py` (a profile split by call chain). Raw data: `docs/ergo-launch-data/`.
-Earlier pages: `docs/ergo-proxy.md` (section 5 found the mini-Ergo decode "launch bound": 1,210 launches per token), `ergo-moe.md`, `ergo-fp4.md`, `ergo-swa.md`, `ergo-proxy-offload.md`.
+Earlier pages: `turbo/docs/ergo-proxy.md` (section 5 found the mini-Ergo decode "launch bound": 1,210 launches per token), `ergo-moe.md`, `ergo-fp4.md`, `ergo-swa.md`, `ergo-proxy-offload.md`.
 
 ## Result in one paragraph
 
@@ -22,7 +22,7 @@ is the first build of the folded tree, and it built and ran with no change). B =
 of that commit: no difference). License: test key, `--machines any`. PyTorch 2.14.1+cu130, simulated GPU `nvidia/rtx5090`, `scripts/ergo-proxy/mini_ergo.py`:
 
 * config A: defaults (hidden 512, 8 layers, 16 experts top-8, prompt 64), `--new 16`;
-* config B': `--hidden 1024 --layers 12 --q-heads 16 --kv-heads 2 --head-dim 64 --expert-ff 512 --prompt 128 --new 8` (the B' of `docs/ergo-proxy.md`).
+* config B': `--hidden 1024 --layers 12 --q-heads 16 --kv-heads 2 --head-dim 64 --expert-ff 512 --prompt 128 --new 8` (the B' of `turbo/docs/ergo-proxy.md`).
 
 Timing: `scripts/r15/launch_ab.py`, 5 alternating pairs (the order flips every pair and between the modes), `taskset`. Two settings: **one host thread** (`VGPU_THREADS=1`, pinned
 to vCPU 2: everything the decode does is then on one core, and the A/A control is 0.1%) and **default threads** (one per vCPU, pinned to vCPUs 0 to 7, as round 10 measured; noisier).
@@ -147,4 +147,4 @@ the handler (the byte shift of a sub-word load) fails the first and third and pa
 
 On a PyTorch-shaped decode made of many tiny launches, launch set-up was worth 6% to 7% (4% at twice the hidden size), now taken, in both modes and with no change in results. The
 rest of such a decode is not launch overhead: it is the instructions of the small kernels, the host matrix products behind `x @ W`, and the framework. The proxies are small
-hand-written models with random weights, not Ergo (`docs/ergo-proxy.md`, "Limits").
+hand-written models with random weights, not Ergo (`turbo/docs/ergo-proxy.md`, "Limits").

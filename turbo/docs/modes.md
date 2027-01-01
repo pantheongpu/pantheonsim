@@ -16,17 +16,17 @@ Every process the wrapper starts has `VGPU_ENTERPRISE_MODE=simple|turbo` in its 
 | License | None. The license file is not read. | Required (valid, unexpired, for this machine, allowing `turbo`). Exit 3 otherwise. |
 | Engine switches | `VGPU_MEMO=1`, `VGPU_MEMO_DIR`, `VGPU_JIT=1`, `VGPU_JIT_LINK=1`, `VGPU_JIT_FUSE=1` | Simple's, plus `VGPU_TC_EXACT=0`; the engine turns CPU-native arithmetic on by itself under `VGPU_ENTERPRISE_MODE=turbo`. With a card also `VGPU_HOST_GPU=turbo` and `VGPU_HOST_GPU_HISTORY=1`, and the cache is left out (see below). |
 | Says it is turbo | No output of its own. | Two stderr lines at start, unless `VGPU_QUIET` is set: who the license belongs to (`docs/license.md`), then `vgpu-enterprise: turbo mode: results may differ from simple mode (...)`. |
-| Needs a card | No. | No. With an NVIDIA card (`/dev/nvidiactl`) kernels run on it; without one turbo is simple plus the tensor-core change and CPU-native arithmetic (`docs/turbo-cpu.md`). |
+| Needs a card | No. | No. With an NVIDIA card (`/dev/nvidiactl`) kernels run on it; without one turbo is simple plus the tensor-core change and CPU-native arithmetic (`turbo/docs/turbo-cpu.md`). |
 | Limits | The accelerators switch themselves off under diagnostics (below). | The same, and the host-GPU limits below. |
 
 ## Turbo
 
 Turbo = every offload that may change the last bits: the real GPU if there is one, native CPU instructions otherwise or as well. There is
 nothing else to set; `--mode turbo` turns it all on. The CPU path is chosen at start-up from what the CPU and operating system really offer, with a
-fallback for each. Plan and bounds: `docs/turbo-cpu.md`.
+fallback for each. Plan and bounds: `turbo/docs/turbo-cpu.md`.
 
 What the CPU path may change: the last bits of a result. A zero stays a zero, an infinity an infinity and a NaN a NaN, with these exceptions (each has
-a test; the full list with examples is in `docs/turbo-cpu.md`, "Known turbo differences"):
+a test; the full list with examples is in `turbo/docs/turbo-cpu.md`, "Known turbo differences"):
 
 * A number can become an infinity in three places: a bf16 or tf32 tensor-core sum whose partial sum passes the largest f32 on the way (simple adds a
   chunk exactly and stays finite), and a packed f16 or bf16 multiply-add whose true result is just under the overflow threshold (65520 for f16).
@@ -62,7 +62,7 @@ programs, or a launch that runs on a real card (the card orders its own blocks).
 From now on the public PantheonSim repository supports `simple` only: bit accurate, with its own opt-in
 accelerators. Turbo (relaxed tensor-core sums and host-GPU offload) is supported in this private repository.
 The public engine in `engine/` no longer contains turbo. Turbo's host-GPU code is kept here, in `turbo/`, and is put back onto
-a copy of `engine/` when this repository is built (`docs/turbo.md`). The engine honours `VGPU_HOST_GPU=turbo` only when
+a copy of `engine/` when this repository is built (`turbo/docs/turbo.md`). The engine honours `VGPU_HOST_GPU=turbo` only when
 `VGPU_ENTERPRISE_MODE=turbo`, which the wrapper sets after the license check; with a plain `vgpu` or in `simple` mode it
 prints a message and runs simulated. That covers `VGPU_HOST_GPU=exact` as well as `turbo`: the public simulator has no host-GPU
 offload at all (simple means the plain simulator only), and both modes need the licensed `turbo` mode of the wrapper. In

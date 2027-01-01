@@ -1,6 +1,6 @@
 # Which file each name of the card's libraries is (round 37 part N, patch 0208)
 
-No switch: a correctness fix in the card path that ships, as patch 0195 was. It closes the open item on `libnvrtc` in `docs/nsnames-r36.md`.
+No switch: a correctness fix in the card path that ships, as patch 0195 was. It closes the open item on `libnvrtc` in `turbo/docs/nsnames-r36.md`.
 
 Turbo mode loads NVIDIA's driver and libraries in a link namespace of their own. They ask for others by name, and the loader looks in `LD_LIBRARY_PATH`, where the
 simulator's libraries of the same names are, before the directories NVIDIA's files name. Patch 0195 fixed one name (`libcublasLt.so.12`, asked for by cuDNN). This is the

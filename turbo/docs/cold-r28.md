@@ -219,7 +219,7 @@ hashes in the 4 base runs of the decides stage), so it says nothing about this p
 `scripts/r28-cold/verify.sh`: a cold run with `VGPU_HOST_GPU_VERIFY=1`, where every launch on the card is also run by the simulator and compared.
 
 Final build, `VGPU_HOST_GPU_COLD=1`, an empty driver cache and route directory (`post/verify-on/`). The requests are those of
-`scripts/r26/verify_oll.sh`, so the rows can be read beside round 26's (`docs/card-home-r26.md` 3.3, patch 0064, another rig).
+`scripts/r26/verify_oll.sh`, so the rows can be read beside round 26's (`turbo/docs/card-home-r26.md` 3.3, patch 0064, another rig).
 
 | workload | card launches | words compared | words different | outside tolerance | max_abs | max_rel | where max_rel is | text |
 |---|---:|---:|---:|---:|---:|---:|---|---|
@@ -230,7 +230,7 @@ Final build, `VGPU_HOST_GPU_COLD=1`, an empty driver cache and route directory (
 
 The same number of card launches and of words as in round 26, so every kernel that went to the card as part of a whole module goes there as its own
 module. smollm2:latest: no word differs. granite: the differing words are of the same kind and size as before this patch and the worst is the same
-kernel, `topk_moe_cuda`, whose result depends on the order of its threads (`docs/simple-thread-determinism.md`); the count varies from run to run.
+kernel, `topk_moe_cuda`, whose result depends on the order of its threads (`turbo/docs/simple-thread-determinism.md`); the count varies from run to run.
 The switch-off error was not measured again on this rig (a verify run takes 50 minutes a model here); the comparison is with round 26's table.
 mini-B sends nothing to the card, so there is nothing to compare.
 

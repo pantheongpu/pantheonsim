@@ -1,9 +1,9 @@
 # More of the model on the card in turbo mode (round 17, part 7)
 
-Round 15 (`docs/ergo-card.md`, patch 0029) left the weights on the host GPU and ran the cuBLAS shim's half/bfloat16 products there. Everything else an
+Round 15 (`turbo/docs/ergo-card.md`, patch 0029) left the weights on the host GPU and ran the cuBLAS shim's half/bfloat16 products there. Everything else an
 Ergo-shaped model does stayed on the host CPU: the attention the cuDNN shim computes, the MXFP4 expert products the program's own kernel computes, and the
 products a framework asks of cuBLASLt. This round adds patch `turbo/patches/0034-card-ops.patch` (nothing in `engine/` is edited), which sends those three to
-the card over 0029's resident memory. **The programs measured here are proxies with Ergo's shapes, not Ergo** (`docs/ergo-proxy.md`). Raw data:
+the card over 0029's resident memory. **The programs measured here are proxies with Ergo's shapes, not Ergo** (`turbo/docs/ergo-proxy.md`). Raw data:
 `docs/ergo-cardops-data/`. Scripts: `scripts/r17/`.
 
 Rig: `i-0xxxxxxxxxxxxxxxx` (us-east-1, g5.4xlarge: NVIDIA A10G, driver 620.70.06, Linux 7.0.0-1018-aws, AMD EPYC 7R32 with AVX2 only, 16 vCPU, CUDA 13.2 toolkit, gcc 13.3, `-DVGPU_LTO=OFF`).

@@ -1,6 +1,6 @@
 # MXFP4 dequantise-and-multiply in turbo (round 13, patch 0023)
 
-Why: Ergo's weights are MXFP4 (E2M1 values, one E8M0 power-of-two scale per block of 32; `docs/ergo-proxy.md`, section 4, listed the dequantising GEMM as "not tested").
+Why: Ergo's weights are MXFP4 (E2M1 values, one E8M0 power-of-two scale per block of 32; `turbo/docs/ergo-proxy.md`, section 4, listed the dequantising GEMM as "not tested").
 A decode step of such a model is a GEMV per weight matrix, and the weights are unpacked by an instruction, not by arithmetic the CPU turbo kernels already cover.
 This page measures a hand-written dequantising GEMV and GEMM shaped like that, finds where the simulator spends its time, and adds a fast path. Patch `turbo/patches/0023-fp4-unpack.patch`,
 header `turbo/files/include/vgpu/exec/fp4_turbo.hpp`, test `turbo/files/tests/unit/test_turbo_fp4.cpp`, programs `turbo/files/tools/bench/kernels/bench_fp4.cu`.
@@ -92,7 +92,7 @@ By construction the table holds the values the exact path computes (it is filled
   **no difference** in any output hash or any counter (`docs/ergo-fp4-data/proof`, `proofp`). The patch changes no instruction count (turbo `FCHK` is the one place where turbo's counters differ from simple's; not involved here).
 * `scripts/r6prove/prove.sh` with `KERNELS_ONLY=1` (the 19 `bench_turbo` kernels, simple and turbo, hash of the copied-back data and counters), build A against B: 0 differences in 76 files (`docs/ergo-fp4-data/kernels19`).
 * The gemv checksum is the same in simple and in turbo (150821ad226ef9fa), with and without the patch. The gemm checksum differs between simple and turbo (`1c3d01cc774b7b82` against `3b0987457b22ad07`): that is turbo's
-  tensor sum (patch 0004, documented, "Known turbo differences" in `docs/turbo-cpu.md`), not the patch: it is the same with and without it, and the error is 1.7e-4 of the bound against 3.2e-4 in simple.
+  tensor sum (patch 0004, documented, "Known turbo differences" in `turbo/docs/turbo-cpu.md`), not the patch: it is the same with and without it, and the error is 1.7e-4 of the bound against 3.2e-4 in simple.
 * `VGPU_TURBO_CPU_LEVEL=avx2`: same decode checksum (the table is not an instruction-set choice).
 
 No new entry for the "Known turbo differences" list: this change makes none. It is a turbo-only path because turbo is where this repository puts engine speed-ups that the public simple mode does not carry,
@@ -102,7 +102,7 @@ not because its bits differ.
 
 * **This is one conversion, not Ergo.** The rate above is a floor for one thing: one pinned vCPU, the MXFP4 GEMV only. 55 B active parameters at 226 M weights per second is 243 s per token for those matrix products alone
   (against 794 s before the patch), before attention, routing, the 64 layers' other kernels, memory beyond this host's 15 GB, or any multi-thread scaling (not measured here). It makes the earlier ~400 s per token
-  estimate of `docs/ergo-proxy.md` look about right in order of magnitude, not better.
+  estimate of `turbo/docs/ergo-proxy.md` look about right in order of magnitude, not better.
 * **Only the hand-written conversion path is faster.** Libraries do not unpack with `F2FP`: cuBLASLt's block-scaled matmul and CUTLASS use the block-scaled tensor instructions (`OMMA`/`QMMA`, `mma.kind::mxf4`), which run the
   engine's own mma code (`engine/nvidia/docs/blackwell.md`). A turbo path for those is a different item and was not built or measured. The MXFP4 dequantise-then-bf16-GEMM kernels of inference engines (llama.cpp's MXFP4 path, TensorRT-LLM) do use a conversion like this one, but they were not run.
 * **No VNNI.** The task suggested AVX2/AVX-512 VNNI. VNNI (`vpdpbusd`) is int8 x int8; this kernel's activations are bf16 and its accumulator f32, and a warp's unpack is 32 table reads, not a dot product. A W4A8 scheme (int8

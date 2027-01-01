@@ -3,7 +3,7 @@
 `VGPU_HOST_GPU_CARDSTAY=1` (patch 0166, off unless set) takes the settled decode of Qwen4-35B-A3B FP8 from 159.1 to 111.3 ms a token on an
 RTX PRO 6000 (native: 86.0), and the weights' loading from 65.3 to 60.4 s (native: 60.0). The text is native's. 25 ms a token remain.
 
-One RTX PRO 6000 (sm_120), driver 620.70.10, 16 cores pinned, the command of docs/qwen4-r36.md (`--warm 3 --new 64`), a trained route record,
+One RTX PRO 6000 (sm_120), driver 620.70.10, 16 cores pinned, the command of turbo/docs/qwen4-r36.md (`--warm 3 --new 64`), a trained route record,
 `VGPU_HOST_GPU_EVENTTIME=1`. A token's time is the mean over tokens 5 to 64. Data: `docs/qwen4dec-r36-data/`. Scripts: `scripts/r36-w4-qwen4dec/`.
 
 ## Where a token's time went (defaults)

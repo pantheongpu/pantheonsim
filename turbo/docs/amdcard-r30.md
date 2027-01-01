@@ -99,7 +99,7 @@ fault stops everything. Kernels are launched only through HIP's normal calls, wi
 
 ## Expected (an estimate, not measured)
 
-The round-6 rig numbers (`docs/turbo-amd.md`) put the simulator at seconds for work a card does in milliseconds. Every program in step 4
+The round-6 rig numbers (`turbo/docs/turbo-amd.md`) put the simulator at seconds for work a card does in milliseconds. Every program in step 4
 should therefore be hundreds to thousands of times slower simulated than native. For these sizes the write-through copy (tens of MiB over
 PCIe 4.0, a few ms each way) is small next to that. So the path should pay wherever step 2 succeeds and the program's launches are not
 refused. rocBLAS kernels are expected to qualify: plain module launches with whole work-groups, and no printf. That is a prediction for

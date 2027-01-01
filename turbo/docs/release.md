@@ -6,7 +6,7 @@ The one deliverable is a prebuilt tarball, `pantheonsim-turbo-<version>-linux-x8
 
 Status: the workflow has run as a **dry run** (2026-11-19, test license key, unsigned). It has **never published**: there is no tag
 and no release. "What is tested" lists what the dry run covered and what is still unrun. Releasing does not authorise a sale
-(`docs/license.md`, `docs/plan.md`).
+(`docs/license.md`, `turbo/docs/plan.md`).
 
 ## What the workflow does
 
@@ -84,7 +84,7 @@ echo "pantheongpu-release namespaces=\"pantheonsim-turbo\" $(cut -d' ' -f1,2 rel
 ```
 pantheonsim-turbo-<version>-linux-x86_64/
   README.md                 install, verify and run, for the customer
-  USER-GUIDE.md             the full customer guide (docs/user-guide.md)
+  USER-GUIDE.md             the full customer guide (turbo/docs/user-guide.md)
   LICENSE.txt               the commercial terms: PLACEHOLDER (see below)
   THIRD_PARTY_NOTICES.md    the open-source components inside and their licenses
   licenses/                 the full licence texts those notices name
@@ -111,7 +111,7 @@ The sources of the text files are in `scripts/release/tarball/`; `pack.sh` copie
 
 Measured (version 0.0.1, no link-time optimisation):
 
-| | First dry run | With each library once and the executables stripped (2026-11-19, `docs/build-performance.md`) |
+| | First dry run | With each library once and the executables stripped (2026-11-19, `turbo/docs/build-performance.md`) |
 | --- | --- | --- |
 | The tarball | 66,178,097 bytes (63 MiB), 115 entries | 27,806,093 bytes (26.5 MiB), 158 entries |
 | Unpacked | 194.6 MB | 82.4 MB |
@@ -135,8 +135,8 @@ Two things the first listing showed, both changed since in `build-baseline.sh`:
 Checklist:
 
 1. `main` is green: `turbo`, `workloads`, and a `portability` run on the commit to release.
-2. Turbo with a real card was run by hand (`turbo/card-run/`, see `docs/testing-and-ci.md`). No workflow covers it.
-3. Set the version in `CMakeLists.txt`. Write `docs/release-notes/<version>.md` from `docs/release-notes/TEMPLATE.md`. Merge both.
+2. Turbo with a real card was run by hand (`turbo/card-run/`, see `turbo/docs/testing-and-ci.md`). No workflow covers it.
+3. Set the version in `CMakeLists.txt`. Write `docs/release-notes/<version>.md` from `turbo/docs/release-notes/TEMPLATE.md`. Merge both.
 4. `LICENSE.txt` holds the real terms, and the three settings above exist. (Until then only dry runs are possible, or unsigned releases.)
 5. Dry run: `gh workflow run release --repo pantheongpu/pantheonsim-turbo --ref main`. Read the run summary: the file list,
    the checks in both images, signed or not. Download the `release` artifact and look inside if anything is new.
@@ -152,7 +152,7 @@ not reused for different bytes: bump it.
 
 ## How a customer verifies and installs
 
-The same text is in the tarball's `README.md`; `USER-GUIDE.md` (`docs/user-guide.md`, kept true to the code by `tests/user_guide_test.sh`) has the rest.
+The same text is in the tarball's `README.md`; `USER-GUIDE.md` (`turbo/docs/user-guide.md`, kept true to the code by `tests/user_guide_test.sh`) has the rest.
 
 ```
 sha256sum -c SHA256SUMS
@@ -186,4 +186,4 @@ system with a glibc older than 2.28 gets an error and keeps what it had. The lic
 * Never run: a real (not dry) run, so `publish.sh` against the API, the tag check and the notes check; signing inside the workflow;
   the production-key path (the refusal of a test-key license, the check license). Two builds of one commit were not compared byte
   for byte.
-* The build is not link-time optimised and not profile-guided. Both were measured (`docs/build-performance.md`): neither is on.
+* The build is not link-time optimised and not profile-guided. Both were measured (`turbo/docs/build-performance.md`): neither is on.

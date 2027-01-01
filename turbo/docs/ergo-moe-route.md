@@ -4,9 +4,9 @@ Branch `r19-torchmoe` (off `r15-ergo-fold` 48eb98f2, patches 0001 to 0035), patc
 `turbo/patches/0042-gemm16-view.patch`, code `turbo/files/include/vgpu/runtime/turbo_route.hpp` and `turbo/files/include/vgpu/simd/turbo_gemm16_view.hpp`,
 tests `turbo/files/tests/unit/test_turbo_route.cpp` and `test_turbo_gemm16_view.cpp` (both in the CPU turbo tests step of `.github/workflows/turbo.yml`).
 Scripts `scripts/r19/`: `moe_prove.sh` and `moe_torch_sweep.py` (bits), `moe_ab_all.sh` (timing, through `scripts/r17/ri_ab.py`), `mutate_route.sh`
-(mutation check of the route test). Raw data `docs/ergo-moe-route-data/`. Earlier pages: `docs/ergo-ri.md` (patch 0033, which named what this round takes:
-`nonzero`'s kernels and `index_add_` as most of the rest of the decode, and `MemoryManager::read_chunks` from `turbo_gemm16`), `docs/ergo-combined.md`,
-`docs/real-models.md`.
+(mutation check of the route test). Raw data `docs/ergo-moe-route-data/`. Earlier pages: `turbo/docs/ergo-ri.md` (patch 0033, which named what this round takes:
+`nonzero`'s kernels and `index_add_` as most of the rest of the decode, and `MemoryManager::read_chunks` from `turbo_gemm16`), `turbo/docs/ergo-combined.md`,
+`turbo/docs/real-models.md`.
 
 ## Result in one paragraph
 
@@ -18,14 +18,14 @@ a 512-token context 6.64 to 7.19 (1.08x); four host threads 1.17x to 1.37x; turb
 over 16 rows, inside the A/A control's spread). Same bits: the generated ids and final logits are the same as the base build with both patches on, with every
 routing launch simulated and compared, and with each patch off, in four configs; 0042 is bit-identical to the copying products by construction and by test.
 Most of the gain is 0041 (route only: A 1.33x, larger 1.17x decode); 0042 alone is 1.01x on A and 1.07x on the larger config. The proxies are small
-hand-written models with random weights, not Ergo (`docs/ergo-proxy.md`, "Limits").
+hand-written models with random weights, not Ergo (`turbo/docs/ergo-proxy.md`, "Limits").
 
 ## Setup
 
 Rig `i-0xxxxxxxxxxxxxxxx` (us-east-2), c7i.2xlarge: 8 vCPU Xeon Platinum 8488C (4 cores x 2 threads; vCPU n and n + 4 are one core), Ubuntu 24.04 (kernel
 7.0.0-1021-aws), no GPU. Engine built natively with g++ 13 and the CUDA 13.0 packages, `-DVGPU_LTO=OFF`. A = `r15-ergo-fold` 48eb98f2, B = this branch (the
 rig's tree is an rsync of the commits; the timing sets were run on da05c38a, the proof on 2ee2e07b, see "Builds measured"). License: test key,
-`--machines any`. PyTorch 2.14.1+cu130, simulated GPU `nvidia/rtx5090`, `scripts/ergo-proxy/mini_ergo.py` with the four configs of `docs/ergo-ri.md`:
+`--machines any`. PyTorch 2.14.1+cu130, simulated GPU `nvidia/rtx5090`, `scripts/ergo-proxy/mini_ergo.py` with the four configs of `turbo/docs/ergo-ri.md`:
 A (`--new 16`), B' (`--hidden 1024 --layers 12 --q-heads 16 --kv-heads 2 --head-dim 64 --expert-ff 512 --prompt 128 --new 8`), larger (`--hidden 4096
 --layers 4 --q-heads 32 --kv-heads 4 --head-dim 128 --experts 64 --topk 8 --expert-ff 512 --dense-ff 4096 --vocab 4096 --window 64 --prompt 32 --new 4
 --dtype bfloat16`) and P512 (`--prompt 512 --new 2`). Timing: 5 alternating pairs per set (the order flips every pair and between modes), a result cache

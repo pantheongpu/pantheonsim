@@ -2,7 +2,7 @@
 
 > **Raw logs removed (2026-12-18, round 34 cleanup).** The `*.log`, `*.out` and `*.err` files this page cites were deleted from the repository; the tables' data (`.tsv`, `.jsonl`, `.csv`, `.json`, `.md`, proof `.diff`/`.counters` files) stays. The logs remain in git history at commit `d4c8350a6` (`git show d4c8350a6:<path>`, or `git checkout d4c8350a6 -- <dir>`).
 
-Why: after patch 0028 (`docs/ergo-ptx.md`) the PTX interpreter was 76% of an Ollama `granite3.1-moe:1b` decode step, with a flat profile: there was nothing
+Why: after patch 0028 (`turbo/docs/ergo-ptx.md`) the PTX interpreter was 76% of an Ollama `granite3.1-moe:1b` decode step, with a flat profile: there was nothing
 left to remove around the instructions, only the instructions themselves, at about 5.5 ns per warp instruction. 96% of a decode step's 238 million warp
 instructions were one kernel, llama.cpp's `mul_mat_vec_q` for Q8_0 weights. This page removes the interpretation of that kernel. Patch
 `turbo/patches/0031-ptx-host-kernels.patch`, code `turbo/files/include/vgpu/exec/ptx_host_kernels.inc`, test `turbo/files/tests/unit/test_turbo_ptx_kernels.cpp`,
@@ -135,7 +135,7 @@ Reading it:
   on that path beyond one test of the kernel's name length per launch.
 - Texts: smollm2:latest and smollm2:135m wrote the same text in all 35 runs each. granite at 14 threads wrote 7 different 16-token texts across the 35 runs,
   in the base tree's variants as much as in the patched tree's (simple-before wrote 2, turbo-before 4): the base tree does not repeat its own bits at 14
-  threads on this model (`docs/ergo-ptx.md`), which is why the text proof is at one thread.
+  threads on this model (`turbo/docs/ergo-ptx.md`), which is why the text proof is at one thread.
 - The decode request of smollm2:135m ends after 2 tokens ("Side task"), so its decode rate is a rate of two tokens.
 
 ## What is left (granite decode, turbo, after)
@@ -177,7 +177,7 @@ wrong second token comes from the flash-attention kernels in the shapes 135m giv
 `flash_attn_stream_k_fixup<64,64,1>` / `<64,32,1>`, 9 heads), in the interpreter, in simple mode too: an engine fidelity bug, not a turbo one. Not root-caused:
 which instruction is wrong is not known, and no card was used to compare the kernel's output.
 
-**Root-caused in round 23 (`docs/ergo-flash.md`, "smollm2:135m stops after one token: the cause"):** not flash attention. llama.cpp's fused
+**Root-caused in round 23 (`turbo/docs/ergo-flash.md`, "smollm2:135m stops after one token: the cause"):** not flash attention. llama.cpp's fused
 gate/up kernel `mul_mat_vec_f<half, float, 1, 160, true>` is launched with its output on its input; `GGML_CUDA_DISABLE_FUSION=1` gives the CPU's text.
 
 ## Limits and what was not tested
@@ -189,13 +189,13 @@ gate/up kernel `mul_mat_vec_f<half, float, 1, 160, true>` is launched with its o
   cache (`VGPU_MEMO`) does so only while it can record launches: the `vgpu-enterprise` wrapper sets `VGPU_MEMO=1` in both modes, and on
   llama.cpp's virtual-memory pool the cache refuses every launch (`memo_untrackable`), so under the wrapper the host kernels are taken. Commit
   `6ada653b` had put `VGPU_MEMO` on the plain list, after the timed runs above, and from then until this rule (branch `r19-memo-0031`) no launch
-  was taken under the wrapper (`docs/ergo-llamadec.md`, "The result cache").
+  was taken under the wrapper (`turbo/docs/ergo-llamadec.md`, "The result cache").
 - **Prefill is unchanged**, and so is any model whose decode products are not this kernel (`smollm2:135m`).
 - **Host-GPU mode (0029, `VGPU_HOST_GPU`) was not run** with this patch; the launch is taken before the interpreter is made, and how that meets a part that
   sends PTX kernels to the card (round 17's part 4) is for the fold to check.
 - AVX-512 is not used (the AVX2 path is what runs on this rig); a host without AVX2 was tested only through the forced scalar path of the unit test.
   Arm hosts take the scalar path; not built or run there.
-- At 14 threads the base tree does not repeat its own bits between runs (`docs/ergo-ptx.md`), so the full-text proof is at one thread; at 14 threads the proof
+- At 14 threads the base tree does not repeat its own bits between runs (`turbo/docs/ergo-ptx.md`), so the full-text proof is at one thread; at 14 threads the proof
   is check mode (per launch) and the equal texts of the timed runs.
 - Other cards than `nvidia/a10g`, other models and longer generations: not run.
 - Timings are from one rig.

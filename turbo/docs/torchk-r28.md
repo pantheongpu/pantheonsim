@@ -244,7 +244,7 @@ Not tested:
   be unchanged, but that was not measured.
 * The one-time image load (about 27 ms, section 4) was measured in three micro cases only; a program with many kernel modules and few calls of
   each pays it per module.
-* A program for which card-first admission loses after a library call started it (docs/card-all-r26.md lists the shapes: a host loop that reads
+* A program for which card-first admission loses after a library call started it (turbo/docs/card-all-r26.md lists the shapes: a host loop that reads
   results back between launches). The switch has no way back once engaged. The micro cases here that read results (`qr(...)[1].abs()`, fft) did not
   lose, but they are small.
 * Only an L4 simulating an A10G or an L4. No older card (sm_75) under a newer profile, where images would need re-targeting and the launch side of

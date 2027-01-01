@@ -1,6 +1,6 @@
 # The stand-in suites' intermittent failures (round 36 part K)
 
-`stub` and `amd-stub`, two of the no-card suites CI runs (`docs/testing-and-ci.md`), failed now and then on unmodified main. Nine places failed.
+`stub` and `amd-stub`, two of the no-card suites CI runs (`turbo/docs/testing-and-ci.md`), failed now and then on unmodified main. Nine places failed.
 All nine are test assumptions: eight about time, one about the length of a printed number. No race was found in the turbo code, and none of it was changed for this
 (patch 0173, section 7, is a separate change of two exit lines).
 The fixes are `turbo/patches/0160-stubflake.patch` (test files only) and five lines of `turbo/files/tools/amdcard-r33/run_stub.sh`.
@@ -106,7 +106,7 @@ No timeout was raised and nothing is retried.
 - **37.** The price is 40 times the shortest launch and `VGPU_HOST_GPU_START_LAUNCHES=0.01`. The start comes too early only at 80 times that launch and too late only
   under a 5th of it. (With 5 the room was 8 times, and 1 of 504 loops still failed, at 8.04 times.)
 - **38.** No price for the start, as in the other runs that must send. The block's length is set from processor time.
-- **Torn record.** Part O (`docs/amdwatch-r36.md`) found the same cause and cuts at 30 bytes, inside the `start` line. That version is kept. An earlier version of
+- **Torn record.** Part O (`turbo/docs/amdwatch-r36.md`) found the same cause and cuts at 30 bytes, inside the `start` line. That version is kept. An earlier version of
   this branch cut 5 bytes before the end: 0/504 failed (6 to 8 workers, beside other loops).
 - **Rows that must not start the card.** They run with a start cost of 100,000 s. A record read by mistake would still send launches, because a record brings its own
   start time. What these rows no longer show is that the default 0.25 s keeps these launches, which depends on the host.

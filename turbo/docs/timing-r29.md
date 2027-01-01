@@ -146,7 +146,7 @@ measured here; a next step is the launch census (`host_gpu_ergocard:` / router s
 | MULTI2 | off | keep off | no effect with one card (not measurable here) |
 | PREFILL120 | off | keep off | within noise (qwen3.5:4b -2.1% in 3 rounds, granite 0.0% and mini-B +0.5% in 6) |
 
-LEAN's own caveat stands (docs/lean-r28.md section 2, item 5): a program that sets `VGPU_TRACE` after its first driver call is not traced with LEAN
+LEAN's own caveat stands (turbo/docs/lean-r28.md section 2, item 5): a program that sets `VGPU_TRACE` after its first driver call is not traced with LEAN
 on. It changes no launch and no data; main decides whether that is acceptable for a default.
 
 The update (commit 56c29a4a): `VGPU_HOST_GPU_LEAN` joins `kR28DefaultOn` (`turbo/files/include/vgpu/host_gpu_r28_defaults.hpp`); 0090's hunk in
@@ -185,7 +185,7 @@ The update (commit 56c29a4a): `VGPU_HOST_GPU_LEAN` joins `kR28DefaultOn` (`turbo
   lean0090 had 3 logits shas in 6 runs against dflt's 6: the router chose differently in some of its runs. Take the switch-alone figures as
   LEAN's effect on mini-B; this row says only that it is not slower.
 - Texts: one per variant in 6 runs and equal to dflt's on smollm2:135m and qwen3.5:4b. On granite lean0090 gave dflt's text in 5 of 6; the
-  sixth leaves it at character 116 (`"But be careful..."` -> `"We'll need to cross..."`), the contested token the fold documented (docs/fold-r28.md
+  sixth leaves it at character 116 (`"But be careful..."` -> `"We'll need to cross..."`), the contested token the fold documented (turbo/docs/fold-r28.md
   section 8, "FUSION: the one different text": raw p = 0.18, a near tie decided by the sampler's repeat penalty). The same flip happened once in the
   grid, in `no_PARSE1` (round 1), with LEAN off. Over this round: 2 such runs in about 135 granite runs with the router and fusion on, 1 of them
   among the 15 runs with LEAN on (grid 3, confirm 6, here 6). Not a LEAN effect that the data can show; it is the known near tie.

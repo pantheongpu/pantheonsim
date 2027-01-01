@@ -1,6 +1,6 @@
 # VGPU_HOST_GPU_LAUNCHPATH on an A10G, and as a default (round 37 part A)
 
-**Recommendation: on by default.** The switch (patch 0184, `docs/launchpath-r36.md`) is in both default lists on this branch. On an A10G every decode model and every training program is
+**Recommendation: on by default.** The switch (patch 0184, `turbo/docs/launchpath-r36.md`) is in both default lists on this branch. On an A10G every decode model and every training program is
 faster with it, ResNet-50 inference is unchanged, and nothing is slower. The proofs pass on the tree with r37-pr `b142d471e` merged. `VGPU_HOST_GPU_LAUNCHPATH=0` or `VGPU_HOST_GPU_DEFAULTS=0` turns it off.
 
 ## Rows on the merged tree
