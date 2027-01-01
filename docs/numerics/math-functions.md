@@ -589,6 +589,31 @@ What the earlier analysis missed (it looked at one binade of the operand at a ti
   - What would settle them: the card's results as one function of the 31-bit fraction (tables in the style of `v_exp_f32`'s: dense for the fractions below 2^-8, then one table per binade of the operand up to 1) and the rule of the folds (which quadrant, which complement), which the disagreements above locate. Not started: about 25 binades of each of the sine and the cosine,
     both signs, 2^23 results each, and the fit has to find a value that the result's float lattice does not give directly where it is finer than 2^-31, as the fine tables of `v_log_f32` above show.
 
+**Run on 2027-01-01 (issue #729, `test_amd_rdna2_trans_binades`, `test_amd_gfx950_trans`): `v_sin_f32` and `v_cos_f32` are the RX 6800's, bit for bit over all 2^32 operands, on gfx1030, gfx1031 and gfx950 (measured).**
+`amd/src/rdna2_sincos.cpp`: a closed form in integers, two tables of 16 rows of four numbers. It replaces the float-product-only sine and the cosine's run-length tables (`rdna2_cos.cpp`, `rdna2_cos_data.inc`, 0.76 MB, and their fit script: removed),
+and it supersedes the "not modelled" statements of the entry above, which stay as the record of what was measured then. Before it the host's rule gave the card's bits on 0 to 55 percent of a binade's operands where nothing was modelled
+(sine, exponent fields 116 to 127: 14, 3, 0, 0, 0, 17, 38, 39, 55, 41, 42, 42 percent; cosine, fields 124 to 127: 30, 42, 42, 42 percent; all 2^23 operands of each binade against the card's dump).
+
+- **What was measured** (RX 6800, ROCm 7.2, `tools/numerics/amd_trans_probe.cpp dump`): all 2^23 operands of the exponent fields 115 to 127 of the sine and 110 to 127 of the cosine, and six binades of negative operands of the sine. The model was fitted on those and then
+  run against the 512 + 512 binade hashes of `amd/tests/data/gfx1030.trans-binade-hashes.txt` (all 2^32 operands of each function, written on 2026-12-08) and the MI350X's 64 + 64 chunks: every hash is equal. The fit never saw an operand of 2 or more, nor most negative ones.
+- **The angle.** q is the operand's magnitude in units of 2^-31 turn, cut, modulo one turn (so an operand of 2^24 or more is the angle zero). The cosine adds a quarter turn (2^29) to q and is the sine from there on: `cos(f)` and `sin(f + 0.25)` agree on all 2^23 multiples f of 2^-23.
+  The sign of the sine's operand negates the result; a zero result is +0 always.
+- **Octants, by rotation and one's complement.** The octant is `q >> 28`. Octants 4 to 7 are octants 0 to 3 negated. An odd octant takes the one's complement of the low 28 bits (`2^28 - 1 - low`, not `2^28 - low`: this is why the folds measured on 2026-12-08 were "not exact").
+  Octants 0 and 3 use the sine kernel, 1 and 2 the cosine kernel.
+- **The kernels** are cubics in fixed point over segments of 2^24 (1/128 turn, 16 to an octant). With d the 24-bit offset in the segment, `U = d >> 6`, `V = d >> 7`, `s = V^2 >> 10` and the segment's integers A, B, C, D, in units of 2^-32:
+  - sine: `A + L - T`, `T = ((C + rne(U D, 10)) s + R) >> 25`;
+  - cosine: `A - L - T`, `T = ((C - rne((U + 1) D, 10)) s + R) >> 25`, and 1.0 while `V < 364` in the first segment;
+  - `rne(x, k)` is x / 2^k to the nearest integer, ties to even; `R = 7 * 2^22 - 1` while the product before it is below 2^47 and `3 * 2^23 - 1` from there (the product's top bit moves the rounding point: seen as a few one-unit misses in the segments where it crosses 2^47);
+  - the linear term L is B times the offset kept to a 20-bit field: the field's unit is 2^-31 turn in the sine's first segment, 2^-29 in its second and 2^-27 elsewhere, the offset rounded half up to it, except that an all-ones field does not carry out; a complemented offset counts as having a one below its last bit.
+    The product is cut at 2^17 in the sine's first two segments; elsewhere it is rounded to nearest-even at 2^17 when it is 2^40 or more, and at 2^16 and then halved (down for the sine, up for the cosine) when it is less; the result is a multiple of 16;
+  - the sum is cut (toward zero) to the 24 bits of a float.
+- **Next to a zero of the sine** (offset below 2^20 in the sine's first segment, that is within 1/2048 turn) the same kernel keeps f more bits: f = 4, 8, 12, 16 for an offset below 2^20, 2^16, 2^12, 2^8. The linear term is the exact product `B (offset << f)`, s is `(V^2 << f) >> 10`, the units are 2^-(49+f),
+  and a complemented offset whose 20-bit field would be all ones is one unit of 2^-f short of the whole (measured at the cosine next to a quarter turn: the multiples of 256, of 4096 and of 65536 units fall short by 2^-12, 2^-8 and 2^-4).
+- **The tiny angle itself** (|x| < 3 * 2^-13) is still the float product `x * 0x40c90fd5` for the sine: the operand has bits below 2^-31 there. (The first segment's B is 1647100 / 2^18 = 6.2831879, above 2 pi; the float factor, 6.2831826, is below it.)
+- The tables: A is the function at the segment's start (a multiple of 128), B its slope (even), C a multiple of 256 and D an integer below 662; each row was fitted by least squares and a search of the nearest grid points until every one of the segment's measured operands was exact.
+  The sine's D falls from 661 to 479 over an eighth of a turn and the cosine's rises from 16 to 456: they are the third derivative's scale, as C is the second's.
+- Not known: whether other ROCm cards (gfx90a, gfx942, gfx1100, gfx1201, gfx1250) share the rule; they keep the host's result.
+
 **Measured: the double forms are about 24 bits.** (Still not modelled. 2026-11-25: the instruction's result depends on the top 30 or so bits of the operand's mantissa, not 23
 (over 2^32 adjacent operands the result changes 434 times), the results of the operands that are floats are not the single-precision instruction's
 (`v_rcp_f32` is the double result rounded to nearest on 88 % of the 2^23 mantissas of [1, 2)), the result is a multiple of 2^-35 and its error is
@@ -911,6 +936,5 @@ What a model needs, in order (stop at the first that closes it):
 **Measured on an MI350X (gfx950, ROCm 7.2.4, 2026-12-19; `tools/numerics/amd-trans-card-run.sh`, step 1 above): `v_rcp_f32`, `v_rsq_f32`, `v_sqrt_f32`, `v_exp_f32`, `v_log_f32`, `v_sin_f32`,
 `v_cos_f32` (and `v_sin_f32` with f32 denormals flushed) have the RX 6800's hashes on all 2^32 inputs, chunk for chunk** (`tools/numerics/amd/gfx950.hashes.txt`: the 520 lines equal gfx1030's). No dump was needed. The
 simulator's gfx950 path for the five operations that `amd/src/rdna2_trans.cpp` / `rdna2_exp.cpp` / `rdna2_log.cpp` model completely now uses those functions (`rdna2::on_gfx950`, the quiet bit of a NaN operand as the card
-returns it; `test_amd_gfx950_trans` replays the card's hash file). `v_sin_f32` and `v_cos_f32` use the RDNA2 model on gfx950 too (since 2026-12-24): it is partial
-(sine below 3 * 2^-13, cosine in [2^-16, 2^-3)) and gives the host's result everywhere else, as gfx950 did before; the same test holds the modelled chunks. gfx90a and gfx942 (an MI300X) are **not measured** (no MI300X was in stock on RunPod on 2026-12-19) and unchanged.
+returns it; `test_amd_gfx950_trans` replays the card's hash file). `v_sin_f32` and `v_cos_f32` use the RDNA2 model on gfx950 too (since 2026-12-24; complete since 2027-01-01, `rdna2_sincos.cpp`, and the same test holds all 64 chunks of each). gfx90a and gfx942 (an MI300X) are **not measured** (no MI300X was in stock on RunPod on 2026-12-19) and unchanged.
 

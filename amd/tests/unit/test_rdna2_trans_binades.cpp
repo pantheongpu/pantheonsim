@@ -1,11 +1,7 @@
-// v_log_f32 (amd/src/rdna2_log.cpp) and the tiny-angle sine (amd/src/rdna2_trans.cpp, sin_turns) of gfx1030 and gfx1031 against an RX 6800's results, one hash per binade of one sign
+// v_log_f32 (amd/src/rdna2_log.cpp), v_sin_f32 and v_cos_f32 (amd/src/rdna2_sincos.cpp) of gfx1030 and gfx1031 against an RX 6800's results, one hash per binade of one sign
 // (issue #729): amd/tests/data/gfx1030.trans-binade-hashes.txt, 512 hashes of 2^23 consecutive operands for each of LOG, SIN and COS (measured; an RX 6700 XT gave the same).
 // The hash is the one of tools/numerics/amd_trans_probe.cpp (4096-result blocks, FNV-1a 64 over the 32-bit results, a chunk is FNV-1a over its blocks' hashes). What is held:
-//   LOG  every binade of both signs (rdna2::log2);
-//   SIN  every binade whose operands have an exponent field of 0 to 114, that is |x| < 2^-12 including the zeros and the denormals, of both signs (the card's v_sin_f32 is
-//        exactly the float product x * 0x40c90fd5 there, and up to 3 * 2^-13, the first half of the next binade: rdna2::sin_turns); above it the angle is a function of the operand truncated to 2^-31, not modelled;
-//   COS  exponent fields 0 to 110 (the result is 1.0), 111 to 123 (|x| in [2^-16, 2^-3): the card's own results as range coded run-length tables, amd/src/rdna2_cos.cpp, rdna2::cos_turns) and 150 to 254
-//        (a whole number of turns, the result is 1.0); fields 124 to 149 are not modelled (the host's turns_trig, which the card's results are not).
+// every binade of both signs of all three, that is all 2^32 operands (the hashes were written on 2026-12-08, before the sine and cosine model of rdna2_sincos.cpp existed).
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -92,12 +88,12 @@ int check(const char* name, Fn fn, Keep keep, unsigned expect_checked) {
 }  // namespace
 
 VTEST(log_is_the_rx6800s_in_every_binade_of_both_signs) { VCHECK_EQ(check("LOG", vgpu::amd::rdna2::log2, [](unsigned) { return true; }, 512), 0); }
-VTEST(sin_of_a_tiny_angle_is_the_rx6800s) {
-  VCHECK_EQ(check("SIN", vgpu::amd::rdna2::sin_turns, [](unsigned e) { return e <= 114; }, 230), 0);
-  // The model goes on for the first half of the binade of exponent field 115, either sign (2^22 operands each).
+VTEST(sin_is_the_rx6800s_in_every_binade_of_both_signs) {
+  VCHECK_EQ(check("SIN", vgpu::amd::rdna2::sin_turns, [](unsigned) { return true; }, 512), 0);
+  // The float product of a tiny angle ends at 3 * 2^-13, half way through the binade of exponent field 115: the two halves of that binade apart, either sign (2^22 operands each).
   static const auto cards = card_hashes();
   for (uint32_t first : {0x39800000u, 0xb9800000u}) VCHECK(chunk_hash(vgpu::amd::rdna2::sin_turns, first, 22) == cards.at("SIN22").at(first));
 }
-VTEST(cos_of_a_small_angle_and_of_whole_turns_is_the_rx6800s) { VCHECK_EQ(check("COS", vgpu::amd::rdna2::cos_turns, [](unsigned e) { return e <= 123 || (e >= 150 && e <= 254); }, 458), 0); }
+VTEST(cos_is_the_rx6800s_in_every_binade_of_both_signs) { VCHECK_EQ(check("COS", vgpu::amd::rdna2::cos_turns, [](unsigned) { return true; }, 512), 0); }
 
 VTEST_MAIN
