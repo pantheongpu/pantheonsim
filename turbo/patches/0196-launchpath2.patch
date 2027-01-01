@@ -1,0 +1,46 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index b04705a..ccc7a4e 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1694,6 +1694,11 @@ for arg in streak streakread; do
+   lp_line "lp_on_$arg" | grep -Eq ' sent=[1-9]' || { echo "FAIL: step 184, $arg: no launch went by a site: $(lp_line "lp_on_$arg")"; fails=1; }
+   ! grep -q '^host_gpu_launchpath:' "$work/lp_off_$arg.err" || { echo "FAIL: step 184: a host_gpu_launchpath line without the switch"; fails=1; }
+ done
++# (round 37 part A, docs/launchpath-a10g-r37.md: the switch is in the default list: nothing set sends by the sites too, VGPU_HOST_GPU_DEFAULTS=0 does not)
++run lp_dflt streak "${dflt_pt[@]}" VGPU_HOST_GPU_DEFAULTS=1 || { echo "FAIL: step 184: the streak run with the defaults failed"; tail -5 "$work/lp_dflt.err"; fails=1; }
++lp_line lp_dflt | grep -Eq ' sent=[1-9]' || { echo "FAIL: step 184: the launch sites are not on by default: $(lp_line lp_dflt)"; fails=1; }
++diff -q "$work/lp_off_streak.out" "$work/lp_dflt.out" > /dev/null || { echo "FAIL: step 184: the defaults change the output of streak"; fails=1; }
++[ -n "${VGPU_HOST_GPU_LAUNCHPATH:-}" ] || ! grep -q '^host_gpu_launchpath:' "$work/d90_old.err" || { echo "FAIL: step 184: launch sites with VGPU_HOST_GPU_DEFAULTS=0"; fails=1; }   # (a switch the caller exports is its value)
+ lp_line lp_on_streakread | grep -Eq ' reads=[1-9]' || { echo "FAIL: step 184: no small copy was answered by the card: $(lp_line lp_on_streakread)"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu_r36_launchpath_members.inc b/src/runtime/host_gpu_r36_launchpath_members.inc
+index f445e5d..25bffdf 100644
+--- a/src/runtime/host_gpu_r36_launchpath_members.inc
++++ b/src/runtime/host_gpu_r36_launchpath_members.inc
+@@ -8,7 +8,7 @@
+   // The router's answer is known without asking it: none, or a run fixed on the card with nothing to predict.
+   bool r36lp_router_ready() const {
+     if (!r27) return true;
+-    return !r27_in_graph && !r27_log && r28route2 && !r28route2->wants_prediction() && r27->steady_on(r27::kCard) && all_on && !r32allback_done && !r36tf_acted;
++    return !r27_in_graph && r28route2 && !r28route2->wants_prediction() && r27->steady_on(r27::kCard) && all_on && !r32allback_done && !r36tf_acted;
+   }
+   // The memory is as the last ordinary launch left it, and nothing in it bars the card (r28passthru_try's questions).
+   bool r36lp_memory_same(MemoryManager& mem) {
+@@ -28,6 +28,7 @@
+     const double cpu = r28route2->wants_cpu(t) ? r28route2_clock(CLOCK_PROCESS_CPUTIME_ID) : -1;
+     const bool ended = r28route2->unit_every(r36lp::kCheckEvery_s, t, cpu, r28route2_wait_s, r28route2_onetime(), r28route2_wall0 < 0 ? -1 : r28route2_wall0 + t);
+     r29r3_after_unit();
++    if (r27_log) r27_live();   // (round 37 part A, patch 0196: VGPU_HOST_GPU_ROUTE_LOG no longer turns the launch sites off; the unit logs as r27_launch's does)
+     if (ended) r28route2_ended();
+     if (ended || r28route2->take_checkpoint()) r28route2_save(-1);
+     if (r27->take_dirty()) r27_save();
+@@ -60,7 +61,7 @@
+       if (!r36lp_router_ready()) return false;
+       uint64_t arg_bytes = 0;
+       for (const auto& a : args) arg_bytes += a.size();
+-      uint64_t& name = r27_names[&fn];
++      uint64_t& name = r27_names[fn.uid.key()];   // (patch 0196: by the kernel's own key as r27_launch, not an address a later module's kernel may have)
+       if (!name) name = r27::hash_text(fn.name) | 1;
+       c->key = r27->stat(r27::launch_key(reinterpret_cast<const void*>(static_cast<uintptr_t>(name)), uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2], uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], arg_bytes));
+     }

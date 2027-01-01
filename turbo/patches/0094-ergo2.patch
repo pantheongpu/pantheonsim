@@ -1,0 +1,141 @@
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index aca74b6..cdf82f7 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -59,6 +59,9 @@
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+ #include "vgpu/simd/turbo_gemm16_view.hpp"
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
++#include "vgpu/host_gpu_cardops.hpp"   // (round 29 part D)
++#include "vgpu/host_gpu_r29_ergo2.hpp"
++extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);   // round 29 part D (runtime_api.cpp)
+ extern "C" int vgpu_turbo_card_gemm_v1(int device, int ta, int tb, int bf16, int m, int n, int k, const void* a, long long lda, const void* b, long long ldb, void* c, long long ldc,
+                                        float alpha, float beta);
+ #include "host_trsm.hpp"
+@@ -499,6 +502,20 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
+     if (done) vgpu_turbo_note_host_v1(dev, n == 1 ? 0 : 1, n, static_cast<double>(m) * n * k, s);
+     return done;
+   }
++  // Round 29 part D (patch 0094, docs/ergo2-r29.md, VGPU_HOST_GPU_ERGO2): 16-bit operands with a float result, which patch 0060's held product does not
++  // take: offered to the runtime as the same product with a float C while the card holds the memory card-first (Ergo's router GEMV). 0: nothing touched.
++  if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == CUDA_R_32F && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C &&
++      transb != CUBLAS_OP_C && vgpu::hostgpu::r29ergo2_asked() && std::getenv("VGPU_HOST_GPU")) {
++    vgpu::hostgpu::R29GemmC32 g32;
++    g32.ta = ta, g32.tb = tb, g32.bf16 = Atype == CUDA_R_16BF, g32.m = m, g32.n = n, g32.k = k, g32.lda = lda, g32.ldb = ldb, g32.ldc = ldc, g32.alpha = alpha, g32.beta = beta;
++    g32.a = reinterpret_cast<uintptr_t>(A), g32.b = reinterpret_cast<uintptr_t>(B), g32.c = reinterpret_cast<uintptr_t>(C);
++    vgpu::hostgpu::CardOp op32;
++    op32.kind = vgpu::hostgpu::kR29GemmC32Kind;
++    op32.out = reinterpret_cast<float*>(&g32);   // (the runtime reads it as the R29GemmC32 it is)
++    int dev = 0;
++    cudaGetDevice(&dev);
++    if (vgpu_turbo_card_op_v1(dev, &op32) == 1) return true;
++  }
+   // CPU turbo (patch 0021, docs/ergo-moe.md): a matrix-vector product with half or bfloat16 operands (n = 1, op(A) = A^T so a row of op(A) is
+   // contiguous, C overwritten and densely packed) is one streamed pass over the rows, never a copy of the whole matrix. Last-bit differences
+   // from the strict chain below are allowed in turbo (docs/modes.md); anything else, or a failed copy, takes the path below.
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index 2dbb109..4c74a93 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -70,6 +70,7 @@
+ #include "vgpu/runtime/turbo_view.hpp"      // patch 0052
+ #include "r28_libs2_try.inc"                // patch 0073 (round 28 part Q)
+ #include "vgpu/host_gpu_cardops.hpp"
++#include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
+ extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+ #include "vgpu/runtime/capture.hpp"
+@@ -3130,6 +3131,10 @@ struct Runner {
+     }();
+     const bool below_min = s.B * s.Hq * s.Sq * (s.c1 - s.c0) < gattn_min_scores();
+     if (below_min && !card_mode) return false;
++    if (card_mode && r29_ergo2_sdpa(op, s, tq, tk, tv)) {   // (round 29 part D, patch 0094: on the card in place, nothing read or stored here)
++      *status = CUDNN_STATUS_SUCCESS;
++      return true;
++    }
+     if (!ts::pick(s.fmt, vgpu::simd::turbo::detect())) return false;
+     const std::vector<double>* qv = nullptr;
+     if (input(tq, &qv) != CUDNN_STATUS_SUCCESS || !qv || qv->size() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.D)) return false;
+@@ -3202,6 +3207,7 @@ struct Runner {
+ #include "cudnn_sdpa_exact.inc"   // turbo, patch 0037: Runner::try_sdpa_exact
+ #include "cudnn_gattn_view.inc"   // turbo, patch 0052: Runner::gattn_host
+ #include "cudnn_r28_libs2.inc"    // turbo with a host GPU, patch 0073: r28_conv
++#include "cudnn_r29_ergo2.inc"    // turbo with a host GPU, patch 0094: r29_ergo2_sdpa
+ 
+   // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
+   // only the band is copied off the device (read() copies the span of the layout it is given, which for a whole tensor reaches across every head).
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index b7d6b10..a22f785 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1504,5 +1504,28 @@ th_back() { sed -nE 's/^host_gpu: .* MiB went to the card, ([0-9.]+) MiB came ba
+ awk -v a="$(th_back th_ref)" -v b="$(th_back th_on)" 'BEGIN { exit !(a != "" && b != "" && b < a) }' || { echo "FAIL: step 93: as much came back from the card with the switch ($(th_back th_on) MiB) as without ($(th_back th_ref) MiB)"; fails=1; }
+ th_line th_fail | grep -Eq '^host_gpu_thin: on=1 writes=0 .* failed=8 print_queued=0 left_pulled=0 pulled_back=[0-9]+$' || { echo "FAIL: step 93: the refused copies were not counted: $(th_line th_fail)"; fails=1; }
+ ! grep -q '^host_gpu_thin:' "$work/th_ref.err" || { echo "FAIL: a host_gpu_thin line without the switch"; fails=1; }
++# 94. (round 29 part D, patch 0094, docs/ergo2-r29.md) host_gpu_r29_ergo2.cu (sm_120a: a kernel writes Q, K and V, cuDNN's graph SDPA attends one query row
++#     of 8 heads over 256 keys, a kernel folds O) on a simulated RTX PRO 6000 and the stand-in sm_120 card (keeps memory, computes nothing), card-first.
++#     With VGPU_HOST_GPU_ERGO2=1 the shim hands the attention over with its device operands and the runtime takes it (host_gpu_ergo2: card=1, through
++#     the round-29 kernels); without the switch the line says on=0 asked=0; with the switch and no ALL the runtime declines (declined_off) and the
++#     output is the switch-off output. Needs nvcc 12.8+ and the cudnn-frontend headers (fetch_cudnn_frontend.sh).
++e2fe=$(bash "$root/nvidia/tests/e2e/fetch_cudnn_frontend.sh" 2>/dev/null)
++e2inc="${VGPU_BUILD_DIR:-$root/build}/cudnn_include"
++if (( nvv >= 128 )) && [[ -f "$ec_yaml" && -n "$e2fe" && -d "$e2inc" ]]; then
++  "$nvcc_bin" -std=c++17 -cudart shared -w -Wno-deprecated-gpu-targets -gencode arch=compute_120a,code=sm_120a -I"$e2inc" -I"$e2fe" "$root/nvidia/tests/e2e/host_gpu_r29_ergo2.cu" \
++    -o "$work/ergo2" -ldl || { echo "FAIL: host_gpu_r29_ergo2.cu does not compile for sm_120a"; fails=1; }
++  e2=(VGPU_GPU=nvidia/rtx-pro-6000-server STUB_SM=120 STUB_MP=188 VGPU_HOST_GPU=turbo "${pol[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE_DIR=off)
++  e2_line() { grep -m1 '^host_gpu_ergo2:' "$work/$1.err"; }
++  PROG=ergo2 run e2_off x "${e2[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/e2_off.err"; fails=1; }
++  PROG=ergo2 run e2_on x "${e2[@]}" VGPU_HOST_GPU_ALL=1 VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 failed"; tail -5 "$work/e2_on.err"; fails=1; }
++  PROG=ergo2 run e2_noall x "${e2[@]}" VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 and no ALL failed"; tail -5 "$work/e2_noall.err"; fails=1; }
++  PROG=ergo2 run e2_plain x "${e2[@]}" || { echo "FAIL: step 94, the run without ALL or the switch failed"; tail -5 "$work/e2_plain.err"; fails=1; }
++  e2_line e2_off | grep -Eq '^host_gpu_ergo2: on=0 asked=0 card=0 ' || { echo "FAIL: step 94, switch off: $(e2_line e2_off)"; fails=1; }
++  e2_line e2_on | grep -Eq '^host_gpu_ergo2: on=1 asked=1 card=1 .* failed=0 ' || { echo "FAIL: step 94, switch on: $(e2_line e2_on)"; fails=1; }
++  e2_line e2_noall | grep -Eq '^host_gpu_ergo2: on=1 asked=[0-9]+ card=0 ' || { echo "FAIL: step 94, switch on without ALL took it: $(e2_line e2_noall)"; fails=1; }
++  diff -q "$work/e2_plain.out" "$work/e2_noall.out" > /dev/null || { echo "FAIL: step 94: the switch without ALL changes the output: $(cat "$work/e2_plain.out") / $(cat "$work/e2_noall.out")"; fails=1; }
++else
++  echo "(step 94 skipped: nvcc $nvv has no sm_120a, no profile rtx-pro-6000-server, or no cudnn-frontend headers)"
++fi
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 4037837..c752a20 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -58,6 +58,8 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_prefill2.hpp"   // (round 28 part AE, patch 0084)
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
++#include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
++#include "host_gpu_r29_ergo2_ptx.inc"   // (round 29 part D: kR29Ergo2Ptx, tools/card-ergo2/regen.sh)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+@@ -1006,6 +1008,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
+ #include "host_gpu_r29_verify_members.inc"  // (round 29 part B, patch 0092, docs/qwen4prefill-r29.md)
+ #include "host_gpu_r29_prefill4_members.inc"  // (round 29 part B, patch 0092)
++#include "host_gpu_r29_ergo2_members.inc"  // (round 29 part D, patch 0094, docs/ergo2-r29.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2311,6 +2314,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+     if (turbo) im->r29p4_summary();   // (round 29 part B)
++    if (turbo) im->r29ergo2_summary();   // (round 29 part D)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+diff --git a/src/runtime/host_gpu_cardops.inc b/src/runtime/host_gpu_cardops.inc
+index 79c0132..6993797 100644
+--- a/src/runtime/host_gpu_cardops.inc
++++ b/src/runtime/host_gpu_cardops.inc
+@@ -233,6 +233,8 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+ // A shim's request (mu held).
+ bool Runtime::Impl::card_op(MemoryManager& mem, const CardOp& op) {
+   Impl& im = *this;
++  if (op.kind == kR29SdpaDevKind) return im.r29ergo2_sdpa(mem, *reinterpret_cast<const R29SdpaDev*>(op.out));   // (round 29 part D: out carries the hand-over)
++  if (op.kind == kR29GemmC32Kind) return im.r29ergo2_gemm(mem, *reinterpret_cast<const R29GemmC32*>(op.out));   // (round 29 part D: a float-result product)
+   CardJob job;
+   char what[96];
+   if (op.kind == CardOp::kSdpa) {

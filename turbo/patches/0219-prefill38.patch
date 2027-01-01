@@ -1,0 +1,379 @@
+diff --git a/include/vgpu/host_gpu_r26_graph.hpp b/include/vgpu/host_gpu_r26_graph.hpp
+index b44292254ade7cc28a26ea6411c2567919d6e21b..b537030f4938bf70734909adc173fd4f3ba04201 100644
+--- a/include/vgpu/host_gpu_r26_graph.hpp
++++ b/include/vgpu/host_gpu_r26_graph.hpp
+@@ -181,6 +181,7 @@ struct PlanTable {
+   };
+   std::map<const void*, Entry> by_exec;
+   uint64_t clock = 0;
++  size_t limit = kMaxPlans;   // (round 38 part C, patch 0219: more with VGPU_HOST_GPU_GRAPHSEG)
+   Plan* find(const void* exec) {
+     const auto it = by_exec.find(exec);
+     if (it == by_exec.end()) return nullptr;
+@@ -193,7 +194,7 @@ struct PlanTable {
+       dropped->push_back(std::move(it->second.plan));
+       by_exec.erase(it);
+     }
+-    while (by_exec.size() >= kMaxPlans) {
++    while (by_exec.size() >= limit) {
+       auto oldest = by_exec.begin();
+       for (auto it = by_exec.begin(); it != by_exec.end(); ++it)
+         if (it->second.used < oldest->second.used) oldest = it;
+diff --git a/include/vgpu/host_gpu_r28_defaults.hpp b/include/vgpu/host_gpu_r28_defaults.hpp
+index ada7ea7e1317ad0f81bd45c1b2d1797155729124..912f2f1425963988fe8db662520eb61485747453 100644
+--- a/include/vgpu/host_gpu_r28_defaults.hpp
++++ b/include/vgpu/host_gpu_r28_defaults.hpp
+@@ -89,6 +89,7 @@ inline constexpr const char* kR28DefaultOn[] = {
+     "VGPU_HOST_GPU_CARDMEM",                                     // (round 36 part V7: patch 0185, small touches of memory the card holds stay on the card; docs/gcnfno-r36.md, sm_120 rows and proofs in docs/cardmem-120-r37.md)
+     "VGPU_HOST_GPU_ROUTE_FIRSTUSE",                              // (round 37 part C: patch 0198, a policy that lost its one priced run by its first-use loads runs once more; docs/settle-r37.md)
+     "VGPU_HOST_GPU_UNBACK",                                      // (round 36 part B7: patch 0194, and round 37 part F: patch 0200, freed allocations' card memory given back; docs/queues-r37.md)
++    "VGPU_HOST_GPU_GRAPHSEG", "VGPU_HOST_GPU_HOSTREG",           // (round 38 part C: patch 0219, graphs with library calls in segments, copies into registered buffers, docs/prefill-r38.md)
+     "VGPU_HOST_GPU_BIGROUTE",                                    // (round 38 part A: patch 0217, a program larger than the card: its library products share the card; docs/bigroute-r38.md)
+     "VGPU_HOST_GPU_READQ",                                       // (round 38 part D: patch 0220, a small read is queued behind the launches it follows; docs/ptdecode-r38.md)
+     "VGPU_HOST_GPU_LATESITE",                                    // (round 38 part D: patch 0220, launch sites in a run whose route record is found late; docs/ptdecode-r38.md)
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 1de01657e60737ed7255a2e9ee2b43f8d3001045..c7ad181adfc7cc21b8ae85de0dd874422b43d11d 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -57,6 +57,7 @@
+ #include "platform.hpp"
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
++#include "vgpu/host_gpu_r38_prefill.hpp"   // (round 38 part C, patch 0219)
+ #include "vgpu/host_gpu_r37_lane.hpp"   // (round 37 part J, patch 0204)
+ #include "vgpu/host_gpu_track.hpp"
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+@@ -5547,6 +5548,7 @@ static cudaError_t cudaHostRegister_body(void* p, size_t size, unsigned int flag
+       return cudaErrorHostMemoryAlreadyRegistered;
+     registered(s)[p] = HostRange{size, t_current_device, flags};
+     map_host_everywhere(s, p, size, (flags & cudaHostRegisterReadOnly) != 0);
++    vgpu::hostgpu::r38pf::registered(p, size, (flags & cudaHostRegisterReadOnly) != 0);   // (round 38 part C, patch 0219)
+     return cudaSuccess;
+   });
+ }
+@@ -5562,6 +5564,7 @@ static cudaError_t cudaHostUnregister_body(void* p) {
+     if (it == registered(s).end()) return cudaErrorHostMemoryNotRegistered;
+     unmap_host_everywhere(s, p);
+     registered(s).erase(it);
++    vgpu::hostgpu::r38pf::unregistered(p);   // (round 38 part C, patch 0219)
+     return cudaSuccess;
+   });
+ }
+@@ -10674,6 +10677,7 @@ static void run_launched_now(DeviceGraphEnv& env, cudaStream_t stream) {
+ }
+ 
+ #include "runtime_r26_graph.inc"   // (round 26, patch 0062: CUDA graphs built on the card in turbo mode)
++#include "runtime_r38_graphseg.inc"   // (round 38 part C, patch 0219: a graph with library calls in it, in segments)
+ 
+ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t stream) {
+   if (const cudaError_t dead = dead_context()) return dead;
+@@ -10685,7 +10689,7 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
+   if (r26g_rt::offer(exec, stream, &r26_learn)) return cudaSuccess;
+   if (const cudaError_t e = r26_learn.failed) return e;
+   std::unique_ptr<GraphRec> replay;
+-  bool auto_free = false;
++  bool auto_free = false, r38_segments = false;
+   void* source = nullptr;
+   {
+     std::lock_guard<std::mutex> lock(g_graph_mu);
+@@ -10712,6 +10716,7 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
+     replay = clone_graph(*it->second, nullptr);   // run without holding the lock
+     assign_condition_defaults(*replay);
+     auto_free = g_exec_auto_free.count(static_cast<void*>(exec)) != 0;
++    r38_segments = !r26_learn.on && r38seg::wanted(exec, *replay, auto_free);   // (round 38 part C, patch 0219)
+     if (const auto src = g_exec_source.find(static_cast<void*>(exec)); src != g_exec_source.end())
+       source = src->second;
+   }
+@@ -10761,7 +10766,7 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
+   const uint64_t launch_start = vgpu::profiling::enabled() ? vgpu::profiling::now_ns() : 0;
+   const GraphLaunch saved_launch = t_graph_launch;
+   t_graph_launch = GraphLaunch{replay.get(), exec_id};
+-  const cudaError_t rc = run_graph(*replay, stream);
++  const cudaError_t rc = r38_segments ? r38seg::run(exec, *replay, stream) : run_graph(*replay, stream);
+   r26_learn.end(replay.get());   // (round 26)
+   t_graph_launch = saved_launch;
+   if (exec_id && vgpu::profiling::enabled()) {
+@@ -13801,6 +13806,7 @@ static cudaError_t cudaGraphExecDestroy_traced(cudaGraphExec_t exec) {
+   g_exec_flags.erase(static_cast<void*>(exec));
+   g_device_graphs.erase(static_cast<void*>(exec));
+   lock.unlock();
++  r38seg::gone(static_cast<const void*>(exec));   // (round 38 part C, patch 0219)
+   user_objects_release_all(std::move(held));
+   return cudaSuccess;
+ }
+diff --git a/nvidia/tests/e2e/host_gpu_graph.cu b/nvidia/tests/e2e/host_gpu_graph.cu
+index f9eda81431fce1768c9218b7488d9d0bb3884f2a..95417999d45ff51d1c47e2eab5892ae4a7bfa7cb 100644
+--- a/nvidia/tests/e2e/host_gpu_graph.cu
++++ b/nvidia/tests/e2e/host_gpu_graph.cu
+@@ -7,6 +7,7 @@
+ //   argv[2] = "copy" (round 28 part U, patch 0077): a device-to-device copy node in the graph (the first four ints of a to d, then a bump of d).
+ //   argv[2] = "twin" (round 28 part AE, patch 0084): after (3), the graph is captured and instantiated again as a NEW exec whose first node points at b
+ //   (the same kernels, one argument value different: what llama-server does for a prompt of another length), and replayed 4 times.
++//   argv[2] = "host" (round 38 part C, patch 0219): a program of its own, host_form() below: graphs with a host function between the kernels.
+ // What it does: (1) 20 launches in a row with no read between them, then a read; (2) a graph of five kernels on three buffers, captured once and replayed,
+ // with a write of the program's between replays and a read in the middle; (3) the graph's first node pointed at another buffer
+ // (cudaGraphExecKernelNodeSetParams) and replayed again; (4) a launch outside the graph between replays.
+@@ -51,11 +52,86 @@ static void say(const char* what, const int* d) {
+   std::printf("int: %s %d %d %d %d\n", what, h[0], h[1], h[2], h[3]);
+ }
+ 
++// Graphs no card graph can hold whole: a host function three times in the middle (as ggml's cuBLAS calls are captured), so with VGPU_HOST_GPU_GRAPHSEG=1
++// three segments go to the card (two kernels; a copy and two kernels; a copy alone) and one kernel stays a launch. e1 and e2 are alive together and are the same kernels with
++// another first pointer; e1 is then destroyed and e3 made. The host function counts its calls. Then a registered buffer is filled from the card.
++static void count_call(void* n) { ++*static_cast<int*>(n); }
++static cudaGraphExec_t host_graph(cudaStream_t s, int* first, int* a, int* b, int* c, int* d, int* calls) {
++  cudaGraph_t g;
++  cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal);
++  bump_in(s, first, false);
++  bump_in(s, b, false);
++  cudaLaunchHostFunc(s, count_call, calls);
++  cudaMemcpyAsync(d, a, 4 * sizeof(int), cudaMemcpyDeviceToDevice, s);
++  bump_in(s, d, false);
++  bump_in(s, c, false);
++  cudaLaunchHostFunc(s, count_call, calls);
++  bump_in(s, b, false);
++  cudaLaunchHostFunc(s, count_call, calls);
++  cudaMemcpyAsync(d + 4, c, 4 * sizeof(int), cudaMemcpyDeviceToDevice, s);
++  cudaStreamEndCapture(s, &g);
++  cudaGraphExec_t e = nullptr;
++  if (cudaGraphInstantiate(&e, g, 0) != cudaSuccess) std::printf("instantiate failed\n");
++  cudaGraphDestroy(g);
++  return e;
++}
++static int host_form(int replays) {
++  cudaStream_t s;
++  cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
++  int* p[4];
++  for (int k = 0; k < 4; ++k) {
++    const int h[4] = {k, 10 * k, -k, 7};
++    cudaMalloc(&p[k], 1 << 20);
++    cudaMemcpy(p[k], h, sizeof h, cudaMemcpyHostToDevice);
++  }
++  int calls = 0;
++  cudaGraphExec_t e1 = host_graph(s, p[0], p[0], p[1], p[2], p[3], &calls), e2 = host_graph(s, p[2], p[0], p[1], p[2], p[3], &calls);
++  for (int r = 0; r < replays; ++r) {
++    if (r == 3) {
++      const int nb[4] = {100, 200, 300, 400};
++      cudaMemcpy(p[1], nb, sizeof nb, cudaMemcpyHostToDevice);
++    }
++    cudaGraphLaunch(e1, s);
++    if (r % 2) cudaGraphLaunch(e2, s);
++  }
++  cudaStreamSynchronize(s);
++  static const char* const names[4] = {"host form: a", "host form: b", "host form: c", "host form: d"};
++  for (int k = 0; k < 4; ++k) say(names[k], p[k]);
++  say("host form: d + 4", p[3] + 4);
++  cudaGraphExecDestroy(e1);
++  cudaGraphExec_t e3 = host_graph(s, p[1], p[0], p[1], p[2], p[3], &calls);
++  for (int r = 0; r < 4; ++r) cudaGraphLaunch(e3, s);
++  cudaGraphLaunch(e2, s);
++  cudaStreamSynchronize(s);
++  for (int k = 0; k < 4; ++k) say(names[k], p[k]);
++  say("host form: d + 4", p[3] + 4);
++  std::printf("int: host calls %d\n", calls);
++  // a buffer registered while it already holds something: the registration changes no byte
++  const size_t n = (5u << 20) + 123;
++  unsigned char* h = static_cast<unsigned char*>(std::malloc(n));
++  for (size_t i = 0; i < n; i += 4096) h[i] = static_cast<unsigned char>(i / 4096);
++  const int reg = cudaHostRegister(h, n, cudaHostRegisterDefault);
++  bool same = true;
++  for (size_t i = 0; i < n; i += 4096) same &= h[i] == static_cast<unsigned char>(i / 4096);
++  int* big = nullptr;
++  cudaMalloc(&big, 5u << 20);
++  cudaMemset(big, 3, 5u << 20);
++  cudaMemcpy(h, big, 5u << 20, cudaMemcpyDeviceToHost);
++  size_t threes = 0;
++  for (size_t i = 0; i < (5u << 20); ++i) threes += h[i] == 3;
++  std::printf("int: registered %d same %d threes %zu unregistered %d\n", reg, same ? 1 : 0, threes, static_cast<int>(cudaHostUnregister(h)));
++  std::free(h);
++  cudaGraphExecDestroy(e2);
++  cudaGraphExecDestroy(e3);
++  return 0;
++}
++
+ int main(int argc, char** argv) {
+   const int replays = argc > 1 ? std::atoi(argv[1]) : 12;
+   const bool with_mix = argc > 2 && std::strcmp(argv[2], "mix") == 0;
+   const bool pdl = argc > 2 && std::strcmp(argv[2], "pdl") == 0;
+   const bool with_copy = argc > 2 && std::strcmp(argv[2], "copy") == 0;
++  if (argc > 2 && std::strcmp(argv[2], "host") == 0) return host_form(replays);
+   const bool twin = argc > 2 && std::strcmp(argv[2], "twin") == 0;
+   int* d = nullptr;
+   cudaMalloc(&d, 1 << 20);
+diff --git a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+index fe6f77a23cf4b99fa9c55b18463b560408a42842..f64d5a70e71e61f4f0b639ed51a33c4a1e68ddbd 100755
+--- a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+@@ -114,10 +114,10 @@ fi
+ env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" 12 copy > "$work/off_copy.out" 2> "$work/off_copy.err" || { echo "FAIL: the copy run with the mode off failed"; tail -5 "$work/off_copy.err"; exit 1; }
+ grep -q '^int: after the change: d' "$work/off_copy.out" || { echo "FAIL: the mode-off copy run printed no result"; cat "$work/off_copy.out"; exit 1; }
+ same_copy() { diff -q "$work/off_copy.out" "$work/$1.out" > /dev/null || { echo "FAIL: $1: the output is not the mode-off output:"; diff "$work/off_copy.out" "$work/$1.out" | head -8; fails=1; }; }
+-GARG=copy run copy_plain || { echo "FAIL: the copy run without pass-through failed"; tail -5 "$work/copy_plain.err"; fails=1; }
++GARG=copy run copy_plain VGPU_HOST_GPU_GRAPHSEG=0 || { echo "FAIL: the copy run without pass-through failed"; tail -5 "$work/copy_plain.err"; fails=1; }
+ same_copy copy_plain
+ (( $(count copy_plain cuGraphLaunch) == 0 )) || { echo "FAIL: copy_plain: a card graph of a graph with a copy node, without VGPU_HOST_GPU_PASSTHRU"; fails=1; }
+-GARG=copy run copy_off VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPH_COPY=0 || { echo "FAIL: the copy run with VGPU_HOST_GPU_GRAPH_COPY=0 failed"; tail -5 "$work/copy_off.err"; fails=1; }
++GARG=copy run copy_off VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPH_COPY=0 VGPU_HOST_GPU_GRAPHSEG=0 || { echo "FAIL: the copy run with VGPU_HOST_GPU_GRAPH_COPY=0 failed"; tail -5 "$work/copy_off.err"; fails=1; }
+ same_copy copy_off
+ (( $(count copy_off cuGraphLaunch) == 0 )) || { echo "FAIL: copy_off: a card graph with VGPU_HOST_GPU_GRAPH_COPY=0"; fails=1; }
+ GARG=copy run copy_on VGPU_HOST_GPU_PASSTHRU=1 || { echo "FAIL: the copy run with VGPU_HOST_GPU_PASSTHRU=1 failed"; tail -5 "$work/copy_on.err"; fails=1; }
+@@ -190,5 +190,26 @@ done
+ run first_nobatch VGPU_HOST_GPU_GRAPHFIRST=1 VGPU_HOST_GPU_BATCH=0 || { echo "FAIL: the run with GRAPHFIRST=1 and BATCH=0 failed"; tail -5 "$work/first_nobatch.err"; fails=1; }
+ same first_nobatch
+ (( $(count first_nobatch cuGraphLaunch) == 0 )) || { echo "FAIL: first_nobatch: a card graph was launched with VGPU_HOST_GPU_BATCH=0"; fails=1; }
++# 11. (round 38 part C, docs/prefill-r38.md) A graph with host functions between its kernels: with VGPU_HOST_GPU_GRAPHSEG=1 its two longer runs of nodes and
++#     its copy alone are a card graph each (12 replays of e1, 6 of e2 beside it: 3 * (11 + 5), six graphs made, none taken from a live exec; after e1 is
++#     destroyed e3 takes its two longer ones, 2 * 4, and makes the copy's, 3, and 3 for e2's last), the host function runs in its place, no write map is asked
++#     for that nobody filled, and the output is the mode-off output; a refused graph launch leaves the replay to the simulator; without the switch no card
++#     graph. VGPU_HOST_GPU_HOSTREG=1 makes the registered buffer's pages and changes no byte.
++env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" 12 host > "$work/off_host.out" 2> "$work/off_host.err" || { echo "FAIL: the host form with the mode off failed"; tail -5 "$work/off_host.err"; fails=1; }
++grep -q '^int: host calls 69$' "$work/off_host.out" && grep -q '^int: registered 0 same 1 threes 5242880 unregistered 0$' "$work/off_host.out" || { echo "FAIL: the mode-off host form: $(tail -2 "$work/off_host.out" | tr '\n' '|')"; fails=1; }
++hs=(VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPHSHAPE=1 VGPU_HOST_GPU_GRAPHSEG=1)
++GARG=host run seg_ref VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPHSHAPE=1 VGPU_HOST_GPU_GRAPHSEG=0 VGPU_HOST_GPU_HOSTREG=0 || { echo "FAIL: the host form failed"; tail -5 "$work/seg_ref.err"; fails=1; }
++GARG=host run seg "${hs[@]}" VGPU_HOST_GPU_HOSTREG=1 || { echo "FAIL: the host form with GRAPHSEG=1 failed"; tail -5 "$work/seg.err"; fails=1; }
++GARG=host run seg_noshape VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPHSHAPE=0 VGPU_HOST_GPU_GRAPHSEG=1 || { echo "FAIL: the host form with GRAPHSEG=1 and GRAPHSHAPE=0 failed"; tail -5 "$work/seg_noshape.err"; fails=1; }
++GARG=host run seg_fail "${hs[@]}" STUB_GRAPH_LAUNCH_FAIL=700 || { echo "FAIL: the host form with refused graph launches failed"; tail -5 "$work/seg_fail.err"; fails=1; }
++GARG=host run seg_exact "${hs[@]}" VGPU_HOST_GPU_HOSTREG=1 VGPU_HOST_GPU=exact || { echo "FAIL: the host form in exact mode failed"; tail -5 "$work/seg_exact.err"; fails=1; }
++for t in seg_ref seg seg_noshape seg_fail seg_exact; do diff -q "$work/off_host.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t: not the mode-off output"; diff "$work/off_host.out" "$work/$t.out" | head -8; fails=1; }; done
++(( $(count seg_ref cuGraphLaunch) == 0 && $(count seg_exact cuGraphLaunch) == 0 )) || { echo "FAIL: a card graph of the host form without the switch or in exact mode"; fails=1; }
++(( $(count seg cuGraphLaunch) == 62 && $(count seg cuGraphInstantiateWithFlags) == 7 )) || { echo "FAIL: seg: $(count seg cuGraphLaunch) graph launches, $(count seg cuGraphInstantiateWithFlags) card graphs made (62 and 7 expected)"; fails=1; }
++(( $(count seg_noshape cuGraphLaunch) == 60 && $(count seg_noshape cuGraphInstantiateWithFlags) == 9 )) || { echo "FAIL: seg_noshape: $(count seg_noshape cuGraphLaunch) graph launches, $(count seg_noshape cuGraphInstantiateWithFlags) card graphs made (60 and 9 expected)"; fails=1; }
++grep -q '^host_gpu_graphseg: on=1 replays=23 card=62 ' "$work/seg.err" || { echo "FAIL: seg: $(grep -m1 '^host_gpu_graphseg' "$work/seg.err")"; fails=1; }
++grep -q '^host_gpu_graph: .* map_failed=0 ' "$work/seg.err" || { echo "FAIL: seg: $(grep -m1 '^host_gpu_graph:' "$work/seg.err")"; fails=1; }
++grep -Eq '^host_gpu_hostreg: on=1 registered=1 mib=5\.0 ' "$work/seg.err" || { echo "FAIL: seg: $(grep -m1 '^host_gpu_hostreg' "$work/seg.err")"; fails=1; }
++! grep -Eq '^host_gpu_(graphseg|hostreg):' "$work/seg_ref.err" "$work/seg_exact.err" || { echo "FAIL: a graphseg or hostreg line without the switches"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: graphs on the stand-in card: $g graph launches, $m graphs made; $(grep -m1 '^host_gpu_graph: ' "$work/on.err"); programmatic edges: ${gp:-?} graph launches"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 33a5602c6a299d2d53bbeb642bedea2df937dc21..81917b417f6a7f18f0693c810dafdf16951dad44 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -106,6 +106,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r36_eventtime.hpp"   // (round 36 part U, patch 0157: VGPU_HOST_GPU_EVENTTIME)
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+ #include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
++#include "vgpu/host_gpu_r38_prefill.hpp"   // (round 38 part C, patch 0219)
+ #include "vgpu/host_gpu_r34_coldstart.hpp"   // (round 34 part S, patch 0139: VGPU_HOST_GPU_COLDSTART)
+ #include "vgpu/host_gpu_r35_settle.hpp"   // (round 35 part B, patch 0146: VGPU_HOST_GPU_SETTLESCAN, VGPU_HOST_GPU_SIMFLOOR)
+ #include "vgpu/host_gpu_r33_warmlock.hpp"   // (round 33 part F, patch 0125: VGPU_HOST_GPU_WARMLOCK)
+@@ -1185,6 +1186,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_torchk_members.inc"  // (round 28 part X, patch 0080, docs/torchk-r28.md)
+ #include "host_gpu_r30_libq_members.inc"  // (round 30 part F, patch 0105, docs/torchk-r30.md)
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
++#include "host_gpu_r38_prefill_members.inc"   // (round 38 part C, patch 0219, docs/prefill-r38.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
+ #include "host_gpu_modkey_members.inc"  // (round 36 part C7, patch 0193, docs/modkey-r36.md)
+ #include "host_gpu_r36_cardregs_members.inc"  // (round 36 part P6, patch 0179, docs/granitetext-r36.md)
+@@ -2704,6 +2706,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r37lane_summary();
+     if (turbo) im->r30load_summary();   // (round 30 part E)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
++    if (turbo) im->r38pf_summary();   // (round 38 part C, patch 0219)
+     if (turbo) im->r36nl_summary(), r36nl::ahead_summary();   // (round 36 part R6, patch 0181)
+     if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+@@ -3016,6 +3019,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->r30load_init();   // (round 30 part E: VGPU_HOST_GPU_WLOAD)
+         r->impl_->r28pf2_init();   // (round 28 part AE: VGPU_HOST_GPU_GRAPHSHAPE, VGPU_HOST_GPU_PARSE1)
+         r->impl_->r36nl_init();   // (round 36 part R6, patch 0181)
++        r->impl_->r38pf_init();   // (round 38 part C, patch 0219)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+@@ -4799,6 +4803,7 @@ bool Runtime::sample_decide(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+ 
+ #include "host_gpu_r26_graph.inc"   // (round 26, docs/card-graph-r26.md: CUDA graphs built on the card)
+ #include "host_gpu_r28_prefill.inc"   // (round 28 part AA, patch 0083: a device-to-host copy answered by the card)
++#include "host_gpu_r38_prefill.inc"   // (round 38 part C, patch 0219: graphs in segments, registered buffers)
+ #include "host_gpu_r29_thin.inc"   // (round 29 part C, patch 0093: copies into memory the card holds, on the card)
+ #include "host_gpu_r30_load.inc"   // (round 30 part E, patch 0104: a weight load straight to the card, read by several threads)
+ 
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index d3c31e047469c4899a91ae4db6f67466b67c0ee1..4a0748f6aec82d0bed23067441a25fa6d682983e 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -136,7 +136,7 @@ bool Runtime::Impl::r26_replay(R26Plan& p) {
+   inflight_kernel = "the card graph of " + std::to_string(p.nodes) + " kernels from " + p.first;
+   if (p.trap) r26_queued_trap = true;
+   const bool r28_map = p.all_recorded && !r28passthru_live();   // (round 28 part U: no write map in the pass-through state)
+-  if (r28_map) r26_defer_map();
++  if (r28_map && p.nodes) r26_defer_map();   // (patch 0219: a segment of copies alone writes nothing the map would name)
+   std::vector<uint64_t> newly;
+   for (auto& [b, a] : res) {
+     const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+@@ -240,6 +240,7 @@ bool replay_on_card(const void* exec, const NodeView* nodes, size_t n) {
+   std::lock_guard<GateLock> g(im->mu);
+   if (im->gate_mem) (void)im->r38sp_route(*im->gate_mem);   // (round 38 part B, patch 0218)
+   if (!im->r27_graph_begin(exec, nodes, n)) return false;   // (round 27 part J: the replay is a unit of the router's; the CPU side runs it node by node)
++  im->r38pf_orphans.live(exec);   // (round 38 part C, patch 0219)
+   Runtime::Impl::R26Plan* p = im->r26_plans.find(exec);
+   if (!p) p = im->r28pf2_adopt<Runtime::Impl::R26Plan>(im->r26_plans, exec, nodes, n);   // (round 28 part AE: another exec's card graph, VGPU_HOST_GPU_GRAPHSHAPE)
+   if (im->r28cold_q) im->r28cold_q->launched();   // (round 36 part R6, patch 0181)
+@@ -323,7 +324,7 @@ void learn_end(const void* exec, const NodeView* nodes, size_t n, bool plain) {
+   }
+   std::lock_guard<GateLock> g(im->mu);
+   const size_t r28_copies = im->r28passthru_copy_nodes(nodes, n, &plain);   // (round 28 part U: copy nodes are no launches; without the driver's call: not plain)
+-  if (!learned_all(n - r28_copies, l.notes.size(), l.bad, plain)) {
++  if (!(r38pf::is_segment(exec) ? r38pf::segment_learned(n, r28_copies, l.notes.size(), l.bad, plain) : learned_all(n - r28_copies, l.notes.size(), l.bad, plain))) {   // (patch 0219: a segment)
+     if (l.bad) ++im->r26s.learn_bad;
+     else ++im->r26s.learn_short;
+     if (const char* why = std::getenv("VGPU_HOST_GPU_GRAPH_WHY"); why && switch_on(why) && im->r26s.learn_bad + im->r26s.learn_short <= 8)
+diff --git a/src/runtime/host_gpu_r28_prefill.inc b/src/runtime/host_gpu_r28_prefill.inc
+index a431da4150ba65d299fa55c07ee644acc3996b92..d5e8f68610d3c4520eed84137131d2b1d3635cdf 100644
+--- a/src/runtime/host_gpu_r28_prefill.inc
++++ b/src/runtime/host_gpu_r28_prefill.inc
+@@ -4,7 +4,7 @@ namespace r28pf {
+ bool read_direct(const void* mem, uint64_t src, void* dst, uint64_t len) {
+   if (g_runtimes.load(std::memory_order_relaxed) != 1 || g_all_impls.size() != 1) return false;
+   Runtime::Impl* im = g_all_impls.front();
+-  if (!im || (!im->r28pf_on && !r36lp::on()) || im->start_failed || !im->start_ready) return false;
++  if (!im || (!im->r28pf_on && !r36lp::on() && !im->r38pf_reg_on) || im->start_failed || !im->start_ready) return false;
+   return im->r28pf_read(const_cast<MemoryManager*>(static_cast<const MemoryManager*>(mem)), src, dst, len);
+ }
+ }  // namespace r28pf
+diff --git a/src/runtime/host_gpu_r28_prefill2_members.inc b/src/runtime/host_gpu_r28_prefill2_members.inc
+index 098bd78965d94982020a81697cab2553ea69ce79..714d360835046b20ab4bda7ccc39cdf1ee7d3dbe 100644
+--- a/src/runtime/host_gpu_r28_prefill2_members.inc
++++ b/src/runtime/host_gpu_r28_prefill2_members.inc
+@@ -144,7 +144,7 @@
+     auto best = plans.by_exec.end();
+     size_t why[static_cast<size_t>(r28pf2::Refusal::kCount)] = {};
+     for (auto it = plans.by_exec.begin(); it != plans.by_exec.end(); ++it) {
+-      if (it->first == exec || !it->second.plan.r28pf2_exact) continue;
++      if (it->first == exec || !it->second.plan.r28pf2_exact || !r38pf_orphans.may_move(it->first)) continue;   // (patch 0219: not a live exec's segment)
+       size_t changed = 0;
+       const r28pf2::Refusal r = r28pf2::compare(it->second.plan.keys, v, n, &changed);
+       ++why[static_cast<size_t>(r)];
+@@ -164,6 +164,7 @@
+     const bool same = r28pf2::compare(p->keys, v, n, &changed) == r28pf2::Refusal::Same;
+     if (!same && !r28pf2_patch(*p, v, n)) return nullptr;   // (the card graph stays its old exec's)
+     Plan moved = std::move(best->second.plan);
++    r38pf_orphans.live(best->first);   // (patch 0219)
+     plans.by_exec.erase(best);
+     std::vector<Plan> dropped;
+     plans.put(exec, std::move(moved), &dropped);
+diff --git a/src/runtime/host_gpu_r28_prefill_members.inc b/src/runtime/host_gpu_r28_prefill_members.inc
+index d3c5310f78edfe76ae1aeac0eee1da4feae98852..3425aab340242df923b063d3312710f75256d81d 100644
+--- a/src/runtime/host_gpu_r28_prefill_members.inc
++++ b/src/runtime/host_gpu_r28_prefill_members.inc
+@@ -27,7 +27,7 @@
+     // (round 36 part U7, patch 0184, VGPU_HOST_GPU_LAUNCHPATH: while every launch is the card's, a copy of any size: the old way pulls the whole chunk and
+     // the launch after it is an ordinary one. The fifth read of a chunk with no launch in between goes the old way, as part P's small reads do.)
+     const bool all = r36lp_copies_stay();
+-    if (!r28pf_on && !all) return false;
++    if (!r28pf_on && !all && !(r38pf_reg_on && r38pf_ranges.holds(reinterpret_cast<uintptr_t>(dst), len))) return false;   // (patch 0219: into a registered buffer, VGPU_HOST_GPU_HOSTREG)
+     r28pf::Ask ask;
+     ask.on = true, ask.turbo = mode == Mode::Turbo, ask.resident = resident && gate_mem == mem, ask.verify = verify, ask.dead = dead;
+     ask.sample_copy = exec::g_sample_copy.load(std::memory_order_relaxed), ask.lazy = r28memtrack_lazy != nullptr && !all, ask.len = len, ask.min = all ? 1 : r28pf_min;   // (a chunk part P reads lazily says Host: not answered here)
+diff --git a/tests/unit/test_turbo_defaults_r28.cpp b/tests/unit/test_turbo_defaults_r28.cpp
+index 5d5beddf579f5f33543d48c8395c6e2914d03799..e5947dedafad57233fd6380657b74200df1b5944 100644
+--- a/tests/unit/test_turbo_defaults_r28.cpp
++++ b/tests/unit/test_turbo_defaults_r28.cpp
+@@ -48,6 +48,7 @@ VTEST(the_list_is_the_recommended_one) {
+                         "VGPU_HOST_GPU_LIBS2_MORE_SPARSE", "VGPU_HOST_GPU_LIBSTAY",   // (round 37 part H, docs/spmv-r37.md)
+                         "VGPU_HOST_GPU_CARDSTAY", "VGPU_HOST_GPU_CARDREGS",   // (round 36 parts C4 and P6, docs/qwen4dec-r36.md, docs/granitetext-r36.md)
+                         "VGPU_HOST_GPU_UNBACK",   // (round 37 part F, docs/queues-r37.md)
++                        "VGPU_HOST_GPU_GRAPHSEG", "VGPU_HOST_GPU_HOSTREG",   // (round 38 part C, docs/prefill-r38.md)
+                         "VGPU_HOST_GPU_BIGROUTE",   // (round 38 part A, docs/bigroute-r38.md)
+                         "VGPU_HOST_GPU_CUTGUARD",   // (round 38 part E2, docs/proofs-120-r38.md)
+                         "VGPU_HOST_GPU_LAUNCHPATH",   // (round 37 part A, docs/launchpath-a10g-r37.md)

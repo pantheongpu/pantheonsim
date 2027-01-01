@@ -1,0 +1,38 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 872f7f6..9d0d69b 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1826,6 +1826,12 @@ if(TARGET test_turbo_ptx_kernels)   # patch 0031 (docs/ergo-ptxjit.md): the PTX
+   add_test(NAME test_turbo_ptx_kernels_on_scalar COMMAND test_turbo_ptx_kernels)
+   set_tests_properties(test_turbo_ptx_kernels_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
+ endif()
++if(TARGET test_turbo_ptx_dec)   # patch 0039 (docs/ergo-llamadec.md): more decode kernels as host code; simple (its own registration), turbo, turbo scalar
++  add_test(NAME test_turbo_ptx_dec_on COMMAND test_turbo_ptx_dec)
++  set_tests_properties(test_turbo_ptx_dec_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++  add_test(NAME test_turbo_ptx_dec_on_scalar COMMAND test_turbo_ptx_dec)
++  set_tests_properties(test_turbo_ptx_dec_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
++endif()
+ file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
+ if(NOT VGPU_TURBO_CC_AVX512BF16)
+   list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
+diff --git a/src/exec/interpreter.cpp b/src/exec/interpreter.cpp
+index 9004099..9a35661 100644
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -82,6 +82,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection")
+ #include "vgpu/simd/simd.hpp"
+ 
+ namespace vgpu::exec {
++namespace ptxk { struct Engine; }   // (turbo patch 0039: ptx_host_kernels_dec.inc calls the interpreter's float helpers)
+ namespace {
+ 
+ using namespace vgpu::ptx;
+@@ -2883,6 +2884,8 @@ unsigned ptx_kernel_poll_kinds(const EntryFn& fn) {
+ }
+ 
+ class Interpreter {
++  friend struct vgpu::exec::ptxk::Engine;
++
+  public:
+   Interpreter(const EntryFn& fn, const LaunchConfig& cfg, const ParamBuffer& params, MemoryManager& mem,
+               const DeviceProfile& profile, const SymbolTable* symbols, LaunchStats& stats,

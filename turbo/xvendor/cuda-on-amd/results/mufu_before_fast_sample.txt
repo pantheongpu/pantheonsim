@@ -1,0 +1,19 @@
+form | mismatching inputs of 262144 (256 spread blocks) | NaN-payload-only | max ulp (non-NaN)
+rcp_ftz | 45472 | 1024 | 1
+rcp | 47520 | 1024 | 4397765
+rsq_ftz | 19762 | 131072 | 1
+rsq | 20786 | 131072 | inf/NaN-vs-number
+sqrt_ftz | 10550 | 131072 | 1
+sqrt | 11574 | 131072 | 494926848
+ex2_ftz | 9722 | 1024 | 2
+ex2 | 9722 | 1024 | 2
+lg2_ftz | 66235 | 131072 | 2
+lg2 | 67259 | 131072 | inf/NaN-vs-number
+sin | 203306 | 1024 | 3207922931
+cos | 37743 | 1024 | 4278190080
+div_apx_ftz | 58250 | 2046 | 1078659255
+div_apx | 58883 | 2037 | 1078659255
+div_full_ftz | 57547 | 2046 | 2
+div_full | 58002 | 2037 | 2
+rcp64 | 16334 | 1024 | 1
+rsq64 | 8261 | 131072 | inf/NaN-vs-number

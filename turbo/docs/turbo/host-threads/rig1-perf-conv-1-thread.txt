@@ -1,0 +1,42 @@
+== conv-simple-1: threads=1 mode=simple: bin/conv_f16 32 256
+           2759.74 msec task-clock                                                            
+                 4      context-switches                                                      
+                 0      cpu-migrations                                                        
+       10324159979      cycles                                                                
+       47658048064      instructions                                                          
+       2.760786437 seconds time elapsed
+       2.753670000 seconds user
+       0.006999000 seconds sys
+-- by thread (share of samples)
+-- by object
+    98.65%  libcudart.so.13.0   
+     0.78%  conv_f16            
+     0.47%  [kernel.kallsyms]   
+     0.08%  libc.so.6           
+     0.02%  ld-linux-x86-64.so.2
+-- by symbol
+    33.99%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::hfma2_m_k(unsigned int*, unsigned int const*, unsigned int const*, unsigned int const*, unsigned long, unsign
+    14.02%  libcudart.so.13.0     [.] void vgpu::sass::(anonymous namespace)::h_global<false>(void*, vgpu::sass::tier::MOp const&, unsigned int)                          
+    13.89%  libcudart.so.13.0     [.] vgpu::MemoryManager::load_batch(unsigned long const*, unsigned long, unsigned int, unsigned long*, unsigned char*) const            
+     5.10%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::warp_rows_k(unsigned int const*, unsigned int const*, unsigned long, unsigned long, unsigned long*, vgpu::sim
+     4.36%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::Runner::exec_int(vgpu::sass::(anonymous namespace)::Block&, vgpu::sass::(anonymous namespace)::Wa
+     3.90%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::Runner::step_warp(vgpu::sass::(anonymous namespace)::Block&, vgpu::sass::(anonymous namespace)::W
+     3.14%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::prmt0_k(unsigned int*, unsigned int const*, unsigned int const*, unsigned int const*)                        
+     2.54%  libcudart.so.13.0     [.] vgpu::MemoryManager::load_broadcast(unsigned long, unsigned long, unsigned int, unsigned long*, unsigned char*) const               
+     2.49%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_hop2(void*, vgpu::sass::tier::MOp const&, unsigned int)                                        
+     1.90%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::warp_run_k(unsigned int const*, unsigned int const*, unsigned int)                                           
+     1.80%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_prmt(void*, vgpu::sass::tier::MOp const&, unsigned int)                                        
+     1.54%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_imad32(void*, vgpu::sass::tier::MOp const&, unsigned int)                                      
+     1.45%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::iadd3x_k(unsigned int*, unsigned int const*, unsigned int const*, unsigned int const*, unsigned int, unsigned
+     0.97%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::count_global(vgpu::exec::LaunchStats&, bool, unsigned long, unsigned int, unsigned long)         
+     0.80%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::Runner::execute(vgpu::sass::(anonymous namespace)::Block&, vgpu::sass::(anonymous namespace)::War
+     0.77%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::Runner::read32_slow(vgpu::sass::(anonymous namespace)::Warp&, vgpu::sass::Operand const&, unsigne
+     0.76%  conv_f16              [.] main                                                                                                                                
+     0.74%  libcudart.so.13.0     [.] void vgpu::simd::avx2_impl::imad_wide_avx2<true, false, false>(unsigned int*, unsigned int*, unsigned int const*, unsigned int const
+     0.71%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_imad_wide(void*, vgpu::sass::tier::MOp const&, unsigned int)                                   
+     0.60%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::Runner::exec_int(vgpu::sass::(anonymous namespace)::Block&, vgpu::sass::(anonymous namespace)::Wa
+     0.54%  libcudart.so.13.0     [.] vgpu::MemoryManager::batch_faults_clear(bool) const                                                                                 
+     0.53%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::tier_issue(vgpu::sass::(anonymous namespace)::TCtx&, vgpu::sass::tier::MOp const*, unsigned int, 
+     0.44%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_iadd3x(void*, vgpu::sass::tier::MOp const&, unsigned int)                                      
+     0.40%  libcudart.so.13.0     [.] vgpu::sass::(anonymous namespace)::h_lea(void*, vgpu::sass::tier::MOp const&, unsigned int)                                         
+     0.27%  libcudart.so.13.0     [.] vgpu::simd::avx2_impl::icmp_mask_k(unsigned int, bool, unsigned int const*, unsigned int const*, unsigned int)                      

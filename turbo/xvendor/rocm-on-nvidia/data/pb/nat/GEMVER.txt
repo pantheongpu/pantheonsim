@@ -1,0 +1,6 @@
+setting device 0 with name AMD Radeon RX 6800
+GPU Time in seconds:
+0.004779
+CPU Time in seconds:
+0.081750
+Number of misses: 0

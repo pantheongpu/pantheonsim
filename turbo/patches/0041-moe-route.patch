@@ -1,0 +1,42 @@
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 504876e..1043b21 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -28,6 +28,7 @@
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/runtime/turbo_copy.hpp"
++#include "vgpu/runtime/turbo_route.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/exec/launch_env.hpp"
+ #include "vgpu/host_stats.hpp"
+@@ -1357,6 +1358,21 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         }
+       }
+     }
++    // CPU turbo, patch 0041 (docs/ergo-moe-route.md): the routing kernels of a PyTorch MoE expert loop (nonzero's cub kernels and
++    // write_indices, index_add_'s scatter add) as host operations with the simulator's bytes (vgpu/runtime/turbo_route.hpp). As 0033.
++    turbo_route::Result route_plan;
++    turbo_route::Outcome route = turbo_route::Outcome::No;
++    if (copy == turbo_copy::Outcome::No && !hg && !(cap.dir && *cap.dir) && simd::turbo::cpu_turbo_enabled()) {
++      route = turbo_route::consider(fn.name, fn.sass ? static_cast<const void*>(fn.sass.get()) : static_cast<const void*>(&fn), cfg.grid.data(), cfg.block.data(),
++                                    args, mem_, &route_plan);
++      if (route == turbo_route::Outcome::Host) {
++        check_launch(fn, cfg);
++        turbo_route::apply(fn.name, route_plan, mem_);
++        if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
++        digest_launch(mem_, fn.name, args);
++        return;
++      }
++    }
+     // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
+     memo::Ticket mt;
+     exec::LaunchStats mstats;
+@@ -1417,6 +1433,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     }
+     if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - sim_t0).count(), &mem_, &args);
+     if (copy == turbo_copy::Outcome::Verify) turbo_copy::check(fn.name, copy_plan, mem_);
++    if (route == turbo_route::Outcome::Verify) turbo_route::check(fn.name, route_plan, mem_);
+     if (cap_seq != ~0ull) {
+       char p[600];
+       const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - cap_t0).count();

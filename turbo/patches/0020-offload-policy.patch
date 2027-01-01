@@ -1,0 +1,241 @@
+diff --git a/include/vgpu/host_gpu.hpp b/include/vgpu/host_gpu.hpp
+index 6b420ca..a538c37 100644
+--- a/include/vgpu/host_gpu.hpp
++++ b/include/vgpu/host_gpu.hpp
+@@ -832,6 +832,43 @@ inline constexpr uint64_t kSideMinBytes = 64ull << 20;
+ inline constexpr uint64_t kSideMinBytesPerChange = 8ull << 20;
+ inline constexpr uint64_t kSideMinChanges = 2;
+ 
++// Round 12, offload policy (turbo mode only; docs/ergo-proxy-offload.md). A launch stays in the simulator, without the card path being asked anything, unless
++//   * its grid times block is at least `min_threads` (wide launches), or
++//   * its work is at least `min_work` (narrow launches that run long): threads * the kernel's static instruction count, times kPolicyLoopFactor for a kernel
++//     with a real loop (its trip count is not known here).
++// A decode step is thousands of launches under both floors, and each one that went to the card, or only had its verdict taken, paid the host-side bookkeeping of
++// the card's memory (round 11: mini-Ergo decode 3 to 5 times slower with the card; perf: 25 percent of the time in sync_tracking and the slot lookups).
++// VGPU_HOST_GPU_MIN_THREADS and VGPU_HOST_GPU_MIN_WORK set them; 0 takes that route away; both 0 is the rule before round 12 (no policy).
++inline constexpr uint64_t kPolicyMinThreads = 0;   // the engine's own default is no policy; the vgpu-enterprise wrapper sets the product's (src/mode.cpp)
++inline constexpr uint64_t kPolicyMinWork = 0;
++inline constexpr uint64_t kPolicyLoopFactor = 8;
++struct OffloadPolicy {
++  uint64_t min_threads = kPolicyMinThreads, min_work = kPolicyMinWork;
++  bool cost = true;   // the second test (policy_pays); VGPU_HOST_GPU_POLICY_COST=0 turns it off
++  bool active() const { return min_threads != 0 || min_work != 0; }
++  bool admits(uint64_t threads, uint64_t static_instrs, bool loop) const {
++    if (!active()) return true;
++    if (min_threads && threads >= min_threads) return true;
++    if (min_work) {
++      const uint64_t per_thread = std::max<uint64_t>(static_instrs, 1) * (loop ? kPolicyLoopFactor : 1);
++      if (threads > UINT64_MAX / per_thread || threads * per_thread >= min_work) return true;
++    }
++    return false;
++  }
++};
++// A count from the environment: digits only; false for anything else (the caller says so and keeps the default).
++inline bool parse_policy_count(const char* text, uint64_t* out) {
++  if (!text || !*text) return false;
++  uint64_t v = 0;
++  for (const char* c = text; *c; ++c) {
++    const uint64_t d = static_cast<uint64_t>(*c - '0');
++    if (*c < '0' || *c > '9' || v > (UINT64_MAX - d) / 10) return false;
++    v = v * 10 + d;
++  }
++  *out = v;
++  return true;
++}
++
+ struct SideChanges {
+   enum class Last : uint8_t { None, Card, Sim };
+   bool enabled = true;                         // VGPU_HOST_GPU_ALT=0 turns it off
+@@ -896,6 +933,19 @@ inline double static_sim_seconds(uint64_t blocks, uint32_t threads_per_block, ui
+   return static_cast<double>(blocks * warps_per_block * static_instrs) / c.sim_warp_instr_per_s;
+ }
+ 
++// Round 12, the policy's second test (turbo, VGPU_HOST_GPU_POLICY_COST, on while the policy is): a launch that is big enough is still kept when what it would move
++// costs more than the simulator's time for it. The simulator's time is the lower bound from the code, static_sim_seconds (one pass over the instructions, so a
++// loop only makes the truth larger); the card path is card_path_seconds with the bytes the launch pushes and, as measured in round 11 (every MiB pushed came
++// back), the same bytes pulled, and the driver start while it has not been paid. Same margin and floor as the size rule (should_offload).
++inline bool policy_pays(uint64_t blocks, uint32_t threads_per_block, uint64_t static_instrs, uint64_t push_bytes, bool driver_up, const Costs& c) {
++  Estimate e;
++  e.sim_s = static_sim_seconds(blocks, threads_per_block, static_instrs, c);
++  e.push_bytes = push_bytes;
++  e.pull_bytes = push_bytes;
++  e.start_s = driver_up ? 0.0 : std::max(c.start_cost_s, 0.0);
++  return should_offload(e, c);
++}
++
+ // What the simulator took for a kernel before, by kernel, per block of the grid. The first two launches of a kernel run in the simulator: the first one
+ // pays decoding and set-up that the later ones do not (PolyBench 3DCONV's first launch took far longer than the 252 after it, and an estimate from it sent
+ // 253 launches of 3 ms to a card path of 100 ms: 38x slower), so the estimate is the smallest per-block time seen, which errs towards the simulator, as the
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index d81d7c0..4e0e0f9 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -17,6 +17,8 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <condition_variable>
++#include <initializer_list>
++#include <utility>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -473,6 +475,8 @@ struct Runtime::Impl : CardGate {
+   // The card copy outlives a launch (docs/perf-design/09-host-gpu-spike.md section 4) unless VGPU_HOST_GPU_WRITE_THROUGH=1.
+   bool resident = true;
+   bool side_said = false;
++  OffloadPolicy policy;      // round 12: the size of a launch under which it stays in the simulator (VGPU_HOST_GPU_MIN_THREADS, _MIN_WORK)
++  uint64_t policy_kept = 0, policy_cost_kept = 0;
+   SideChanges side;          // section 29: changes of side that moved much memory (VGPU_HOST_GPU_ALT=0 turns the rule off)
+   bool streak_rule = true;   // VGPU_HOST_GPU_STREAK=0: a launch in a card streak is judged like any other (the rule before Round sp65)
+   MemoryManager* gate_mem = nullptr;
+@@ -1790,6 +1794,8 @@ void print_summary(Runtime::Impl* im) {
+     std::fprintf(stderr, "host_gpu_streak: sent=%llu card_only_mib=%.1f rule=%d\n", ull(s.streak_sent), s.streak_card_only_bytes / 1048576.0, im->streak_rule ? 1 : 0);
+     if (turbo)
+       std::fprintf(stderr, "host_gpu_side: changes=%llu moved_mib=%.1f rule=%d paying=%d\n", ull(im->side.changes), im->side.moved / 1048576.0, im->side.enabled ? 1 : 0, im->side.paying() ? 1 : 0);
++    if (turbo)
++      std::fprintf(stderr, "host_gpu_policy: min_threads=%llu min_work=%llu cost=%d kept=%llu kept_cost=%llu\n", ull(im->policy.min_threads), ull(im->policy.min_work), im->policy.cost ? 1 : 0, ull(im->policy_kept), ull(im->policy_cost_kept));
+     if (logging())
+       std::fprintf(stderr, "host_gpu_overhead: kept_launches=%llu decide_s=%.6f scan_s=%.6f after_s=%.6f kernels=%zu\n", ull(im->log_kept), im->log_decide_s, im->log_scan_s, im->log_note_s,
+                    im->eligible.size());
+@@ -1981,6 +1987,12 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+     if (const char* v = std::getenv("VGPU_HOST_GPU_SAMPLE_BLOCK"); v && std::string(v) == "0") r->impl_->sample_block = false;   // the copy runs whole blocks (the rule before Round sp75)
+     if (const char* v = std::getenv("VGPU_HOST_GPU_SAMPLE_STARTED"); v && std::string(v) == "0") r->impl_->sample_started = false;   // no sample once the driver's start has begun (the rule before Round sp76)
+     if (const char* v = std::getenv("VGPU_HOST_GPU_FIRST_BIG"); v && *v) r->impl_->big_threads = std::strtoull(v, nullptr, 10);
++    for (const auto& [name, field] : {std::pair<const char*, uint64_t OffloadPolicy::*>{"VGPU_HOST_GPU_MIN_THREADS", &OffloadPolicy::min_threads},
++                                      std::pair<const char*, uint64_t OffloadPolicy::*>{"VGPU_HOST_GPU_MIN_WORK", &OffloadPolicy::min_work}}) {
++      if (const char* v = std::getenv(name); v && *v && !parse_policy_count(v, &(r->impl_->policy.*field)))
++        std::fprintf(stderr, "host_gpu: %s=%s is not a count (digits only); the built-in value is kept\n", name, v);
++    }
++    if (const char* v = std::getenv("VGPU_HOST_GPU_POLICY_COST"); v && std::string(v) == "0") r->impl_->policy.cost = false;
+     if (const char* v = std::getenv("VGPU_HOST_GPU_SHORT"); v && std::string(v) == "0") r->impl_->costs = Costs{};   // the size rule before #660: a fixed 100 us card prior, 200 us floor
+     if (const char* v = std::getenv("VGPU_HOST_GPU_STATIC"); v && *v && *v != '0') r->impl_->static_estimate = true;
+     if (const char* v = std::getenv("VGPU_HOST_GPU_START_COST"); v && *v) {   // seconds; 0: do not charge the driver start (the rule before sp43)
+@@ -2285,12 +2297,25 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+     return false;
+   }
++  // Round 12: the size policy. A small launch stays in the simulator before anything about the card is looked at (not asked of a sampled launch, nor of a verify run).
++  if (im.mode == Mode::Turbo && !forced && !im.verify && im.policy.active() &&
++      !im.policy.admits(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], static_instrs, dec.loop)) {
++    ++im.policy_kept;
++    ++im.stats.simulated;
++    if (logging()) {
++      im.last.kept = "policy: under VGPU_HOST_GPU_MIN_THREADS / VGPU_HOST_GPU_MIN_WORK";
++      std::fprintf(stderr, "host_gpu: %s stays in the simulator: policy (%llu threads, %llu instructions)\n", fn.name.c_str(),
++                   static_cast<unsigned long long>(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2]), static_cast<unsigned long long>(static_instrs));
++    }
++    return false;
++  }
+   // Turbo mode with VGPU_HOST_GPU_FIT=1 (the default): no performance rule is asked. The kernel passed the checks above and goes to the card when it fits
+   // it (below); what the simulator would have taken is not looked for, nor the size of the launch, the start cost, the sample of its first blocks or
+   // the bans of kernels the card path did not repay.
+   const bool turbo = im.mode == Mode::Turbo;
+   // Section 29: a program that has changed side often enough, at a cost, is judged by the size rules from here on (SideChanges).
+-  const bool fit_send = turbo && im.fit && !forced && !(im.side.paying() && !im.verify);
++  // (Round 12: with the policy on, its two tests stand in for the side-change rule, which hands the launch to the size rules and their samples.)
++  const bool fit_send = turbo && im.fit && !forced && (im.policy.active() || !(im.side.paying() && !im.verify));
+   if (turbo && im.fit && !forced && !fit_send && !im.side_said && logging()) {
+     im.side_said = true;
+     std::fprintf(stderr, "host_gpu: %llu changes of side moved %.1f MiB: the size rules decide from here on (section 29)\n", static_cast<unsigned long long>(im.side.changes), im.side.moved / 1048576.0);
+@@ -2338,6 +2363,17 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   e.push_bytes = push_bytes;
+   e.pull_bytes = im.resident ? 0 : total;   // write-through: an upper bound, only what changed is written back, but the card's copy is read in full
+   if (const auto it = im.card_kernel_s.find(fn.name); it != im.card_kernel_s.end()) e.card_kernel_s = it->second;
++  // Round 12, the policy's second test: the bytes this launch would push against the simulator's lower-bound time (policy_pays, vgpu/host_gpu.hpp).
++  if (fit_send && !im.verify && im.policy.active() && im.policy.cost &&
++      !policy_pays(blocks, cfg.block[0] * cfg.block[1] * cfg.block[2], static_instrs, push_bytes, im.start_sh != nullptr, im.costs)) {
++    ++im.policy_cost_kept;
++    ++im.stats.simulated;
++    if (logging()) {
++      im.last.kept = "policy: the bytes to move cost more than the simulator's time";
++      std::fprintf(stderr, "host_gpu: %s stays in the simulator: policy (%.1f MiB to push, %llu instructions)\n", fn.name.c_str(), push_bytes / 1048576.0, static_cast<unsigned long long>(static_instrs));
++    }
++    return false;
++  }
+   if (!forced && !im.verify && !fit_send && im.banned.count(fn.name)) {
+     ++im.stats.refused_size;
+     ++im.stats.simulated;
+diff --git a/tests/unit/test_turbo_offload_policy.cpp b/tests/unit/test_turbo_offload_policy.cpp
+new file mode 100644
+index 0000000..6271c31
+--- /dev/null
++++ b/tests/unit/test_turbo_offload_policy.cpp
+@@ -0,0 +1,78 @@
++// Round 12: the offload policy's rules (include/vgpu/host_gpu.hpp OffloadPolicy, policy_pays, parse_policy_count). No driver, no device.
++#include <cstdint>
++
++#include "vgpu/host_gpu.hpp"
++#include "vtest.hpp"
++
++using namespace vgpu::hostgpu;
++
++namespace {
++OffloadPolicy make(uint64_t threads, uint64_t work) {
++  OffloadPolicy p;
++  p.min_threads = threads;
++  p.min_work = work;
++  return p;
++}
++}  // namespace
++
++VTEST(policy_defaults_to_off_in_the_engine) {
++  const OffloadPolicy p;
++  VCHECK(p.min_threads == 0 && p.min_work == 0 && !p.active());
++  VCHECK(p.admits(1, 1, false));
++  VCHECK(p.admits(0, 0, true));
++}
++
++VTEST(policy_threads_route) {
++  const OffloadPolicy p = make(4096, 0);
++  VCHECK(p.active());
++  VCHECK(!p.admits(4095, 1000000, true));   // no work route: a narrow launch stays however long its code is
++  VCHECK(p.admits(4096, 1, false));
++  VCHECK(p.admits(1ull << 40, 1, false));
++}
++
++VTEST(policy_work_route_counts_loops_more) {
++  const OffloadPolicy p = make(0, 1000000);
++  VCHECK(p.admits(1024, 999, false));                // 1,022,976 >= 1,000,000
++  VCHECK(!p.admits(999, 1000, false));               // 999,000 < 1,000,000
++  VCHECK(p.admits(1000, 1000, false));               // exactly the floor
++  VCHECK(p.admits(1000, 125, true));                 // a loop counts kPolicyLoopFactor times: 1000 * 125 * 8
++  VCHECK(!p.admits(1000, 124, true));
++  VCHECK(!p.admits(10, 0, false));                   // no counted instructions: taken for one
++  VCHECK(p.admits(UINT64_MAX / 2, 1ull << 40, true));   // no overflow
++}
++
++VTEST(policy_either_route_admits) {
++  const OffloadPolicy p = make(256, 100000);
++  VCHECK(p.admits(256, 1, false));            // wide enough
++  VCHECK(p.admits(100, 1000, false));         // narrow but long: 100,000
++  VCHECK(!p.admits(255, 392, false));         // 99,960
++  VCHECK(!p.admits(10, 100, false));
++}
++
++VTEST(policy_counts_parse_digits_only) {
++  uint64_t v = 7;
++  VCHECK(parse_policy_count("0", &v) && v == 0);
++  VCHECK(parse_policy_count("65536", &v) && v == 65536);
++  VCHECK(parse_policy_count("18446744073709551615", &v) && v == UINT64_MAX);
++  v = 5;
++  VCHECK(!parse_policy_count("", &v) && v == 5);
++  VCHECK(!parse_policy_count(nullptr, &v) && v == 5);
++  VCHECK(!parse_policy_count("12k", &v) && v == 5);
++  VCHECK(!parse_policy_count("-1", &v) && v == 5);
++  VCHECK(!parse_policy_count("18446744073709551616", &v) && v == 5);
++}
++
++VTEST(policy_pays_weighs_the_bytes_against_the_simulators_time) {
++  const Costs c = Costs::short_launches();
++  VCHECK(!policy_pays(4, 128, 100, 0, true, c));                 // 16 us of simulator time: under the floor whatever else
++  VCHECK(policy_pays(65536, 256, 500, 0, true, c));              // 2.6 s of simulator time, nothing to push
++  VCHECK(policy_pays(65536, 256, 500, 1ull << 30, true, c));     // 1 GiB each way is about 0.2 s: still pays
++  VCHECK(!policy_pays(65536, 256, 500, 20ull << 30, true, c));   // 20 GiB each way: 3.9 s, more than half of 2.6 s
++  // The driver start counts until it is up.
++  VCHECK(policy_pays(2048, 256, 100, 0, true, c));               // 16 ms of simulator time, over the floor and over 2 x the card path
++  VCHECK(!policy_pays(2048, 256, 100, 0, false, c));             // ... but not while the card has to be started first (0.25 s)
++  // A launch that pushes much for little code stays (the round 11 decode: a few hundred MiB for kernels of a few ms).
++  VCHECK(!policy_pays(320, 512, 272, 248ull << 20, true, c));    // 14 ms of simulator time against about 48 ms of copies
++}
++
++VTEST_MAIN

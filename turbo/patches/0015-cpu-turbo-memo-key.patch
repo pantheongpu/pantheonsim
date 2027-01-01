@@ -1,0 +1,56 @@
+--- a/include/vgpu/runtime/memo.hpp
++++ b/include/vgpu/runtime/memo.hpp
+@@ -149,6 +149,9 @@
+   Hash128 memory_hash() const;
+   // Drops everything held in memory (not on disk): a test's way of asking whether the disk alone serves.
+   void drop_memory_store();
++  // The part of a launch's key that comes from the environment now (every VGPU_ variable that can change a result), and from CPU turbo as this
++  // process latched it at start. Public for tests/unit/test_turbo_core.cpp.
++  static Hash128 env_key();
+ 
+  private:
+   struct PageCache {
+--- a/src/runtime/memo.cpp
++++ b/src/runtime/memo.cpp
+@@ -24,6 +24,7 @@
+ #include "vgpu/profiling.hpp"
+ #include "vgpu/ptx/ast.hpp"
+ #include "vgpu/sass/exec.hpp"
++#include "vgpu/simd/turbo.hpp"
+ 
+ extern char** environ;
+ 
+@@ -530,11 +531,7 @@
+ // Every VGPU_ variable but the ones that cannot change what a kernel computes (where output goes, what is printed, the thread
+ // count, which is in the key as one fact: blocks in order or not). A variable that does change results (VGPU_PTX_CONTRACT, the
+ // profile, VGPU_DARK_FILL, ...) is in by not being out. Worked out again only when the environment's entries have moved.
+-Hash128 DeviceMemo::env_hash() {
+-  uint64_t sig = 0, n = 0;
+-  for (char** e = environ; e && *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
+-  std::lock_guard<std::mutex> g(mu_);
+-  if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
++Hash128 DeviceMemo::env_key() {
+   static const char* const ignore[] = {"VGPU_MEMO",      "VGPU_COUNTERS", "VGPU_KERNEL_DIGEST", "VGPU_QUIET",    "VGPU_THREADS",
+                                        "VGPU_TELEMETRY", "VGPU_SESSION",  "VGPU_STATE_DIR",     "VGPU_SASS_LOG", "VGPU_SASS_CACHE",
+                                        "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_HOST_GPU_LOG", "VGPU_REGISTERS_DIR"};
+@@ -549,7 +546,19 @@
+   std::sort(vars.begin(), vars.end());
+   Hasher h(0x656e7673);
+   for (const std::string& v : vars) h.str(v.c_str());
+-  env_hash_ = h.done();
++  // CPU turbo (turbo/files/include/vgpu/simd/turbo.hpp) is decided once, when the kernel table is chosen, and the variables above are read again at
++  // every launch: a process that started in turbo and then changed VGPU_ENTERPRISE_MODE still computes with the turbo kernels, and must not store
++  // under the key of a simple run. Nothing is added when turbo is off, so a simple run's key is the public engine's.
++  if (vgpu::simd::turbo::cpu_turbo_enabled()) h.str("cpu-turbo");
++  return h.done();
++}
++
++Hash128 DeviceMemo::env_hash() {
++  uint64_t sig = 0, n = 0;
++  for (char** e = environ; e && *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
++  std::lock_guard<std::mutex> g(mu_);
++  if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
++  env_hash_ = env_key();
+   env_n_ = n;
+   env_sig_ = sig;
+   env_valid_ = true;

@@ -1,0 +1,64 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -96,6 +96,7 @@
+ #include "vgpu/host_gpu_r34_safewarm.hpp"   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM)
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
+ #include "vgpu/host_gpu_r35_secondrun.hpp"   // (round 35 part F, patch 0150: SECONDRUN only on a card that finalizes, sm_100+)
++#include "vgpu/host_gpu_r36_afterrun.hpp"   // (round 36 part Q, patch 0152: VGPU_HOST_GPU_AFTERRUN)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF)
+ #include "vgpu/host_gpu_r34_copyov.hpp"   // (round 34 part U, patch 0141: VGPU_HOST_GPU_PULLPIPE, VGPU_HOST_GPU_PUSHFILL)
+ #include "vgpu/host_gpu_r34_graphbound.hpp"   // (round 34 part V, patch 0142: VGPU_HOST_GPU_GRAPHBOUND)
+@@ -1071,6 +1072,7 @@
+ #include "host_gpu_r29_ergo2_members.inc"  // (round 29 part D, patch 0094, docs/ergo2-r29.md)
+ #include "host_gpu_r30_launch_members.inc"  // (round 30 part A, patch 0100, docs/launch-r30.md)
+ #include "host_gpu_r29_multi3_members.inc"  // (round 29 part G, patch 0111, docs/multi3-r29.md)
++#include "host_gpu_r36_afterrun_members.inc"  // (round 36 part Q, patch 0152, docs/coldstart-r36.md)
+ #include "host_gpu_r34_coldstart_members.inc"  // (round 34 part S, patch 0139, docs/coldstart-r34.md)
+ #include "host_gpu_r32_allback_members.inc"  // (round 32 part C, patch 0119, docs/allback-r32.md)
+ #include "host_gpu_r33_allback1_members.inc"  // (round 33 part E, patch 0124, docs/allback1-r33.md)
+@@ -1243,7 +1245,7 @@
+     if (r34sr_state == 0) {
+       // (round 35 part F, patch 0150, vgpu/host_gpu_r35_secondrun.hpp: below sm_100 the driver finalizes nothing, so nothing is noted and no
+       // helper starts; the card not read yet: ask again later; VGPU_HOST_GPU_SECONDRUN=all: any card)
+-      if (mode == Mode::Turbo && r34sr::on() && !r35sr::any_card()) {
++      if (mode == Mode::Turbo && r36ar::secondrun_on() && !r35sr::any_card()) {
+         const r35sr::Card c = r35sr::card_finalizes(host_known, host_sm);
+         if (c == r35sr::Card::kWait) return false;
+         if (c == r35sr::Card::kNo) return r34sr_state = -1, false;
+@@ -1251,7 +1253,7 @@
+       r34sr_state = -1;
+       const std::string h = history_dir(), cache = h + "/cuda-cache";
+       const char* cp = std::getenv("CUDA_CACHE_PATH");
+-      if (mode == Mode::Turbo && r34sr::on() && !h.empty() && g_cache_slot.planted() && cp && cache == cp && !std::getenv("CUDA_CACHE_DISABLE")) {
++      if (mode == Mode::Turbo && r36ar::secondrun_on() && !h.empty() && g_cache_slot.planted() && cp && cache == cp && !std::getenv("CUDA_CACHE_DISABLE")) {
+         r34sr_state = 1;
+         r34sr_dir = h + "/secondrun";
+       }
+@@ -2804,6 +2806,7 @@
+         if (!g_other_impls.empty()) print_card_line(g_summary_impl);   // (with several devices the first has a line of its own too, so that the lines add up to the process)
+         for (Runtime::Impl* im : g_other_impls) print_card_line(im);
+         g_summary_impl->hist_commit();
++        Runtime::Impl::r36ar_finish(g_all_impls);   // (round 36 part Q, patch 0152: the shapes COLDSTART's helpers left, before SECONDRUN's step)
+         {   // (round 34 part F, patch 0132: every device's noted images to one queue, one helper; after the summary, so its lines are the run's)
+           Runtime::Impl* first = nullptr;
+           for (Runtime::Impl* im : g_all_impls)
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -349,6 +349,7 @@
+     lib_warm_stop.store(true);
+     {
+       std::lock_guard<std::mutex> q(lib_warm_qmu);
++      r36ar_take_queue();   // (round 36 part Q, patch 0152)
+       lib_warm_live -= static_cast<int>(lib_warm_q.size());
+       lib_warm_q.clear();
+     }
+@@ -475,6 +476,7 @@
+         });
+       }
+     }
++    if (ok) r36ar_warmed(gemms, math);   // (round 36 part Q, patch 0152: a run COLDSTART left to itself marks what it finalized)
+     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+     if (r34_held) {   // (round 34 part D, patch 0130: read by await_start after the start is done)
+       r34sw_held.push_back(R34Held{shape, ok, sec});

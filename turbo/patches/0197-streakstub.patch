@@ -1,0 +1,30 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index b04705a..41a2c86 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -439,15 +439,23 @@ for arg in streak streakread; do
+   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" "$arg" > "$work/off_$arg.out" 2> "$work/off_$arg.err" || { echo "FAIL: the $arg run with the mode off failed"; exit 1; }
+   grep -q '^bumps 8 to 8, ' "$work/off_$arg.out" || { echo "FAIL: $arg with the mode off: $(cat "$work/off_$arg.out")"; fails=1; }
+ done
++# On a busy host two measured times can take `bump` out of the streak rule's hands: both of its first two launches took 40 us or more (4 to 14 is usual), and the size
++# rule of #660 sends it; or a card launch of it took milliseconds (0.014 ms is usual), and the rule keeps the next ones or a ban ends its offloading. The log names
++# each, and only such a run is made again (0.2 to 0.6% of 480 runs beside 7 others: docs/cardmem-120-r37.md).
++str_busy() { awk '/bump/ && /offloading it ends/ {b = 1} /bump/ && match($0, /sim estimate [0-9.]+/) && substr($0, RSTART + 13, RLENGTH - 13) + 0 >= 0.040 {b = 1} /bump/ && match($0, /total [0-9.]+ ms/) && substr($0, RSTART + 6, RLENGTH - 9) + 0 >= 0.5 {b = 1} END {exit !b}' "$work/$1.err"; }
+ for m in exact turbo; do
+-  run "str_$m" streak VGPU_HOST_GPU=$m "${str[@]}" || { echo "FAIL: the $m run of streak failed"; tail -5 "$work/str_$m.err"; fails=1; }
++  for st_try in 1 2 3 4 5; do
++    run "str_$m" streak VGPU_HOST_GPU=$m "${str[@]}" || { echo "FAIL: the $m run of streak failed"; tail -5 "$work/str_$m.err"; fails=1; }
++    str_busy "str_$m" || break
++  done
+   grep -q '^bumps 2 to 2, ' "$work/str_$m.out" || { echo "FAIL: $m: the bumps after the first two did not follow scramble to the card: $(cat "$work/str_$m.out"); $(grep -m3 'bump' "$work/str_$m.err")"; fails=1; }
+   read -r st_n st_rule <<< "$(streak_of "str_$m")"
+   [[ "${st_n:-x} ${st_rule:-x}" == "6 1" ]] || { echo "FAIL: $m: host_gpu_streak says ${st_n:-nothing} sent (rule ${st_rule:-?}), not 6: $(grep '^host_gpu_streak' "$work/str_$m.err")"; fails=1; }
+   n="$(grep -c 'bump.*: sent because the card holds the memory' "$work/str_$m.err")"
+   (( n == 6 )) || { echo "FAIL: $m: expected 6 lines saying why bump was sent, got $n"; fails=1; }
+ done
+-run str_off streak VGPU_HOST_GPU=exact VGPU_HOST_GPU_STREAK=0 "${str[@]}" || { echo "FAIL: the run of streak with VGPU_HOST_GPU_STREAK=0 failed"; fails=1; }
++# (VGPU_HOST_GPU_SHORT=0, as step 26: with the rule of #660 a busy host sends `bump` by its size)
++run str_off streak VGPU_HOST_GPU=exact VGPU_HOST_GPU_SHORT=0 VGPU_HOST_GPU_STREAK=0 "${str[@]}" || { echo "FAIL: the run of streak with VGPU_HOST_GPU_STREAK=0 failed"; fails=1; }
+ grep -q '^bumps 8 to 8, ' "$work/str_off.out" || { echo "FAIL: with VGPU_HOST_GPU_STREAK=0 a bump went to the card: $(cat "$work/str_off.out")"; fails=1; }
+ [[ "$(streak_of str_off)" == "0 0" ]] || { echo "FAIL: with VGPU_HOST_GPU_STREAK=0: $(grep '^host_gpu_streak' "$work/str_off.err")"; fails=1; }
+ diff -q "$work/off_streak.out" "$work/str_off.out" > /dev/null && { echo "FAIL: scramble did not go to the card in the streak runs (the hash is the simulator's)"; fails=1; }

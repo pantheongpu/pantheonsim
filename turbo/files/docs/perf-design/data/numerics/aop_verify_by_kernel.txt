@@ -1,0 +1,7 @@
+aop _Z21generate_paths_kernelILi256E9PayoffPutEviiT0_ddddPKdPd               launches   1 with_difference   0 words_different      0
+aop _Z18prepare_svd_kernelILi256E9PayoffPutEviiT0_PKdPiPd                    launches   1 with_difference   1 words_different   1057
+aop _Z27compute_partial_beta_kernelILi128E9PayoffPutEviT0_PKdS3_S3_PKiPd     launches  99 with_difference  99 words_different  31032
+aop _Z25compute_final_beta_kernelILi128EEvPKiPd                              launches  99 with_difference  98 words_different    255
+aop _Z22update_cashflow_kernelILi128E9PayoffPutEviT0_dPKdS3_PKiPd            launches  99 with_difference   0 words_different      0
+aop _Z27compute_partial_sums_kernelILi128EEviPKdPd                           launches   1 with_difference   1 words_different    201
+aop _Z24compute_final_sum_kernelILi128EEviidPd                               launches   1 with_difference   0 words_different      0

@@ -1,0 +1,183 @@
+diff --git a/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c b/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
+index 1694548..6f92326 100644
+--- a/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
++++ b/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
+@@ -1,7 +1,9 @@
+ /* Round 28 part Q (patch 0073, docs/libs2-r28.md): stand-in card libraries for run_host_gpu_r28_libs2_stub.sh. One source, built three times: as
+  * libcublasLt.so.13 and libcublas.so.13 (the entry points patch 0061's loader asks for, which do nothing) and as libcufft.so.12, whose "transform" is
+  * out[i] = in[i] + 1 over the floats of the plan, computed in the stand-in driver's card memory (STUB_KEEP_MEMORY=1) through the driver's own copies. So a
+- * program's output shows which side computed a transform, with no card. STUB_LIBS2_PLAN_FAIL=<status>: the plan is refused with that status. */
++ * program's output shows which side computed a transform, with no card. STUB_LIBS2_PLAN_FAIL=<status>: the plan is refused with that status.
++ * STUB_LIBS2_EXEC_FAIL=<status> (round 28 part W, patch 0079): the transform writes its output and then fails with that status, as a library that
++ * gives up part of the way through a call; STUB_LIBS2_EXEC_FAIL_FROM=<n>: only from the n-th transform of the process on (counted from 1). */
+ #define _GNU_SOURCE
+ #include <dlfcn.h>
+ #include <stdint.h>
+@@ -58,6 +60,13 @@ int cufftXtExec(int plan, void* in, void* out, int direction) {
+   for (long long i = 0; i < g_plans[plan].floats; ++i) v[i] += 1.0f;
+   const int r = g_htod((uint64_t)(uintptr_t)out, v, bytes);
+   free(v);
++  {
++    static int calls;
++    const char* f = getenv("STUB_LIBS2_EXEC_FAIL");
++    const char* from = getenv("STUB_LIBS2_EXEC_FAIL_FROM");
++    ++calls;
++    if (f && *f && calls >= (from && *from ? atoi(from) : 1)) return atoi(f);
++  }
+   return r ? 11 : 0;
+ }
+ int cufftDestroy(int plan) { (void)plan; return 0; }
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 4d863ca..caadde6 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -52,6 +52,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_all.hpp"   // (round 26 part C)
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r28_libs2.hpp"   // (round 28 part Q)
++#include "vgpu/host_gpu_r28_settle.hpp"   // (round 28 part W)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+@@ -986,6 +987,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_fusion_members.inc"  // (round 28 part T, patch 0076, docs/fusion-r28.md)
+ #include "host_gpu_r28_passthru_members.inc"  // (round 28 part U, patch 0077, docs/passthru-r28.md)
+ #include "host_gpu_r28_fold_members.inc"  // (round 28 fold, docs/fold-r28.md: where 0076 and 0077 meet)
++#include "host_gpu_r28_settle_members.inc"  // (round 28 part W, patch 0079, docs/settle-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2277,6 +2279,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28passthru_summary();   // (round 28 part U)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
++    if (turbo) im->r28settle_summary();   // (round 28 part W)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index db7452a..31763e6 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -13,7 +13,8 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+     ++im.lks.small;
+     return -1;
+   }
+-  return im.lib_call(mem, c);
++  im.r28settle_begin();   // (round 28 part W, patch 0079)
++  return im.r28settle_exit(mem, c.regions, im.lib_call(mem, c));
+ }
+ 
+ void Runtime::lib_done(MemoryManager& mem, int code, int path, int64_t rows, double work, double seconds) {
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index d7f36c5..c4828f2 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -461,8 +461,7 @@
+     if (const char* blocker = mem.card_blocker(vmm)) return refuse(blocker);
+     const LayoutCache& lay = synced_layout(mem, vmm);
+     if (mem.card_resident_count().load(std::memory_order_relaxed) > 0) {   // (as card_gemm: what the card alone holds comes back first)
+-      settle();
+-      reset_for_simulator();
++      r28settle_enter(mem, c.regions, libs.verify, kind ? "cuBLASLt" : "cuBLAS");   // (round 28 part W, patch 0079: `settle(); reset_for_simulator();` unless VGPU_HOST_GPU_SETTLE2=1)
+     }
+     struct Span {
+       Res* a;
+@@ -483,7 +482,7 @@
+       if (!s.r->read) continue;
+       settle_span(*s.a, *s.k, s.first, s.last);
+       for (uint64_t ch = s.first; ch <= s.last; ++ch) {
+-        if (s.k->state[ch] == Keep::kKept) continue;
++        if (r28settle_held(*s.a, *s.k, ch)) continue;   // (round 28 part W: `state == Keep::kKept` unless the call is settled by its operands)
+         (s.k->state[ch] == Keep::kNever ? push_first : push_again) += chunk_len(*s.a, ch);
+       }
+     }
+@@ -563,7 +562,7 @@
+       if (!s.r->read) continue;
+       need.clear();
+       for (uint64_t ch = s.first; ch <= s.last; ++ch)
+-        if (s.k->state[ch] != Keep::kKept) need.push_back(ch);
++        if (!r28settle_held(*s.a, *s.k, ch)) need.push_back(ch);   // (round 28 part W)
+       for (const auto& [first, count] : chunk_runs(need)) {
+         ptr_buf.resize(count);
+         const int pk = mem.card_chunk_ptrs(s.a->base, first, count, ptr_buf.data());
+@@ -584,6 +583,7 @@
+       }
+     }
+     if (!push_finish()) return broken("copying to the card failed");
++    if (!r28settle_pre_run(mem, c.regions)) return broken("copying to the card failed");   // (round 28 part W: nothing unless the call is settled by its operands)
+     lks.pushed += static_cast<double>(pushed);
+     const auto k0 = std::chrono::steady_clock::now();
+     const int st = lib_run(c);
+@@ -610,7 +610,7 @@
+     pend = LibPending{};
+     std::vector<uint8_t>& buf = pull_buf;
+     for (Span& s : spans) {
+-      if (!s.r->write) continue;
++      if (!s.r->write || r28settle_stays(mem, *s.a, s.first, s.last, s.r->span(), &pull)) continue;   // (round 28 part W: a result that stays on the card)
+       const uint64_t span = s.r->span();
+       std::vector<uint8_t>& out = libs.verify ? pend.bytes.emplace_back() : buf;
+       out.resize(span);
+diff --git a/src/runtime/host_gpu_r28_libs2.inc b/src/runtime/host_gpu_r28_libs2.inc
+index 304f90e..cd303aa 100644
+--- a/src/runtime/host_gpu_r28_libs2.inc
++++ b/src/runtime/host_gpu_r28_libs2.inc
+@@ -11,7 +11,8 @@ int Runtime::lib2_call(MemoryManager& mem, const Lib2Call& c) {
+     ++im.r28libs2_small;
+     return -1;
+   }
+-  return im.r28libs2_call(mem, c);
++  im.r28settle_begin();   // (round 28 part W, patch 0079)
++  return im.r28settle_exit(mem, c.regions, im.r28libs2_call(mem, c));
+ }
+ 
+ void Runtime::lib2_done(MemoryManager& mem, int code, int family, int64_t rows, double work, double seconds) {
+diff --git a/src/runtime/host_gpu_r28_libs2_members.inc b/src/runtime/host_gpu_r28_libs2_members.inc
+index 568f547..3a720f6 100644
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -414,8 +414,7 @@
+     if (const char* blocker = mem.card_blocker(vmm)) return refuse(blocker);
+     const LayoutCache& lay = synced_layout(mem, vmm);
+     if (mem.card_resident_count().load(std::memory_order_relaxed) > 0) {   // (as lib_call: what the card alone holds comes back first)
+-      settle();
+-      reset_for_simulator();
++      r28settle_enter(mem, c.regions, r28libs2_sw.verify, lib2_family_name(fam));   // (round 28 part W, patch 0079: `settle(); reset_for_simulator();` unless VGPU_HOST_GPU_SETTLE2=1)
+     }
+     struct Span {
+       Res* a;
+@@ -436,7 +435,7 @@
+       if (!s.r->read) continue;
+       settle_span(*s.a, *s.k, s.first, s.last);
+       for (uint64_t ch = s.first; ch <= s.last; ++ch) {
+-        if (s.k->state[ch] == Keep::kKept) continue;
++        if (r28settle_held(*s.a, *s.k, ch)) continue;   // (round 28 part W: `state == Keep::kKept` unless the call is settled by its operands)
+         (s.k->state[ch] == Keep::kNever ? push_first : push_again) += chunk_len(*s.a, ch);
+       }
+     }
+@@ -479,7 +478,7 @@
+       if (!s.r->read) continue;
+       need.clear();
+       for (uint64_t ch = s.first; ch <= s.last; ++ch)
+-        if (s.k->state[ch] != Keep::kKept) need.push_back(ch);
++        if (!r28settle_held(*s.a, *s.k, ch)) need.push_back(ch);   // (round 28 part W)
+       for (const auto& [first, count] : chunk_runs(need)) {
+         ptr_buf.resize(count);
+         const int pk = mem.card_chunk_ptrs(s.a->base, first, count, ptr_buf.data());
+@@ -500,6 +499,7 @@
+       }
+     }
+     if (!push_finish()) return broken("copying to the card failed");
++    if (!r28settle_pre_run(mem, c.regions)) return broken("copying to the card failed");   // (round 28 part W: nothing unless the call is settled by its operands)
+     ks2.pushed += static_cast<double>(pushed);
+     const auto k0 = std::chrono::steady_clock::now();
+     bool fresh = false;
+@@ -527,7 +527,7 @@
+     pend = LibPending{};
+     std::vector<uint8_t>& buf = pull_buf;
+     for (Span& s : spans) {
+-      if (!s.r->write) continue;
++      if (!s.r->write || r28settle_stays(mem, *s.a, s.first, s.last, s.r->span(), &pull)) continue;   // (round 28 part W: a result that stays on the card)
+       const uint64_t span = s.r->span();
+       std::vector<uint8_t>& out = r28libs2_sw.verify ? pend.bytes.emplace_back() : buf;
+       out.resize(span);

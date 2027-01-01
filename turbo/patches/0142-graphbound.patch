@@ -1,0 +1,120 @@
+diff --git a/include/vgpu/host_gpu_r27_route.hpp b/include/vgpu/host_gpu_r27_route.hpp
+index 2b9d1f2..505fe09 100644
+--- a/include/vgpu/host_gpu_r27_route.hpp
++++ b/include/vgpu/host_gpu_r27_route.hpp
+@@ -403,6 +403,7 @@ class Router {
+   // from, so that a mix of launches does not also move every product from side to side.
+   Policy base() const { return cur_ == kMix ? mix_base_ : cur_; }
+   Policy incumbent() const { return inc_; }
++  double incumbent_unit_s() const { return inc_unit_s_; }   // (round 34 part V, patch 0142: the incumbent's running price of a unit, 0 unknown)
+   bool exploring() const { return cur_ != inc_; }
+   uint64_t units() const { return units_; }
+   uint32_t windows() const { return window_; }
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index c6dddf2..982d5c8 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -95,6 +95,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF)
+ #include "vgpu/host_gpu_r34_copyov.hpp"   // (round 34 part U, patch 0141: VGPU_HOST_GPU_PULLPIPE, VGPU_HOST_GPU_PUSHFILL)
++#include "vgpu/host_gpu_r34_graphbound.hpp"   // (round 34 part V, patch 0142: VGPU_HOST_GPU_GRAPHBOUND)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+index 1a82538..af34b88 100644
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -12,6 +12,12 @@
+   bool r27_kao = false;           // keeps_at_once said "keep" for the launch now asked (the launch checks were left to the simulator)
+   bool r27_log = false;           // VGPU_HOST_GPU_ROUTE_LOG
+   uint64_t r27_cpu_units = 0, r27_card_units = 0, r27_default_units = 0, r27_graph_units = 0, r27_held_libs = 0;
++  // Round 34 part V (patch 0142, vgpu/host_gpu_r34_graphbound.hpp, docs/cards-r34.md): VGPU_HOST_GPU_GRAPHBOUND, a CPU challenger's graph replay cut
++  // once it runs past ratio x the graph's incumbent price; the rest of its nodes follow the incumbent, the CPU policy is ruled out for the run.
++  r34gb::Config r34gb_c;
++  bool r34gb_armed = false, r34gb_handed = false;
++  double r34gb_t0 = 0, r34gb_ref = 0, r34gb_cut_s = 0;
++  uint64_t r34gb_arms = 0, r34gb_cuts = 0;
+   std::chrono::steady_clock::time_point r27_t0 = std::chrono::steady_clock::now();
+   double r27_now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - r27_t0).count(); }
+ 
+@@ -138,6 +144,7 @@
+       for (auto& [b, a] : res) bytes += to == r27::kCard ? a.size - card_only_len(a) : card_only_len(a);
+       return static_cast<double>(bytes) / (pull_gbs * 1e9);
+     };
++    r34gb_c = r34gb::config([](const char* n) -> const char* { return std::getenv(n); });   // (round 34 part V, patch 0142)
+     const char* lg = std::getenv("VGPU_HOST_GPU_ROUTE_LOG");
+     r27_log = lg && *lg && !(lg[0] == '0' && !lg[1]);
+     r28route2_init(setting);   // (round 28 part V: its record and plan replace 0067's learn and on_signature)
+@@ -165,6 +172,17 @@
+     r27::Policy p;
+     if (r27_in_graph) {
+       p = r27_graph_route;
++      if (r34gb_armed && p == r27::kCpu) {   // (round 34 part V, patch 0142: a CPU challenger's replay past its bound goes back to the incumbent)
++        const double now = r27_now();
++        if (r34gb::over(r34gb_c, r34gb_t0, now, r34gb_ref)) {
++          r27->rule_out(r27::kCpu);
++          r27_graph_route = p = r27->incumbent() == r27::kMix ? r27::kDefault : r27->incumbent();
++          r34gb_armed = false;
++          r34gb_handed = true;
++          ++r34gb_cuts;
++          r34gb_cut_s += now - r34gb_t0;
++        }
++      }
+     } else {
+       uint64_t arg_bytes = 0;
+       for (const auto& a : args) arg_bytes += a.size();
+@@ -188,6 +206,7 @@
+     }
+     r27_kao = false;
+     r27_apply(p);
++    if (r34gb_handed) r27_cpu_work = false;   // (round 34 part V, patch 0142: the cut replay's products follow its nodes, not the CPU window)
+     if (p != r27::kCpu) return false;
+     ++stats.simulated;
+     if (logging()) last.kept = "route: the CPU side is cheaper (docs/route-r27.md)";
+@@ -206,6 +225,7 @@
+   bool r27_graph_begin(const void* exec) {
+     if (r32allback_host) return false;   // (round 32 part C: the CPU side runs it node by node)
+     if (!r27 || dead) return true;
++    r34gb_armed = r34gb_handed = false;
+     const double r28_now = r27_now();
+     r27::Policy p = r27->begin(r27::graph_key(exec), r28_now, false, false);
+     if (r28route2) {
+@@ -221,13 +241,25 @@
+     r27_graph_route = p;
+     r27_apply(p);
+     r27_in_graph = true;   // (until learn_end, if it runs node by node; a card replay clears it below)
++    // (round 34 part V, patch 0142) A CPU challenger's window runs this replay node by node: watched against the graph's incumbent price.
++    if (r34gb_c.on && r28route2 && p == r27::kCpu && r27->exploring() && r27->incumbent() != r27::kCpu) {
++      const r27::KeyStat* k = r27->find(r27::graph_key(exec));
++      r34gb_ref = k && k->has(r27->incumbent()) ? k->mean(r27->incumbent()) : r27->incumbent_unit_s();
++      r34gb_t0 = r28_now;
++      r34gb_armed = true;
++      ++r34gb_arms;
++    }
+     return p != r27::kCpu;
+   }
+   void r27_graph_card() {   // the card ran the replay as one graph launch
+     r27_in_graph = false;
++    r34gb_armed = r34gb_handed = false;
+     r27_sent();
+   }
+-  void r27_graph_end() { r27_in_graph = false; }
++  void r27_graph_end() {
++    r27_in_graph = false;
++    r34gb_armed = r34gb_handed = false;   // (round 34 part V, patch 0142)
++  }
+ 
+   // The cuBLAS products while the card holds the memory under the card-first policy (VGPU_HOST_GPU_ALL or the router's kCard): 0061's library call pulled the
+   // whole live memory back before each call (lib_call's reset_for_simulator), 0.13 tok/s on mini-Ergo h1024 decode on the L4 against 15.98 without the
+@@ -261,6 +293,9 @@
+     std::fprintf(stderr, "host_gpu_route_table: on=%d learned=%d runs=%u gate=%s gate_us=%.2f sig_unit_ms=%.3f saves=%llu key=%016llx late_key=%d\n", r27_table_on ? 1 : 0,
+                  r.has_learned() ? 1 : 0, r.record().runs, r27::policy_name(static_cast<r27::Policy>(r.gate_policy())), r.gate_seconds() * 1e6,
+                  r.signature_unit_s() * 1e3, ull(r27_saves), ull(r27_sig), r27_late_key ? 1 : 0);
++    if (r34gb_c.on || r34gb_arms)   // (round 34 part V, patch 0142)
++      std::fprintf(stderr, "host_gpu_graphbound: on=%d ratio=%.2f floor_s=%.3f armed=%llu cut=%llu cut_after_s=%.6f\n", r34gb_c.on ? 1 : 0, r34gb_c.ratio, r34gb_c.floor_s,
++                   ull(r34gb_arms), ull(r34gb_cuts), r34gb_cut_s);
+     if (r.config().gate_bound) std::fprintf(stderr, "host_gpu_route_gatebound: on=1 cut=%d gate=%s\n", r.gate_cut() ? 1 : 0, r27::policy_name(r.gate_policy()));   // (round 29 part A)
+     r28route2_summary();
+     if (!r27_log) return;

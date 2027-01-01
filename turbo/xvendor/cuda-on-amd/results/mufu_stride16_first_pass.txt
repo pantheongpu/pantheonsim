@@ -1,0 +1,76 @@
+== rcp_ftz
+A10G nvrc=0
+AMD amdrc=0 t=1.211763036
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== rcp
+A10G nvrc=0
+AMD amdrc=0 t=.374171859
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== rsq_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.410820007
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== rsq
+A10G nvrc=0
+AMD amdrc=0 t=.766634376
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== sqrt_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.401943754
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== sqrt
+A10G nvrc=0
+AMD amdrc=0 t=.748630388
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== ex2_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.460403051
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== ex2
+A10G nvrc=0
+AMD amdrc=0 t=.785771950
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== lg2_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.410835487
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== lg2
+A10G nvrc=0
+AMD amdrc=0 t=.925051025
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== sin
+A10G nvrc=0
+AMD amdrc=0 t=.422203625
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== cos
+A10G nvrc=0
+AMD amdrc=0 t=.434379777
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== tanh
+A10G nvrc=0
+AMD amdrc=0 t=.413400527
+stride=16 threads=262144 (inputs=268435456) mismatching threads=0 first=[]
+== div_apx_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.222806922
+stride=16 threads=262144 (inputs=268435456) mismatching threads=257510 first=[0, 16, 32, 48, 64, 80, 96, 112]
+== div_apx
+A10G nvrc=0
+AMD amdrc=0 t=.219567490
+stride=16 threads=262144 (inputs=268435456) mismatching threads=257433 first=[0, 16, 32, 48, 64, 80, 96, 112]
+== div_full_ftz
+A10G nvrc=0
+AMD amdrc=0 t=.236883470
+stride=16 threads=262144 (inputs=268435456) mismatching threads=257510 first=[0, 16, 32, 48, 64, 80, 96, 112]
+== div_full
+A10G nvrc=0
+AMD amdrc=0 t=.238712975
+stride=16 threads=262144 (inputs=268435456) mismatching threads=257433 first=[0, 16, 32, 48, 64, 80, 96, 112]
+== rcp64
+xvendor: kernel sw_rcp64 cannot run: translator: xv_translate: launch gate: memory mnemonic(s) hipcc has not produced on this card: global_store_dwordx3
+AMD amdrc=0 t=.274970978
+stride=16 threads=262144 (inputs=268435456) mismatching threads=262144 first=[0, 16, 32, 48, 64, 80, 96, 112]
+== rsq64
+xvendor: kernel sw_rsq64 cannot run: translator: xv_translate: launch gate: memory mnemonic(s) hipcc has not produced on this card: global_store_dwordx3
+AMD amdrc=0 t=.280899481
+stride=16 threads=262144 (inputs=268435456) mismatching threads=262144 first=[0, 16, 32, 48, 64, 80, 96, 112]

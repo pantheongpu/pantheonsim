@@ -1,0 +1,31 @@
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index b7bb40c..5368206 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -23,6 +23,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ #include "vgpu/exec/worker_pool.hpp"
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/sass/block_order.hpp"
++#include "vgpu/sass/fp4_direct.hpp"
+ #include "tier.hpp"
+ #include "jit.hpp"
+ 
+@@ -2945,6 +2946,10 @@ exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec:
+     slot = Last{&m, &kernel, index};
+   }
+   const exec::DeviceFpScope fp;   // host FP traps do not reach the kernel, nor its flags the host (vgpu/exec/host_fp.hpp, #605)
++  // Enterprise turbo (round 17, vgpu/sass/fp4_direct.hpp): the MXFP4 decode kernel on the host, once the simulator's own run of the same
++  // code and shape has given the same bits. Does nothing in simple mode, and nothing for any other kernel but look at its parameter sizes.
++  fp4_direct::Attempt fp4(m, m.cubin.kernels[index], cfg, args, mem, profile);
++  if (exec::LaunchStats direct; fp4.run(&direct)) return direct;
+   Launches dl;
+   dl.mem = &mem;
+   exec::LaunchStats stats;
+@@ -2953,6 +2958,7 @@ exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec:
+     r.set_launches(&dl);
+     stats = r.run();
+   }
++  fp4.check(stats);
+   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
+     ChildRunner runner{m, cfg, mem, profile, &stats};
+     exec::devrt::complete_children(dl, mem, runner);

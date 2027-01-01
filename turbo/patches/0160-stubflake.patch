@@ -1,0 +1,295 @@
+--- a/nvidia/tests/e2e/host_gpu_fit.cu
++++ b/nvidia/tests/e2e/host_gpu_fit.cu
+@@ -115,6 +115,26 @@
+   return s;
+ }
+ 
++// (round 36 part K, patch 0160) Waits until the stand-in driver's call log (FIT_WAIT_LOG) holds the line `want`: true, or false after 60 s.
++static bool wait_for_line(const char* log, const char* want) {
++  for (int i = 0; i < 60000; ++i) {
++    if (FILE* f = std::fopen(log, "r")) {
++      char line[256];
++      bool seen = false;
++      while (!seen && std::fgets(line, sizeof line, f)) {
++        line[std::strcspn(line, "\n")] = 0;
++        seen = !std::strcmp(line, want);
++      }
++      std::fclose(f);
++      if (seen) return true;
++    }
++    const timespec t = {0, 1000000L};
++    nanosleep(&t, nullptr);
++  }
++  std::fprintf(stderr, "coldpair: no \"%s\" in %s after 60 s\n", want, log);
++  return false;
++}
++
+ int main(int argc, char** argv) {
+   const char* mode = argc > 1 ? argv[1] : "tiny";
+   const int n = 1 << 14;
+@@ -127,15 +147,22 @@
+ #endif
+     if (!std::strcmp(mode, "tiny") && std::getenv("FIT_RED")) fred<<<1, 32>>>(reinterpret_cast<float*>(d) + 4096);   // (a launch in the module with the reduction)
+     for (int i = 0; i < 3; ++i) tiny<<<1, 32>>>(d, 32);
++    // (round 36 part K) FIT_WAIT_LOG with STUB_PTX_HOLD and STUB_PTX_RELEASE: tiny's compile has begun by now, and may end only now that the launches are over
++    if (const char *log = std::getenv("FIT_WAIT_LOG"), *file = std::getenv("STUB_PTX_RELEASE"); log && file) {
++      if (!wait_for_line(log, "ptx_hold")) return 3;
++      if (FILE* f = std::fopen(file, "w")) std::fclose(f);
++    }
+ #ifndef FIT_NO_ATOM
+-  } else if (!std::strcmp(mode, "coldpair")) {   // (round 34 part B) tiny, a pause for its compile, tiny, then the atomic's kernel (a second compile) and tiny again
++  } else if (!std::strcmp(mode, "coldpair")) {   // (round 34 part B) tiny, then the atomic's kernel (a second compile) and tiny again
++    // (round 36 part K) FIT_WAIT_LOG: the program goes on when the stand-in has done what the next launch is about, not after a time: tiny's compile has
++    // ended, then the second compile has begun (STUB_PTX_HOLD=2: it lasts until a launch comes). The one worker takes the second compile only after
++    // the first is marked done, so the last launches of tiny find their kernel ready.
++    const char* log = std::getenv("FIT_WAIT_LOG");
+     tiny<<<1, 32>>>(d, 32);
+-    const char* ms = std::getenv("FIT_PAUSE_MS");
+-    const long pause = ms ? std::atol(ms) : 600;
+-    const timespec t = {pause / 1000, (pause % 1000) * 1000000L};
+-    nanosleep(&t, nullptr);
++    if (log && !wait_for_line(log, "ptx_loaded")) return 3;
+     tiny<<<1, 32>>>(d, 32);
+     fatom<<<1, 32>>>(reinterpret_cast<float*>(d) + 4096);
++    if (log && !wait_for_line(log, "ptx_hold")) return 3;
+     for (int i = 0; i < 2; ++i) tiny<<<1, 32>>>(d, 32);
+ #endif
+   } else if (!std::strcmp(mode, "wide")) {
+--- a/nvidia/tests/e2e/host_gpu_lazy.cu
++++ b/nvidia/tests/e2e/host_gpu_lazy.cu
+@@ -35,6 +35,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
+ #include <vector>
+ 
+ __global__ void scramble(uint32_t* d, int n, int rounds) {
+@@ -158,7 +159,9 @@
+   std::vector<unsigned char> back(n * 4);
+   std::vector<uint32_t> cnt(32);
+   for (int launch = 0; launch < 8; ++launch) {
+-    scramble<<<n / 256, 256>>>(static_cast<uint32_t*>(d), n, 64);
++    // (4 rounds: a first launch of 0.25 s or more gives the kernel an estimate by itself, kOneSampleMinSeconds, and another launch then stays; 64 rounds took
++    // 0.1 to 0.2 s on an idle machine and more on a busy one. docs/stubflake-r36.md)
++    scramble<<<n / 256, 256>>>(static_cast<uint32_t*>(d), n, 4);
+     if (read_between) {
+       cudaMemcpy(back.data(), d, n * 4, cudaMemcpyDeviceToHost);
+       cudaMemcpy(cnt.data(), c, 32 * 4, cudaMemcpyDeviceToHost);
+@@ -277,10 +280,12 @@
+   cudaMalloc(&d, n * 4);
+   cudaMemset(d, 1, n * 4);
+   const auto t0 = std::chrono::steady_clock::now();
++  const std::clock_t c0 = std::clock();
+   if (launch && stepped) scrambles<<<blocks, 256>>>(static_cast<uint32_t*>(d), n, rounds, 1);
+   else if (launch) scramble<<<blocks, 256>>>(static_cast<uint32_t*>(d), n, rounds);
+   cudaDeviceSynchronize();
+   std::fprintf(stderr, "first_launch_ms=%.0f\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
++  std::fprintf(stderr, "first_launch_cpu_ms=%.0f\n", 1e3 * static_cast<double>(std::clock() - c0) / CLOCKS_PER_SEC);   // (all threads' processor time)
+   std::vector<unsigned char> back(n * 4);
+   cudaMemcpy(back.data(), d, n * 4, cudaMemcpyDeviceToHost);
+   uint64_t h = 0xcbf29ce484222325ull;
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -8,12 +8,18 @@
+ #include <time.h>
+ #include <ctype.h>
+ #include <pthread.h>
++#include <unistd.h>
+ 
+ typedef unsigned long long u64;
+ /* (round 34 part B, docs/coldlock-r34.md) while a PTX text is being "compiled" (the STUB_PTX_LOAD_MS sleep of cuModuleLoadData), every call another
+- * thread makes is also logged as "during_ptx_load <name>": which card calls run beside a compile on patch 0075's worker. */
++ * thread makes is also logged as "during_ptx_load <name>": which card calls run beside a compile on patch 0075's worker.
++ * STUB_PTX_HOLD=<n> (round 36 part K, patch 0160, docs/stubflake-r36.md): the n-th "compile" of the process (1 is the first) lasts until another thread's
++ * cuLaunchKernel has been logged, not for a time. "ptx_hold" is logged once every later call of another thread counts as beside it (a program can wait for
++ * that line), then "ptx_hold_end launch"; or "ptx_hold_end expired" after 30 s, when no launch comes: a launch that waits for the compile.
++ * With STUB_PTX_RELEASE=<file> the compile lasts until that file exists ("ptx_hold_end file") and STUB_PTX_LOAD_MS more. */
+ static int g_ptx_busy;
+ static pthread_t g_ptx_thread;
++static int g_ptx_count, g_ptx_hold, g_ptx_launched;
+ static void note(const char* name) {
+   const char* f = getenv("STUB_LOG");
+   if (!f) return;
+@@ -365,8 +371,22 @@
+       char line[48];
+       snprintf(line, sizeof line, "ptx_entries %d", n);
+       note(line);
+-      const int ms = env_int("STUB_PTX_LOAD_MS", 0);
+-      if (ms > 0) {
++      const int ms = env_int("STUB_PTX_LOAD_MS", 0), hold = env_int("STUB_PTX_HOLD", 0);
++      if (__atomic_add_fetch(&g_ptx_count, 1, __ATOMIC_ACQ_REL) == hold) {
++        g_ptx_thread = pthread_self();
++        __atomic_store_n(&g_ptx_busy, 1, __ATOMIC_RELEASE);
++        __atomic_store_n(&g_ptx_hold, 1, __ATOMIC_RELEASE);
++        note("ptx_hold");
++        const struct timespec t = {0, 1000000L};
++        int left = 30000;
++        const char* file = getenv("STUB_PTX_RELEASE");
++        while (!(file ? access(file, F_OK) == 0 : __atomic_load_n(&g_ptx_launched, __ATOMIC_ACQUIRE)) && --left > 0) nanosleep(&t, 0);
++        __atomic_store_n(&g_ptx_hold, 0, __ATOMIC_RELEASE);
++        __atomic_store_n(&g_ptx_busy, 0, __ATOMIC_RELEASE);
++        note(left <= 0 ? "ptx_hold_end expired" : file ? "ptx_hold_end file" : "ptx_hold_end launch");
++        const struct timespec more = {ms / 1000, (long)(ms % 1000) * 1000000L};
++        if (file) nanosleep(&more, 0);
++      } else if (ms > 0) {
+         g_ptx_thread = pthread_self();
+         __atomic_store_n(&g_ptx_busy, 1, __ATOMIC_RELEASE);
+         struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
+@@ -497,6 +517,7 @@
+     return env_int("STUB_CARD_OK", 0) ? 0 : 1;
+   }
+   note("cuLaunchKernel");
++  if (__atomic_load_n(&g_ptx_hold, __ATOMIC_ACQUIRE)) __atomic_store_n(&g_ptx_launched, 1, __ATOMIC_RELEASE);   /* (STUB_PTX_HOLD: after the note above) */
+   { char l[48]; snprintf(l, sizeof l, "launch on %d", g_cur); note(l); }
+   ++g_pending_launches;
+   if (env_int("STUB_LOG_ARG0", 0) && p && p[0]) { char l[64]; snprintf(l, sizeof l, "arg0 0x%llx", *(u64*)p[0]); note(l); }   /* (patch 0076) */
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -387,8 +387,9 @@
+ (( ${smp_sent:-0} >= 1 )) || { echo "FAIL: the sampled launch of acct was not sent: $(grep host_gpu_sampled "$work/smp_nop.err")"; fails=1; }
+ diff -q "$work/off_none.out" "$work/smp_nop.out" > /dev/null || { echo "FAIL: a sampled launch sent to a card that computes nothing does not leave the memory as it was before the launch"; fails=1; }
+ diff -q "$work/off_acct.out" "$work/smp_nop.out" > /dev/null && { echo "FAIL: the run on a card that computes nothing printed the simulator's results: nothing was sent"; fails=1; }
+-# 19. a launch that its first blocks say is short stays, and the driver is never touched (the default start cost: nothing here repays 0.25 s).
+-run smp_big big "${smp[@]}" || { echo "FAIL: the sampled run of big failed"; tail -5 "$work/smp_big.err"; fails=1; }
++# 19. a launch that its first blocks say is short stays, and the driver is never touched (a start cost nothing here repays: the default 0.25 s is
++# repaid by the time the simulator spent once the machine is slow enough, docs/stubflake-r36.md).
++run smp_big big "${smp[@]}" VGPU_HOST_GPU_START_COST=1000 || { echo "FAIL: the sampled run of big failed"; tail -5 "$work/smp_big.err"; fails=1; }
+ read -r smp_n smp_sent <<< "$(sampled_of smp_big)"
+ (( ${smp_n:-0} >= 1 && ${smp_sent:-1} == 0 )) || { echo "FAIL: big: expected a sampled launch and none sent: $(grep host_gpu_sampled "$work/smp_big.err")"; fails=1; }
+ [[ ! -s "$work/smp_big.log" ]] || { echo "FAIL: a short launch reached the driver after its sample: $(calls smp_big)"; fails=1; }
+@@ -549,8 +550,9 @@
+ diff -q "$work/off_rdc.out" "$work/rdc_turbo.out" > /dev/null || { echo "FAIL: turbo mode changes the output of host_gpu_rdc"; fails=1; }
+ PROG=rdc run rdc_exact x VGPU_HOST_GPU=exact "${reach[@]}" || { echo "FAIL: the exact rdc run failed"; fails=1; }
+ [[ ! -s "$work/rdc_exact.log" ]] || { echo "FAIL: exact mode sent a kernel with a call to the card: $(calls rdc_exact)"; fails=1; }
+-# 37. (Round sp69) many short launches of one kernel. The cost: 100 times the shortest launch, so a launch saves at most a 100th of it and the
+-# simulator has spent it after about 100 launches; from the 200th launch on, the launches so far would repay it if the card path took up to half
++# 37. (Round sp69) many short launches of one kernel. The cost: 40 times the shortest launch, and START_LAUNCHES=0.01, so before the 200th launch the start
++# needs a launch that repays it by itself (an estimate 80 times the shortest launch) and from the 200th on one that saves a 200th of it (a 5th of the shortest launch): room for a machine
++# whose speed changes between the runs (with 100 times and the default 50 the room was 2 times each way, docs/stubflake-r36.md). From the 200th launch on, the launches so far would repay it if the card path took up to half
+ # the launch (it takes 0.1 ms by the estimate, so the launch must take 0.3 ms or more: see the check).
+ for arg in many manyfew; do
+   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" "$arg" > "$work/off_$arg.out" 2> "$work/off_$arg.err" || { echo "FAIL: the $arg run with the mode off failed"; tail -5 "$work/off_$arg.err"; exit 1; }
+@@ -559,8 +561,8 @@
+ [[ ! -s "$work/many_never.log" ]] || { echo "FAIL: many reached the driver although the start could never be repaid: $(calls many_never)"; fails=1; }
+ many_us="$(sed -n 's/^min_launch_us=\([0-9]*\).*/\1/p' "$work/many_never.err" | head -1)"
+ if [[ -n "$many_us" ]] && (( many_us >= 300 )); then
+-  many_cost="$(awk -v us="$many_us" 'BEGIN { printf "%.6f", us / 10000 }')"
+-  many=(VGPU_HOST_GPU=exact VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST="$many_cost" STUB_INIT_MS=50)
++  many_cost="$(awk -v us="$many_us" 'BEGIN { printf "%.6f", us * 40 / 1e6 }')"
++  many=(VGPU_HOST_GPU=exact VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST="$many_cost" VGPU_HOST_GPU_START_LAUNCHES=0.01 STUB_INIT_MS=50)
+   run many_run many "${many[@]}" || { echo "FAIL: the many run failed"; tail -5 "$work/many_run.err"; fails=1; }
+   grep -q '^cuInit$' "$work/many_run.log" || { echo "FAIL: 400 launches of one kernel, of $many_us us each, did not start a driver that costs $many_cost s: $(calls many_run); $(grep -c 'stays in the simulator' "$work/many_run.err") launches stayed"; fails=1; }
+   many_at="$(sed -n 's/.*starts the driver: size rule .* \([0-9]*\) of this kernel).*/\1/p' "$work/many_run.err" | head -1)"
+@@ -578,8 +580,9 @@
+ # 38 to 40. (Round sp75) bounded blocks. The rounds: from a timed run of `slow` with 1,024, so that one block of 256 threads takes about 80 ms on
+ # one host thread here (the wait for a copy is 50 ms, the limit of a block 15 ms).
+ env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" HOST_GPU_LAZY_ROUNDS=1024 "$work/prog" slow > /dev/null 2> "$work/slow_cal.err" || { echo "FAIL: the timed run of slow failed"; tail -5 "$work/slow_cal.err"; exit 1; }
+-slow_cal_ms="$(sed -n 's/^first_launch_ms=\([0-9]*\).*/\1/p' "$work/slow_cal.err" | head -1)"
+-slow_rounds="$(awk -v ms="${slow_cal_ms:-0}" 'BEGIN { if (ms < 1) ms = 1; r = int(1024 * 80 * 256 / 4 / ms); if (r < 4096) r = 4096; if (r > 4000000) r = 4000000; print r }')"
++# (processor time, not elapsed: a busy machine must not make the rounds too few)
++slow_cal_ms="$(sed -n 's/^first_launch_cpu_ms=\([0-9]*\).*/\1/p' "$work/slow_cal.err" | head -1)"
++slow_rounds="$(awk -v ms="${slow_cal_ms:-0}" 'BEGIN { if (ms < 1) ms = 1; r = int(1024 * 80 * 256 / ms); if (r < 4096) r = 4096; if (r > 4000000) r = 4000000; print r }')"
+ export HOST_GPU_LAZY_ROUNDS="$slow_rounds"
+ for arg in slow slownone slowfew slowfewnone; do
+   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" "$arg" > "$work/off_$arg.out" 2> "$work/off_$arg.err" || { echo "FAIL: the $arg run with the mode off failed"; tail -5 "$work/off_$arg.err"; exit 1; }
+@@ -592,8 +595,10 @@
+   # 38. sent on a block stopped at the limit; the memory the card gets is the memory before the launch.
+   # (the copy must be given 30 ms of processor within the 50 ms the process waits: on a busy machine it may not be, and the launch then stays, as
+   # before the round. Tried up to three times.)
++  # (No start charged, as in the other runs that must send. With the default 0.25 s the timed run had to last 10.4 ms of the 15 ms limit: a copy preempted
++  # in its first run does fewer rounds before the limit, and the estimate, a lower bound, then fell under the bar. docs/stubflake-r36.md.)
+   for try in 1 2 3; do
+-    run blk_nop slow "${smp[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 || { echo "FAIL: the run of slow on a card that computes nothing failed"; tail -5 "$work/blk_nop.err"; fails=1; }
++    run blk_nop slow "${smp[@]}" VGPU_HOST_GPU_START_COST=0 STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 || { echo "FAIL: the run of slow on a card that computes nothing failed"; tail -5 "$work/blk_nop.err"; fails=1; }
+     [[ "$(timeouts_of blk_nop)" == 0 ]] && break
+   done
+   read -r smp_n smp_sent <<< "$(sampled_of blk_nop)"
+@@ -1322,8 +1327,12 @@
+   all_k=$(sed -n 's/^ptx_entries //p' "$work/im_75p.log" | head -1)
+   (( ${all_k:-0} > 1 )) || { echo "FAIL: step 75 needs a PTX module of several kernels, the driver was given ${all_k:-none}"; fails=1; }
+   ! grep -q '^host_gpu_cold:' "$work/im_75p.err" || { echo "FAIL: host_gpu_cold printed with the switch off"; fails=1; }
+-  # (b) never wait: the driver takes 1.5 s a module, the three launches run in the simulator meanwhile, and the process ends only after the compile has
+-  PROG=fit75p run cold_bg tiny "${cold[@]}" VGPU_HOST_GPU_COLD_WAIT=0 STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_PTX_LOAD_MS=1500 || { echo "FAIL: the cold run that never waits failed"; tail -5 "$work/cold_bg.err"; fails=1; }
++  # (b) never wait: the three launches run in the simulator while the compile runs, and the process ends only after the compile has. (round 36 part K,
++  #     patch 0160, docs/stubflake-r36.md) The compile lasts until the launches are over (cold_ev: the program says so with a file, once the compile has
++  #     begun: one that is still queued at the exit is dropped) and 1.5 s more, whatever the host's load.
++  cold_ev() { rm -f "$work/$1.rel"; ev=(STUB_PTX_HOLD=1 STUB_PTX_RELEASE="$work/$1.rel" FIT_WAIT_LOG="$work/$1.log" STUB_PTX_LOAD_MS=1500); }
++  cold_ev cold_bg
++  PROG=fit75p run cold_bg tiny "${cold[@]}" VGPU_HOST_GPU_COLD_WAIT=0 STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 "${ev[@]}" || { echo "FAIL: the cold run that never waits failed"; tail -5 "$work/cold_bg.err"; fails=1; }
+   diff -q "$work/off_f_tiny.out" "$work/cold_bg.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_COLD changes the output of tiny (never wait)"; fails=1; }
+   ! grep -q '^cuLaunchKernel$' "$work/cold_bg.log" || { echo "FAIL: a launch reached the card before its kernel was compiled: $(calls cold_bg)"; fails=1; }
+   [[ "$(sed -n 's/^ptx_entries //p' "$work/cold_bg.log" | tr '\n' ' ')" == "1 " ]] || { echo "FAIL: the driver was not given one kernel's text once: $(grep '^ptx_entries' "$work/cold_bg.log" | tr '\n' ' ')"; fails=1; }
+@@ -1348,7 +1357,8 @@
+   [[ "$(sed -n 's/^ptx_entries //p' "$work/cold_fail.log" | tr '\n' ' ')" == "1 $all_k " ]] && ! grep -q '^cuLaunchKernel$' "$work/cold_fail.log" || { echo "FAIL: a card that loads nothing: $(grep '^ptx_entries' "$work/cold_fail.log" | tr '\n' ' '); $(calls cold_fail)"; fails=1; }
+   [[ "$(grep -c 'cuModuleLoadData failed' "$work/cold_fail.err")" == 2 ]] || { echo "FAIL: the two refusals were not said once each: $(grep -c 'cuModuleLoadData failed' "$work/cold_fail.err")"; fails=1; }
+   # (f) VGPU_HOST_GPU_COLD_WAIT=auto: these launches are short (a lower bound far under any compile) and the card holds nothing, so none waits
+-  PROG=fit75p run cold_auto tiny "${cold[@]}" VGPU_HOST_GPU_COLD_WAIT=auto STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_PTX_LOAD_MS=1500 || { echo "FAIL: the cold run with the default wait rule failed"; fails=1; }
++  cold_ev cold_auto
++  PROG=fit75p run cold_auto tiny "${cold[@]}" VGPU_HOST_GPU_COLD_WAIT=auto STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 "${ev[@]}" || { echo "FAIL: the cold run with the default wait rule failed"; fails=1; }
+   diff -q "$work/off_f_tiny.out" "$work/cold_auto.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_COLD changes the output of tiny (auto)"; fails=1; }
+   [[ "$(coldline cold_auto waited_launches)" == 0 && "$(coldline cold_auto kept_launches)" == 3 ]] || { echo "FAIL: auto: $(grep '^host_gpu_cold' "$work/cold_auto.err")"; fails=1; }
+   # (g) the default waits: as (c) with nothing said about waiting
+@@ -1381,7 +1391,13 @@
+ #     leaves a record in a table of its own (<hex>.route2); the second is the card's trial (a module is loaded), the third cpu's (none is); a trial whose
+ #     reference took no time at all (the record edited so) ends at once and the run goes back to the reference's policy; a corrupt file is ignored;
+ #     without the switch no line is printed. The output is the mode-off output every time.
+-r2=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2")
++#     (round 36 part K, patch 0160, docs/stubflake-r36.md) A trial is ended by measured time: here the reference is a run of about the stand-in's 2 s
++#     driver start, and the card's trial waits for the same 2 s, so on a loaded host its one-time cost came out above the reference's whole run and the
++#     trial ended, as it should. The runs that pin the plans and the record switch those bounds off (r2w: the one-time bound, the gap, the predicted
++#     price); the runs that pin the end of a trial set them to nothing (r2z) against a reference edited to nothing. Neither depends on the clock.
++r2w=(VGPU_HOST_GPU_ROUTE2_TRIAL_ONETIME=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=1000 VGPU_HOST_GPU_ROUTE2_TRIAL_RATIO=1000000)
++r2z=(VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=0)
++r2=(VGPU_HOST_GPU=turbo "${pol[@]}" "${r2w[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2")
+ for i in 1 2 3; do run route2_$i small "${r2[@]}" || { echo "FAIL: route2 run $i failed"; tail -5 "$work/route2_$i.err"; fails=1; }; done
+ grep -q '^host_gpu_route2: on=1 plan=cold policy=default ref=- record=0 ' "$work/route2_1.err" || { echo "FAIL: route2, first run: $(grep -m1 '^host_gpu_route2:' "$work/route2_1.err")"; fails=1; }
+ [[ $(head -1 "$work"/rt2/*.route2 2>/dev/null) == "pantheonsim-route2 1" ]] || { echo "FAIL: route2 table file: $(ls "$work/rt2" 2>&1)"; fails=1; }
+@@ -1391,7 +1407,7 @@
+ grep -q '^host_gpu_route2: on=1 plan=trial policy=cpu ref=[a-z]* record=1 runs=2 pure=1 ended=0 ' "$work/route2_3.err" || { echo "FAIL: route2, third run: $(grep -m1 '^host_gpu_route2:' "$work/route2_3.err")"; fails=1; }
+ ! grep -q '^cuModuleLoadData$' "$work/route2_3.log" || { echo "FAIL: route2: cpu's trial loaded a module on the card: $(calls route2_3)"; fails=1; }
+ #     A trial that ends: a fresh table, a first run, then its record's default price set to nothing: the card's trial is behind at its first unit.
+-r2e=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2e" VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=0)
++r2e=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2e" "${r2z[@]}")
+ run route2_e1 small "${r2e[@]}" || { echo "FAIL: route2 run e1 failed"; fails=1; }
+ for f in "$work"/rt2e/*.route2; do sed -i -E 's/^(P [0-9a-f]+ 0 1 1) [^ ]+ /\1 0.000001 /' "$f"; done
+ run route2_e2 small "${r2e[@]}" || { echo "FAIL: route2 run e2 failed"; tail -5 "$work/route2_e2.err"; fails=1; }
+@@ -1408,10 +1424,10 @@
+ #     driver's namespace's C library set up on that thread (STUB_CTYPE=1: the stand-in's module load reads isspace there, as the real driver's PTX
+ #     compiler does; before the fix this was the SIGSEGV of Ollama granite3.1-moe:1b's second ROUTE2 run). The card's price is set to
+ #     nothing, so the cpu trial is behind at its first unit.
+-r2c=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2c" VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=0 STUB_CTYPE=1)
+-for i in 1 2; do run route2_c$i small "${r2c[@]}" || { echo "FAIL: route2 run c$i failed"; tail -5 "$work/route2_c$i.err"; fails=1; }; done
++r2c=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2c" STUB_CTYPE=1)
++for i in 1 2; do run route2_c$i small "${r2c[@]}" "${r2w[@]}" || { echo "FAIL: route2 run c$i failed"; tail -5 "$work/route2_c$i.err"; fails=1; }; done
+ for f in "$work"/rt2c/*.route2; do sed -i -E 's/^(P [0-9a-f]+ 1 [1-9][0-9]* [1-9][0-9]*) [^ ]+ /\1 0.000001 /' "$f"; done
+-run route2_c3 small "${r2c[@]}" || { echo "FAIL: route2 run c3 (a cpu trial that ends on the card) failed: $(tail -3 "$work/route2_c3.err" | tr '\n' ' ')"; fails=1; }
++run route2_c3 small "${r2c[@]}" "${r2z[@]}" || { echo "FAIL: route2 run c3 (a cpu trial that ends on the card) failed: $(tail -3 "$work/route2_c3.err" | tr '\n' ' ')"; fails=1; }
+ grep -q '^host_gpu_route2: on=1 plan=trial policy=cpu ref=card record=1 runs=2 pure=0 ended=1 ' "$work/route2_c3.err" || { echo "FAIL: route2: the cpu trial did not end: $(grep -m1 '^host_gpu_route2:' "$work/route2_c3.err")"; fails=1; }
+ grep -q '^cuModuleLoadData$' "$work/route2_c3.log" || { echo "FAIL: route2: the ended cpu trial loaded no module on the card: $(calls route2_c3)"; fails=1; }
+ for t in route2_c1 route2_c2 route2_c3; do diff -q "$work/off_small.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t changes the output of small"; fails=1; }; done
+@@ -1610,17 +1626,20 @@
+ ! grep -q '^host_gpu_wload:' "$work/wl_dflt0.err" || { echo "FAIL: step 104b: a host_gpu_wload line with VGPU_HOST_GPU_WLOAD=0"; fails=1; }
+ # 129. (round 34 part B, patch 0129, docs/coldlock-r34.md) patch 0075's COLD worker gives the driver a kernel's PTX without the runtime's lock `mu`.
+ #      With the default wait (VGPU_HOST_GPU_COLD_WAIT=1) the launch that asked for the compile waits for it inside try_launch, with mu held, so no card
+-#      call of the program runs beside a compile: `coldpair` (tiny, a pause, tiny, the atomic's kernel: a second compile, tiny twice) under the 0090
++#      call of the program runs beside a compile: `coldpair` (tiny twice, the atomic's kernel: a second compile, tiny twice) under the 0090
+ #      defaults, the stand-in's compile 400 ms, has two compiles, both waited for, and no call logged as "during_ptx_load". With COLD_WAIT=0
+ #      COLD_HOLD=0 (the overlap 0075 allows when asked; =auto waits here, as the card holds the program's memory) the second compile runs while tiny,
+-#      compiled in the pause, goes on to the card: the stand-in logs it, which shows the check sees an overlap when there is one.
++#      compiled by then, goes on to the card: the stand-in logs it, which shows the check sees an overlap when there is one. (round 36 part K, patch
++#      0160, docs/stubflake-r36.md) Both sides wait for each other's event, not for a time: the program launches tiny again once the second compile has
++#      begun (FIT_WAIT_LOG), and that compile ends once a launch has come (STUB_PTX_HOLD=2). A launch that waited for the compile leaves
++#      "ptx_hold_end expired" and fails here.
+ if [[ -x "$work/fit75p" ]]; then
+   cl=(STUB_SM=86 VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_ROUTE_DIR=off STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_PTX_LOAD_MS=400)
+   clline() { sed -n "s/^host_gpu_cold:.* $2=\([0-9a-z.-]*\).*/\1/p" "$work/$1.err" | tail -1; }
+-  PROG=fit75p run cl_dflt coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 FIT_PAUSE_MS=0 || { echo "FAIL: step 129, coldpair under the defaults failed"; tail -5 "$work/cl_dflt.err"; fails=1; }
++  PROG=fit75p run cl_dflt coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 || { echo "FAIL: step 129, coldpair under the defaults failed"; tail -5 "$work/cl_dflt.err"; fails=1; }
+   [[ "$(clline cl_dflt on)" == 1 && "$(clline cl_dflt compiles)" == 2 && "$(clline cl_dflt waited_launches)" == 2 && "$(clline cl_dflt kept_launches)" == 0 ]] || { echo "FAIL: step 129: the defaults did not compile and wait twice: $(grep '^host_gpu_cold:' "$work/cl_dflt.err")"; fails=1; }
+   ! grep -q '^during_ptx_load ' "$work/cl_dflt.log" || { echo "FAIL: step 129: a card call ran beside a compile under the defaults: $(grep '^during_ptx_load ' "$work/cl_dflt.log" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"; fails=1; }
+-  PROG=fit75p run cl_w0 coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_COLD_WAIT=0 VGPU_HOST_GPU_COLD_HOLD=0 FIT_PAUSE_MS=900 || { echo "FAIL: step 129, coldpair with COLD_WAIT=0 failed"; tail -5 "$work/cl_w0.err"; fails=1; }
++  PROG=fit75p run cl_w0 coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_COLD_WAIT=0 VGPU_HOST_GPU_COLD_HOLD=0 STUB_PTX_HOLD=2 FIT_WAIT_LOG="$work/cl_w0.log" || { echo "FAIL: step 129, coldpair with COLD_WAIT=0 failed"; tail -5 "$work/cl_w0.err"; fails=1; }
+   grep -q '^during_ptx_load cuLaunchKernel$' "$work/cl_w0.log" || { echo "FAIL: step 129: with COLD_WAIT=0 COLD_HOLD=0 no launch was seen beside the second compile: $(calls cl_w0)"; fails=1; }
+ fi
+ # 141. (round 34 part U, patch 0141, docs/copyoverlap-r34.md) VGPU_HOST_GPU_PULLPIPE / VGPU_HOST_GPU_PUSHFILL against the stand-in that keeps memory and

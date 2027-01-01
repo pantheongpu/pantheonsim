@@ -1,0 +1,359 @@
+diff --git a/include/vgpu/memory.hpp b/include/vgpu/memory.hpp
+index 25d8632..6aec18c 100644
+--- a/include/vgpu/memory.hpp
++++ b/include/vgpu/memory.hpp
+@@ -257,6 +257,12 @@ class MemoryManager {
+   // for anything load_batch would decline or do more for: a trial in progress (load_batch notes every read), a fault armed, a host mapping in reach, an
+   // end outside the allocation the first address is in, a misaligned address or stride, a stride of zero or over half a chunk. The caller then calls load_batch.
+   bool load_strided(uint64_t a0, int64_t stride, size_t count, uint32_t size, uint64_t* out, uint8_t* hint = nullptr) const;
++  // A warp's 4-byte loads in the shape of a tensor-core fragment's row-major tile: lane 4g + t (g < 8, t < 4) loads the word at a0 + g * stride + 4 t, the
++  // words 0..3 of a row g of 16 bytes (an 8 x 8 tile of 16-bit elements, `stride` the row pitch). The same words as load_batch gives, stored straight to out[4g + t]
++  // (the lane's register) as 32-bit words. Taken when all 8 rows lie in ONE real (not untouched, not uniform) chunk that lies wholly inside the allocation of
++  // a0; a0 and the stride multiples of 4, the stride positive. False, having written nothing, for anything else, and for what load_batch would decline
++  // (a trial in progress, a fault armed, a host mapping in reach): the caller then calls load_batch.
++  bool load_tile_rows(uint64_t a0, uint64_t stride, uint32_t* out, uint8_t* hint = nullptr) const;
+   // store_batch for the accesses a0 + i * stride (i < count <= 32; a stride up to half a chunk, a0 and the stride multiples of `size`): where a chunk is real the
+   // lanes in it are plain stores after one lookup, where it is untouched or uniform each lane is store_batch's (a uniform chunk left
+   // alone by a store of its own byte, any other materialized, a failure to do so reported through `*failed_at` and thrown as there).
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index 13e0804..d43f4a3 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -899,6 +899,27 @@ bool MemoryManager::load_broadcast(uint64_t addr, size_t count, uint32_t size, u
+   return true;
+ }
+ 
++// A warp's loads in the shape of a fragment's tile (see the declaration): load_batch's one-chunk pass for these addresses without its passes over them
++// (alignment, offsets, the 64-bit buffer and the widening after it): the 8 rows are tested as one span, the chunk looked up once, each lane one relaxed
++// 32-bit load, stored where the register's word goes.
++bool MemoryManager::load_tile_rows(uint64_t a0, uint64_t stride, uint32_t* out, uint8_t* hint) const {
++  if (spec_) [[unlikely]] return false;   // (a trial: load_batch notes each lane's read)
++  if (((a0 | stride) & 3) || stride == 0 || stride >= kChunkSize) return false;
++  if (!batch_faults_clear(/*store=*/false)) return false;
++  uint64_t base = 0;
++  const Allocation* a = find_ordinary(a0, 4, &base, hint);
++  if (!a || !host_map_free_span(base, a->size)) return false;
++  const uint64_t off0 = a0 - base;
++  const uint64_t first = off0 / kChunkSize;
++  if ((off0 + 7 * stride + 15) / kChunkSize != first || (first + 1) * kChunkSize > a->size) return false;
++  const uint8_t* chunk = a->chunks[first].load(std::memory_order_acquire);
++  if (!chunk || is_uniform(chunk)) return false;   // (untouched or uniform: load_batch's)
++  const uint8_t* p = chunk + off0 % kChunkSize;
++  for (unsigned g = 0; g < 8; ++g)
++    for (unsigned t = 0; t < 4; ++t) out[4 * g + t] = relaxed_load<uint32_t>(p + g * stride + 4 * t);
++  return true;
++}
++
+ // A warp's loads on a constant stride (a column of a row-major array, every second element, one field of an array of records): what load_batch does for
+ // those addresses, without its per-lane work. load_batch tests every lane against the allocation and looks every lane's chunk up; here the first and the
+ // last lane are tested (the stride is at most half a chunk, so the offsets between them neither wrap nor leave the allocation) and a chunk is looked up
+diff --git a/src/sass/tier.cpp b/src/sass/tier.cpp
+index 61e9d2f..cd689fe 100644
+--- a/src/sass/tier.cpp
++++ b/src/sass/tier.cpp
+@@ -277,7 +277,7 @@ const char* form_name(Form f) {
+                                       "stl",   "lop3",  "lea",    "shf",    "isetp", "fsetp",  "fsel",     "ffma",
+                                       "fadd",  "fmul",  "dop",    "bra",   "bssy",  "nop",    "plop3", "s2r",   "cs2r", "sel",   "prmt",  "imnmx",
+                                       "fmnmx", "mufu",  "f2i",   "i2f",    "f2fp",  "dsetp", "hop2",    "unary", "iabs", "ldc",
+-                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp"};
++                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp", "movm"};
+   const unsigned i = static_cast<unsigned>(f);
+   return i < sizeof names / sizeof names[0] ? names[i] : "?";
+ }
+@@ -361,6 +361,7 @@ const FormImpl& form_impl(Form f) {
+       {Impl::Own, "ST: as LD"},
+       {Impl::Kernel, "f2f_widen, f2f_narrow, i2d (the kernels Runner::fast_float calls; a directed rounding mode is the host's around f2f_narrow)"},
+       {Impl::Interp, "F2F, I2F and MUFU.RCP64H/RSQ64H that cvt64 and the f32 forms leave: fast_float, then exec_float (Interp)"},
++      {Impl::Own, "MOVM.16.MT88: a transpose of an 8x8 matrix of 16-bit elements across the lanes, no number format"},
+   };
+   static_assert(sizeof table / sizeof table[0] == static_cast<size_t>(Form::Count_), "form_impl: one entry per Form");
+   const unsigned i = static_cast<unsigned>(f);
+@@ -396,6 +397,33 @@ bool shfl_shape(unsigned mode, uint32_t b, uint32_t cc, ShflShape& s) {
+ }
+ 
+ // The shuffle `sh` of the 32 words at vp into out, for the whole warp.
++void movm_mt88(const uint32_t* src, uint32_t* out) {
++#if defined(__SSE2__)
++  __m128i r[8];
++  for (unsigned g = 0; g < 8; ++g) r[g] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src) + g);
++  const __m128i a0 = _mm_unpacklo_epi16(r[0], r[1]), a1 = _mm_unpackhi_epi16(r[0], r[1]), a2 = _mm_unpacklo_epi16(r[2], r[3]),
++                a3 = _mm_unpackhi_epi16(r[2], r[3]), a4 = _mm_unpacklo_epi16(r[4], r[5]), a5 = _mm_unpackhi_epi16(r[4], r[5]),
++                a6 = _mm_unpacklo_epi16(r[6], r[7]), a7 = _mm_unpackhi_epi16(r[6], r[7]);
++  const __m128i b0 = _mm_unpacklo_epi32(a0, a2), b1 = _mm_unpackhi_epi32(a0, a2), b2 = _mm_unpacklo_epi32(a1, a3),
++                b3 = _mm_unpackhi_epi32(a1, a3), b4 = _mm_unpacklo_epi32(a4, a6), b5 = _mm_unpackhi_epi32(a4, a6),
++                b6 = _mm_unpacklo_epi32(a5, a7), b7 = _mm_unpackhi_epi32(a5, a7);
++  __m128i* o = reinterpret_cast<__m128i*>(out);
++  _mm_storeu_si128(o + 0, _mm_unpacklo_epi64(b0, b4));
++  _mm_storeu_si128(o + 1, _mm_unpackhi_epi64(b0, b4));
++  _mm_storeu_si128(o + 2, _mm_unpacklo_epi64(b1, b5));
++  _mm_storeu_si128(o + 3, _mm_unpackhi_epi64(b1, b5));
++  _mm_storeu_si128(o + 4, _mm_unpacklo_epi64(b2, b6));
++  _mm_storeu_si128(o + 5, _mm_unpackhi_epi64(b2, b6));
++  _mm_storeu_si128(o + 6, _mm_unpacklo_epi64(b3, b7));
++  _mm_storeu_si128(o + 7, _mm_unpackhi_epi64(b3, b7));
++#else
++  for (unsigned l = 0; l < 32; ++l) {
++    const unsigned g = l / 4, t = l % 4, sh = 16 * (g & 1);
++    out[l] = ((src[8 * t + g / 2] >> sh) & 0xffffu) | (((src[8 * t + 4 + g / 2] >> sh) & 0xffffu) << 16);
++  }
++#endif
++}
++
+ void shfl_move(const ShflShape& sh, const uint32_t* vp, uint32_t* out) {
+   switch (sh.kind) {
+     case ShflShape::None:
+@@ -573,6 +601,18 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+       accept(Form::Ldc);
+       return;
+     }
++    case Op::MOVM: {   // movmatrix: the 16-bit form of one register (the 4-bit M832 form is the interpreter's)
++      if (ins.f[0] || ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || ins.src.empty() || ins.src[0].kind != Kind::Reg) return;
++      const unsigned ra = ins.src[0].reg, d = ins.dst[0].reg;
++      if (ra != kRZ) {
++        maxreg = static_cast<uint16_t>(ra + 1);
++        m.s[0].kind = SrcKind::Row;
++        m.s[0].off = ra * 32u;
++      }
++      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
++      accept(Form::Movm);
++      return;
++    }
+     case Op::LDSM: {   // ldmatrix of 16-bit elements (the packed 4-, 6- and 8-bit forms are the interpreter's): matrix i's rows are at the addresses of lanes 8i..8i+7
+       if (ins.f[3] != 0 && ins.f[3] != 2) return;
+       if (ins.f[2] != 0 || ins.f[0] < 1 || ins.f[0] > 4 || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || ins.src.empty()) return;
+diff --git a/src/sass/tier.hpp b/src/sass/tier.hpp
+index cbadf2a..a19ade5 100644
+--- a/src/sass/tier.hpp
++++ b/src/sass/tier.hpp
+@@ -140,6 +140,7 @@ enum class Form : uint8_t {
+   St,        // ST (generic address): as Ld
+   Cvt64,     // F2F between f32 and f64, I2F from a 32-bit integer to f64: the SIMD kernels of fast_float (a pair of rows on one side)
+   FltInterp, // F2F, I2F and MUFU.RCP64H/RSQ64H that Cvt64 and the f32 forms leave: fast_float, then exec_float, as the interpreter runs them
++  Movm,      // MOVM.16.MT88 (movmatrix): ends a run, has a handler (the 4-bit M832 form is the interpreter's)
+   Count_,
+ };
+ const char* form_name(Form f);
+@@ -226,6 +227,26 @@ struct ShflShape {
+ bool shfl_shape(unsigned mode, uint32_t b, uint32_t cc, ShflShape& out);
+ // The shuffle `sh` of the 32 words at `src` into `out` (a full warp).
+ void shfl_move(const ShflShape& sh, const uint32_t* src, uint32_t* out);
++// MOVM.16.MT88 for a whole warp: the 8x8 matrix of 16-bit elements whose row g is the words 4g..4g+3 of `src` (lane 4g+t holds row g, columns 2t, 2t+1),
++// transposed into `out` the same way (out lane 4g+t = column g, rows 2t and 2t+1). `src` and `out` may not overlap.
++void movm_mt88(const uint32_t* src, uint32_t* out);
++
++// Whether a full warp's 32 addresses are a fragment tile's: lane 4g + t at a0 + g * stride + 4 t (the 8 rows of 16 bytes of an 8 x 8 tile of halves, what a
++// wmma load of a row-major operand makes of each of its registers), with a stride of 64 bytes to 1 MiB (rows more than a sector apart, so that a row's
++// sectors are its own). `a0` and `stride` are then the tile's.
++[[gnu::always_inline]] inline bool tile_rows(const uint64_t* a, uint64_t& stride) {
++  stride = a[4] - a[0];
++  uint64_t bad = 0;
++  for (unsigned g = 0; g < 8; ++g)
++    for (unsigned t = 0; t < 4; ++t) bad |= a[4 * g + t] ^ (a[0] + g * stride + 4 * t);
++  return bad == 0 && stride >= 64 && stride <= (uint64_t{1} << 20) && !((a[0] | stride) & 3);
++}
++// The sectors of such a tile: each row of 16 bytes is one sector or two (and no two rows share one), which count_global's `distinct` is.
++[[gnu::always_inline]] inline uint64_t tile_sectors(const uint64_t* a) {
++  uint64_t n = 0;
++  for (unsigned g = 0; g < 8; ++g) n += ((a[4 * g] + 15) >> 5) - (a[4 * g] >> 5) + 1;
++  return n;
++}
+ 
+ // The analysis half. Fills in everything of `op` but `fn` (the executor binds handlers by `form`).
+ // `sm` is the architecture the code was decoded for. Never throws on an instruction it does not take: Form::None.
+diff --git a/src/sass/tier_ops.inc b/src/sass/tier_ops.inc
+index e8f479a..0ec259c 100644
+--- a/src/sass/tier_ops.inc
++++ b/src/sass/tier_ops.inc
+@@ -1179,6 +1179,13 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
+                (rows && ri.progression && mem.store_strided(ri.a0, static_cast<int64_t>(ri.stride), 32, bytes, fv, nullptr, &op.way)) ||
+                mem.store_batch(addrs, 32, bytes, fv, nullptr, &op.way);
+       } else {
++        // A fragment's tile (8 rows of 16 bytes on one pitch, in one chunk): stored to the register's rows as they are, counted by its closed form.
++        uint64_t tile_stride;
++        if (bytes == 4 && dreg && rows && !ri.progression && tier::tile_rows(addrs, tile_stride) && !mem.host_map_possible(addrs[0]) &&
++            mem.load_tile_rows(addrs[0], tile_stride, c.R + op.dst * 32u, &op.way)) {
++          count_global(blk.st, false, 32, 4, tier::tile_sectors(addrs));
++          return;
++        }
+         // (every lane the same address: one load)
+         // (A load of one address is read once by exec_mem: it keeps that.)
+         done = (mem.host_map_possible(addrs[0]) && !tier_all_equal(addrs, 32) && mem.host_load_batch(addrs, 32, bytes, fv)) ||
+@@ -1775,6 +1782,15 @@ TIER_HANDLER(h_atom) {
+   c.r->tier_exec_mem(*c.blk, *c.w, *op.ins, ex);
+ }
+ 
++// MOVM.16.MT88: lane 4g+t's register holds row g of an 8x8 matrix of halves; the answer is the transpose in the same layout. Every lane's
++// source is read, the executing lanes write (exec_mma's rule).
++TIER_HANDLER(h_movm) {
++  TIER_PRELUDE
++  alignas(32) uint32_t out[32];
++  tier::movm_mt88(tier_src<false>(c, op.s[0], nullptr), out);
++  tier_store(c, op.dst, ex, out);
++}
++
+ TIER_HANDLER(h_ldsm) {
+   const TCtx& c = *static_cast<const TCtx*>(vc);
+   Block& blk = *c.blk;
+@@ -2073,6 +2089,7 @@ tier::MOp::Fn tier_handler_for(tier::Form f) {
+     case F::Atom: return &h_atom;
+     case F::Fchk: return &h_fchk;
+     case F::Ldsm: return &h_ldsm;
++    case F::Movm: return &h_movm;
+     case F::Umov: return &h_umov;
+     case F::Uldc: return &h_uldc;
+     case F::Uiadd3: return &h_uiadd3;
+diff --git a/tests/unit/test_tier.cpp b/tests/unit/test_tier.cpp
+index 158cc18..ae5b6d8 100644
+--- a/tests/unit/test_tier.cpp
++++ b/tests/unit/test_tier.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "sass/tier.hpp"
+ #include "vgpu/error.hpp"
++#include "vgpu/exec/mem_counters.hpp"
+ #include "vgpu/sass/sass.hpp"
+ #include "vtest.hpp"
+ 
+@@ -97,7 +98,7 @@ void check_corpus(const std::string& file, int sm) {
+     const bool terminal = op.form == sass::tier::Form::Plop3 || op.form == sass::tier::Form::S2r || op.form == sass::tier::Form::Sel ||
+                           op.form == sass::tier::Form::Shfl || op.form == sass::tier::Form::Vote || op.form == sass::tier::Form::Hmma ||
+                           op.form == sass::tier::Form::Umov || op.form == sass::tier::Form::Uldc || op.form == sass::tier::Form::Usel ||
+-                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts;   // end a run, and have handlers
++                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Movm;   // end a run, and have handlers
+     VCHECK(ins.straight != (ends || terminal));
+     VCHECK(op.maxreg <= 256);   // 0 is possible: constants into RZ
+     const std::string what = std::string(sass::tier::form_name(op.form)) + " " + sass::to_text(ins);
+@@ -196,7 +197,7 @@ VTEST(tier_leaves_turing_global_memory_to_the_interpreter) {
+ // reads tier_ops.inc: a handler of a K form must call a kernel, one of an I form the interpreter, and no handler may contain the scalar
+ // float arithmetic a rule would be written in (the interpreter's functions for it are called, not copied).
+ const char* const kExpectedImpl =
+-    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I";
++    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I movm:O";
+ 
+ std::string read_file(const std::string& path) {
+   std::ifstream in(path);
+@@ -344,4 +345,64 @@ VTEST(tier_shuffle_shapes_move_what_the_per_lane_rule_moves) {
+   VCHECK(shaped > total / 100);   // (not vacuous: the full-width shuffles are shaped)
+ }
+ 
++// MOVM.16.MT88 (the tier's movm_mt88) against exec_mma's definition, lane by lane: lane 4g+t holds row g of an 8x8 matrix of halves (columns 2t and
++// 2t+1); the answer's lane 4g+t holds column g, rows 2t (low half) and 2t+1. Random warps, and the patterns that would hide a swapped pair of
++// halves (every half its own number; one lane set; zeros), and the transpose twice is the matrix.
++VTEST(movm_mt88_is_the_transpose_the_interpreter_makes) {
++  uint64_t x = 0x9e3779b97f4a7c15ull;
++  const auto next = [&] { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return x; };
++  const auto reference = [](const uint32_t* src, uint32_t* out) {
++    uint16_t m[8][8];
++    for (unsigned l = 0; l < 32; ++l) {
++      m[l / 4][2 * (l % 4)] = static_cast<uint16_t>(src[l]);
++      m[l / 4][2 * (l % 4) + 1] = static_cast<uint16_t>(src[l] >> 16);
++    }
++    for (unsigned l = 0; l < 32; ++l) {
++      const unsigned g = l / 4, t = l % 4;
++      out[l] = m[2 * t][g] | (static_cast<uint32_t>(m[2 * t + 1][g]) << 16);
++    }
++  };
++  for (unsigned it = 0; it < 20000; ++it) {
++    uint32_t in[32], got[32], want[32], back[32];
++    for (unsigned l = 0; l < 32; ++l) in[l] = it == 0 ? 0 : it == 1 ? (2 * l) | ((2 * l + 1) << 16) : static_cast<uint32_t>(next());
++    sass::tier::movm_mt88(in, got);
++    reference(in, want);
++    VCHECK(std::memcmp(got, want, sizeof got) == 0);
++    sass::tier::movm_mt88(got, back);
++    VCHECK(std::memcmp(back, in, sizeof back) == 0);
++  }
++}
++
++// The closed form of a fragment tile's sectors (tier::tile_rows, tier::tile_sectors: what h_global counts for a warp of 8 rows of 16 bytes on one pitch)
++// against the memory counters' own count of the same 32 addresses, over pitches from 64 bytes to 1 MiB, every 4-byte-aligned base (a row that
++// crosses a sector end among them), and against what the detection must refuse: a pitch under 64, a lane out of place, a misaligned base.
++VTEST(a_fragment_tiles_sectors_are_what_the_counters_count) {
++  uint64_t x = 0x1234567899abcdefull;
++  const auto next = [&] { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return x; };
++  unsigned seen = 0, crossing = 0;
++  for (unsigned it = 0; it < 200000; ++it) {
++    const uint64_t stride = 4 * (16 + next() % ((it % 4 == 0 ? 1u << 18 : 512u) - 16));   // 64 bytes up
++    const uint64_t a0 = (next() % (uint64_t{1} << 40)) & ~uint64_t{3};
++    uint64_t a[32];
++    for (unsigned l = 0; l < 32; ++l) a[l] = a0 + (l / 4) * stride + 4 * (l % 4);
++    uint64_t s = 0;
++    VCHECK(sass::tier::tile_rows(a, s) && s == stride);
++    const uint64_t counted = exec::memcount::distinct_sectors_uncapped(a, 0xffffffffull, 32, 4);
++    VCHECK(sass::tier::tile_sectors(a) == counted);
++    ++seen;
++    crossing += ((a0 + 15) >> 5) != (a0 >> 5);
++    // one lane moved: not a tile
++    uint64_t b[32];
++    std::memcpy(b, a, sizeof b);
++    b[next() % 32] += 4 * (1 + next() % 3);
++    VCHECK(!sass::tier::tile_rows(b, s));
++  }
++  VCHECK(seen == 200000 && crossing > 10000);
++  uint64_t a[32], s = 0;
++  for (unsigned l = 0; l < 32; ++l) a[l] = 4096 + (l / 4) * 32 + 4 * (l % 4);   // pitch 32: sectors are shared, so not taken
++  VCHECK(!sass::tier::tile_rows(a, s));
++  for (unsigned l = 0; l < 32; ++l) a[l] = 4098 + (l / 4) * 128 + 4 * (l % 4);  // misaligned
++  VCHECK(!sass::tier::tile_rows(a, s));
++}
++
+ VTEST_MAIN
+diff --git a/tests/unit/test_warp_stride_load.cpp b/tests/unit/test_warp_stride_load.cpp
+index 1ab2606..1a821d2 100644
+--- a/tests/unit/test_warp_stride_load.cpp
++++ b/tests/unit/test_warp_stride_load.cpp
+@@ -565,4 +565,55 @@ VTEST(a_ptx_kernel_loading_on_a_stride_is_the_same_with_the_fast_paths_and_lane_
+   VCHECK(faulted >= 40 && faulted < ran / 2);
+ }
+ 
++// A fragment tile's loads (load_tile_rows: lane 4g + t loads the word at a0 + g * stride + 4 t) against load_batch of the same 32 addresses: taken exactly
++// when all 8 rows lie in one real chunk that is wholly inside the allocation (and the base and pitch are multiples of 4), the same words in the same
++// lanes, nothing written otherwise; and declined under an armed fault, a host mapping or a trial, as load_strided is.
++VTEST(a_tile_load_gives_what_load_batch_gives_and_declines_what_it_cannot_take) {
++  Rng rng{0x7113c0de};
++  Fixture f(rng);
++  MemoryManager& mm = f.mm;
++  unsigned taken = 0, declined = 0;
++  for (int it = 0; it < 200000; ++it) {
++    uint64_t stride = 4 * (1 + rng.below(rng.below(2) ? 600 : kChunkSize / 4 / 6));
++    if (it % 17 == 0) stride = 4 * rng.below(4);                         // 0, 4, 8, 12
++    if (it % 23 == 0) stride += 1 + rng.below(3);                        // misaligned pitch
++    if (it % 53 == 0) stride = kChunkSize + 4 * rng.below(8);            // as big as a chunk or more
++    uint64_t off;
++    switch (rng.below(4)) {
++      case 0: off = rng.below(Fixture::kTotal / 4) * 4; break;
++      case 1: off = (rng.below(Fixture::kChunks) * kChunkSize + kChunkSize - 4 * rng.below(5000)) % Fixture::kTotal / 4 * 4; break;   // rows run into the next chunk
++      case 2: off = rng.below(Fixture::kChunks) * kChunkSize + 4 * rng.below(64); break;
++      default: off = (Fixture::kTotal - 4 * (1 + rng.below(3000))) / 4 * 4; break;
++    }
++    if (it % 19 == 0) off += 1 + rng.below(3);                           // misaligned base
++    if (it % 101 == 0) off = 0 - 4 * (1 + rng.below(3));                 // below the allocation
++    const uint64_t a0 = f.p + off;
++    // The definition: all 8 rows (16 bytes each) in one chunk, a real one, wholly inside the allocation.
++    const uint64_t last = off + 7 * stride + 15;
++    const uint64_t chunk = off / kChunkSize;
++    const bool real = chunk == 0 || chunk == 3 || chunk == 6 || chunk == 7;
++    const bool want = off < Fixture::kTotal && !((off | stride) & 3) && stride != 0 && stride < kChunkSize && last / kChunkSize == chunk && real &&
++                      chunk != 7 /* the partial last chunk */;
++    uint32_t out[33];
++    std::fill(out, out + 33, 0xDEADBEEFu);
++    const bool done = mm.load_tile_rows(a0, stride, out);
++    if (done != want) throw vtest::Failure("stride " + std::to_string(stride) + " at offset " + std::to_string(off) + (done ? ": taken, must be declined" : ": declined, must be taken"));
++    if (out[32] != 0xDEADBEEFu) throw vtest::Failure("wrote past the 32 words");
++    if (!done) {
++      for (unsigned l = 0; l < 32; ++l)
++        if (out[l] != 0xDEADBEEFu) throw vtest::Failure("declined, and wrote lane " + std::to_string(l));
++      ++declined;
++      continue;
++    }
++    uint64_t addrs[32], batch[32];
++    for (unsigned l = 0; l < 32; ++l) addrs[l] = a0 + (l / 4) * stride + 4 * (l % 4);
++    if (!mm.load_batch(addrs, 32, 4, batch)) throw vtest::Failure("taken, and load_batch declines the same addresses");
++    for (unsigned l = 0; l < 32; ++l)
++      if (out[l] != static_cast<uint32_t>(batch[l]) || batch[l] != mm.load_scalar(addrs[l], 4)) throw vtest::Failure("lane " + std::to_string(l) + " differs from load_batch");
++    ++taken;
++  }
++  VCHECK(taken > 15000);
++  VCHECK(declined > 50000);
++}
++
+ VTEST_MAIN

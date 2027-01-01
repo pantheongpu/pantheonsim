@@ -1,0 +1,206 @@
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index a58dde5..e82c717 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -57,6 +57,7 @@
+ #include "platform.hpp"
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
++#include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "enum_value.hpp"
+@@ -3532,6 +3533,7 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
+       return cudaErrorInvalidValue;
+     switch (kind) {
+       case cudaMemcpyHostToDevice:
++        if (vgpu::hostgpu::r29thin::write_direct(&dmm, reinterpret_cast<uint64_t>(dst), src, count)) break;   // (round 29 part C: on the card, in its order)
+         dmm.write(reinterpret_cast<uint64_t>(dst), src, count);
+         break;
+       case cudaMemcpyDeviceToHost:
+@@ -3541,6 +3543,7 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
+       case cudaMemcpyDeviceToDevice: {
+         // (round 28 part Z, patch 0082: two devices' memory, VGPU_HOST_GPU_MULTI2=1: card to card when the source is on its card)
+         if (&smm != &dmm && vgpu::hostgpu::r28multi2_copy(smm, dmm, reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), count)) break;
++        if (&smm == &dmm && vgpu::hostgpu::r29thin::copy_direct(&dmm, reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), count)) break;   // (round 29 part C)
+         // A large copy between ordinary allocations goes chunk to chunk (MemoryManager::copy_to), with no buffer.
+         // Otherwise through a buffer, so an overlapping copy reads all of the source first. Small copies use the frame
+         // (no allocation, no zero-fill: the read fills every byte); a large one allocates uninitialised.
+diff --git a/nvidia/tests/e2e/host_gpu_lazy.cu b/nvidia/tests/e2e/host_gpu_lazy.cu
+index 965b88b..cc4d891 100644
+--- a/nvidia/tests/e2e/host_gpu_lazy.cu
++++ b/nvidia/tests/e2e/host_gpu_lazy.cu
+@@ -178,6 +178,30 @@ static int streak_program(bool read_between) {
+   return 0;
+ }
+ 
++// Round 29 part C (run_host_gpu_stub.sh step 93): between launches the program writes a piece of the buffer from the host and copies another piece
++// within it on the device (as llama-server writes a token's inputs between the graphs of a token), then reads it all back once.
++static int thin_program() {
++  const int n = 1 << 20;
++  void* d = nullptr;
++  cudaMalloc(&d, n * 4);
++  cudaMemset(d, 1, n * 4);
++  std::vector<uint32_t> piece(1024);
++  for (int launch = 0; launch < 8; ++launch) {
++    scramble<<<n / 256, 256>>>(static_cast<uint32_t*>(d), n, 64);
++    for (int i = 0; i < 1024; ++i) piece[i] = 0x9e3779b9u * static_cast<uint32_t>(launch * 1024 + i + 1);
++    cudaMemcpy(static_cast<uint32_t*>(d) + 4096 * launch, piece.data(), piece.size() * 4, cudaMemcpyHostToDevice);
++    cudaMemcpy(static_cast<uint32_t*>(d) + (1 << 19) + 16384 * launch, static_cast<uint32_t*>(d) + 4096 * launch, 16384 * 4, cudaMemcpyDeviceToDevice);
++  }
++  cudaDeviceSynchronize();
++  std::vector<unsigned char> back(n * 4);
++  cudaMemcpy(back.data(), d, n * 4, cudaMemcpyDeviceToHost);
++  uint64_t h = 0xcbf29ce484222325ull;
++  for (unsigned char b : back) h = (h ^ b) * 0x100000001b3ull;
++  std::printf("thin %016llx\n", static_cast<unsigned long long>(h));
++  cudaFree(d);
++  return 0;
++}
++
+ static int zerogrid_program() {
+   const int n = 1 << 20;
+   void* d = nullptr;
+@@ -275,6 +299,7 @@ int main(int argc, char** argv) {
+   if (!std::strcmp(mode, "many")) return many_program(400);
+   if (!std::strcmp(mode, "manyfew")) return many_program(150);
+   if (!std::strcmp(mode, "zerogrid")) return zerogrid_program();
++  if (!std::strcmp(mode, "thin")) return thin_program();
+   if (!std::strcmp(mode, "streak") || !std::strcmp(mode, "streakread")) return streak_program(!std::strcmp(mode, "streakread"));
+   const bool small = !std::strcmp(mode, "small"), mufu = !std::strcmp(mode, "mufu");
+   const bool div = !std::strcmp(mode, "div"), rcp = !std::strcmp(mode, "rcp"), divexp_mode = !std::strcmp(mode, "divexp");
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index 557c5f2..1ab18a4 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -202,6 +202,15 @@ int cuMemFree_v2(u64 p) { (void)p; note("cuMemFree"); return 0; }
+ #endif
+ int cuMemsetD8_v2(u64 p, unsigned char v, size_t n) { unsigned char* b = backing(p, n); if (b) memset(b, v, n); return 0; }
+ int cuMemcpyHtoD_v2(u64 d, const void* s, size_t n) { unsigned char* b = backing(d, n); note("cuMemcpyHtoD"); if (b) memcpy(b, s, n); return 0; }
++/* Round 29 part C (patch 0093, run_host_gpu_stub.sh step 93): the copy queued on a stream; the stand-in does it at once. STUB_HTOD_ASYNC_FAIL=1: it fails (999). */
++int cuMemcpyHtoDAsync_v2(u64 d, const void* s, size_t n, void* st) {
++  (void)st;
++  note("cuMemcpyHtoDAsync");
++  if (env_int("STUB_HTOD_ASYNC_FAIL", 0)) return 999;
++  unsigned char* b = backing(d, n);
++  if (b) memcpy(b, s, n);
++  return 0;
++}
+ /* STUB_DTOH_FAIL_AFTER=<n>: the card answers n reads of its memory and fails every later one (999), as a card that died holding data. */
+ int cuMemcpyDtoH_v2(void* d, u64 s, size_t n) {
+   static int calls;
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index c1ab7b2..b7d6b10 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -108,6 +108,8 @@
+ #      the state itself, left when a launch is the simulator's; the driver's launches and the program's output are the ones without the switch.
+ #  83. (round 28 part AA) VGPU_HOST_GPU_PREFILL120=1: a device-to-host copy of memory the card alone holds is read from the card into the program's
+ #      buffer (nothing comes back into the simulator's memory for it); the output is the one without the switch, also when the card's read fails.
++#  93. (round 29 part C) VGPU_HOST_GPU_THIN=1: a host-to-device copy and a device-to-device copy into memory the card holds are queued on the card
++#      (no wait, no pull, no push); the output is the one without the switch, also when the card refuses the queued copy.
+ #  67. the router (round 27 part J): VGPU_HOST_GPU_ROUTE=card / cpu / the default / VGPU_HOST_GPU_ALL set; the output unchanged.
+ #  69. the card-local sm_90 forms (round 28 part M): with VGPU_HOST_GPU_BIGCARD=1 the sm_90 ELECT kernel of step 47, whose image the card runs as the simulator's own,
+ #      is admitted and reaches the card; without the switch it stays class never; the output unchanged.
+@@ -1481,5 +1483,26 @@ grep -Eq '^host_gpu_passthru: on=1 need=4 in_state=1 enters=1 ' "$work/d90_new.e
+ ! grep -q '^host_gpu_passthru:' "$work/d90_set.err" || { echo "FAIL: step 90: VGPU_HOST_GPU_PASSTHRU=0 did not turn the default off"; fails=1; }
+ run d90_small small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt90s" || { echo "FAIL: step 90, small with the new defaults failed"; tail -5 "$work/d90_small.err"; fails=1; }
+ diff -q "$work/off_small.out" "$work/d90_small.out" > /dev/null || { echo "FAIL: step 90: the new defaults change the output of small"; fails=1; }
++# 93. (round 29 part C, patch 0093, docs/thin-r29.md) copies into memory the card holds, queued on the card, against the stand-in that keeps memory and
++#     computes nothing, with card-first admission (after a launch every chunk is the card's alone). `thin` writes 4 KiB from the host and copies 64 KiB
++#     within its buffer after each of 8 launches, then reads the buffer back: with VGPU_HOST_GPU_THIN=1 the 8 writes are cuMemcpyHtoDAsync and the 8
++#     copies cuMemcpyDtoD, the gate pulls nothing for them (less comes back from the card than without the switch) and the program prints the line it prints without
++#     the switch. A card that refuses the queued copy (STUB_HTOD_ASYNC_FAIL=1) leaves the writes to the old way, same output. No summary line without the switch.
++th=("${pt[@]}")
++th_line() { grep -m1 '^host_gpu_thin:' "$work/$1.err"; }
++th_n() { grep -c "^$2\$" "$work/$1.log"; }
++run th_ref thin "${th[@]}" || { echo "FAIL: the thin run for step 93 failed"; tail -5 "$work/th_ref.err"; fails=1; }
++run th_on thin "${th[@]}" VGPU_HOST_GPU_THIN=1 || { echo "FAIL: the thin run with VGPU_HOST_GPU_THIN=1 failed"; tail -5 "$work/th_on.err"; fails=1; }
++run th_fail thin "${th[@]}" VGPU_HOST_GPU_THIN=1 STUB_HTOD_ASYNC_FAIL=1 || { echo "FAIL: the thin run with a failing queued copy failed"; tail -5 "$work/th_fail.err"; fails=1; }
++grep -q '^thin [0-9a-f]\{16\}$' "$work/th_ref.out" || { echo "FAIL: step 93: thin printed $(cat "$work/th_ref.out")"; fails=1; }
++for t in th_on th_fail; do
++  diff -q "$work/th_ref.out" "$work/$t.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_THIN changes the output of thin ($t): $(cat "$work/th_ref.out") / $(cat "$work/$t.out")"; fails=1; }
++done
++th_line th_on | grep -Eq '^host_gpu_thin: on=1 writes=8 write_mib=0\.03 copies=8 copy_mib=0\.50 .* failed=0 print_queued=0 left_pulled=0 pulled_back=[0-9]+$' || { echo "FAIL: step 93: the copies were not queued on the card: $(th_line th_on)"; fails=1; }
++[[ $(th_n th_on cuMemcpyHtoDAsync) == 8 ]] || { echo "FAIL: step 93: $(th_n th_on cuMemcpyHtoDAsync) queued host-to-device copies, 8 expected: $(calls th_on)"; fails=1; }
++th_back() { sed -nE 's/^host_gpu: .* MiB went to the card, ([0-9.]+) MiB came back.*/\1/p' "$work/$1.err" | head -1; }
++awk -v a="$(th_back th_ref)" -v b="$(th_back th_on)" 'BEGIN { exit !(a != "" && b != "" && b < a) }' || { echo "FAIL: step 93: as much came back from the card with the switch ($(th_back th_on) MiB) as without ($(th_back th_ref) MiB)"; fails=1; }
++th_line th_fail | grep -Eq '^host_gpu_thin: on=1 writes=0 .* failed=8 print_queued=0 left_pulled=0 pulled_back=[0-9]+$' || { echo "FAIL: step 93: the refused copies were not counted: $(th_line th_fail)"; fails=1; }
++! grep -q '^host_gpu_thin:' "$work/th_ref.err" || { echo "FAIL: a host_gpu_thin line without the switch"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 39ca078..4037837 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -56,6 +56,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r28_prefill2.hpp"   // (round 28 part AE, patch 0084)
++#include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+@@ -701,6 +702,7 @@ struct Runtime::Impl : CardGate {
+   void pull_chunks(Res& a, const std::vector<uint64_t>& idx) {
+     if (idx.empty() || verify) return;
+     r28memtrack_before_pull(a, idx);   // (round 28 part P: a chunk left on the card is not read twice)
++    r29thin_pulled(a, idx);   // (round 29 part C: a chunk VGPU_HOST_GPU_THIN wrote on the card, read back for the simulator, is written the old way next time)
+     settle();
+     // A sample's copy of the process never calls the driver (Round sp76: its process pulled these chunks before the fork, and the copy made
+     // them its own; one that comes here all the same ends without an answer).
+@@ -1000,6 +1002,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_torchk_members.inc"  // (round 28 part X, patch 0080, docs/torchk-r28.md)
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
++#include "host_gpu_r29_thin_members.inc"  // (round 29 part C, patch 0093, docs/thin-r29.md)
+ #include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
+ #include "host_gpu_r29_verify_members.inc"  // (round 29 part B, patch 0092, docs/qwen4prefill-r29.md)
+ #include "host_gpu_r29_prefill4_members.inc"  // (round 29 part B, patch 0092)
+@@ -2303,6 +2306,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28settle_summary();   // (round 28 part W)
+     if (turbo) im->r28torchk_summary();   // (round 28 part X)
+     if (turbo) im->r28pf_summary();   // (round 28 part AA)
++    if (turbo) im->r29thin_summary();   // (round 29 part C)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
+     if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+@@ -2581,6 +2585,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->r28memtrack_init();   // (round 28 part P: VGPU_HOST_GPU_MEMTRACK)
+         r->impl_->r28cold_init();   // (round 28 part S)
+         r->impl_->r28pf_init();   // (round 28 part AA: VGPU_HOST_GPU_PREFILL120)
++        r->impl_->r29thin_init();   // (round 29 part C: VGPU_HOST_GPU_THIN)
+         r->impl_->r28pf2_init();   // (round 28 part AE: VGPU_HOST_GPU_GRAPHSHAPE, VGPU_HOST_GPU_PARSE1)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+@@ -3716,7 +3721,8 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   // different devices run at the same time. Not with a kernel that prints (the driver prints at the synchronisation), not in a verify run or with the write-through
+   // path (they read the card's memory straight after), and not with the performance rules (VGPU_HOST_GPU_FIT=0), which time the card path.
+   // Round 26 (patch 0062): with one device too, unless the kernel is given mapped host memory (r26g::queue_launch; VGPU_HOST_GPU_BATCH=0 as before).
+-  const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify, dec.printf, dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
++  // (round 29 part C, VGPU_HOST_GPU_THIN=1: a kernel that can print is queued too; the driver prints its lines at the next synchronisation, as CUDA does)
++  const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify, dec.printf && !im.r29thin_print_queued(), dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
+   im.watchdog.arm(fn.name);
+   CUresult r = im.r28fusion_copy(params);   // (patch 0076: the overlapped input's copy, queued ahead of the kernel)
+   if (!r) r = cfg.cooperative ? im.api.cuLaunchCooperativeKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data())
+@@ -4137,6 +4143,7 @@ bool Runtime::sample_decide(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+ 
+ #include "host_gpu_r26_graph.inc"   // (round 26, docs/card-graph-r26.md: CUDA graphs built on the card)
+ #include "host_gpu_r28_prefill.inc"   // (round 28 part AA, patch 0083: a device-to-host copy answered by the card)
++#include "host_gpu_r29_thin.inc"   // (round 29 part C, patch 0093: copies into memory the card holds, on the card)
+ 
+ }  // namespace vgpu::hostgpu
+ 
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index a5546bc..e4a9ebe 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -154,7 +154,7 @@ bool Runtime::Impl::r26_replay(R26Plan& p) {
+   r26s.replay_nodes += p.nodes;
+   stats.card_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+   r26s.replay_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+-  if (p.prints) settle();   // (what the card printed comes out now, before the program's next line)
++  if (p.prints && !r29thin_print_queued()) settle();   // (what the card printed comes out now, before the program's next line; round 29 part C, VGPU_HOST_GPU_THIN=1: at the next synchronisation, as CUDA prints it)
+   (void)im;
+   return true;
+ }

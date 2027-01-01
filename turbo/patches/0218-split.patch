@@ -1,0 +1,278 @@
+diff --git a/include/vgpu/host_gpu_r36_unback.hpp b/include/vgpu/host_gpu_r36_unback.hpp
+index de65d78c0844ee9ac36a1a7c0fb69c2366d5f1f5..aa24bc835dffaa23c505f8b3bdb8d47cb8d7f8b0 100644
+--- a/include/vgpu/host_gpu_r36_unback.hpp
++++ b/include/vgpu/host_gpu_r36_unback.hpp
+@@ -71,8 +71,16 @@ class Pieces {
+   struct Piece {
+     uint64_t hi = 0;
+     unsigned long long handle = 0;
++    bool host = false;   // (round 38 part B, patch 0218) host memory, not the card's
+   };
+-  void add(uint64_t lo, uint64_t hi, unsigned long long handle) { m_[lo] = {hi, handle}; }
++  void add(uint64_t lo, uint64_t hi, unsigned long long handle, bool host = false) { m_[lo] = {hi, handle, host}; }
++  const std::map<uint64_t, Piece>& all() const { return m_; }
++  uint64_t bytes(bool host) const {
++    uint64_t n = 0;
++    for (const auto& [lo, p] : m_)
++      if (p.host == host) n += p.hi - lo;
++    return n;
++  }
+   void remove(uint64_t lo) { m_.erase(lo); }
+   const Piece* at(uint64_t lo) const {
+     const auto it = m_.find(lo);
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index bc0a4393235be9c3bd43ecc00a6e26e4bd732cce..3a19cbea69dcadc5a1bf9ce2f55237dd13e2372d 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -134,7 +134,7 @@ int cuCtxSynchronize(void) {
+   return 0;
+ }
+ #ifdef STUB_UNMAP
+-static u64 handle_new(size_t size);   /* (round 37 part F, patch 0200) */
++static u64 handle_new(size_t size, int host);   /* (round 37 part F, patch 0200) */
+ #endif
+ static struct { u64 lo, size; int card; } g_res[64];   /* (round 28 part Z, patch 0082) the windows reserved at an address asked for, and on which card */
+ static int g_nres;
+@@ -174,8 +174,10 @@ int cuMemCreate(u64* h, size_t size, const void* prop, u64 flags) {
+   note(l);
+   *h = 1;
+ #ifdef STUB_UNMAP
+-  *h = handle_new(size);
++  const int host = ((const int*)prop)[2] == 2;   /* (round 38 part B: location.type) */
++  *h = handle_new(size, host);
+   if (!*h) return 2;
++  if (host) note("mem_create in host memory");
+ #endif
+   return 0;
+ }
+@@ -231,16 +233,17 @@ static int mem_map_locked(u64 p, size_t size) {
+  * (round 37 part F, patch 0200) A handle can be mapped at many addresses: only its first mapping has bytes here, unmapping one of several is logged "cuMemUnmap shared", and a part of it cannot be mapped.
+  * STUB_HOLES=1: a launch while an address between the window's first and the highest mapping has no mapping is logged "hole in the window". */
+ static struct { u64 lo, size, h; } g_pieces[2048];
+-static struct { size_t size; int maps, shared; } g_handles[4096];
++static struct { size_t size; int maps, shared, host; unsigned char* bytes; } g_handles[4096];   /* (round 38 part B, patch 0218) host: CU_MEM_LOCATION_TYPE_HOST; bytes: what a mapping taken away held, there again in the handle's next one */
+ static int g_nhandles;
+ static int g_npieces;
+ static size_t g_mapped, g_most;
+-static u64 handle_new(size_t size) {
++static u64 handle_new(size_t size, int host) {
+   u64 h = 0;
+   pthread_mutex_lock(&g_tab_mu);
+   if (g_nhandles + 1 < 4096) {
+     g_handles[h = ++g_nhandles].size = size;
+-    g_mapped += size;
++    g_handles[h].host = host;
++    if (!host) g_mapped += size;
+     if (g_mapped > g_most) { char l[64]; g_most = g_mapped; snprintf(l, sizeof l, "most mapped %llu MiB", (u64)(g_most >> 20)); note(l); }
+   }
+   pthread_mutex_unlock(&g_tab_mu);
+@@ -278,16 +281,24 @@ static int stub_map(u64 p, size_t size, u64 h) {
+   if (g_handles[h].maps) g_handles[h].shared = 1;
+   const int r = g_handles[h].shared ? 0 : mem_map_locked(p, size);
+   if (r) return r;
+-  for (int i = 0; !g_handles[h].shared && g_nmaps && i < g_nmaps - 1; ++i) {   /* (round 38 part A: and the range above it, when it filled a hole) */
+-    const int at = g_nmaps - 1;
+-    if (g_maps[i].lo != g_maps[at].lo + g_maps[at].size) continue;
+-    unsigned char* const b = realloc(g_maps[at].bytes, g_maps[at].size + g_maps[i].size);
+-    if (!b) return 2;
+-    memcpy(b + g_maps[at].size, g_maps[i].bytes, g_maps[i].size);
+-    g_maps[at].bytes = b; g_maps[at].size += g_maps[i].size;
+-    free(g_maps[i].bytes);
+-    g_maps[i] = g_maps[at]; --g_nmaps;
+-    break;
++  if (!g_handles[h].shared) {   /* (round 38 part B) the handle's bytes; and one range with the one that goes on from it, as a copy may span both */
++    unsigned char* const at = backing_locked(p, size);
++    if (at && g_handles[h].bytes) memcpy(at, g_handles[h].bytes, size);
++    free(g_handles[h].bytes);
++    g_handles[h].bytes = 0;
++    int k = -1, next = -1;
++    for (int i = 0; i < g_nmaps; ++i) {
++      if (p >= g_maps[i].lo && p < g_maps[i].lo + g_maps[i].size) k = i;
++      if (g_maps[i].lo == p + size) next = i;
++    }
++    unsigned char* const b = k >= 0 && next >= 0 && k != next ? realloc(g_maps[k].bytes, g_maps[k].size + g_maps[next].size) : 0;
++    if (b) {
++      memcpy(b + g_maps[k].size, g_maps[next].bytes, g_maps[next].size);
++      g_maps[k].bytes = b;
++      g_maps[k].size += g_maps[next].size;
++      free(g_maps[next].bytes);
++      g_maps[next] = g_maps[--g_nmaps];
++    }
+   }
+   ++g_handles[h].maps;
+   g_pieces[g_npieces].lo = p; g_pieces[g_npieces].h = h; g_pieces[g_npieces++].size = size;
+@@ -301,6 +312,10 @@ int cuMemUnmap(u64 p, size_t size) {
+   const u64 h = g_pieces[at].h;
+   --g_handles[h].maps;
+   g_pieces[at] = g_pieces[--g_npieces];
++  if (!g_handles[h].shared) {   /* (round 38 part B) */
++    const unsigned char* const held = backing_locked(p, size);
++    if (held && (g_handles[h].bytes = malloc(size))) memcpy(g_handles[h].bytes, held, size);
++  }
+   for (int i = 0; i < g_nmaps; ++i) {
+     const u64 lo = g_maps[i].lo, hi = lo + g_maps[i].size;
+     unsigned char* const b = g_maps[i].bytes;
+@@ -317,9 +332,16 @@ int cuMemUnmap(u64 p, size_t size) {
+   note(g_handles[h].shared ? "cuMemUnmap shared" : "cuMemUnmap");
+   return 0;
+ }
++/* (round 38 part B) every kernel here has one parameter, a pointer */
++int cuFuncGetParamInfo(void* f, size_t i, size_t* off, size_t* size) {
++  (void)f;
++  if (i) return 1;
++  *off = 0; *size = 8;
++  return 0;
++}
+ int cuMemRelease(u64 h) {
+   pthread_mutex_lock(&g_tab_mu);
+-  if (h && h <= (u64)g_nhandles) { g_mapped -= g_handles[h].size; g_handles[h].size = 0; }
++  if (h && h <= (u64)g_nhandles) { if (!g_handles[h].host) g_mapped -= g_handles[h].size; g_handles[h].size = 0; free(g_handles[h].bytes); g_handles[h].bytes = 0; }
+   pthread_mutex_unlock(&g_tab_mu);
+   note("cuMemRelease");
+   return 0;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index bc7ee45230e3fa332de976d89f643b7316be1738..33a5602c6a299d2d53bbeb642bedea2df937dc21 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -102,6 +102,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r29_multi3.hpp"   // (round 29 part G, patch 0111: several cards on a fast link)
+ #include "vgpu/host_gpu_r32_wmapscan.hpp"   // (round 32 part D, patch 0120: VGPU_HOST_GPU_WMAPSCAN)
+ #include "vgpu/host_gpu_r36_unback.hpp"      // (round 36 part B7, patch 0194: VGPU_HOST_GPU_UNBACK)
++#include "vgpu/host_gpu_r38_split.hpp"   // (round 38 part B, patch 0218)
+ #include "vgpu/host_gpu_r36_eventtime.hpp"   // (round 36 part U, patch 0157: VGPU_HOST_GPU_EVENTTIME)
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+ #include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
+@@ -984,6 +985,7 @@ struct Runtime::Impl : CardGate {
+         else ++it;
+       }
+     }
++    r38sp_judge(l);   // (round 38 part B, patch 0218)
+     r38br_judge(l);   // (round 38 part A, patch 0217)
+     return l;
+   }
+@@ -1578,6 +1580,7 @@ struct Runtime::Impl : CardGate {
+     // (VGPU_HOST_GPU_PRESTART=0, a history hold), and its first call into the driver's PTX compiler then crashed in isspace: swa_decode's card operation)
+     r26_thread_enter();
+     if (mode == Mode::Turbo) {
++      r38sp_begin();   // (round 38 part B, patch 0218: VGPU_HOST_GPU_SPLIT)
+       host_known = true;
+       multiprocessors = host_mp;   // (the first-launch rule's SM count is the card's)
+       // The verdicts made before the driver was up chose images for the simulated profile's architecture: made again for the card's, when it is another.
+@@ -1645,6 +1648,7 @@ struct Runtime::Impl : CardGate {
+   }
+ #include "host_gpu_r36_unback_members.inc"   // (round 36 part B7, patch 0194)
+ #include "host_gpu_r38_bigroute_members.inc"   // (round 38 part A, patch 0217)
++#include "host_gpu_r38_split_members.inc"   // (round 38 part B, patch 0218)
+ 
+   // VGPU_HOST_GPU_DIV=1: kernels whose only outside-the-set instructions are the IEEE division idiom (host_gpu.hpp division_idiom_only) are in the set. The
+   // card's exhaustive division check (tools/probes/hostgpu_sfu_exhaustive.cu div) ran clean on an A10G (Round sp44); it stays a switch, off by default, because
+@@ -2683,6 +2687,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28passthru_summary();   // (round 28 part U)
+     if (turbo) im->r36td_summary();   // (round 36 part M5)
+     if (turbo) im->r36ub_summary();   // (round 36 part B7)
++    if (turbo) im->r38sp_summary();   // (round 38 part B)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
+     if (turbo) im->r28settle_summary();   // (round 28 part W)
+@@ -3735,7 +3740,7 @@ bool Runtime::try_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   if (!im.r28passthru_state.on || im.r32allback_host) return false;   // (the router has not been asked)
+   Impl::R28LaunchqEntry r28launchq_entry(im);
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);
+-  const bool cpu_side = im.r27_launch(fn, cfg, args);
++  const bool cpu_side = im.r38sp_route(mem) || im.r27_launch(fn, cfg, args);   // (r38sp_route: round 38 part B, patch 0218)
+   r34lc::stamp(r34lc::kRoute);
+   if (!cpu_side && !im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) {
+     r36td::g_counts.sent.fetch_add(1, std::memory_order_relaxed);
+@@ -3775,6 +3780,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
+   if (im.r37fw_spin(fn, cfg, args, mem)) return true;   // (round 37 part G, patch 0201: XLA's delay kernel, queued)
+   im.r34ka_seen(fn);   // (round 34 part Q, patch 0137: the module, remembered once for the exit's images ahead)
++  if (im.r38sp_route(mem)) return false;   // (round 38 part B, patch 0218)
+   im.r36tf_unit(fn, cfg, args, mem);   // (round 36 part T7, patch 0183)
+   if (im.r36td_route(fn, cfg, args)) return false;   // (round 36 part M5: r27_launch, or the answer the short path already has)
+   // (round 27 part J: the router's policy for this unit; true: the CPU side)
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index f5b8b2e7c1d0e5ed2704048a8264d876ce6cc211..d3c31e047469c4899a91ae4db6f67466b67c0ee1 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -155,6 +155,7 @@ bool Runtime::Impl::r26_replay(R26Plan& p) {
+   r26s.replay_nodes += p.nodes;
+   stats.card_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+   r26s.replay_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++  r38sp_note_replay();   // (round 38 part B, patch 0218)
+   if (p.prints && !r29thin_print_queued()) settle();   // (what the card printed comes out now, before the program's next line; round 29 part C, VGPU_HOST_GPU_THIN=1: at the next synchronisation, as CUDA prints it)
+   (void)im;
+   return true;
+@@ -237,6 +238,7 @@ bool replay_on_card(const void* exec, const NodeView* nodes, size_t n) {
+   Runtime::Impl* im = graph_impl();
+   if (!im || !im->start_ready) return false;
+   std::lock_guard<GateLock> g(im->mu);
++  if (im->gate_mem) (void)im->r38sp_route(*im->gate_mem);   // (round 38 part B, patch 0218)
+   if (!im->r27_graph_begin(exec, nodes, n)) return false;   // (round 27 part J: the replay is a unit of the router's; the CPU side runs it node by node)
+   Runtime::Impl::R26Plan* p = im->r26_plans.find(exec);
+   if (!p) p = im->r28pf2_adopt<Runtime::Impl::R26Plan>(im->r26_plans, exec, nodes, n);   // (round 28 part AE: another exec's card graph, VGPU_HOST_GPU_GRAPHSHAPE)
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 1d7c2f549c080c6fe9218527b5b215d7315f86ff..79dd517c745ed2aae387b22fce234a0eebbbae02 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -939,6 +939,7 @@
+     if (!push_finish()) return broken("copying to the card failed");
+     if (!r28settle_pre_run(mem, c.regions)) return broken("copying to the card failed");   // (round 28 part W: nothing unless the call is settled by its operands)
+     lks.pushed += static_cast<double>(pushed);
++    r38sp_note_lib(c.regions);   // (round 38 part B, patch 0218)
+     const auto k0 = std::chrono::steady_clock::now();
+     const int st = lib_run(c);
+     CUresult r = r30libq_wait(kind ? "cuBLASLt" : "cuBLAS", false);   // (round 30 part F: `api.cuCtxSynchronize()` unless the call is queued: then the next settle waits for it)
+diff --git a/src/runtime/host_gpu_r36_launchpath_members.inc b/src/runtime/host_gpu_r36_launchpath_members.inc
+index 3d653e4f42e211f2e33a7160ebc35df926e589a7..69319dfca24b147a1cb8db591f452fae6018e8a1 100644
+--- a/src/runtime/host_gpu_r36_launchpath_members.inc
++++ b/src/runtime/host_gpu_r36_launchpath_members.inc
+@@ -8,6 +8,7 @@
+   // The router's answer is known without asking it: none, or a run fixed on the card with nothing to predict.
+   bool r36lp_router_ready() const {
+     if (!r27) return true;
++    if (r38sp_over) return false;   // (round 38 part B, patch 0218: the next launch sets the router aside)
+     return !r27_in_graph && r28route2 && !r28route2->wants_prediction() && r27->steady_on(r27::kCard) && all_on && !r32allback_done && !r36tf_acted;
+   }
+   // The memory is as the last ordinary launch left it, and nothing in it bars the card (r28passthru_try's questions).
+@@ -170,6 +171,7 @@
+     api.cuCtxSetCurrent(ctx);
+     r26_thread_enter();
+     r34sr_note_lib(c);
++    r38sp_note_lib(c.regions);   // (round 38 part B, patch 0218)
+     const auto t0 = std::chrono::steady_clock::now();
+     const int st = lib_run(c);
+     inflight = true;
+diff --git a/src/runtime/host_gpu_r36_unback_members.inc b/src/runtime/host_gpu_r36_unback_members.inc
+index 9a9d72d2ba0d01421a51ed6414a4e119a8895698..9509c8b79cc8b9dd21e5cbc6a27653dd7cbe2292 100644
+--- a/src/runtime/host_gpu_r36_unback_members.inc
++++ b/src/runtime/host_gpu_r36_unback_members.inc
+@@ -118,6 +118,7 @@
+         break;
+       }
+       r36ub_release(h);
++      if (r36ub_pieces.at(lo)->host) r38sp_host -= hi - lo;   // (round 38 part B, patch 0218)
+       r36ub_pieces.remove(lo);
+       backing.remove(lo, hi);
+       ++r36ub_given;
+@@ -136,6 +137,7 @@
+   // back_gaps with the mappings remembered: all of [lo, hi) or nothing.
+   bool r36ub_back(uint64_t lo, uint64_t hi) {
+     if (!r37fill_clear(lo, hi)) return false;   // (round 37 part F)
++    if (r38sp_on()) return r38sp_back(lo, hi);   // (round 38 part B, patch 0218)
+     size_t freeb = 0, total = 0;
+     api.cuMemGetInfo(&freeb, &total);
+     if (!window_fits(hi - lo, freeb)) {
+diff --git a/src/runtime/host_gpu_r37_lane_members.inc b/src/runtime/host_gpu_r37_lane_members.inc
+index 01f301f..a822dbf 100644
+--- a/src/runtime/host_gpu_r37_lane_members.inc
++++ b/src/runtime/host_gpu_r37_lane_members.inc
+@@ -52,7 +52,7 @@
+     l.thread.store(0, std::memory_order_relaxed);
+     r37lane::CardHalf& c = l.card;
+     c.gate.store(nullptr, std::memory_order_relaxed);
+-    if (host || r27_log || !inflight || !r30launch_on || r28launchq_prof().on || r34lc::on() || (watchdog.limit_s > 0 && !watchdog.started) || !r36lp_router_ready()) return;
++    if (host || r27_log || !inflight || !r30launch_on || r28launchq_prof().on || r34lc::on() || (watchdog.limit_s > 0 && !watchdog.started) || !r36lp_router_ready() || r38sp_host) return;   // (r38sp_host: round 38 part B, patch 0218; the lane launches without mu, under which the split counts and moves)
+     mu.lane_fold = &r37lane_fold_cb;
+     mu.lane_ctx = this;
+     c.mem = &mem;

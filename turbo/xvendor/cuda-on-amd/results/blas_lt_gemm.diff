@@ -1,0 +1,6 @@
+17,18c17,18
+< epilogue RELU set: CUBLAS_STATUS_SUCCESS
+< batch count 2 set: CUBLAS_STATUS_SUCCESS
+---
+> epilogue RELU set: CUBLAS_STATUS_NOT_SUPPORTED
+> batch count 2 set: CUBLAS_STATUS_NOT_SUPPORTED

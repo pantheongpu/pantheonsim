@@ -1,0 +1,17 @@
+test_sass_elect_forms on the CUDA 12.4 build of the simulator (rig output, A10G host); each mutation applied alone, then restored.
+M1 decode ignores bit 72 (the old decoder)
+  [ PASS ] the_predicate_form_elects_the_lowest_thread_of_each_warp
+  [ FAIL ] the_register_mask_form_of_ptxas_12_4_elects_the_lowest_thread_of_each_warp   word 3 is "ELECT P0, URZ, P0", not "ELECT P0, URZ, ~URZ"
+  [ FAIL ] the_two_forms_decode_to_what_nvdisasm_prints
+M2 executor reads the mask register without its bitwise not
+  [ PASS ] the_predicate_form_elects_the_lowest_thread_of_each_warp
+  [ FAIL ] the_register_mask_form_...   ELECT P0, URZ, ~URZ, 32 threads: thread 0 stored 0
+  [ PASS ] the_two_forms_decode_to_what_nvdisasm_prints
+M3 the leader is the highest lane
+  [ FAIL ] the_predicate_form_...       ELECT P0, URZ, PT, 32 threads: thread 0 stored 0
+  [ FAIL ] the_register_mask_form_...   ELECT P0, URZ, ~URZ, 32 threads: thread 0 stored 0
+M4 decode drops the not
+  [ FAIL ] the_register_mask_form_...   word 3 is "ELECT P0, URZ, URZ", not "ELECT P0, URZ, ~URZ"
+  [ FAIL ] the_two_forms_decode_to_what_nvdisasm_prints
+test_decode_same_bits dump diff, build without the register branch (M1) against build with it (VGPU_DECODE_DUMP, lines that differ):
+  corpora 0, flipped 5, random 28 (7 distinct words, 4 architectures each); lines that are not ELECT: 0.

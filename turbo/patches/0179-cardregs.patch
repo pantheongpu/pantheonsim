@@ -1,0 +1,140 @@
+Round 36 part P6 (docs/granitetext-r36.md): VGPU_HOST_GPU_CARDREGS (on by default), a PTX kernel's register count for the occupancy questions taken from
+the card's driver instead of estimated (files/include/vgpu/host_gpu_r36_cardregs.hpp, unit test test_turbo_cardregs_r36). Step 93 of the stub suite takes the let_go= field patch 0166 adds.
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -69,6 +69,9 @@
+   // Whether this is turbo mode: the simulator then makes the launch checks of the simulated profile (Device::check_launch) before the card is asked, as a launch it runs itself would.
+   bool turbo() const;
+   static void prestart(const DeviceProfile& profile, int ordinal, int physical = -1);
++  // Round 36 part P6 (patch 0179, VGPU_HOST_GPU_CARDREGS=1, vgpu/host_gpu_r36_cardregs.hpp): before an occupancy question about `fn` is answered. A PTX kernel's
++  // register count is taken from the card's driver once and kept in `fn`; nothing happens with the switch off, in exact mode or without a card.
++  static void card_registers(const DeviceProfile& profile, int ordinal, int physical, const ptx::EntryFn& fn);
+ 
+   // Runs the launch on the card if it is eligible and worth it, and returns true; false leaves the launch to the simulator, with
+   // the simulator's memory untouched. `sim_seconds`: how long the simulator took for a launch it did run (feeds the estimate).
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -47,6 +47,7 @@
+ #include "vgpu_cuda_graph.h"
+ #include "error_names.hpp"
+ #include "vgpu/exec/cluster.hpp"
++#include "vgpu/host_gpu_rt.hpp"   // (round 36, patch 0179)
+ #include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
+ #include "kept_args.hpp"
+ #include "vgpu/exec/devrt.hpp"
+@@ -6945,6 +6946,10 @@
+   if (static_cast<uint32_t>(block) > p.limits.max_threads_per_block) return 0;
+   const uint64_t static_bytes = f.fn->static_shared_size;
+   if (dyn > static_cast<uint64_t>(vgpu_funcattr::max_dynamic_shared(func_state(s, f), p, static_bytes))) return 0;
++  {   // (round 36, patch 0179)
++    const auto& dev = s.rt->device(f.device);
++    vgpu::hostgpu::Runtime::card_registers(p, dev.ordinal(), dev.physical(), *f.fn);
++  }
+   return static_cast<int>(vgpu::exec::kernel_resources(*f.fn, p, static_cast<uint32_t>(block),
+                                                        static_cast<uint32_t>(dyn))
+                               .occupancy.blocks_per_sm);
+@@ -7069,6 +7074,7 @@
+     const int per_sm = static_cast<int>(p.limits.max_threads_per_sm);
+     const int granularity = static_cast<int>(p.warp_size);
+     const int dev_max = static_cast<int>(p.limits.max_threads_per_block);
++    vgpu::hostgpu::Runtime::card_registers(p, s.rt->device(rec->device).ordinal(), s.rt->device(rec->device).physical(), *rec->fn);   // (round 36, patch 0179)
+     const int func_max = vgpu_funcattr::max_threads(
+         *rec->fn, p, vgpu::exec::kernel_resources(*rec->fn, p, p.limits.max_threads_per_block, 0).usage.regs_per_thread);
+     int limit = blockSizeLimit == 0 ? dev_max : blockSizeLimit;
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -3166,6 +3166,7 @@
+         return cudaSuccess;
+       }
+     }
++    vgpu::hostgpu::Runtime::card_registers(dev.profile(), dev.ordinal(), dev.physical(), *fn);   // (round 36, patch 0179)
+     auto res = vgpu::exec::kernel_resources(*fn, dev.profile(),
+                                             static_cast<uint32_t>(blockSize),
+                                             static_cast<uint32_t>(dynamicSMemSize));
+@@ -3235,6 +3236,7 @@
+       required = fn->req_cluster;
+       const uint64_t threads = uint64_t{config->blockDim.x} * config->blockDim.y * config->blockDim.z;
+       if (threads == 0 || threads > p.limits.max_threads_per_block) return cudaErrorInvalidValue;
++      vgpu::hostgpu::Runtime::card_registers(p, dev.ordinal(), dev.physical(), *fn);   // (round 36, patch 0179)
+       blocks_per_sm = vgpu::exec::kernel_resources(*fn, p, static_cast<uint32_t>(threads),
+                                                    static_cast<uint32_t>(config->dynamicSmemBytes))
+                           .occupancy.blocks_per_sm;
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1538,11 +1538,11 @@
+ for t in th_on th_fail; do
+   diff -q "$work/th_ref.out" "$work/$t.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_THIN changes the output of thin ($t): $(cat "$work/th_ref.out") / $(cat "$work/$t.out")"; fails=1; }
+ done
+-th_line th_on | grep -Eq '^host_gpu_thin: on=1 writes=8 write_mib=0\.03 copies=8 copy_mib=0\.50 .* failed=0 print_queued=0 left_pulled=0 pulled_back=[0-9]+$' || { echo "FAIL: step 93: the copies were not queued on the card: $(th_line th_on)"; fails=1; }
++th_line th_on | grep -Eq '^host_gpu_thin: on=1 writes=8 write_mib=0\.03 copies=8 copy_mib=0\.50 .* failed=0 print_queued=0 left_pulled=0 pulled_back=[0-9]+( let_go=[0-9]+)?$' || { echo "FAIL: step 93: the copies were not queued on the card: $(th_line th_on)"; fails=1; }
+ [[ $(th_n th_on cuMemcpyHtoDAsync) == 8 ]] || { echo "FAIL: step 93: $(th_n th_on cuMemcpyHtoDAsync) queued host-to-device copies, 8 expected: $(calls th_on)"; fails=1; }
+ th_back() { sed -nE 's/^host_gpu: .* MiB went to the card, ([0-9.]+) MiB came back.*/\1/p' "$work/$1.err" | head -1; }
+ awk -v a="$(th_back th_ref)" -v b="$(th_back th_on)" 'BEGIN { exit !(a != "" && b != "" && b < a) }' || { echo "FAIL: step 93: as much came back from the card with the switch ($(th_back th_on) MiB) as without ($(th_back th_ref) MiB)"; fails=1; }
+-th_line th_fail | grep -Eq '^host_gpu_thin: on=1 writes=0 .* failed=8 print_queued=0 left_pulled=0 pulled_back=[0-9]+$' || { echo "FAIL: step 93: the refused copies were not counted: $(th_line th_fail)"; fails=1; }
++th_line th_fail | grep -Eq '^host_gpu_thin: on=1 writes=0 .* failed=8 print_queued=0 left_pulled=0 pulled_back=[0-9]+( let_go=[0-9]+)?$' || { echo "FAIL: step 93: the refused copies were not counted: $(th_line th_fail)"; fails=1; }
+ ! grep -q '^host_gpu_thin:' "$work/th_ref.err" || { echo "FAIL: a host_gpu_thin line without the switch"; fails=1; }
+ # 94. (round 29 part D, patch 0094, docs/ergo2-r29.md) host_gpu_r29_ergo2.cu (sm_120a: a kernel writes Q, K and V, cuDNN's graph SDPA attends one query row
+ #     of 8 heads over 256 keys, a kernel folds O) on a simulated RTX PRO 6000 and the stand-in sm_120 card (keeps memory, computes nothing), card-first.
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -107,6 +107,7 @@
+ #include "vgpu/host_gpu_r36_torchfirst.hpp"   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+ #include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
++#include "vgpu/host_gpu_r36_cardregs.hpp"   // (round 36 part P6, patch 0179: VGPU_HOST_GPU_CARDREGS)
+ #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+@@ -193,6 +194,7 @@
+   // (round 27, patch 0065: the PTX .version the driver takes; not required: without it nothing is lowered)
+   CUresult (*cuDriverGetVersion)(int*) = nullptr;
+   CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**) = nullptr;   // (round 36, patch 0163; not required)
++  CUresult (*cuModuleUnload)(CUmodule) = nullptr;   // (round 36, patch 0179; not required, and not in the helper's table)
+ 
+   bool load(const char* path) {
+     lib = r26_open_driver(path);   // (round 26: dlopen as before, or dlmopen in turbo mode with the card's libraries)
+@@ -225,6 +227,7 @@
+     cuEventSynchronize = reinterpret_cast<decltype(cuEventSynchronize)>(dlsym(lib, "cuEventSynchronize"));
+     cuDriverGetVersion = reinterpret_cast<decltype(cuDriverGetVersion)>(dlsym(lib, "cuDriverGetVersion"));   // (round 27)
+     cuModuleLoadDataEx = reinterpret_cast<decltype(cuModuleLoadDataEx)>(dlsym(lib, "cuModuleLoadDataEx"));   // (round 36, patch 0163)
++    cuModuleUnload = reinterpret_cast<decltype(cuModuleUnload)>(dlsym(lib, "cuModuleUnload"));   // (round 36, patch 0179)
+     return true;
+   }
+ };
+@@ -1073,6 +1076,7 @@
+ #include "host_gpu_r30_libq_members.inc"  // (round 30 part F, patch 0105, docs/torchk-r30.md)
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
++#include "host_gpu_r36_cardregs_members.inc"  // (round 36 part P6, patch 0179, docs/granitetext-r36.md)
+ #include "host_gpu_r29_thin_members.inc"  // (round 29 part C, patch 0093, docs/thin-r29.md)
+ #include "host_gpu_r30_load_members.inc"  // (round 30 part E, patch 0104, docs/load-r30.md)
+ #include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
+@@ -2472,6 +2476,7 @@
+       std::fprintf(stderr, "host_gpu_side: changes=%llu moved_mib=%.1f rule=%d paying=%d\n", ull(im->side.changes), im->side.moved / 1048576.0, im->side.enabled ? 1 : 0, im->side.paying() ? 1 : 0);
+     if (turbo)
+       std::fprintf(stderr, "host_gpu_policy: min_threads=%llu min_work=%llu cost=%d kept=%llu kept_cost=%llu kept_early=%llu\n", ull(im->policy.min_threads), ull(im->policy.min_work), im->policy.cost ? 1 : 0, ull(im->policy_kept), ull(im->policy_cost_kept), ull(im->policy_early));
++    if (turbo) im->r36cr_summary();   // (round 36 part P6, patch 0179: only with the switch on)
+     if (turbo) im->r35st_print();   // (round 35 part B, patch 0146)
+     if (turbo)
+       std::fprintf(stderr,
+@@ -2952,6 +2957,20 @@
+   rt->impl_->begin_start();   // (idempotent; the thread only touches `api` and `ctx`, which nobody reads before await_start)
+ }
+ 
++void Runtime::card_registers(const DeviceProfile& profile, int ordinal, int physical, const ptx::EntryFn& fn) {   // (round 36 part P6, patch 0179)
++  if (!r36cr::on() || fn.sass || !fn.card || profile.vendor != "nvidia" || !turbo_selected()) return;
++  Runtime* rt = for_device(profile, ordinal, physical);
++  if (!rt || rt->impl_->mode != Mode::Turbo) return;
++  Impl& im = *rt->impl_;
++  std::lock_guard<GateLock> g(im.mu);
++  if (im.dead) return;
++  InternalScope internal;
++  const auto key = std::make_pair(im.module_key(fn), fn.name);
++  auto it = im.r36cr_known.find(key);
++  if (it == im.r36cr_known.end()) it = im.r36cr_known.emplace(key, im.r36cr_ask(fn)).first;
++  (void)r36cr::take(fn, it->second);   // (0, no answer: the estimate stays)
++}
++
+ bool Runtime::host_paths_gated() const { return impl_->all_on && !impl_->verify && !impl_->dead; }   // (round 26 part C)
+ 
+ void Runtime::before_simulated(MemoryManager& mem) {

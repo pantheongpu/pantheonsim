@@ -1,0 +1,91 @@
+//
+// block reduction, shaped like nvcc -arch=sm_80 -O3 output for:
+//   __global__ void reduce(const float* in, float* out, int n) {
+//     __shared__ float sdata[256];
+//     int tid = threadIdx.x;
+//     int i = blockIdx.x * blockDim.x + tid;
+//     sdata[tid] = (i < n) ? in[i] : 0.0f;
+//     __syncthreads();
+//     for (unsigned s = blockDim.x / 2; s > 0; s >>= 1) {
+//       if (tid < s) sdata[tid] += sdata[tid + s];
+//       __syncthreads();
+//     }
+//     if (tid == 0) out[blockIdx.x] = sdata[0];
+//   }
+//
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry reduce(
+	.param .u64 reduce_param_0,
+	.param .u64 reduce_param_1,
+	.param .u32 reduce_param_2
+)
+{
+	.reg .pred 	%p<6>;
+	.reg .f32 	%f<8>;
+	.reg .b32 	%r<20>;
+	.reg .b64 	%rd<12>;
+	// demoted variable
+	.shared .align 4 .b8 _ZZ6reducePKfPfiE5sdata[1024];
+
+	ld.param.u64 	%rd2, [reduce_param_0];
+	ld.param.u64 	%rd3, [reduce_param_1];
+	ld.param.u32 	%r6, [reduce_param_2];
+	mov.u32 	%r1, %tid.x;
+	mov.u32 	%r7, %ctaid.x;
+	mov.u32 	%r2, %ntid.x;
+	mad.lo.s32 	%r8, %r7, %r2, %r1;
+	mov.f32 	%f5, 0f00000000;
+	setp.ge.s32 	%p1, %r8, %r6;
+	@%p1 bra 	$L__BB0_2;
+
+	cvta.to.global.u64 	%rd4, %rd2;
+	mul.wide.s32 	%rd5, %r8, 4;
+	add.s64 	%rd6, %rd4, %rd5;
+	ld.global.f32 	%f5, [%rd6];
+
+$L__BB0_2:
+	mov.u32 	%r9, _ZZ6reducePKfPfiE5sdata;
+	shl.b32 	%r10, %r1, 2;
+	add.s32 	%r3, %r9, %r10;
+	st.shared.f32 	[%r3], %f5;
+	bar.sync 	0;
+	shr.u32 	%r19, %r2, 1;
+	setp.eq.s32 	%p2, %r19, 0;
+	@%p2 bra 	$L__BB0_7;
+
+$L__BB0_4:
+	setp.ge.u32 	%p3, %r1, %r19;
+	@%p3 bra 	$L__BB0_6;
+
+	shl.b32 	%r11, %r19, 2;
+	add.s32 	%r12, %r3, %r11;
+	ld.shared.f32 	%f2, [%r12];
+	ld.shared.f32 	%f3, [%r3];
+	add.f32 	%f4, %f3, %f2;
+	st.shared.f32 	[%r3], %f4;
+
+$L__BB0_6:
+	bar.sync 	0;
+	shr.u32 	%r5, %r19, 1;
+	setp.gt.u32 	%p4, %r19, 1;
+	mov.u32 	%r19, %r5;
+	@%p4 bra 	$L__BB0_4;
+
+$L__BB0_7:
+	setp.ne.s32 	%p5, %r1, 0;
+	@%p5 bra 	$L__BB0_9;
+
+	ld.shared.f32 	%f6, [_ZZ6reducePKfPfiE5sdata];
+	mov.u32 	%r17, %ctaid.x;
+	cvta.to.global.u64 	%rd7, %rd3;
+	mul.wide.u32 	%rd8, %r17, 4;
+	add.s64 	%rd9, %rd7, %rd8;
+	st.global.f32 	[%rd9], %f6;
+
+$L__BB0_9:
+	ret;
+
+}

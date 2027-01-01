@@ -1,0 +1,204 @@
+--- a/include/vgpu/host_gpu_r27_route.hpp
++++ b/include/vgpu/host_gpu_r27_route.hpp
+@@ -405,6 +405,11 @@
+   Policy incumbent() const { return inc_; }
+   double incumbent_unit_s() const { return inc_unit_s_; }   // (round 34 part V, patch 0142: the incumbent's running price of a unit, 0 unknown)
+   bool exploring() const { return cur_ != inc_; }
++  // (round 36 part L, patch 0161) The CPU side's window as a challenger is open, or is the next one of the round.
++  bool cpu_due() const {
++    if (fixed_ >= 0 || phase_ != Phase::Explore || inc_ == kCpu || ruled_[kCpu]) return false;
++    return cur_ == kCpu || (!plan_.empty() && plan_.front() == kCpu);
++  }
+   uint64_t units() const { return units_; }
+   uint32_t windows() const { return window_; }
+   uint64_t switches() const { return switches_; }
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -118,6 +118,7 @@
+   };
+   bool sample_plan(const ptx::EntryFn& fn, SamplePlan* plan);
+   bool driver_start_begun() const;
++  bool r36_host_only() const;   // (round 36 part L, patch 0161) the run is planned on the CPU side and the driver was never started
+   // In a sample's copy of a process whose driver is up (Round sp76), before it runs a block: every chunk becomes the simulator's in the copy's
+   // own memory, so that no access of its blocks reaches the gate. False: a chunk is the card's alone, or the gate's table was being changed
+   // when the process was forked (the copy must end without an answer). Touches the copy's memory only, never the driver.
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -272,6 +272,7 @@
+   std::mutex memo_modules_mu_;
+   // Last: destroyed first, while the memory it reports on is whole.
+   std::unique_ptr<memo::DeviceMemo> memo_;
++  bool r36_hostmemo_ = false;   // (round 36 part L, patch 0161: the cache of a run planned on the CPU side, VGPU_HOST_GPU_HOSTMEMO)
+ };
+ 
+ // A range of host memory CUDA knows about, and the device that was current
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -100,6 +100,7 @@
+ #include "vgpu/host_gpu_r34_copyov.hpp"   // (round 34 part U, patch 0141: VGPU_HOST_GPU_PULLPIPE, VGPU_HOST_GPU_PUSHFILL)
+ #include "vgpu/host_gpu_r34_graphbound.hpp"   // (round 34 part V, patch 0142: VGPU_HOST_GPU_GRAPHBOUND)
+ #include "vgpu/host_gpu_r35_graphpred.hpp"   // (round 35 part D, patch 0148: VGPU_HOST_GPU_GRAPHPRED)
++#include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161: ROUTE_EXITCOST, HOSTMEMO, GRAPHWHOLE)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
+ #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+ namespace vgpu::exec {
+@@ -1229,6 +1230,7 @@
+     std::condition_variable cv;
+     bool done = false, ok = false;
+     std::string why;
++    double took_s = 0;   // (round 36 part L, patch 0161: the thread's time)
+   };
+   std::shared_ptr<StartShared> start_sh;     // set once the thread is launched
+   std::chrono::steady_clock::time_point start_began{};
+@@ -1406,6 +1408,7 @@
+         sh->done = true;
+         sh->ok = ok;
+         sh->why = why;
++        sh->took_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - self->start_began).count();   // (round 36 part L)
+         sh->cv.notify_all();
+       }
+       if (ok && !exact_gate) self->r34sw_at_start(false);   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM=queue, with sh->mu released)
+@@ -2943,7 +2946,11 @@
+     return;
+   }
+   const uint64_t pulled_before = impl_->stats.pulled_bytes;
++  const double r36_t0 = impl_->r34gb_armed && impl_->r27_log ? impl_->r27_now() : -1, r36_p0 = impl_->r34co_st.pull_s;   // (round 36 part L: what a trial's node pays to bring memory back)
+   impl_->reset_for_simulator();
++  if (r36_t0 >= 0)
++    std::fprintf(stderr, "host_gpu_graph_back: at_s=%.6f took_s=%.6f in_pulls_s=%.6f pulled=%llu\n", r36_t0 - impl_->r34gb_t0, impl_->r27_now() - r36_t0, impl_->r34co_st.pull_s - r36_p0,
++                 static_cast<unsigned long long>(impl_->stats.pulled_bytes - pulled_before));
+   impl_->side.on_sim(impl_->stats.pulled_bytes - pulled_before);
+   impl_->r32allback_check();   // (round 32 part C)
+ }
+@@ -4354,6 +4361,12 @@
+   return plan->limit != 0;
+ }
+ 
++// (round 36 part L, patch 0161: VGPU_HOST_GPU_HOSTMEMO)
++bool Runtime::r36_host_only() const {
++  std::lock_guard<GateLock> g(impl_->mu);
++  return impl_->mode == Mode::Turbo && !impl_->verify && impl_->r36rt_host_only();
++}
++
+ bool Runtime::driver_start_begun() const {
+   std::lock_guard<GateLock> g(impl_->mu);
+   return impl_->start_sh != nullptr;
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -236,7 +236,7 @@
+   Runtime::Impl* im = graph_impl();
+   if (!im || !im->start_ready) return false;
+   std::lock_guard<GateLock> g(im->mu);
+-  if (!im->r27_graph_begin(exec)) return false;   // (round 27 part J: the replay is a unit of the router's; the CPU side runs it node by node)
++  if (!im->r27_graph_begin(exec, nodes, n)) return false;   // (round 27 part J: the replay is a unit of the router's; the CPU side runs it node by node)
+   Runtime::Impl::R26Plan* p = im->r26_plans.find(exec);
+   if (!p) p = im->r28pf2_adopt<Runtime::Impl::R26Plan>(im->r26_plans, exec, nodes, n);   // (round 28 part AE: another exec's card graph, VGPU_HOST_GPU_GRAPHSHAPE)
+   if (!p) return false;
+@@ -328,6 +328,7 @@
+     return;
+   }
+   ++im->r26s.learned;
++  im->r36rt_learn(nodes, n, l.notes);   // (round 36 part L, patch 0161)
+   std::vector<NodeKey> keys;
+   keys.reserve(n);
+   for (size_t i = 0; i < n; ++i) keys.push_back(NodeKey::of(nodes[i]));
+--- a/src/runtime/host_gpu_r26_graph_members.inc
++++ b/src/runtime/host_gpu_r26_graph_members.inc
+@@ -54,6 +54,7 @@
+     const void* module = nullptr;   // module_key: its constant banks are copied before the graph runs
+     bool recorded = false, trap = false, prints = false;
+     std::string name;
++    uint64_t r36_instrs = 0;   // (round 36 part L, patch 0161: the kernel's static count, for a replay priced whole)
+     uint64_t r28fusion_src = 0, r28fusion_dst = 0, r28fusion_bytes = 0;   // (patch 0076: a copy on the card ahead of the kernel, host_gpu_r28_fusion_members.inc)
+   };
+   struct R26Plan {
+@@ -120,6 +121,7 @@
+     n.trap = trap;
+     n.prints = prints;
+     n.name = fn.name;
++    if (r36rt_whole) n.r36_instrs = fn.sass ? sim_shape(fn).instrs : fn.body.size();   // (round 36 part L)
+     l.notes.push_back(std::move(n));
+   }
+ 
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -36,6 +36,7 @@
+     const uint64_t key = r27::launch_key(reinterpret_cast<const void*>(static_cast<uintptr_t>(name)), blocks, uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], arg_bytes);
+     return {r28route2_cpu_pred(fn, cfg, key), true};
+   }
++#include "host_gpu_r36_router_members.inc"   // (round 36 part L, patch 0161, docs/router-r36.md)
+   std::chrono::steady_clock::time_point r27_t0 = std::chrono::steady_clock::now();
+   double r27_now() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - r27_t0).count(); }
+ 
+@@ -254,10 +255,12 @@
+     r28route2_waited(s);
+   }
+   // A graph replay begins (replay_on_card): its unit. False: the CPU side runs it node by node.
+-  bool r27_graph_begin(const void* exec) {
++  template <typename Views>
++  bool r27_graph_begin(const void* exec, const Views* nodes, size_t n) {
+     if (r32allback_host) return false;   // (round 32 part C: the CPU side runs it node by node)
+     if (!r27 || dead) return true;
+     r34gb_armed = r34gb_handed = false;
++    r36rt_before_graph(exec, nodes, n);   // (round 36 part L, patch 0161: VGPU_HOST_GPU_GRAPHWHOLE)
+     const double r28_now = r27_now();
+     r27::Policy p = r27->begin(r27::graph_key(exec), r28_now, false, false);
+     if (r28route2) {
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -41,6 +41,8 @@
+ #include "vgpu/exec/lockstep.hpp"
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140)
++#include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161)
++#include <sys/stat.h>
+ 
+ #include <map>
+ #include <set>
+@@ -1363,6 +1365,19 @@
+   // VGPU_MEMO=1: launch-level result caching (vgpu/runtime/memo.hpp). Not with a real GPU in the loop.
+   if (const memo::Config mc = memo::Config::from_env(); mc.enabled && !std::getenv("VGPU_HOST_GPU") && !std::getenv("VGPU_HOSTGPU_CAPTURE")) enable_memo(mc);
+   if (profile_.vendor == "nvidia" && std::getenv("VGPU_HOST_GPU")) hostgpu::Runtime::prestart(profile_, ordinal_, physical_);   // (turbo with FIT=1: the card's driver starts while the program sets up)
++  // Round 36 part L (patch 0161, docs/router-r36.md), VGPU_HOST_GPU_HOSTMEMO: a run the router planned on the CPU side alone caches its launches as a
++  // run without a card does, until something starts the driver (launch below).
++  if (profile_.vendor == "nvidia" && std::getenv("VGPU_HOST_GPU") && !std::getenv("VGPU_HOSTGPU_CAPTURE") && hostgpu::r36rt::hostmemo_on([](const char* n) -> const char* { return std::getenv(n); })) {
++    hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++    if (hg && hg->r36_host_only()) {
++      memo::Config mc = memo::Config::from_env();
++      mc.enabled = true;
++      mc.dir = hostgpu::r36rt::memo_dir(std::getenv("VGPU_MEMO_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME"));
++      if (const size_t cut = mc.dir.rfind('/'); cut != std::string::npos && cut > 0) ::mkdir(mc.dir.substr(0, cut).c_str(), 0777);   // (the cache makes the last part)
++      enable_memo(mc);
++      r36_hostmemo_ = memo_ != nullptr;
++    }
++  }
+ }
+ 
+ Device::~Device() {
+@@ -1553,7 +1568,11 @@
+     // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
+     memo::Ticket mt;
+     exec::LaunchStats mstats;
+-    if (memo_ && !hg && !(cap.dir && *cap.dir)) {
++    if (r36_hostmemo_ && !(hg && hg->r36_host_only())) {   // (round 36 part L: the driver was started; the card's writes are not in the cache's history)
++      r36_hostmemo_ = false;
++      memo_->on_poison("card-started");
++    }
++    if (memo_ && (!hg || r36_hostmemo_) && !(cap.dir && *cap.dir)) {
+       memo::KernelRef kr;
+       const exec::LaunchEnv* env = cfg.env;
+       exec::LaunchEnv own_env;
+@@ -1586,7 +1605,12 @@
+       kr.args = &args;
+       kr.env = env;
+       kr.device_count = device_count_;
+-      if (memo_->begin(kr, mt, &mstats)) {
++      const bool r36_replayed = memo_->begin(kr, mt, &mstats);
++      if (r36_hostmemo_) {   // (round 36 part L)
++        ++hostgpu::r36rt::memo_counts().asked;
++        hostgpu::r36rt::memo_counts().replayed += r36_replayed;
++      }
++      if (r36_replayed) {
+         report_counters(ordinal_, fn.name, cfg, mstats);
+         if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+         digest_launch(mem_, fn.name, args);

@@ -1,0 +1,130 @@
+--- a/include/vgpu/host_gpu_r28_load.hpp
++++ b/include/vgpu/host_gpu_r28_load.hpp
+@@ -35,6 +35,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "vgpu/host_gpu_r36_latethreads.hpp"   // (round 36 part H4, patch 0171)
+ #include "vgpu/host_gpu_ptxcard.hpp"
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_source.hpp"
+@@ -291,6 +292,13 @@
+     std::lock_guard<std::mutex> g(mu_);
+     want_ = n ? n : 1;
+   }
++  // (round 36 part H4, patch 0171: VGPU_HOST_GPU_LATETHREADS) While `gate` waits, modules are queued and no worker is made; release() makes them.
++  void hold(r36lt::Gate* gate) { gate_ = gate; }
++  void release() {
++    if (!mine()) return;
++    std::lock_guard<std::mutex> g(mu_);
++    make_workers();
++  }
+ 
+   // A module to prepare. False: it is already known, or the workers have been stopped.
+   bool submit(std::shared_ptr<const CardSource> s, const Params& p) {
+@@ -303,6 +311,10 @@
+     jobs_[j->src.get()] = j;
+     queue_.push_back(j);
+     ++st_.submitted;
++    if (gate_ && gate_->waits()) {   // (round 36 part H4, patch 0171)
++      ++gate_->held;
++      return true;
++    }
+     if (threads_.size() < want_ && threads_.size() < queue_.size() + running_) threads_.emplace_back([this] { work(); });
+     cv_.notify_one();
+     return true;
+@@ -372,6 +384,7 @@
+   void idle() {
+     if (!mine()) return;
+     std::unique_lock<std::mutex> g(mu_);
++    make_workers();   // (round 36 part H4, patch 0171: a held queue has none)
+     done_.wait(g, [&] { return running_ == 0 && queue_.empty(); });
+   }
+   // Queued jobs are dropped and running ones waited for; the workers stay.
+@@ -418,6 +431,11 @@
+   };
+   // A forked copy of the process (the sampled launches) has this object but none of its threads: there every call says "nothing prepared".
+   bool mine() const { return ::getpid() == pid_; }
++  void make_workers() {   // (round 36 part H4, patch 0171; mu_ is held)
++    if (stopping_) return;
++    while (threads_.size() < want_ && threads_.size() < queue_.size() + running_) threads_.emplace_back([this] { work(); });
++    cv_.notify_all();
++  }
+   void drop_queued() {
+     for (const std::shared_ptr<Job>& j : queue_)
+       if (j->state == kQueued) j->state = kCancelled, ++st_.cancelled;
+@@ -470,6 +488,7 @@
+   std::multimap<Key, Entry*> by_text_, by_source_;
+   std::vector<std::thread> threads_;
+   size_t want_ = 1, running_ = 0;
++  r36lt::Gate* gate_ = nullptr;   // (round 36 part H4, patch 0171; set before the first submit)
+   bool stopping_ = false;
+   Stats st_;
+   const pid_t pid_;
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -1331,6 +1331,7 @@
+     const uint64_t base = va_base;
+     const bool exact_gate = mode != Mode::Turbo;   // (turbo mode takes the card as it is: each module is given the image the card runs, vgpu/host_gpu_source.hpp)
+     const int nice_by = start_nice;
++    if (mode == Mode::Turbo) r36lt_begin();   // (round 36 part H4, patch 0171)
+     std::thread([sh, self, lib, sm, mp_want, base, exact_gate, nice_by] {
+       // Round 23 (docs/card-rows.md): the driver's start is 0.65 s of a CPU on the RTX PRO 6000 rig (most of it in the kernel driver's register reads),
+       // taken from the simulator's workers while they run the program; at a lower priority it uses the CPUs they leave idle. VGPU_HOST_GPU_START_NICE.
+@@ -2515,6 +2516,8 @@
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+     if (turbo) im->r29p4_summary();   // (round 29 part B)
+     if (turbo) im->r29ergo2_summary();   // (round 29 part D)
++    if (turbo && r36lt_gate().on)   // (round 36 part H4, patch 0171)
++      std::fprintf(stderr, "host_gpu_latethreads: on=1 driver_wanted=%d modules_held=%llu\n", r36lt_gate().begun.load() ? 1 : 0, static_cast<unsigned long long>(r36lt_gate().held.load()));
+     if (turbo) r30ff::summary();   // (round 30 part H, patch 0107)
+     if (turbo) r33pa::summary();   // (round 33 part B, patch 0122)
+     if (turbo) r35hw::summary();   // (round 35 part E, patch 0149)
+@@ -2848,7 +2851,7 @@
+       if (end != v && n >= 0) r->impl_->costs.start_repeats = n;
+     }
+     if (const char* mb = std::getenv("VGPU_HOST_GPU_MAX_MIB")) r->impl_->max_bytes = std::strtoull(mb, nullptr, 10) << 20;
+-    if (r->impl_->mode == Mode::Turbo) r35hw::start();   // (round 35 part E, patch 0149: the main heap's free top faulted in by a helper)
++    if (r->impl_->mode == Mode::Turbo && !r36lt_gate().waits()) r35hw::start();   // (round 35 part E, patch 0149: the main heap's free top faulted in by a helper)
+     if (!g_summary_impl) {   // (the first device's runtime prints the summary lines scripts read; the others add one line each: print_card_line)
+       g_summary_impl = r->impl_;
+       std::atexit([] {
+--- a/src/runtime/host_gpu_r28_load_rt.inc
++++ b/src/runtime/host_gpu_r28_load_rt.inc
+@@ -1,6 +1,15 @@
+ // ---- round 28 part R (patch 0074, docs/load-r28.md): the process's part of the text prepared ahead (vgpu/host_gpu_r28_load.hpp) -----------------------
+ // Included once by host_gpu.cpp at namespace vgpu::hostgpu. The object is made at the first call and never destroyed (its workers may outlive main's
+ // statics); r28load_drain leaves no worker running.
++// (round 36 part H4, patch 0171, docs/cardvisible-r36.md: VGPU_HOST_GPU_LATETHREADS) The process's gate; never destroyed.
++r36lt::Gate& r36lt_gate() {
++  static r36lt::Gate* const g = [] {
++    auto* n = new r36lt::Gate;
++    n->on = turbo_selected() && r36lt::switch_on([](const char* v) -> const char* { return std::getenv(v); });
++    return n;
++  }();
++  return *g;
++}
+ namespace r28load {
+ namespace {
+ std::atomic<Process*> g_process{nullptr};
+@@ -42,6 +51,7 @@
+     }
+     p->start(on, dir, record_key(r27::program_key(cmdline, {}), driver, card, "0074 " __DATE__ " " __TIME__), env_threads(std::getenv("VGPU_HOST_GPU_LOAD_THREADS"), std::thread::hardware_concurrency()));
+     p->wait = env_on(std::getenv("VGPU_HOST_GPU_LOAD_WAIT"));
++    p->store.hold(&r36lt_gate());   // (round 36 part H4, patch 0171: VGPU_HOST_GPU_LATETHREADS)
+     p->all = on && r30ollbig::loadall_on();   // (round 30 part B, patch 0101: VGPU_HOST_GPU_LOADALL)
+     if (p->all_wants()) p->store.set_threads(r30ollbig::loadall_threads(std::getenv("VGPU_HOST_GPU_LOAD_THREADS"), std::thread::hardware_concurrency()));
+     g_process.store(p, std::memory_order_release);
+@@ -72,6 +82,12 @@
+   if (!p.on || !source || !p.store.submit(std::move(source), p.old.p)) return;
+   if (p.wait) p.store.idle();
+ }
++// The driver's start begins (Impl::begin_start, turbo mode): what waited for it starts now.
++void r36lt_begin() {
++  if (!r36lt_gate().begin()) return;
++  r35hw::start();
++  if (r28load::Process* p = r28load::g_process.load(std::memory_order_acquire)) p->store.release();
++}
+ void r28load_drain() {
+   if (r28load::Process* p = r28load::g_process.load(std::memory_order_acquire)) p->store.drain();
+ }

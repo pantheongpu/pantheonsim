@@ -1,0 +1,18 @@
+call before init: result 4, error 0 (then cleared: 0)
+Init: 0
+Sgemm N,T (legacy)                 err=0 c79e05fd03046d90
+Sgemm t,n lower-case               err=0 ffed1ec7c5eb968d
+Sgemv T                            err=0 098b8f5c8d74c43a
+Saxpy                              err=0 94ade160c3e18a3d
+Sscal                              err=0 73f5310591bade03
+Sdot -140, Sasum 33, Isamax 3, Snrm2 (3,4 vector) 0
+error after: 0
+Dgemm N,N (legacy)                 err=0 7af605b3789ca2f9
+Dgemv N                            err=0 021ced67f13d26a8
+Daxpy                              err=0 c6d1526a68f65244
+Dscal                              err=0 1a36dd41eeb1fbda
+Ddot 84, Dasum 26, Idamax 9
+Alloc: 0, Free: 0
+ ** On entry to SGEMM  parameter number 1 had an illegal value
+bad transpose char: error 7
+Shutdown: 0

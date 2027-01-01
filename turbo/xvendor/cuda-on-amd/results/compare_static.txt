@@ -1,0 +1,63 @@
+--- static cudart (nvcc default): byte-identical stdout expected
+IDENTICAL  vectorAdd
+IDENTICAL  vectorAdd_nvccdefault
+IDENTICAL  streams_events
+IDENTICAL  reduce
+IDENTICAL  args
+IDENTICAL  misc
+IDENTICAL  errors
+IDENTICAL  reset_reuse
+IDENTICAL  threads
+--- props (device-specific by design): native vs shim
+cudaGetDeviceCount: cudaSuccess n=1				cudaGetDeviceCount: cudaSuccess n=1
+driver version 13020 runtime version 13020			driver version 13020 runtime version 13020
+name=NVIDIA A10G					      |	name=AMD Radeon RX 6800
+major=8 minor=6						      |	major=7 minor=5
+totalGlobalMem_MiB=22589				      |	totalGlobalMem_MiB=16368
+sharedMemPerBlock=49152 regsPerBlock=65536 warpSize=32 memPit |	sharedMemPerBlock=65536 regsPerBlock=131072 warpSize=32 memPi
+maxThreadsPerBlock=1024 maxThreadsDim=1024,1024,64 maxGridSiz |	maxThreadsPerBlock=1024 maxThreadsDim=1024,1024,1024 maxGridS
+multiProcessorCount=80					      |	multiProcessorCount=30
+maxThreadsPerMultiProcessor=1536 l2CacheSize_KiB=6144	      |	maxThreadsPerMultiProcessor=2048 l2CacheSize_KiB=4096
+totalConstMem=65536 concurrentKernels=1 integrated=0 unifiedA	totalConstMem=65536 concurrentKernels=1 integrated=0 unifiedA
+pciBusID=0 pciDeviceID=30 pciDomainID=0			      |	pciBusID=3 pciDeviceID=0 pciDomainID=0
+attr warpSize=32						attr warpSize=32
+attr multiProcessorCount=80				      |	attr multiProcessorCount=30
+attr ccMajor=8						      |	attr ccMajor=7
+attr maxSharedMemPerBlock=49152				      |	attr maxSharedMemPerBlock=65536
+cudaMemGetInfo ok=1 total_MiB=22589			      |	cudaMemGetInfo ok=1 total_MiB=16368
+cudaGetDevice=0							cudaGetDevice=0
+sizeof(cudaDeviceProp)=1008					sizeof(cudaDeviceProp)=1008
+--- unsupported (graphs): native 0/0/900, shim must answer 801 and say so on stderr
+cudaGraphCreate -> 801 801 (cudaErrorNotSupported=801)
+cudaStreamBeginCapture -> 801
+xvendor: unsupported CUDA call cuGraphCreate: returning cudaErrorNotSupported (801)
+xvendor: unsupported CUDA call cuStreamBeginCapture_v2: returning cudaErrorNotSupported (801)
+rc=0
+--- partial: vadd must pass, the atomic kernel is a translator gap (801), native computes both
+vadd: launch=0 sync=0 mismatches=0
+counter: launch error=801 (0 = ran, 801 = not supported) count=-1
+vadd PASSED
+xvendor: kernel _Z7counterPii cannot run: translator: ptx2gcn: unsupported: _Z7counterPii: line 73: special register %gridid
+rc=0
+--- symbol (cudaMemcpyToSymbol + __constant__): expected NOT to work; must be an error, not a wrong answer
+native:
+cudaMemcpyToSymbol: cudaSuccess
+launch: cudaSuccess
+sync: cudaSuccess
+mismatches=0
+shim:
+cudaMemcpyToSymbol: cudaErrorNotSupported
+launch: cudaErrorNotSupported
+sync: cudaSuccess
+mismatches=63
+xvendor: unsupported CUDA call cuLibraryGetGlobal: returning cudaErrorNotSupported (801)
+rc=0
+--- regression, shared runtime (M1 path) and driver-only program
+IDENTICAL  vectorAdd (shared)
+IDENTICAL  streams_events (shared)
+IDENTICAL  reduce (shared)
+IDENTICAL  args (shared)
+IDENTICAL  misc (shared)
+IDENTICAL  errors (shared)
+IDENTICAL  driver_vadd (shared)
+IDENTICAL  dark_tables (shared)

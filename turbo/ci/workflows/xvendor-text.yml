@@ -1,0 +1,14 @@
+name: xvendor-text
+on:
+  workflow_dispatch:
+  # Text only and seconds long: run it whenever the translators or their tests change (it was manual only: none of the 200 runs from 2026-11-18 to 2026-12-13 was this one).
+  pull_request:
+    paths: ['xvendor/**', 'engine/include/vgpu/exec/mufu_tables.inc', 'tests/check_xvendor_sync.sh', '.github/workflows/xvendor-text.yml']
+jobs:
+  text:
+    # Text-only checks of the cross-vendor translators: no GPU, no ROCm needed.
+    runs-on: [self-hosted, pantheongpu]
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/check_xvendor_sync.sh
+      - run: python3 -I -m unittest discover -s xvendor/cuda-on-amd/tests -p 'test_*.py'

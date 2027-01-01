@@ -1,0 +1,51 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index ea7f098..2e7cdc6 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1655,6 +1655,46 @@ if [[ -x "$work/fit75p" ]]; then
+   PROG=fit75p run cl_w0 coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_COLD_WAIT=0 VGPU_HOST_GPU_COLD_HOLD=0 STUB_PTX_HOLD=2 FIT_WAIT_LOG="$work/cl_w0.log" || { echo "FAIL: step 129, coldpair with COLD_WAIT=0 failed"; tail -5 "$work/cl_w0.err"; fails=1; }
+   grep -q '^during_ptx_load cuLaunchKernel$' "$work/cl_w0.log" || { echo "FAIL: step 129: with COLD_WAIT=0 COLD_HOLD=0 no launch was seen beside the second compile: $(calls cl_w0)"; fails=1; }
+ fi
++# 205. (round 37 part K, patch 0205, docs/helpkeep-r37.md) run 2 of a program is planned on the card from its start: MEMTRACK, which VGPU_HOST_GPU_CARDHELP turns on with that plan, is still
++#      on after its own setup (its summary line is there). Not in run 1, whose plan is no card's, and not where the user set the variable.
++if [[ -n "${hh+x}" ]]; then
++  kk=("${hh[@]}" "${pol[@]}" STUB_INIT_MS=0 VGPU_HOST_GPU_DEFAULTS=1 VGPU_MEMO=0)
++  for v in "kk VGPU_K=1" "ku VGPU_HOST_GPU_MEMTRACK=0"; do read -r kt ke <<< "$v"
++    PROG=fit run ${kt}_1 tiny "${kk[@]}" VGPU_HOST_GPU_ROUTE_DIR="$work/rt205$kt" && PROG=fit run ${kt}_2 tiny "${kk[@]}" VGPU_HOST_GPU_ROUTE_DIR="$work/rt205$kt" "$ke" || { echo "FAIL: step 205: the $kt runs failed"; fails=1; }
++    grep -q '^host_gpu_route2: on=3 plan=[a-z]* policy=card ' "$work/${kt}_2.err" && grep -q '^host_gpu_cardhelp: ' "$work/${kt}_2.err" || { echo "FAIL: step 205: ${kt}_2 was not planned on the card: $(grep -m1 '^host_gpu_route2:' "$work/${kt}_2.err")"; fails=1; }
++  done
++  grep -q '^host_gpu_cardhelp: .* memtrack=1 memtrack_user=1' "$work/kk_2.err" && grep -q '^host_gpu_memtrack: ' "$work/kk_2.err" || { echo "FAIL: step 205: a run planned on the card has no MEMTRACK: $(grep -E '^host_gpu_(cardhelp|memtrack):' "$work/kk_2.err")"; fails=1; }
++  ! grep -q '^host_gpu_memtrack: ' "$work/kk_1.err" "$work/ku_2.err" || { echo "FAIL: step 205: MEMTRACK in the first run, or although the user turned it off"; fails=1; }
++  # ... and a steady run on the card (its record edited: the card settled on, nothing priced), which no reference bounds, is ended by its copies back: here by the first ones, with the
++  #      bound set to nothing; by none with the bound off, nor with the bound as it is.
++  #      (The stand-in's launches compute nothing, so only the two runs that stay on it are compared.)
++  cb=("${kk[@]}" STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rtcb")
++  run cb_ref streakread "${cb[@]}" || { echo "FAIL: step 205: the streakread first run failed"; fails=1; }
++  for f in "$work"/rtcb/*.route3; do awk '$1=="P"||$1=="Q"{next} $1=="R"{$4=1;$5=-1} $1=="X"{$3=1;$4=0.001;$5=16;$6=1;$7=0;$8=0;$9=0;$10=0;$11=0;$12=0;NF=12} {print}' "$f" > "$work/cb.rec"; done
++  for v in "end 1e-9 0" "none 0 0" "dflt 1 2"; do set -- $v
++    rm -rf "$work/rtcb"/*; cp "$work/cb.rec" "$f"
++    run cb_$1 streakread "${cb[@]}" VGPU_HOST_GPU_ROUTE3_CARDBACK=$2 VGPU_HOST_GPU_ROUTE3_CARDBACK_FLOOR_S=$3 || { echo "FAIL: step 205: the cb_$1 run failed"; fails=1; }
++    grep -q '^host_gpu_route2: on=3 plan=steady policy=card ' "$work/cb_$1.err" || { echo "FAIL: step 205: cb_$1 was not a steady card run: $(grep -m1 '^host_gpu_route2:' "$work/cb_$1.err")"; fails=1; }
++  done
++  grep -q '^host_gpu_cardback: left the card ' "$work/cb_end.err" || { echo "FAIL: step 205: copies back past the bound did not end the steady card run: $(grep -E '^host_gpu_(route2|copyov):' "$work/cb_end.err")"; fails=1; }
++  diff -q "$work/cb_none.out" "$work/cb_dflt.out" > /dev/null || { echo "FAIL: step 205: the bound changes the output of a run it does not end"; fails=1; }
++  ! grep -q '^host_gpu_cardback: ' "$work/cb_none.err" "$work/cb_dflt.err" || { echo "FAIL: step 205: the run left the card without its bound"; fails=1; }
++  # ... and a card trial that ends early (its reference edited to nothing) takes MEMTRACK off with the card policy: the rest of the run is in the simulator and on the card by turns, and
++  #      every launch of `bump` there would leave the card's chunks where they are and take them back (a flip each). The same trial that is not ended has them all.
++  tr=("${kk[@]}" STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_SIM_NAMES=bump VGPU_HOST_GPU_ROUTE_DIR="$work/rttr")
++  run tr_ref streak "${tr[@]}" || { echo "FAIL: step 205: the streak first run failed"; fails=1; }
++  for f in "$work"/rttr/*.route3; do awk '$1=="P"||$1=="Q"{next} $1=="R"{$4=-1;$5=-1} $1=="X"{$3=0.001;$4=0.0001;$5=16;$6=0;$7=1;$8=0;$9=0;$10=0;$11=0;$12=0;NF=12} {print}' "$f" > "$work/tr.rec"; done
++  for v in "end 0" "stay 1000"; do set -- $v
++    rm -rf "$work/rttr"/*; cp "$work/tr.rec" "$f"
++    run tr_$1 streak "${tr[@]}" VGPU_HOST_GPU_ROUTE2_TRIAL_ONETIME=0 VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=$2 || { echo "FAIL: step 205: the tr_$1 run failed"; fails=1; }
++    diff -q "$work/tr_ref.out" "$work/tr_$1.out" > /dev/null || { echo "FAIL: step 205: tr_$1 changes the output of streak"; fails=1; }
++  done
++  flips() { sed -n 's/^host_gpu_memtrack: .* flips=\([0-9]*\) .*/\1/p' "$work/$1.err"; }
++  grep -q '^host_gpu_route2: on=3 plan=trial policy=card .* ended=1 end_unit=1 ' "$work/tr_end.err" && grep -q '^host_gpu_route2: on=3 plan=trial policy=card .* ended=0 ' "$work/tr_stay.err" || { echo "FAIL: step 205: not one ended card trial and one whole: $(grep -h '^host_gpu_route2:' "$work/tr_end.err" "$work/tr_stay.err")"; fails=1; }
++  f0=$(flips tr_end); f1=$(flips tr_stay)
++  (( ${f1:-0} >= 8 )) || { echo "note: step 205: no lazy pulls here (flips=${f1:-none}), the ended trial's flips say nothing"; }
++  (( ${f0:-0} <= 1 )) || { echo "FAIL: step 205: a card trial that ended at its first unit left MEMTRACK on for the rest of the run: $f0 flips"; fails=1; }
++fi
+ # 141. (round 34 part U, patch 0141, docs/copyoverlap-r34.md) VGPU_HOST_GPU_PULLPIPE / VGPU_HOST_GPU_PUSHFILL against the stand-in that keeps memory and
+ #      computes nothing, with pinned memory (STUB_PINNED=1): `copyov` pushes four buffers the kernel never touches (written, cudaMemset 0x5A, untouched,
+ #      half written) and reads them back after one launch on the card. Every run prints what the simulator alone prints. With both switches the

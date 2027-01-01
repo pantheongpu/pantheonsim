@@ -1,0 +1,96 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 54290700e56f44a4dc07e94af599184992a242d8..0a6ad03462987bc9410d5ddb3ea5b306611d0ac4 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1456,6 +1456,8 @@ vgpu_unit_test(test_host_gpu_ref)
+ vgpu_unit_test(test_host_gpu_idiom)
+ # Turbo host-GPU mode's compare by tolerance (include/vgpu/host_gpu_tol.hpp): header-only, no card.
+ vgpu_unit_test(test_host_gpu_tol)
++# PantheonSim Enterprise hook (enterprise turbo/): host-GPU offload only under `vgpu-enterprise --mode turbo`.
++vgpu_unit_test(test_enterprise_turbo_gate)
+ # Turbo host-GPU mode on a machine with several cards (include/vgpu/host_gpu_cards.hpp): which card a simulated device uses, no card needed.
+ vgpu_unit_test(test_host_gpu_cards)
+ vgpu_unit_test(test_card_gate)
+diff --git a/include/vgpu/host_gpu.hpp b/include/vgpu/host_gpu.hpp
+index 62ffebc8496a5348a0a3212eec334504c6c345f4..692a35e0da89ce921ada35bd9759cd2b8cd6fad5 100644
+--- a/include/vgpu/host_gpu.hpp
++++ b/include/vgpu/host_gpu.hpp
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <initializer_list>
+ #include <map>
+@@ -35,6 +36,13 @@ inline Mode mode_from_text(const char* text) {
+   return t == "exact" ? Mode::Exact : t == "turbo" ? Mode::Turbo : Mode::Off;
+ }
+ 
++// PantheonSim Enterprise hook (enterprise turbo/README.md): host-GPU offload, exact and turbo, is accepted only when the vgpu-enterprise wrapper has been
++// started with `--mode turbo` (it checked the license and set VGPU_ENTERPRISE_MODE=turbo). Read at the two places that turn the mode on.
++inline bool enterprise_turbo_allowed() {
++  const char* m = std::getenv("VGPU_ENTERPRISE_MODE");
++  return m && std::string(m) == "turbo";
++}
++
+ // A mode value that is none of off, exact and turbo (a typo, or `approx`, which is not a mode) must be said, never read as off in silence.
+ inline bool mode_text_is_known(const char* text) {
+   if (!text || !*text) return true;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index ad264f92e72d9fba7bc90105402681c283267900..3406f7b2e6716b5bd1cd0681a63f722e3826e7b6 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -1794,6 +1794,10 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+     if (!mode_text_is_known(mode_text)) std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU=%s is not a mode (off, exact or turbo); mode off\n", mode_text);
+     const Mode mode = mode_from_text(mode_text);
+     if (mode == Mode::Off) return;
++    if (!enterprise_turbo_allowed()) {   // (enterprise hook: host-GPU offload is a feature of vgpu-enterprise, `--mode turbo`)
++      std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU=%s is a PantheonSim Enterprise feature: run vgpu-enterprise --mode turbo; mode off\n", mode_text);
++      return;
++    }
+     // Said even under VGPU_QUIET: someone who asked for the mode and got none must be told why.
+     for (const char* v : kIncompatibleVars)
+       if (diagnostic_switched_on(v, std::getenv(v))) {
+@@ -2796,7 +2800,7 @@ namespace vgpu::hostgpu {
+ // a WSL host with FIT=1) copies nothing. The same checks as Runtime::for_device, without its messages.
+ bool turbo_selected() {
+   static const bool on = [] {
+-    if (mode_from_text(std::getenv("VGPU_HOST_GPU")) != Mode::Turbo) return false;
++    if (mode_from_text(std::getenv("VGPU_HOST_GPU")) != Mode::Turbo || !enterprise_turbo_allowed()) return false;   // (enterprise hook)
+     for (const char* v : kIncompatibleVars)
+       if (diagnostic_switched_on(v, std::getenv(v))) return false;
+     bool fit = true;
+diff --git a/tests/unit/test_enterprise_turbo_gate.cpp b/tests/unit/test_enterprise_turbo_gate.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..795e7f8b0402dcdb0d0b54d451f4d36b4ed21199
+--- /dev/null
++++ b/tests/unit/test_enterprise_turbo_gate.cpp
+@@ -0,0 +1,27 @@
++// PantheonSim Enterprise hook (enterprise turbo/README.md): host-GPU offload (VGPU_HOST_GPU=exact or turbo) is honoured only when
++// VGPU_ENTERPRISE_MODE=turbo, which the vgpu-enterprise wrapper sets after it has checked the license. No card, no simulator state.
++#include <cstdlib>
++
++#include "vgpu/host_gpu.hpp"
++#include "vtest.hpp"
++
++using namespace vgpu::hostgpu;
++
++VTEST(host_gpu_is_allowed_only_in_the_wrappers_turbo_mode) {
++  unsetenv("VGPU_ENTERPRISE_MODE");
++  VCHECK(!enterprise_turbo_allowed());
++  for (const char* v : {"simple", "accuracy", "speed", "", "Turbo", "turbo ", "off"}) {
++    setenv("VGPU_ENTERPRISE_MODE", v, 1);
++    VCHECK(!enterprise_turbo_allowed());
++  }
++  setenv("VGPU_ENTERPRISE_MODE", "turbo", 1);
++  VCHECK(enterprise_turbo_allowed());
++  unsetenv("VGPU_ENTERPRISE_MODE");
++}
++
++VTEST(the_parse_of_the_mode_text_is_not_the_gate) {
++  // the gate is a separate check at the two places that turn the mode on, so that the parse stays what the public engine had
++  VCHECK(mode_from_text("turbo") == Mode::Turbo && mode_from_text("exact") == Mode::Exact && mode_from_text("simple") == Mode::Off);
++}
++
++VTEST_MAIN

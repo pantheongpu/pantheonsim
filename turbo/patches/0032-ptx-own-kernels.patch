@@ -1,0 +1,484 @@
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index 6144872..f468166 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -69,8 +69,9 @@ class Runtime {
+ 
+   // Runs the launch on the card if it is eligible and worth it, and returns true; false leaves the launch to the simulator, with
+   // the simulator's memory untouched. `sim_seconds`: how long the simulator took for a launch it did run (feeds the estimate).
++  // `syms` (round 17): the addresses of the kernel's module's variables, by name; a PTX module the card reads them through needs them.
+   bool try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+-                  MemoryManager& mem);
++                  MemoryManager& mem, const exec::SymbolTable* syms = nullptr);
+   // Round 15 (docs/ergo-card.md): a half or bfloat16 product of the cuBLAS shim (vgpu/host_gpu_resident.hpp GemmCall) on the card, when turbo's policy is on,
+   // the machine can watch writes and the product is worth the card. True: C holds the result in the simulator's memory. False: nothing was changed.
+   bool card_gemm(MemoryManager& mem, const GemmCall& g);
+diff --git a/include/vgpu/host_gpu_source.hpp b/include/vgpu/host_gpu_source.hpp
+index 19df3cf..e90493c 100644
+--- a/include/vgpu/host_gpu_source.hpp
++++ b/include/vgpu/host_gpu_source.hpp
+@@ -195,7 +195,9 @@ inline bool ptx_decl_unreferenced(const PtxVarDecl& d, const std::set<std::strin
+   return true;
+ }
+ 
+-inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool retarget = false, bool unreferenced_ok = true, bool assert_off = true) {
++// `at_sim` (round 17, vgpu/host_gpu_ptxcard.hpp): variables the card's text reads at the simulator's addresses, which are then no second copy and no refusal.
++inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool retarget = false, bool unreferenced_ok = true, bool assert_off = true,
++                                 const std::set<std::string>* at_sim = nullptr) {
+   PtxScan out;
+   size_t at_stmt = 0, refused_at = 0;   // (the statement being read, and the one the first refusal came from: a variable's refusal is only known at the end, and still goes first if its declaration did)
+   const auto refuse = [&](std::string why, bool never) {
+@@ -359,7 +361,11 @@ inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool
+       }
+       size_t end = at;
+       while (end < st.size() && !std::isspace(static_cast<unsigned char>(st[end])) && st[end] != ',' && st[end] != '(') ++end;
+-      const std::string target = st.substr(at, end - at);
++      std::string target = st.substr(at, end - at);
++      if (target.empty() && at_sim && si + 1 < stmts.size()) {   // (patch 0032) nvcc writes a call over several lines: the callee is the next line's
++        const std::vector<std::string> next = words(stmts[si + 1]);
++        if (!next.empty()) target = next[0];
++      }
+       if (target.empty() || target[0] == '%') refuse("the PTX calls through a pointer", true);
+       else if (externs.count(target)) {
+         if (target == "vprintf" && !printf_off) out.printf = true;
+@@ -377,7 +383,7 @@ inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool
+       else if (const size_t eq = stmts[si].find('='); eq != std::string::npos) ptx_identifiers(stmts[si], eq + 1, used);   // (an initialiser may name another variable)
+     }
+     for (const PtxVarDecl& d : decls)
+-      if (!ptx_decl_unreferenced(d, used)) {
++      if (!(at_sim && !d.managed && d.space == ".global" && at_sim->count(d.name)) && !ptx_decl_unreferenced(d, used)) {
+         at_stmt = d.stmt;
+         if (!out.refuse.empty() && d.stmt < refused_at) out.refuse.clear();   // (its declaration came first: it is the reason, as it was when every variable refused)
+         refuse("the PTX declares a module variable (" + d.space + ") that the module can reach" + (d.name.empty() ? "" : " (" + d.name + ")"), false);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index ebb1655..4cae9ac 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -38,6 +38,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_idiom.hpp"
+ #include "vgpu/host_gpu_cards.hpp"
+ #include "vgpu/host_gpu_image.hpp"
++#include "vgpu/host_gpu_ptxcard.hpp"
+ #include "vgpu/host_gpu_regcall.hpp"
+ #include "vgpu/host_gpu_resident.hpp"
+ #include "vgpu/host_gpu_source.hpp"
+@@ -107,6 +108,7 @@ struct Api {
+   CUresult (*cuMemHostRegister)(void*, size_t, unsigned) = nullptr;
+   CUresult (*cuMemHostUnregister)(void*) = nullptr;
+   CUresult (*cuMemHostGetDevicePointer)(CUdeviceptr*, void*, unsigned) = nullptr;
++  CUresult (*cuMemAlloc)(CUdeviceptr*, size_t) = nullptr;   // (round 17: the write map of the program's PTX kernels; not required: without it nothing is recorded)
+ 
+   bool load(const char* path) {
+     lib = dlopen(path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+@@ -131,6 +133,7 @@ struct Api {
+     cuMemHostRegister = reinterpret_cast<decltype(cuMemHostRegister)>(dlsym(lib, "cuMemHostRegister_v2"));
+     cuMemHostUnregister = reinterpret_cast<decltype(cuMemHostUnregister)>(dlsym(lib, "cuMemHostUnregister"));
+     cuMemHostGetDevicePointer = reinterpret_cast<decltype(cuMemHostGetDevicePointer)>(dlsym(lib, "cuMemHostGetDevicePointer_v2"));
++    cuMemAlloc = reinterpret_cast<decltype(cuMemAlloc)>(dlsym(lib, "cuMemAlloc_v2"));
+     return true;
+   }
+ };
+@@ -635,6 +638,7 @@ struct Runtime::Impl : CardGate {
+   // lets go of its range (the slot goes to 0 after the mark, with mu held: no access can slip between the two).
+   void reset_for_simulator() {
+     InternalScope internal;
++    card_ahead = false;   // (round 17: what the card held alone comes back below)
+     const bool keep = !dead && keeping();
+     std::vector<uint64_t> valid;
+     for (auto& [b, a] : res) {
+@@ -717,6 +721,42 @@ struct Runtime::Impl : CardGate {
+     keep_said = true;
+     return ok;
+   }
++  // ---- round 17: the program's own PTX kernels on the card (vgpu/host_gpu_ptxcard.hpp; docs/ergo-ocard.md) ----
++  // Turbo mode with the size policy on. A PTX module's variables are read at the simulator's addresses, a PTX kernel has an instruction estimate, and a launch
++  // of a recorded module leaves only the chunks its stores named the card's alone (the write map). VGPU_HOST_GPU_PTX_CARD=0 is the rule before;
++  // VGPU_HOST_GPU_PTX_RECORD=0 keeps the variables and the estimate and records nothing (every chunk is the card's after a launch, as before);
++  // VGPU_HOST_GPU_PTX_STREAK=0 does not send the small launches that follow a recorded one; VGPU_HOST_GPU_PTX_CHECK=1 compares, after every recorded launch,
++  // each chunk the map did not name with the simulator's copy (a test of the map: slow).
++  bool ptxcard_on = false, ptx_record = true, ptx_streak = true, ptx_check = false;
++  uint64_t ptx_check_every = 1, ptx_check_n = 0;   // (VGPU_HOST_GPU_PTX_CHECK=N: every Nth recorded launch; a store without a record stays a difference until it is found)
++  const exec::SymbolTable* launch_syms = nullptr;   // the module's variables by name, of the launch being decided (try_launch)
++  CUdeviceptr wmap = 0;                             // the write map on the card: one byte per 64 KiB of the device window
++  bool wmap_failed = false;
++  static constexpr uint64_t kWmapCells = kDeviceVaStride >> kWmapShift;
++  std::vector<uint8_t> wmap_buf, check_card, check_sim;
++  PtxCardHistory ptx_hist;
++  bool card_ahead = false;   // a recorded launch left chunks the card's alone and the simulator has not run a launch since
++  struct PtxCardStats {
++    uint64_t modules = 0, unreadable = 0, relocated = 0, sites = 0, launches = 0, written_chunks = 0, map_bytes = 0, streak = 0, table_writes = 0, no_symbol = 0;
++    uint64_t check_chunks = 0, check_missed = 0;
++    double load_s = 0, map_s = 0;
++  } pcs;
++  bool ensure_wmap() {
++    if (wmap) return true;
++    if (wmap_failed || !api.cuMemAlloc) return false;
++    if (api.cuMemAlloc(&wmap, kWmapCells) || api.cuMemsetD8(wmap, 0, kWmapCells)) {
++      wmap = 0;
++      wmap_failed = true;
++      if (logging()) std::fprintf(stderr, "host_gpu: no room on the card for the write map: PTX launches are not recorded\n");
++      return false;
++    }
++    return true;
++  }
++  struct ModuleCard;
++  bool sync_ptx_table(ModuleCard& mc);
++  bool read_wmap(uint64_t* written_bytes);
++  void check_wmap(const std::string& kernel);
++
+   struct CardKeepStats {
+     uint64_t marked = 0, settled = 0, still = 0, lapsed = 0, kept_pushes_saved_bytes = 0;
+     uint64_t gemm_card = 0, gemm_small = 0, gemm_cost = 0, gemm_refused = 0, gemm_failed = 0;
+@@ -1239,6 +1279,11 @@ struct Runtime::Impl : CardGate {
+     bool retargeted = false;                // turbo: plain sm_90 PTX given to an older card with its target line rewritten (pick_retarget_image)
+     bool counted_retarget = false;
+     bool load_failed = false;               // the driver did not load the image (said once; its kernels stay in the simulator)
++    // Round 17 (vgpu/host_gpu_ptxcard.hpp): what the rewrite of this module's PTX needs, and what the card's module was given.
++    PtxCardScan pc;
++    bool recorded = false;                  // the card's text sets the write map at every store
++    CUdeviceptr tab = 0;                    // the card's kPtxCardTable (0: the text has none)
++    std::vector<uint64_t> tab_vals;         // ... as last written
+   };
+   std::map<const void*, ModuleCard> module_cards;
+ 
+@@ -1289,6 +1334,18 @@ struct Runtime::Impl : CardGate {
+       if (sec.rfind(".nv.constant", 0) == 0) mc.banks.emplace_back(sec, sim->section_va.at(sec));
+   }
+ 
++  // VGPU_HOST_GPU_PTX_DUMP=<directory>: the PTX of each module the card may be given, as the program has it (.orig.ptx) and as the card gets it (.card.ptx).
++  static void dump_ptx(const char* dir, const std::string& text, const char* what) {
++    uint64_t h = 0xcbf29ce484222325ull;
++    for (char ch : text) h = (h ^ static_cast<uint8_t>(ch)) * 0x100000001b3ull;
++    char path[600];
++    std::snprintf(path, sizeof path, "%s/%016llx.%s.ptx", dir, static_cast<unsigned long long>(h), what);
++    if (FILE* f = std::fopen(path, "w")) {
++      std::fwrite(text.data(), 1, text.size(), f);
++      std::fclose(f);
++    }
++  }
++
+   ModuleCard& module_card(const ptx::EntryFn& fn) {
+     const void* key = module_key(fn);
+     if (const auto it = module_cards.find(key); it != module_cards.end()) return it->second;
+@@ -1331,7 +1388,16 @@ struct Runtime::Impl : CardGate {
+     if (c.kind == CardCandidate::Ptx) {
+       mc.is_ptx = true;
+       mc.what = "compute_" + std::to_string(c.arch) + (c.suffix ? std::string(1, c.suffix) : std::string()) + " PTX";
+-      mc.ptx = scan_ptx_for_card(c.bytes, sw.printf_off, retarget, sw.ptx_vars_unreferenced, sw.assert_off);
++      // Round 17: the variables the card's text will read at the simulator's addresses are no reason to keep the module (ptx_card_rewrite, at function_for).
++      std::set<std::string> at_sim;
++      if (ptxcard_on) {
++        mc.pc = ptx_card_scan(c.bytes);
++        if (mc.pc.ok) at_sim.insert(mc.pc.globals.begin(), mc.pc.globals.end());
++        else ++pcs.unreadable;
++        if (!mc.pc.ok && logging()) std::fprintf(stderr, "host_gpu: the card's PTX is not rewritten (%s): its variables and stores are as before\n", mc.pc.why.c_str());
++        if (const char* dir = std::getenv("VGPU_HOST_GPU_PTX_DUMP"); dir && *dir) dump_ptx(dir, c.bytes, "orig");
++      }
++      mc.ptx = scan_ptx_for_card(c.bytes, sw.printf_off, retarget, sw.ptx_vars_unreferenced, sw.assert_off, ptxcard_on ? &at_sim : nullptr);
+       mc.own = c.bytes;
+       if (retarget) {
+         mc.retargeted = true;
+@@ -1795,6 +1861,11 @@ struct Runtime::Impl : CardGate {
+     }
+     const bool why_is_text = !v.why_text.empty() && why == v.why_text.c_str();
+     const bool v_why_is_text = !v.why_text.empty() && v.why == v.why_text.c_str();
++    if (mcard.is_ptx && mcard.pc.ok)   // round 17: a PTX kernel's instruction estimate, for the size policy (a SASS image gave it above)
++      if (const auto pc = mcard.pc.costs.find(fn.name); pc != mcard.pc.costs.end()) {
++        v.instrs = pc->second.instrs;
++        v.loop = pc->second.loop;
++      }
+     Verdict& stored = eligible[key] = v;
+     if (v_why_is_text) stored.why = stored.why_text.c_str();   // (the reason's text lives in the table's copy: a pointer into `v` would dangle)
+     decision_of(stored);   // (the table's copy: Decision::probe points into it)
+@@ -1826,8 +1897,41 @@ struct Runtime::Impl : CardGate {
+     else {
+       ModuleCard& mc = module_card(fn);
+       if (mc.load_failed) return nullptr;   // (turbo mode: said once; the driver is not asked again for a module it has refused)
+-      const void* const bytes = mc.patched ? static_cast<const void*>(mc.image.bytes.data()) : mc.use_own ? static_cast<const void*>(mc.own.c_str()) : static_cast<const void*>(m->image.data());
+-      if (const CUresult r = api.cuModuleLoadData(&mod, bytes)) {
++      const void* bytes = mc.patched ? static_cast<const void*>(mc.image.bytes.data()) : mc.use_own ? static_cast<const void*>(mc.own.c_str()) : static_cast<const void*>(m->image.data());
++      // Round 17: the program's PTX with its variables read at the simulator's addresses and its stores recorded (vgpu/host_gpu_ptxcard.hpp).
++      PtxCardText card_text;
++      bool rewritten = false;
++      if (mode == Mode::Turbo && mc.is_ptx && mc.use_own && ptxcard_on && mc.pc.ok) {
++        const bool record = ptx_record && resident && ensure_wmap();
++        card_text = ptx_card_rewrite(mc.own, record, window_base, kWmapCells);
++        rewritten = card_text.ok;
++        if (rewritten) {
++          bytes = card_text.text.c_str();
++          if (const char* dir = std::getenv("VGPU_HOST_GPU_PTX_DUMP"); dir && *dir) dump_ptx(dir, card_text.text, "card");
++        }
++      }
++      const auto load_t0 = std::chrono::steady_clock::now();
++      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999} : api.cuModuleLoadData(&mod, bytes);
++      if (!load_r && rewritten && card_text.table) {   // the table the text reads its addresses from
++        size_t tab_bytes = 0;
++        if (api.cuModuleGetGlobal(&mc.tab, &tab_bytes, mod, kPtxCardTable) || tab_bytes != 8 * (1 + mc.pc.globals.size())) {
++          mc.tab = 0;
++          load_r = CUresult{998};
++        }
++      }
++      if (!load_r && rewritten) {
++        const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
++        mc.recorded = ptx_record && resident && wmap != 0;
++        mc.tab_vals.assign(mc.tab ? 1 + mc.pc.globals.size() : 0, ~0ull);
++        ++pcs.modules;
++        pcs.relocated += card_text.relocated;
++        pcs.sites += card_text.recorded;
++        pcs.load_s += load_s;
++        if (logging())
++          std::fprintf(stderr, "host_gpu: the card's %s loaded in %.3f s: %zu variables at the simulator's addresses (%zu uses), %zu stores recorded, %zu kernels\n", mc.what.c_str(), load_s,
++                       mc.pc.globals.size(), card_text.relocated, card_text.recorded, mc.pc.costs.size());
++      }
++      if (const CUresult r = load_r) {
+         if (logging() || (mode == Mode::Turbo && !quiet()))
+           std::fprintf(stderr, "host_gpu: cuModuleLoadData failed (%d)%s%s\n", r, mc.patched ? " (the image with the simulator's addresses)" : "",
+                        mc.what.empty() ? "" : (" for the card's " + mc.what).c_str());
+@@ -1945,6 +2049,13 @@ void print_summary(Runtime::Impl* im) {
+                    "host_gpu_gemm: on=%d card=%llu small=%llu cost=%llu refused=%llu failed=%llu pushed_mib=%.1f first_mib=%.1f pulled_mib=%.1f card_s=%.6f kernel_s=%.6f decide_s=%.6f\n",
+                    im->gemm_on ? 1 : 0, ull(im->ks.gemm_card), ull(im->ks.gemm_small), ull(im->ks.gemm_cost), ull(im->ks.gemm_refused), ull(im->ks.gemm_failed), im->ks.gemm_pushed / 1048576.0,
+                    im->ks.gemm_first / 1048576.0, im->ks.gemm_pulled / 1048576.0, im->ks.gemm_s, im->ks.gemm_kernel_s, im->ks.gemm_decide_s);
++    if (turbo)
++      std::fprintf(stderr,
++                   "host_gpu_ptxcard: on=%d record=%d streak=%d modules=%llu unreadable=%llu relocated=%llu store_sites=%llu launches=%llu streak_sent=%llu written_mib=%.2f map_kib=%.1f map_s=%.6f "
++                   "load_s=%.3f table_writes=%llu no_symbol=%llu check_chunks=%llu check_missed=%llu\n",
++                   im->ptxcard_on ? 1 : 0, im->ptx_record && !im->wmap_failed ? 1 : 0, im->ptx_streak ? 1 : 0, ull(im->pcs.modules), ull(im->pcs.unreadable), ull(im->pcs.relocated), ull(im->pcs.sites),
++                   ull(im->pcs.launches), ull(im->pcs.streak), im->pcs.written_chunks * (kChunkSize / 1048576.0), im->pcs.map_bytes / 1024.0, im->pcs.map_s, im->pcs.load_s, ull(im->pcs.table_writes),
++                   ull(im->pcs.no_symbol), ull(im->pcs.check_chunks), ull(im->pcs.check_missed));
+     if (logging())
+       std::fprintf(stderr, "host_gpu_overhead: kept_launches=%llu decide_s=%.6f scan_s=%.6f after_s=%.6f kernels=%zu\n", ull(im->log_kept), im->log_decide_s, im->log_scan_s, im->log_note_s,
+                    im->eligible.size());
+@@ -2154,6 +2265,12 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+       };
+       r->impl_->keep_on = r->impl_->mode == Mode::Turbo && sw("VGPU_HOST_GPU_KEEP", policy_on);
+       r->impl_->gemm_on = r->impl_->keep_on && sw("VGPU_HOST_GPU_GEMM", policy_on);
++      // Round 17 (docs/ergo-ocard.md): the program's own PTX kernels, with the same default as the two above.
++      r->impl_->ptxcard_on = r->impl_->mode == Mode::Turbo && sw("VGPU_HOST_GPU_PTX_CARD", policy_on);
++      r->impl_->ptx_record = sw("VGPU_HOST_GPU_PTX_RECORD", true);
++      r->impl_->ptx_streak = sw("VGPU_HOST_GPU_PTX_STREAK", true);
++      r->impl_->ptx_check = sw("VGPU_HOST_GPU_PTX_CHECK", false);
++      if (const char* n = std::getenv("VGPU_HOST_GPU_PTX_CHECK"); n && std::strtoull(n, nullptr, 10) > 1) r->impl_->ptx_check_every = std::strtoull(n, nullptr, 10);
+       if (policy_on && !std::getenv("VGPU_HOST_GPU_VMM")) r->impl_->vmm = true;
+       if (const char* v = std::getenv("VGPU_HOST_GPU_GEMM_MIN_WORK"); v && *v) (void)parse_policy_count(v, &r->impl_->gemm_costs.min_work);
+       if (const char* v = std::getenv("VGPU_HOST_GPU_GEMM_MARGIN"); v && *v) {
+@@ -2545,10 +2662,99 @@ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   return true;
+ }
+ 
++// ---- round 17: the program's own PTX kernels (vgpu/host_gpu_ptxcard.hpp) ------------------------------------------------------------------------------
++
++// The card's table of a rewritten module: entry 0 the write map, then the simulator's address of each variable the text reads through it. Written when it
++// differs from what the card has. False: a variable's address is not known (the launch stays in the simulator), or the copy failed.
++bool Runtime::Impl::sync_ptx_table(ModuleCard& mc) {
++  std::vector<uint64_t> vals(1 + mc.pc.globals.size(), 0);
++  vals[0] = wmap;
++  for (size_t i = 0; i < mc.pc.globals.size(); ++i) {
++    if (!launch_syms) return false;
++    const auto it = launch_syms->find(mc.pc.globals[i]);
++    if (it == launch_syms->end() || it->second < window_base || it->second >= window_base + kDeviceVaStride) return false;
++    vals[1 + i] = it->second;
++  }
++  if (vals == mc.tab_vals) return true;
++  if (api.cuMemcpyHtoD(mc.tab, vals.data(), 8 * vals.size())) return false;
++  mc.tab_vals = std::move(vals);
++  ++pcs.table_writes;
++  return true;
++}
++
++// After a launch of a recorded module: the chunks its stores named become the card's alone; the map's bytes that were set are cleared for the next launch.
++// False: the map could not be read (the caller then takes every chunk for written, as before round 17).
++bool Runtime::Impl::read_wmap(uint64_t* written_bytes) {
++  std::vector<std::pair<uint64_t, uint64_t>> ranges;
++  ranges.reserve(res.size());
++  for (const auto& [b, a] : res) ranges.emplace_back(a.base, a.size);
++  // (first the copies, then the marks: a map that cannot be read changes nothing)
++  const std::vector<std::pair<uint64_t, uint64_t>> spans = wmap_spans(ranges, window_base, kWmapCells, 4096);
++  uint64_t total = 0;
++  for (const auto& sp : spans) total += sp.second;
++  wmap_buf.resize(total);
++  uint64_t off = 0;
++  for (const auto& [first, count] : spans) {
++    if (api.cuMemcpyDtoH(wmap_buf.data() + off, wmap + first, count)) return false;
++    off += count;
++  }
++  pcs.map_bytes += total;
++  off = 0;
++  for (const auto& [first, count] : spans) {
++    const uint8_t* const map = wmap_buf.data() + off;
++    off += count;
++    bool any = false;
++    for (uint64_t i = 0; i < count && !any; ++i) any = map[i] != 0;
++    if (!any) continue;
++    const uint64_t lo = window_base + (first << kWmapShift), hi = lo + (count << kWmapShift);
++    auto it = res.lower_bound(lo);
++    if (it != res.begin()) --it;
++    for (; it != res.end() && it->second.base < hi; ++it) {
++      Res& a = it->second;
++      for (uint64_t c : wmap_written_chunks(a.base, a.size, window_base, map, first, count, kChunkSize)) {
++        if (c >= a.r.chunks()) break;
++        a.r.set(c, Where::Card);
++        *written_bytes += chunk_len(a, c);
++        ++pcs.written_chunks;
++      }
++    }
++    api.cuMemsetD8(wmap + first, 0, count);
++  }
++  return true;
++}
++
++// VGPU_HOST_GPU_PTX_CHECK=1: every chunk the map did not name must still be what the simulator holds. A chunk that is not was written without a record: it is
++// said, counted (host_gpu_ptxcard: check_missed) and made the card's, so the run goes on with the right bytes.
++void Runtime::Impl::check_wmap(const std::string& kernel) {
++  for (auto& [b, a] : res) {
++    for (uint64_t c = 0; c < a.r.chunks(); ++c) {
++      if (a.r.at(c) != Where::Both) continue;
++      uint64_t n = 1;
++      while (c + n < a.r.chunks() && n < 256 && a.r.at(c + n) == Where::Both) ++n;
++      const uint64_t off = c * kChunkSize, bytes = std::min<uint64_t>(n * kChunkSize, a.size - off);
++      check_card.resize(bytes);
++      check_sim.resize(bytes);
++      if (api.cuMemcpyDtoH(check_card.data(), a.base + off, bytes)) return;
++      gate_mem->read(a.base + off, check_sim.data(), bytes);
++      for (uint64_t k = 0; k < n; ++k) {
++        const uint64_t at = k * kChunkSize, len = std::min<uint64_t>(kChunkSize, bytes - at);
++        ++pcs.check_chunks;
++        if (std::memcmp(check_card.data() + at, check_sim.data() + at, len) == 0) continue;
++        ++pcs.check_missed;
++        if (pcs.check_missed <= 20)
++          std::fprintf(stderr, "host_gpu: PTX CHECK: %s wrote chunk %llu of 0x%llx without a record\n", kernel.c_str(), static_cast<unsigned long long>(c + k), static_cast<unsigned long long>(a.base));
++        a.r.set(c + k, Where::Card);
++      }
++      c += n - 1;
++    }
++  }
++}
++
+ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+-                         MemoryManager& mem) {
++                         MemoryManager& mem, const exec::SymbolTable* syms) {
+   Impl& im = *impl_;
+   std::lock_guard<GateLock> g(im.mu);   // one offloaded launch at a time: the card path shares the reserved window
++  im.launch_syms = syms;
+   t_sample_hint = {};
+   t_last_sample = {};
+   const bool was_dead = im.dead;
+@@ -2642,8 +2848,22 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+     return false;
+   }
++  // Round 17: a kernel of a PTX module the card's text of which records its stores. While the card holds chunks the simulator does not (a recorded launch
++  // wrote them and no launch of the simulator's came since), keeping this launch pulls them back and pushes what it writes at the next card launch: it is sent
++  // whatever its size (the policy's two tests are for launches that find the memory on the simulator's side).
++  Impl::ModuleCard* pmc = nullptr;
++  if (im.mode == Mode::Turbo && im.ptxcard_on)
++    if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.is_ptx && mit->second.pc.ok) pmc = &mit->second;
++  const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify;
++  bool ahead = false;
++  if (ptx_recording && im.ptx_streak && im.card_ahead && !forced) {
++    uint64_t card_only = 0;
++    for (const auto& [b, a] : im.res) card_only += a.r.count(Where::Card);
++    ahead = card_only != 0;
++    im.card_ahead = ahead;
++  }
+   // Round 12: the size policy. A small launch stays in the simulator before anything about the card is looked at (not asked of a sampled launch, nor of a verify run).
+-  if (im.mode == Mode::Turbo && !forced && !im.verify && im.policy.active() &&
++  if (im.mode == Mode::Turbo && !forced && !im.verify && im.policy.active() && !ahead &&
+       !im.policy.admits(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], static_instrs, dec.loop)) {
+     ++im.policy_kept;
+     ++im.stats.simulated;
+@@ -2718,8 +2938,10 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   e.pull_bytes = im.resident ? 0 : total;   // write-through: an upper bound, only what changed is written back, but the card's copy is read in full
+   if (const auto it = im.card_kernel_s.find(fn.name); it != im.card_kernel_s.end()) e.card_kernel_s = it->second;
+   // Round 12, the policy's second test: the bytes this launch would push against the simulator's lower-bound time (policy_pays, vgpu/host_gpu.hpp).
+-  if (fit_send && !im.verify && im.policy.active() && im.policy.cost &&
+-      !policy_pays(blocks, cfg.block[0] * cfg.block[1] * cfg.block[2], static_instrs, keeping ? std::max(push_bytes, total) : push_bytes, im.start_sh != nullptr, im.costs)) {
++  // (Round 17: a recorded PTX kernel is charged what its last card launch moved, not every tracked byte: ptx_hist.)
++  const uint64_t policy_bytes = ptx_recording && keeping ? im.ptx_hist.charge(fn.name) : keeping ? std::max(push_bytes, total) : push_bytes;
++  if (fit_send && !im.verify && im.policy.active() && im.policy.cost && !ahead &&
++      !policy_pays(blocks, cfg.block[0] * cfg.block[1] * cfg.block[2], static_instrs, policy_bytes, im.start_sh != nullptr, im.costs)) {
+     ++im.policy_cost_kept;
+     ++im.stats.simulated;
+     if (logging()) {
+@@ -2830,6 +3052,16 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     ++im.stats.simulated;
+     return false;
+   }
++  // Round 17: the card's table of the module's variables, as the simulator has them now (they are where the module's load put them unless one was rebound).
++  if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.tab && !im.sync_ptx_table(mit->second)) {
++    ++im.pcs.no_symbol;
++    ++im.stats.simulated;
++    if (logging()) {
++      im.last.kept = "safety: a module variable's address is not known for this launch";
++      std::fprintf(stderr, "host_gpu: %s stays in the simulator: a module variable's address is not known for this launch\n", fn.name.c_str());
++    }
++    return false;
++  }
+   if (turbo) {   // the card's own limits, against this launch's shape and this kernel's registers and shared memory
+     const FitRefusal fr = fits_card(im.limits, im.attrs_of(f), cfg.grid.data(), cfg.block.data(), cfg.shared_bytes, sparse_window ? im.backed_bytes() : hi > base ? hi - base : 0);
+     if (fr != FitRefusal::None) return fit_refuse(fr);
+@@ -2947,15 +3179,30 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     std::chrono::steady_clock::time_point from;
+     ~CardTime() { st.card_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); }
+   } card_time{im.stats, t0};
+-  if (im.resident) {   // the kernel may have written any live chunk: every one is the card's now
++  bool launch_recorded = false;
++  uint64_t launch_written = 0;
++  if (im.resident) {   // the kernel may have written any live chunk: every one is the card's now ...
++    // ... unless its module records its stores (round 17): then the chunks the write map names are the card's, and the others are as they were (on both sides).
++    if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.recorded && !im.verify && !queue) {
++      const auto m0 = std::chrono::steady_clock::now();
++      launch_recorded = im.read_wmap(&launch_written);
++      im.pcs.map_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
++      if (launch_recorded) {
++        ++im.pcs.launches;
++        im.ptx_hist.note(fn.name, im.stats.pushed_bytes - pushed_before, launch_written);
++        if (im.ptx_check && ++im.ptx_check_n % im.ptx_check_every == 0) im.check_wmap(fn.name);
++      }
++    }
+     std::vector<uint64_t> newly;
+     for (auto& [b, a] : im.res) {
+       const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+-      a.r.card_launched();
++      if (!launch_recorded) a.r.card_launched();
+       im.update_slot(a);
+       if (!was) newly.push_back(a.base);
+     }
+     mem.card_void_lookups(newly);
++    im.card_ahead = launch_recorded;
++    if (ahead) ++im.pcs.streak;
+   }
+   if (im.verify) {   // keep the card's bytes; the simulator runs the launch next and note_simulated compares
+     if (logging()) std::fprintf(stderr, "host_gpu: %s on the card (verify): kernel %.3f ms\n", fn.name.c_str(), kernel_s * 1e3);
+@@ -3008,8 +3255,9 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+                      e.sim_s * 1e3, card_only_bytes / 1048576.0, total_s * 1e3);
+     }
+     if (logging())
+-      std::fprintf(stderr, "host_gpu: %s on the card (resident): kernel %.3f ms, total %.3f ms (sim estimate %.3f ms), %.2f MiB pushed\n", fn.name.c_str(), kernel_s * 1e3,
+-                   total_s * 1e3, e.sim_s * 1e3, push_bytes / 1048576.0);
++      std::fprintf(stderr, "host_gpu: %s on the card (resident): kernel %.3f ms, total %.3f ms (sim estimate %.3f ms), %.2f MiB pushed%s\n", fn.name.c_str(), kernel_s * 1e3,
++                   total_s * 1e3, e.sim_s * 1e3, (im.stats.pushed_bytes - pushed_before) / 1048576.0,
++                   launch_recorded ? (", " + std::to_string(launch_written >> 10) + " KiB written" + (ahead ? " (streak)" : "")).c_str() : "");
+     return true;
+   }
+   // Back into the simulator: only the 64 KiB chunks whose bytes differ.
+@@ -3204,6 +3452,7 @@ bool Runtime::sample_decide(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+   t_sample_hint = {};
+   if (!hint.set) return false;
+   std::lock_guard<GateLock> g(im.mu);
++  im.launch_syms = nullptr;   // (round 17: a sampled launch does not say its module's variables; a module that needs them stays in the simulator)
+   ++im.stats.sampled;
+   if (run.driver_started_at_fork) ++im.stats.sample_after_driver;
+   im.stats.sample_seconds += run.wall_s;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index dcc34a0..92746ce 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -1296,7 +1296,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     // it allows, a cluster it lacks) is refused as the plain simulator refuses it, with the same error, before the card is asked. (Exact mode's card is the profile.)
+     // (a grid or block with a zero dimension is the mode's own to refuse, with its own log line, and the simulator then gives its error)
+     if (hg && hg->turbo() && !hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data())) check_launch(fn, cfg);
+-    if (hg && hg->try_launch(fn, cfg, args, mem_)) {
++    if (hg && hg->try_launch(fn, cfg, args, mem_, syms)) {
+       if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+       return;
+     }

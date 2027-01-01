@@ -1,0 +1,445 @@
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index 9219b80..78d0521 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -90,6 +90,9 @@ class Runtime {
+   // it; the shim computes it too and lib_done compares). -1: refused, nothing was changed.
+   int lib_call(MemoryManager& mem, const LibCall& c);
+   void lib_done(MemoryManager& mem, int code, int path, int64_t rows, double work, double seconds);
++  // Round 26 (docs/card-home-r26.md): the program waits for the device: launches queued on the card end, and their write map is read (settle). Throws as
++  // settle does when one failed.
++  void settle_queue();
+   // `mem`, when the mode is verifying, is the simulator's memory after the launch it just ran.
+   // Called before the simulator runs a launch: whatever only the card holds comes back, and the card's copy is no longer valid (the launch may write anything).
+   void before_simulated(MemoryManager& mem);
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index 2d6c81d..ac16846 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -111,6 +111,9 @@ class Device {
+   // codes; -1 when there is no host GPU), and what the host path then took or wrote (lib_done).
+   int lib_call(const hostgpu::LibCall& c);
+   void lib_done(int code, int path, int64_t rows, double work, double seconds);
++  // Round 26 (enterprise turbo, docs/card-home-r26.md): the program waits for the device (a synchronize of the context, a stream or an event): launches
++  // turbo queued on the host GPU end first, and a failure of one is thrown here (vgpu::Error). Nothing when there is none.
++  void card_settle();
+   void unload_module(uint64_t module_id);
+ 
+   // Looks up a kernel. The returned pointer lives as long as the module.
+diff --git a/nvidia/src/driver_api.cpp b/nvidia/src/driver_api.cpp
+index 2f55970..43df92b 100644
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -1568,6 +1568,7 @@ static CUresult cuCtxSynchronize_impl(void) {
+     if (ctx_stack().empty()) return CUDA_ERROR_INVALID_CONTEXT;
+     (void)current_device(s);  // requires a current context
+     vgpu::profiling::SyncScope waited(vgpu::profiling::SyncKind::Context, 0, 0, profiled_device(s));
++    current(s).card_settle();   // (round 26, enterprise turbo: launches queued on the host GPU end here; docs/card-home-r26.md)
+     return CUDA_SUCCESS;      // everything is synchronous today
+   });
+ }
+@@ -5939,6 +5940,7 @@ static CUresult cuStreamSynchronize_impl(CUstream stream) {
+     if (!ctx_stack().empty()) (void)current_device(s);  // a stream of its own needs none; the others, the current context
+     vgpu::profiling::SyncScope waited(vgpu::profiling::SyncKind::Stream, reinterpret_cast<uint64_t>(stream), 0,
+                                       profiled_device(s));
++    if (!ctx_stack().empty()) current(s).card_settle();   // (round 26, enterprise turbo: launches queued on the host GPU end here)
+     return CUDA_SUCCESS;      // everything is synchronous today
+   });
+ }
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 0a588de..e1d527e 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -2422,6 +2422,23 @@ static bool async_defer(cudaStream_t stream, const std::function<bool(State&)>&
+ static void async_wait_deferred();   // the copies, fills and kernels queued behind host functions have run
+ 
+ static cudaError_t cudaDeviceSynchronize_impl(void);
++// Round 26 (enterprise turbo, patch 0064, docs/card-home-r26.md): launches turbo queued on the host GPU end at the program's wait for the device; a kernel
++// that failed there is reported as a kernel's fault is (sticky, from this call on), as it is on a card.
++static void card_settle_current() {
++  static const bool wanted = [] {
++    const char* v = std::getenv("VGPU_HOST_GPU");
++    return v && std::string(v) == "turbo";
++  }();
++  if (!wanted) return;
++  State& s = st();
++  if (!s.initialized.load(std::memory_order_acquire)) return;
++  std::lock_guard<std::recursive_mutex> lock(s.mu);
++  try {
++    current(s).card_settle();
++  } catch (const vgpu::Error& e) {
++    (void)set_error(s, e, "cudaLaunchKernel (queued on the host GPU)");
++  }
++}
+ static cudaError_t cudaDeviceSynchronize_body(void) {
+   // Measured on an RTX 3060: with any capture going on, in any mode and from any thread, the
+   // call is cudaErrorStreamCaptureUnsupported and the capture is invalidated.
+@@ -2453,6 +2470,7 @@ static cudaError_t cudaDeviceSynchronize_impl(void) {
+   // it does on the card, and this is the call that finds the context dead. It
+   // becomes the last error, as every failed call's result does.
+   SyncScope waited(vgpu::profiling::SyncKind::Context, nullptr);
++  card_settle_current();   // (round 26; also cudaStreamSynchronize's wait)
+   take_deferred_launch_errors();
+   if (!t_waiting_on_one_stream) pool_waited_for(t_current_device, nullptr, true);
+   if (const cudaError_t sticky = dead_context(); sticky != cudaSuccess) return sticky;
+@@ -8026,6 +8044,7 @@ static bool event_capture_invalidated(cudaEvent_t e) {
+ }
+ 
+ static cudaError_t cudaEventSynchronize_body(cudaEvent_t e) {
++  card_settle_current();   // (round 26)
+   if (const cudaError_t dead = dead_context()) return dead;
+   const bool was_invalidated = event_capture_invalidated(e);
+   const cudaError_t unsafe_ = capture_unsafe_gate("cudaEventSynchronize");
+diff --git a/nvidia/tests/e2e/host_gpu_multi.cu b/nvidia/tests/e2e/host_gpu_multi.cu
+index 4cf1dd9..0092257 100644
+--- a/nvidia/tests/e2e/host_gpu_multi.cu
++++ b/nvidia/tests/e2e/host_gpu_multi.cu
+@@ -9,7 +9,9 @@
+ //             (the card has only its own window; an access outside it is a fault, which kills every context of the process).
+ //   peeron    peer access enabled between devices 0 and 1 (the simulated machine's profile allows it), then the bumps of `dp` on both: launches on devices
+ //             linked by peer access stay in the simulator (MemoryManager::card_blocker).
+-//   solo      one device (run with one simulated device): three launches and a read-back; the launches are waited for, as without several devices.
++//   solo      one device (run with one simulated device): three launches and a read-back. Round 26: queued, waited for at the read-back (VGPU_HOST_GPU_QUEUE=0: each).
++//   home      one device (round 26, patch 0064): three launches, a read-back, the host's own write, two more launches, a read-back: the queue is waited for at
++//             each read-back and the host's write reaches the card's next launch.
+ //   mixed     `dp`, then a program-level cudaMemcpyPeer from the LAST device to device 0 and one more bump on device 0: the last device may be the one with no card.
+ #include <cstdio>
+ #include <cstdlib>
+@@ -50,6 +52,16 @@ int main(int argc, char** argv) {
+     read_back("solo", 0, buf[0]);
+     return 0;
+   }
++  if (!std::strcmp(mode, "home")) {   // round 26: queued launches, the host's reads and writes between them
++    buf[0] = make(0, 5);
++    for (int i = 0; i < 3; ++i) bump<<<1, 32>>>(buf[0], 4);
++    read_back("home", 0, buf[0]);
++    const int h[4] = {100, 200, 300, 400};
++    cudaMemcpy(buf[0], h, sizeof h, cudaMemcpyHostToDevice);
++    for (int i = 0; i < 2; ++i) bump<<<1, 32>>>(buf[0], 4);
++    read_back("home", 0, buf[0]);
++    return 0;
++  }
+   if (g_n < 2) return 0;
+   if (!std::strcmp(mode, "dp") || !std::strcmp(mode, "mixed") || !std::strcmp(mode, "peeron")) {
+     if (!std::strcmp(mode, "peeron")) {
+diff --git a/nvidia/tests/e2e/run_host_gpu_multi_stub.sh b/nvidia/tests/e2e/run_host_gpu_multi_stub.sh
+index 2283c77..0b3349d 100755
+--- a/nvidia/tests/e2e/run_host_gpu_multi_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_multi_stub.sh
+@@ -17,6 +17,8 @@
+ #  11. the summary: one host_gpu_card line for each device that used a card;
+ #  12. launches on the cards of several devices are queued, not waited for (so the cards run at the same time); a single device's launches are
+ #      queued too since round 26 (patch 0062), and each waited for with VGPU_HOST_GPU_BATCH=0.
++#  13. patch 0064: a single device's queued launches, the host's reads and its own write between them (the "home" program): same output as the mode off,
++#      one wait per read-back, made by the program's cudaDeviceSynchronize before it; the kernel's card function looked up once.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -140,5 +142,12 @@ run solo_q solo 1 1
+ same solo_q solo
+ seq="$(grep -E '^(launch|sync) on' "$work/solo_q.log" | tr '\n' ',')"
+ [[ "$seq" == "launch on 0,launch on 0,launch on 0,sync on 0," ]] || { echo "FAIL: a single device's launches were not queued (round 26): $seq"; fails=1; }
++off home home 1
++run home home 1 1
++same home home
++grep -qx 'home dev 0: 102 202 302 402' "$work/home.out" || { echo "FAIL: home: the host's write did not reach the card's launches: $(tr '\n' ';' < "$work/home.out")"; fails=1; }
++seq="$(grep -E '^(launch|sync) on' "$work/home.log" | tr '\n' ',')"
++[[ "$seq" == "launch on 0,launch on 0,launch on 0,sync on 0,launch on 0,launch on 0,sync on 0," ]] || { echo "FAIL: home: the queue was not waited for once per read-back: $seq"; fails=1; }
++grep -Eq '^host_gpu_home: fast=1 .* program_settles=2 fn_hits=[1-9][0-9]* ' "$work/home.err" || { echo "FAIL: home: the program's synchronize did not wait for the queue, or every launch looked its card function up again: $(grep '^host_gpu_home' "$work/home.err")"; fails=1; }
+ if (( fails )); then echo "FAIL: the multi-card stand-in tests"; exit 1; fi
+ echo "PASS: turbo mode on several cards (stand-in driver)"
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index bcf55ea..e058f03 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -52,6 +52,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
++#include "vgpu/host_gpu_r26_home.hpp"    // (round 26, patch 0064)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -642,6 +643,7 @@ struct Runtime::Impl : CardGate {
+   }
+ 
+   void update_slot(Res& a) {
++    home_note_dirty(a);   // (round 26, patch 0064: an allocation with chunks to push is noted for the next launch's push)
+     const uint32_t v = static_cast<uint32_t>(a.r.card_valid());
+     const uint32_t old = a.slot->exchange(v, std::memory_order_relaxed);
+     if (old == 0 && v > 0) gate_mem->card_resident_count().fetch_add(1, std::memory_order_relaxed);
+@@ -706,6 +708,7 @@ struct Runtime::Impl : CardGate {
+   void before_free(uint64_t base) override {
+     if (t_internal) return;
+     std::lock_guard<GateLock> g(mu);
++    ++home_epoch;   // (patch 0064: an entry goes)
+     for (auto it = base == UINT64_MAX ? res.begin() : res.find(base); it != res.end();) {
+       Res& a = it->second;
+       a.r = Residency(a.r.chunks());   // dropped: nothing of it is valid on the card any more
+@@ -768,6 +771,7 @@ struct Runtime::Impl : CardGate {
+ 
+   // The tracked allocations are the live ones: new ones start Host (nothing of them is on the card), the ones that went are dropped (sync_tracked).
+   void sync_tracking(MemoryManager& mem, const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
++    ++home_epoch;   // (patch 0064: entries may come and go: the noted allocations are not vouched for)
+     if (gate_mem != &mem) {
+       gate_mem = &mem;
+       mem.set_card_gate(this);
+@@ -946,6 +950,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r26_libs_members.inc"   // (round 26 part D, docs/card-libs-r26.md)
+ #include "host_gpu_r26_graph_members.inc" // (round 26, docs/card-graph-r26.md)
+ #include "host_gpu_r26_big_members.inc"   // (round 26, docs/card-big-r26.md)
++#include "host_gpu_r26_home_members.inc"  // (round 26, patch 0064, docs/card-home-r26.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2037,6 +2042,7 @@ struct Runtime::Impl : CardGate {
+   CUfunction function_for(const ptx::EntryFn& fn) {
+     const sass::Module* m = fn.sass.get();
+     const void* const key = module_key(fn);
++    if (CUfunction hit = home_fast ? home_function(fn, key) : nullptr) return hit;   // (patch 0064)
+     CUmodule mod;
+     if (const auto it = modules.find(key); it != modules.end()) mod = it->second;
+     else {
+@@ -2134,6 +2140,7 @@ struct Runtime::Impl : CardGate {
+     }
+     CUfunction f = nullptr;
+     if (api.cuModuleGetFunction(&f, mod, fn.name.c_str())) return nullptr;
++    if (home_fast) home_fns[&fn] = {key, fn.name, f};   // (patch 0064)
+     return f;
+   }
+ };
+@@ -2236,6 +2243,7 @@ void print_summary(Runtime::Impl* im) {
+                    ull(im->pcs.no_symbol), ull(im->pcs.check_chunks), ull(im->pcs.check_missed));
+     if (turbo) im->ops_summary();   // (round 17)
+     if (turbo) im->r26_summary();   // (round 26)
++    if (turbo) im->home_summary();  // (patch 0064)
+     if (logging())
+       std::fprintf(stderr, "host_gpu_overhead: kept_launches=%llu decide_s=%.6f scan_s=%.6f after_s=%.6f kernels=%zu\n", ull(im->log_kept), im->log_decide_s, im->log_scan_s, im->log_note_s,
+                    im->eligible.size());
+@@ -2469,6 +2477,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->push_rent_on = sw("VGPU_HOST_GPU_PUSH_RENT", true);
+         r->impl_->share_keep = sw("VGPU_HOST_GPU_SHARE_KEEP", true);   // (round 25)
+         r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
++        r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+         if (const char* v = std::getenv("VGPU_HOST_GPU_START_NICE"); v && *v) r->impl_->start_nice = std::clamp(std::atoi(v), 0, 19);
+@@ -2735,6 +2744,16 @@ void Runtime::note_host(int path, int64_t rows, double work, double seconds) {
+   im.rates.note_host(static_cast<RatePath>(path), rows, work, seconds);
+ }
+ 
++// Patch 0064 (docs/card-home-r26.md): the program's own wait for the device waits for the launches queued on the card (patch 0062) and reads their map.
++void Runtime::settle_queue() {
++  Impl& im = *impl_;
++  std::lock_guard<GateLock> lock(im.mu);
++  if (!home_sync_settles(im.inflight, im.r26_map_due.load(std::memory_order_acquire))) return;
++  InternalScope internal;
++  ++im.hs.program_settles;
++  im.settle();
++}
++
+ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   Impl& im = *this;
+   InternalScope internal;
+@@ -2925,6 +2944,7 @@ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+ // The card's table of a rewritten module: entry 0 the write map, then the simulator's address of each variable the text reads through it. Written when it
+ // differs from what the card has. False: a variable's address is not known (the launch stays in the simulator), or the copy failed.
+ bool Runtime::Impl::sync_ptx_table(ModuleCard& mc) {
++  if (home_fast && home_table_same(mc)) return true;   // (patch 0064: no vector made per launch to find the table unchanged)
+   std::vector<uint64_t> vals(1 + mc.pc.globals.size(), 0);
+   vals[0] = wmap;
+   for (size_t i = 0; i < mc.pc.globals.size(); ++i) {
+@@ -3210,9 +3230,13 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify;
+   bool ahead = false;
+   if (ptx_recording && im.ptx_streak && im.card_ahead && !forced) {
+-    uint64_t card_only = 0;
+-    for (const auto& [b, a] : im.res) card_only += a.r.count(Where::Card);
+-    ahead = card_only != 0;
++    if (im.home_fast && im.r26_map_due.load(std::memory_order_relaxed)) {
++      ahead = true;   // (patch 0064: queued recorded launches whose map is unread hold what they wrote: ahead without counting)
++    } else {
++      uint64_t card_only = 0;
++      for (const auto& [b, a] : im.res) card_only += a.r.count(Where::Card);
++      ahead = card_only != 0 || im.r26_map_due.load(std::memory_order_relaxed);
++    }
+     im.card_ahead = ahead;
+   }
+   // Round 12: the size policy. A small launch stays in the simulator before anything about the card is looked at (not asked of a sampled launch, nor of a verify run).
+@@ -3279,7 +3303,10 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   }
+   uint64_t push_bytes = total, card_only_bytes = 0;
+   const bool steady = im.steady_now(&card_only_bytes);   // (round 26 part C: nothing changed since the last launch on the card)
+-  if (im.resident) {   // only the chunks the simulator wrote since the card last had them; what the host reads later is paid when it reads
++  // Patch 0064: a launch that goes to the card whatever these sums say (turbo fit, sent because the card holds the memory, not verifying, not logging)
++  // does not walk every allocation for them: they only feed the size rules and the log. (The push below walks the noted allocations.)
++  const bool home_skip_sums = im.home_fast && fit_send && ahead && !im.verify && !logging();
++  if (im.resident && !home_skip_sums) {   // only the chunks the simulator wrote since the card last had them; what the host reads later is paid when it reads
+     push_bytes = 0;
+     if (!steady)
+     for (const auto& [b, a] : im.res) {
+@@ -3320,12 +3347,14 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     // Round 15: the kept chunks that were not written since they were marked are the card's and the simulator's again, and are not pushed. Done after the
+     // policy's cost test (which prices every tracked byte coming back, whatever is kept), so a launch that test keeps costs no pass over the pages.
+     im.settle_keeps_for_launch();
+-    push_bytes = card_only_bytes = 0;
+-    for (const auto& [b, a] : im.res) {
+-      push_bytes += Impl::host_only_len(a);
+-      card_only_bytes += Impl::card_only_len(a);
++    if (!home_skip_sums) {   // (patch 0064)
++      push_bytes = card_only_bytes = 0;
++      for (const auto& [b, a] : im.res) {
++        push_bytes += Impl::host_only_len(a);
++        card_only_bytes += Impl::card_only_len(a);
++      }
++      e.push_bytes = push_bytes;
+     }
+-    e.push_bytes = push_bytes;
+   }
+   if (!forced && !im.verify && !fit_send && im.banned.count(fn.name)) {
+     ++im.stats.refused_size;
+@@ -3400,9 +3429,12 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   if (turbo && !sparse_window && hi > base && im.limits.memory_total && hi - base > im.limits.memory_total) return fit_refuse(FitRefusal::Memory);
+   if (sparse_window && im.limits.memory_total && total > im.limits.memory_total) return fit_refuse(FitRefusal::Memory);
+   bool backed = true;
+-  if (sparse_window) {
++  if (sparse_window && lay && im.home_fast && im.home_backed_syncs == lay->syncs + 1) {
++    // (patch 0064: every range of this layout was backed by an earlier launch; the backing only grows)
++  } else if (sparse_window) {
+     for (const auto& [rb, rs] : ranges)
+       if (rb < base || !im.ensure_range(rb, rb + rs)) { backed = false; break; }
++    if (backed && lay) im.home_backed_syncs = lay->syncs + 1;
+   } else {
+     backed = !(hi && (hi < base || !im.ensure_mapped(hi)));
+   }
+@@ -3443,11 +3475,21 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     if (dec.host_args && !im.pin_host_maps(mem)) return fit_refuse(FitRefusal::HostMemory);
+   }
+   const uint64_t pushed_before = im.stats.pushed_bytes;
+-  bool card_only_data = steady && card_only_bytes > 0;   // chunks only the card holds, from earlier launches: lost if the card fails now
++  bool card_only_data = false;   // chunks only the card holds, from earlier launches: lost if the card fails now
++  // (patch 0064: asked only when something fails, instead of counted on every launch; queued launches whose map is unread may hold some)
++  const auto card_holds_data = [&] {
++    if (im.r26_map_due.load(std::memory_order_relaxed) || im.inflight) return true;
++    for (const auto& [b, a] : im.res)
++      if (a.r.count(Where::Card) > 0) return true;
++    return false;
++  };
++  im.home_touched.clear();
+   if (im.resident) {
+-    if (!steady)   // (round 26 part C)
+-    for (auto& [b, a] : im.res) {
+-      card_only_data = card_only_data || a.r.count(Where::Card) > 0;
++    // Patch 0064: the allocations noted since the last push (home_push_list), the ones with nothing to push skipped (card_prepare would change nothing).
++    for (Res* ap : im.home_push_list()) {
++      Res& a = *ap;
++      if (a.r.count(Where::Host) == 0) continue;
++      im.home_touched.push_back(&a);
+       for (const auto& [first, count] : chunk_runs(a.r.host_chunks()))
+         for (uint64_t c = first; c < first + count;) {
+           const uint64_t n_chunks = std::min<uint64_t>(first + count - c, (32ull << 20) / kChunkSize);
+@@ -3457,6 +3499,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+             im.dead = true;
+             ++im.stats.failed;
+             ++im.stats.simulated;
++            card_only_data = card_holds_data();   // (patch 0064)
+             if (card_only_data) throw Error(Err::Internal, "host_gpu: copying to the card failed while it holds data the simulator does not");
+             im.reset_for_simulator();
+             return false;
+@@ -3470,6 +3513,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       im.dead = true;
+       ++im.stats.failed;
+       ++im.stats.simulated;
++      card_only_data = card_holds_data();   // (patch 0064)
+       if (card_only_data) throw Error(Err::Internal, "host_gpu: copying to the card failed while it holds data the simulator does not");
+       im.reset_for_simulator();
+       return false;
+@@ -3491,6 +3535,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+         im.dead = true;
+         ++im.stats.failed;
+         ++im.stats.simulated;
++        card_only_data = card_holds_data();   // (patch 0064)
+         if (card_only_data) throw Error(Err::Internal, "host_gpu: copying a constant bank on the card failed while it holds data the simulator does not");
+         if (im.resident) im.reset_for_simulator();
+         return false;
+@@ -3498,9 +3543,10 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   // A kernel that prints: what the program printed before the launch is out before the card's lines, which the driver prints at the synchronisation below.
+   if (dec.printf) std::fflush(stdout);
+   if (cfg.shared_bytes > 48 * 1024) im.api.cuFuncSetAttribute(f, kFuncAttrMaxDynamicShared, static_cast<int>(cfg.shared_bytes));
+-  std::vector<void*> params;
+-  std::vector<std::vector<uint8_t>> keep = args;
+-  for (auto& a : keep) params.push_back(a.data());
++  // (patch 0064: the driver reads the arguments' bytes during the call and keeps nothing of them, so they are passed from `args` without a copy)
++  std::vector<void*>& params = im.home_params;
++  params.clear();
++  for (const auto& a : args) params.push_back(const_cast<uint8_t*>(a.data()));
+   std::vector<std::vector<uint8_t>> host_before;   // a verify run: the mapped host memory as the simulator will run on it, which the card changes in place
+   if (im.verify && dec.host_args)
+     for (const auto& [base, len] : im.pinned) host_before.emplace_back(reinterpret_cast<uint8_t*>(base), reinterpret_cast<uint8_t*>(base) + len);
+@@ -3535,6 +3581,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       throw Error(Err::Trap, "kernel " + fn.name + " trapped on the card (VGPU_HOST_GPU=turbo)");
+     }
+     if (im.resident) {
++      card_only_data = card_holds_data();   // (patch 0064)
+       if (card_only_data) throw Error(Err::Internal, "host_gpu: " + fn.name + " failed on the card, which holds data from earlier launches that the simulator does not, so the simulator cannot take the launch over and the process ends. "
+                          "In turbo mode this is the price of sending every launch: VGPU_HOST_GPU_FIT=0 (the size rules) or VGPU_HOST_GPU_TURBO_OFF=<class> keeps such a kernel in the simulator "
+                          "(docs/perf-design/12-host-gpu-turbo.md section 15, known limits)");
+@@ -3554,7 +3601,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     std::chrono::steady_clock::time_point from;
+     ~CardTime() { st.card_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); }
+   } card_time{im.stats, t0};
+-  bool launch_recorded = false;
++  bool launch_recorded = false, deferred_map = false;
+   uint64_t launch_written = 0;
+   if (im.resident) {   // the kernel may have written any live chunk: every one is the card's now ...
+     // ... unless its module records its stores (round 17): then the chunks the write map names are the card's, and the others are as they were (on both sides).
+@@ -3568,15 +3615,25 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+         if (im.ptx_check && ++im.ptx_check_n % im.ptx_check_every == 0) im.check_wmap(fn.name);
+       }
+     } else if (queue && im.r26_batch && mit != im.module_cards.end() && mit->second.recorded && !im.verify) {
+-      launch_recorded = im.r26_defer_map();   // (round 26: the map is read at settle, with the next queued launches' marks)
++      launch_recorded = deferred_map = im.r26_defer_map();   // (round 26: the map is read at settle, with the next queued launches' marks)
+     }
+     std::vector<uint64_t> newly;
+-    if (!steady || !im.steady_now(nullptr))   // (round 26 part C: unchanged since the last launch, every chunk the card's already)
+-    for (auto& [b, a] : im.res) {
+-      const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+-      if (!launch_recorded) a.r.card_launched();
+-      im.update_slot(a);
+-      if (!was) newly.push_back(a.base);
++    if (deferred_map && im.home_fast) {
++      // (patch 0064: a queued recorded launch changes no chunk's state now; only the allocations its push made Both can have a new slot)
++      for (Res* ap : im.home_touched) {
++        Res& a = *ap;
++        const bool was = a.slot->load(std::memory_order_relaxed) > 0;
++        im.update_slot(a);
++        if (!was) newly.push_back(a.base);
++      }
++    } else {
++      if (!steady || !im.steady_now(nullptr))   // (round 26 part C: unchanged since the last launch, every chunk the card's already)
++      for (auto& [b, a] : im.res) {
++        const bool was = a.slot->load(std::memory_order_relaxed) > 0;
++        if (!launch_recorded) a.r.card_launched();
++        im.update_slot(a);
++        if (!was) newly.push_back(a.base);
++      }
+     }
+     mem.card_void_lookups(newly);
+     im.steady_hits += steady;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 6a95ef2..fd8b651 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -623,6 +623,12 @@ void Device::note_host(int path, int64_t rows, double work, double seconds) {
+   if (hg && hg->turbo()) hg->note_host(path, rows, work, seconds);
+ }
+ 
++void Device::card_settle() {
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  if (hg && hg->turbo()) hg->settle_queue();
++}
++
+ bool Device::card_op(const hostgpu::CardOp& op) {
+   if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return false;
+   hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);

@@ -1,0 +1,52 @@
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -52,6 +52,7 @@
+ #include "vgpu/host_gpu_r26_all.hpp"   // (round 26 part C)
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r28_libs2.hpp"   // (round 28 part Q)
++#include "vgpu/host_gpu_r36_nsnames.hpp"   // (round 36 part C7, patch 0195)
+ #include "vgpu/host_gpu_r36_nskeys.hpp"  // (round 36 part E4)
+ #include "vgpu/host_gpu_r28_settle.hpp"   // (round 28 part W)
+ #include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X)
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -125,6 +125,25 @@
+     return r28libs2_sw.on && family >= 0 && family < kL2Families && r28libs2_sw.family[family] && !(r28libs2_tried[family] && !r28libs2_ok[family]);
+   }
+ 
++  // Round 36 part C7 (patch 0195, vgpu/host_gpu_r36_nsnames.hpp): NVIDIA's libcublasLt.so.12 into the namespace before the cuDNN in `dir`, when a search for that name
++  // would end at the simulator's. Why that cuDNN cannot be used ("" when it can): it names the library and NVIDIA's is nowhere.
++  std::string r36nn_first(Lmid_t ns, const std::string& dir) {
++    const auto there = [](const std::string& p) { return access(p.c_str(), R_OK) == 0; };
++    const char* ld = std::getenv("LD_LIBRARY_PATH");
++    if (!r36nn::in_path(ld, r36nn::kLt12, there)) return "";
++    if (void* h = dlmopen(ns, r36nn::kLt12, RTLD_NOW | RTLD_NOLOAD)) {
++      dlclose(h);
++      return "";
++    }
++    for (const std::string& p : r36nn::lt12_places(dir, lib2_dirs(std::getenv("VGPU_HOST_GPU_LIBS2_DIR"), std::getenv("VGPU_HOST_GPU_LIBS_DIR"), libs_dir, r28libs2_torch_lib(), std::getenv("CUDA_HOME"))))
++      if (there(p) && dlmopen(ns, p.c_str(), RTLD_NOW | RTLD_LOCAL)) {
++        if (logging()) std::fprintf(stderr, "host_gpu: %s before the card's cuDNN\n", p.c_str());
++        return "";
++      }
++    if (!r36nn::names_it(dir + "/libcudnn_engines_precompiled.so.9", r36nn::kLt12)) return "";
++    return dir + ": this cuDNN needs NVIDIA's " + r36nn::kLt12 + ", and only the simulator's was found";
++  }
++
+   // The directory of the program's libtorch_cuda.so, when it has one (PyTorch's wheels carry cuDNN next to it).
+   static std::string r28libs2_torch_lib() {
+     std::string maps;
+@@ -187,6 +206,13 @@
+       for (const Lib2File& f : files)
+         if (f.need && access((dir + "/" + f.name).c_str(), R_OK)) all = false;
+       if (!all) continue;
++      if (family == kL2Conv || family == kL2Norm || family == kL2Dnn) {   // (round 36 part C7, patch 0195)
++        const std::string bad = r36nn_first(ns, dir);
++        if (!bad.empty()) {
++          tried += " " + bad;
++          continue;
++        }
++      }
+       bool loaded = true;
+       for (size_t k = 0; k < files.size() && k < 8; ++k) {
+         const std::string path = dir + "/" + files[k].name;

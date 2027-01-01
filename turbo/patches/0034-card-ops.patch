@@ -1,0 +1,237 @@
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index f468166..366be7e 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -7,6 +7,7 @@
+ 
+ #include "vgpu/exec/launch.hpp"
+ #include "vgpu/host_gpu.hpp"
++#include "vgpu/host_gpu_cardops.hpp"
+ #include "vgpu/host_gpu_resident.hpp"
+ #include "vgpu/host_gpu_tol.hpp"
+ #include "vgpu/memory.hpp"
+@@ -75,6 +76,9 @@ class Runtime {
+   // Round 15 (docs/ergo-card.md): a half or bfloat16 product of the cuBLAS shim (vgpu/host_gpu_resident.hpp GemmCall) on the card, when turbo's policy is on,
+   // the machine can watch writes and the product is worth the card. True: C holds the result in the simulator's memory. False: nothing was changed.
+   bool card_gemm(MemoryManager& mem, const GemmCall& g);
++  // Round 17 (docs/ergo-cardops.md): attention or the sums of a product for a library shim (vgpu/host_gpu_cardops.hpp CardOp). True: op.out holds the result.
++  // False: nothing was changed.
++  bool card_op(MemoryManager& mem, const CardOp& op);
+   // `mem`, when the mode is verifying, is the simulator's memory after the launch it just ran.
+   // Called before the simulator runs a launch: whatever only the card holds comes back, and the card's copy is no longer valid (the launch may write anything).
+   void before_simulated(MemoryManager& mem);
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index 7e87551..5d64be5 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -30,6 +30,7 @@
+ namespace vgpu::hostgpu {
+ class Runtime;       // (vgpu/host_gpu_rt.hpp)
+ struct CardSource;   // (vgpu/host_gpu_source.hpp)
++struct CardOp;       // (vgpu/host_gpu_cardops.hpp, round 17)
+ }
+ namespace vgpu::memo {
+ class DeviceMemo;
+@@ -119,6 +120,8 @@ class Device {
+   // Round 15 (enterprise turbo, docs/ergo-card.md): C = alpha * op(A) * op(B) + beta * C with half (bf16 = 0) or bfloat16 operands on the host GPU, when turbo
+   // mode has one and the product is worth it. False: nothing was done; the caller computes it.
+   bool card_gemm(bool ta, bool tb, bool bf16, int m, int n, int k, uint64_t a, int64_t lda, uint64_t b, int64_t ldb, uint64_t c, int64_t ldc, float alpha, float beta);
++  // Round 17 (enterprise turbo, docs/ergo-cardops.md): attention or the sums of a 16-bit product on the host GPU. False: nothing was done.
++  bool card_op(const hostgpu::CardOp& op);
+   void unload_module(uint64_t module_id);
+ 
+   // Looks up a kernel. The returned pointer lives as long as the module.
+diff --git a/nvidia/src/cublaslt_api.cpp b/nvidia/src/cublaslt_api.cpp
+index 3169f9b..84d76e1 100644
+--- a/nvidia/src/cublaslt_api.cpp
++++ b/nvidia/src/cublaslt_api.cpp
+@@ -55,6 +55,8 @@
+ #include "vgpu/runtime/capture.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/simd/turbo_gemm16.hpp"
++#include "vgpu/host_gpu_cardops.hpp"
++extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ 
+ namespace {
+ 
+@@ -1629,6 +1631,25 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
+                                 strip.data(), m, caps, threads, pfor);
+       }
+       const tg::Fmt fmt = la.type == CUDA_R_16F ? tg::Fmt::F16 : tg::Fmt::Bf16;
++      // Turbo with a host GPU (patch 0034, docs/ergo-cardops.md): the sums of a large strip come from the card, which keeps the operator; the epilogue below
++      // is the host's as before. 0 means nothing was touched.
++      if ((double)sm * (double)sw * (double)sk >= 2097152.0 && m <= INT32_MAX && k <= INT32_MAX) {
++        vgpu::hostgpu::CardOp c;
++        c.kind = vgpu::hostgpu::CardOp::kSums;
++        c.bf16 = la.type == CUDA_R_16BF;
++        c.ta = lt_gta, c.tb = lt_gtb;
++        c.m = (int)m, c.n = (int)w, c.kk = (int)k;
++        c.a = reinterpret_cast<uintptr_t>(base(A, la)), c.lda = (int64_t)la.ld;
++        c.b = reinterpret_cast<uintptr_t>(base(B, lb)) + (size_t)j0 * (lt_gtb ? 1 : (size_t)lb.ld) * 2, c.ldb = (int64_t)lb.ld;
++        std::vector<float> cs(sm * sw);
++        c.out = cs.data();
++        int dev = 0;
++        cudaGetDevice(&dev);
++        if (vgpu_turbo_card_op_v1(dev, &c) == 1) {
++          for (size_t i = 0; i < cs.size(); ++i) strip[i] = (double)cs[i];
++          return true;
++        }
++      }
+       // op(B)'s columns j0 .. j0 + w - 1 as contiguous runs of k elements: in place when B is stored that way.
+       const uint16_t* bcols = nullptr;
+       std::vector<uint16_t> bn;
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index 8081f47..bf9f137 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -65,6 +65,8 @@
+ #include "vgpu/exec/tc_fp8.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/simd/turbo_sdpa.hpp"
++#include "vgpu/host_gpu_cardops.hpp"
++extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ #include "vgpu/runtime/capture.hpp"
+ #include "vgpu/telemetry.hpp"
+ 
+@@ -3143,7 +3145,13 @@ struct Runner {
+       if (!rows_ok || w.c1 <= w.c0) return false;
+       s.c0 = w.c0, s.c1 = w.c1, s.lo = w.lo.data(), s.hi = w.hi.data();
+     }
+-    if (s.B * s.Hq * s.Sq * (s.c1 - s.c0) < gattn_min_scores()) return false;
++    // (patch 0034: an operation under the threshold is still asked of the host GPU when turbo has one; without it, or when the card declines, it is the exact path's)
++    static const bool card_mode = [] {
++      const char* v = std::getenv("VGPU_HOST_GPU");
++      return v && std::strcmp(v, "turbo") == 0;
++    }();
++    const bool below_min = s.B * s.Hq * s.Sq * (s.c1 - s.c0) < gattn_min_scores();
++    if (below_min && !card_mode) return false;
+     if (!ts::pick(s.fmt, vgpu::simd::turbo::detect())) return false;
+     const std::vector<double>* qv = nullptr;
+     if (input(tq, &qv) != CUDNN_STATUS_SUCCESS || !qv || qv->size() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.D)) return false;
+@@ -3166,7 +3174,28 @@ struct Runner {
+       vgpu::hostpar::parallel_for(vgpu::hostpar::plan(work, items), items, f);
+     };
+     ts::Result res;
+-    if (!ts::attention(s, qf.data(), copier(tk), copier(tv), par, &res, vgpu::simd::turbo::detect())) return false;
++    // Turbo with a host GPU (patch 0034, docs/ergo-cardops.md): the operation runs on the card, on the key/value cache the card keeps, when the runtime finds
++    // that it pays; 0 means nothing was touched and the host path below computes it. (Not when the row statistics are asked for: the card returns none.)
++    bool on_card = false;
++    if (op.role[kStats] <= 0 && op.role[kMax] <= 0 && op.role[kSumExp] <= 0) {
++      vgpu::hostgpu::CardOp c;
++      c.kind = vgpu::hostgpu::CardOp::kSdpa;
++      c.bf16 = io == CUDNN_DATA_BFLOAT16;
++      c.B = s.B, c.Hq = s.Hq, c.Sq = s.Sq, c.D = s.D, c.Hk = s.Hk, c.Hv = s.Hv, c.Skv = s.Skv, c.Dv = s.Dv, c.c0 = s.c0, c.c1 = s.c1;
++      c.lo = s.lo, c.hi = s.hi, c.scale = s.scale, c.q = qf.data(), c.host_exact = below_min;
++      c.k = reinterpret_cast<uintptr_t>(ptr_of(tk.uid)), c.v = reinterpret_cast<uintptr_t>(ptr_of(tv.uid));
++      for (int d = 0; d < 3; ++d) c.ks[d] = tk.l.strides[d], c.vs[d] = tv.l.strides[d];
++      std::vector<float> of(static_cast<size_t>(s.B * s.Hq * s.Sq * s.Dv));
++      c.out = of.data();
++      int dev = 0;
++      cudaGetDevice(&dev);
++      if (vgpu_turbo_card_op_v1(dev, &c) == 1) {
++        res.out.assign(of.begin(), of.end());
++        res.target = "the host GPU";
++        on_card = true;
++      }
++    }
++    if (!on_card && (below_min || !ts::attention(s, qf.data(), copier(tk), copier(tv), par, &res, vgpu::simd::turbo::detect()))) return false;
+     if (std::getenv("VGPU_TURBO_GATTN_TRACE"))   // for tests (scripts/ergo-swa/gattn_check.sh): the path says that it ran
+       std::fprintf(stderr, "[gattn] attention on %s: %lld query rows, keys %lld to %lld of %lld\n", res.target, static_cast<long long>(s.B * s.Hq * s.Sq),
+                    static_cast<long long>(s.c0), static_cast<long long>(s.c1), static_cast<long long>(s.Skv));
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index b75609e..c414496 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -7704,6 +7704,24 @@ extern "C" __attribute__((visibility("default"))) int vgpu_turbo_card_gemm_v1(in
+   }
+ }
+ 
++// Round 17 (enterprise turbo, docs/ergo-cardops.md): the cuDNN and cuBLASLt shims ask whether the host GPU takes an attention operation or the sums of a 16-bit
++// product (`op` is a vgpu::hostgpu::CardOp). 1: done, op->out is written. 0: the shim computes it.
++extern "C" __attribute__((visibility("default"))) int vgpu_turbo_card_op_v1(int device, const void* op) {
++  static const bool wanted = [] {
++    const char* v = std::getenv("VGPU_HOST_GPU");
++    return v && std::string(v) == "turbo";
++  }();
++  if (!wanted || !op) return 0;
++  State& s = st();
++  std::lock_guard<std::recursive_mutex> lock(s.mu);
++  try {
++    ensure_init(s);
++    return s.rt->device(device).card_op(*static_cast<const vgpu::hostgpu::CardOp*>(op)) ? 1 : 0;
++  } catch (const std::exception&) {
++    return 0;
++  }
++}
++
+ // The same and the cuBLAS split-K table the profile carries (numerics.cublas_splitk: 0 none, 1 t4, 2 a10g). It is only in force when the model is
+ // the Ampere rule (VGPU_TC_EXACT=0 turns the tensor-core sums and the slices off together).
+ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v2(int device, unsigned* chunk, unsigned* chunk_tf32, int* cc, int* splitk) {
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 4cae9ac..ea1bef9 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -840,6 +840,7 @@ struct Runtime::Impl : CardGate {
+   bool gemm_on = false, gemm_broken = false;
+   GemmCosts gemm_costs;
+   bool card_gemm(MemoryManager& mem, const GemmCall& g);
++#include "host_gpu_cardops_members.inc"   // (round 17, docs/ergo-cardops.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2056,6 +2057,7 @@ void print_summary(Runtime::Impl* im) {
+                    im->ptxcard_on ? 1 : 0, im->ptx_record && !im->wmap_failed ? 1 : 0, im->ptx_streak ? 1 : 0, ull(im->pcs.modules), ull(im->pcs.unreadable), ull(im->pcs.relocated), ull(im->pcs.sites),
+                    ull(im->pcs.launches), ull(im->pcs.streak), im->pcs.written_chunks * (kChunkSize / 1048576.0), im->pcs.map_bytes / 1024.0, im->pcs.map_s, im->pcs.load_s, ull(im->pcs.table_writes),
+                    ull(im->pcs.no_symbol), ull(im->pcs.check_chunks), ull(im->pcs.check_missed));
++    if (turbo) im->ops_summary();   // (round 17)
+     if (logging())
+       std::fprintf(stderr, "host_gpu_overhead: kept_launches=%llu decide_s=%.6f scan_s=%.6f after_s=%.6f kernels=%zu\n", ull(im->log_kept), im->log_decide_s, im->log_scan_s, im->log_note_s,
+                    im->eligible.size());
+@@ -2272,6 +2274,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+       r->impl_->ptx_check = sw("VGPU_HOST_GPU_PTX_CHECK", false);
+       if (const char* n = std::getenv("VGPU_HOST_GPU_PTX_CHECK"); n && std::strtoull(n, nullptr, 10) > 1) r->impl_->ptx_check_every = std::strtoull(n, nullptr, 10);
+       if (policy_on && !std::getenv("VGPU_HOST_GPU_VMM")) r->impl_->vmm = true;
++      r->impl_->ops_configure(policy_on);   // (round 17, docs/ergo-cardops.md)
+       if (const char* v = std::getenv("VGPU_HOST_GPU_GEMM_MIN_WORK"); v && *v) (void)parse_policy_count(v, &r->impl_->gemm_costs.min_work);
+       if (const char* v = std::getenv("VGPU_HOST_GPU_GEMM_MARGIN"); v && *v) {
+         char* end = nullptr;
+@@ -2392,6 +2395,7 @@ void Runtime::before_simulated(MemoryManager& mem) {
+ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, double sim_seconds, const MemoryManager* mem,
+                              const std::vector<std::vector<uint8_t>>* args) {
+   std::lock_guard<GateLock> g(impl_->mu);
++  impl_->fp4_after(mem);   // (round 17: a launch the card computed as well is compared)
+   impl_->stats.sim_seconds += sim_seconds;
+   impl_->hist_note_sim(fn.name, sim_seconds);
+   if (impl_->start_failed) return;   // the driver could not be used: nothing to learn for
+@@ -2749,12 +2753,14 @@ void Runtime::Impl::check_wmap(const std::string& kernel) {
+     }
+   }
+ }
++#include "host_gpu_cardops.inc"   // (round 17, docs/ergo-cardops.md: attention, product sums and the MXFP4 decode kernel on the card)
+ 
+ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                          MemoryManager& mem, const exec::SymbolTable* syms) {
+   Impl& im = *impl_;
+   std::lock_guard<GateLock> g(im.mu);   // one offloaded launch at a time: the card path shares the reserved window
+   im.launch_syms = syms;
++  if (im.fp4_before(fn, cfg, args, mem)) return true;   // (round 17: the MXFP4 decode kernel, once the card is trusted with it)
+   t_sample_hint = {};
+   t_last_sample = {};
+   const bool was_dead = im.dead;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 39977d9..630a6b3 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -614,6 +614,12 @@ bool Device::card_gemm(bool ta, bool tb, bool bf16, int m, int n, int k, uint64_
+   return hg->card_gemm(mem_, g);
+ }
+ 
++bool Device::card_op(const hostgpu::CardOp& op) {
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return false;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  return hg && hg->turbo() && hg->card_op(mem_, op);
++}
++
+ void Device::set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source) {
+   LoadedModule* found = find_module(module_id);
+   if (!found) return;

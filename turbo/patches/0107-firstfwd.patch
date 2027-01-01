@@ -1,0 +1,358 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0813031..ed57866 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1831,6 +1831,12 @@ foreach(_f ${_turbo_cpu_tests})
+   get_filename_component(_n ${_f} NAME_WE)
+   vgpu_unit_test(${_n})
+ endforeach()
++if(TARGET test_turbo_firstfwd_r30)   # patch 0107 (docs/firstfwd-r30.md): VGPU_HOST_GPU_FIRSTFWD unset (the glob's test; on by default from the round 30 fold), =1, and VGPU_HOST_GPU_DEFAULTS=0 (_off)
++  add_test(NAME test_turbo_firstfwd_r30_on COMMAND test_turbo_firstfwd_r30)
++  set_tests_properties(test_turbo_firstfwd_r30_on PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD=1")
++  add_test(NAME test_turbo_firstfwd_r30_off COMMAND test_turbo_firstfwd_r30)
++  set_tests_properties(test_turbo_firstfwd_r30_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_DEFAULTS=0")
++endif()
+ if(TARGET test_turbo_start_r29)   # patch 0095 (docs/start-r29.md): VGPU_HOST_GPU_START unset (the glob's test; on by default from the round 29 fold) and =0; the fatbin walk and pick_cubin are the shim's
+   target_include_directories(test_turbo_start_r29 PRIVATE nvidia/src)
+   target_sources(test_turbo_start_r29 PRIVATE nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
+diff --git a/nvidia/src/fatbin.hpp b/nvidia/src/fatbin.hpp
+index d86bf41..fe75d3f 100644
+--- a/nvidia/src/fatbin.hpp
++++ b/nvidia/src/fatbin.hpp
+@@ -139,6 +139,15 @@ bool parse1_take_ptx_for_sim(const void* fatbin, uint32_t cc, std::vector<Fatbin
+ std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_fatbin(const void* fatbin);
+ // Round 18: the same for a fatbin the program registered, read lazily (vgpu/host_gpu_source.hpp CardSource::fill).
+ std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_registered_fatbin(const void* fatbin);
++// Round 30 part H (patch 0107, vgpu/host_gpu_r30_firstfwd.hpp): the card's images for one kernel's cut of a registered module. The cut itself
++// when the card is of the simulated device's compute capability and the fatbin's best cubin for it is of the cut's architecture (the card's pick
++// is then the simulator's); else the fatbin's images, as card_source_from_registered_fatbin. `ctx` must live as long as the process.
++struct CutCardCtx {
++  const void* fatbin = nullptr;        // nvcc's wrapper, as registered
++  const std::string* image = nullptr;  // the cut the simulator loaded
++  uint32_t sim_cc = 0;                 // the simulated device's compute capability
++};
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_for_cut(const CutCardCtx* ctx);
+ // The same for a cubin or PTX text loaded on its own (cuModuleLoadData of a bare image, a library).
+ std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_cubin(const void* cubin, size_t bytes);
+ std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_ptx(const std::string& ptx);
+diff --git a/nvidia/src/fatbin_sass.cpp b/nvidia/src/fatbin_sass.cpp
+index 9922990..41c8f91 100644
+--- a/nvidia/src/fatbin_sass.cpp
++++ b/nvidia/src/fatbin_sass.cpp
+@@ -11,6 +11,7 @@
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/host_gpu_r28_parse1.hpp"   // (round 28 part AE, patch 0084: VGPU_HOST_GPU_PARSE1)
+ #include "vgpu/host_gpu_r29_start.hpp"   // (round 29 part E, patch 0095: VGPU_HOST_GPU_START)
++#include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107: VGPU_HOST_GPU_FIRSTFWD)
+ #include "vgpu/sass/cubin.hpp"
+ #include "vgpu/sass/exec.hpp"
+ 
+@@ -107,7 +108,8 @@ std::string pick_cubin(const void* fatbin, uint32_t cc) {
+   }
+   if (const char* log = std::getenv("VGPU_SASS_LOG"); log && log[0] == '1')
+     std::fprintf(stderr, "[vgpu] running SASS: an sm_%u cubin\n", best->arch);
+-  if (parse1_keeping()) {   // (round 28 part AE: the card's fill for this architecture takes the decompressed cubins)
++  // (round 30 part H, patch 0107: with FIRSTFWD the card is given the cut a kernel runs from, so nothing is kept for a fill that would not come)
++  if (parse1_keeping() && !vgpu::hostgpu::r30ff::switch_on()) {   // (round 28 part AE: the card's fill for this architecture takes the decompressed cubins)
+     std::string out = best->text;
+     parse1_put({fatbin, cc, vgpu::hostgpu::r28p1::Walk::Elf}, std::move(elfs));
+     return out;
+@@ -205,8 +207,40 @@ void fill_from_fatbin(const void* fatbin, int host_sm, std::vector<vgpu::hostgpu
+   }
+   *out = std::move(s.candidates);
+ }
++// Round 30 part H (patch 0107): card_source_for_cut's fill (`ctx` is the CutCardCtx).
++void fill_for_cut(const void* ctx, int host_sm, std::vector<vgpu::hostgpu::CardCandidate>* out) {
++  const auto* c = static_cast<const CutCardCtx*>(ctx);
++  const char* b = c->image->data();
++  const size_t n = c->image->size();
++  const uint32_t arch = cubin_arch(b, n);
++  const bool specific = vgpu::sass::cubin_arch_specific(reinterpret_cast<const uint8_t*>(b), n);
++  uint32_t best = 0;
++  try {
++    best = best_elf_arch(c->fatbin, static_cast<uint32_t>(host_sm));
++  } catch (const Error&) {
++  }
++  if (arch && static_cast<uint32_t>(host_sm) == c->sim_cc && best == arch && vgpu::hostgpu::cubin_runs_on(static_cast<int>(arch), specific, host_sm)) {
++    vgpu::hostgpu::CardSource s;
++    add_cubin(s, b, n, arch);
++    if (!s.candidates.empty()) {
++      ++vgpu::hostgpu::r30ff::stats().card_same;
++      *out = std::move(s.candidates);
++      return;
++    }
++  }
++  ++vgpu::hostgpu::r30ff::stats().card_fatbin;
++  fill_from_fatbin(c->fatbin, host_sm, out);
++}
+ }  // namespace
+ 
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_for_cut(const CutCardCtx* ctx) {
++  if (!turbo_selected() || !ctx || !ctx->fatbin || !ctx->image) return nullptr;
++  auto s = std::make_shared<vgpu::hostgpu::CardSource>();
++  s->fatbin = ctx;
++  s->fill = fill_for_cut;
++  return s;
++}
++
+ std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_registered_fatbin(const void* fatbin) {
+   if (!turbo_selected() || !fatbin) return nullptr;
+   if (const char* v = std::getenv("VGPU_HOST_GPU_LAZY_IMAGES"); v && v[0] == '0') return card_source_from_fatbin(fatbin);
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index d0ef8e8..9865ceb 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -59,6 +59,7 @@
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
++#include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107)
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "enum_value.hpp"
+@@ -184,6 +185,12 @@ struct RegisteredModule {
+   bool card_looked = false;
+   std::unordered_map<int, uint64_t> module_per_device;  // device -> runtime module id
+   std::unordered_map<int, uint32_t> prof_id;            // device -> the id a profiler knows it by
++  // Round 30 part H (patch 0107, VGPU_HOST_GPU_FIRSTFWD): the module loaded one launched kernel at a time (vgpu/host_gpu_r30_firstfwd.hpp).
++  int r30ff_state = 0;                                   // 0: not looked at; 1: split; 2: loaded whole
++  vgpu::hostgpu::r30ff::Plan r30ff_plan;
++  std::unordered_map<std::string, std::string> r30ff_cut;                  // kernel -> its cut (the simulator borrows the bytes)
++  std::unordered_map<std::string, vgpu::cuda::CutCardCtx> r30ff_card;     // kernel -> what the card's images are read from
++  std::unordered_map<int, std::unordered_map<std::string, uint64_t>> r30ff_mid;   // device -> kernel -> runtime module id
+ };
+ 
+ struct KernelInfo {
+@@ -999,9 +1006,68 @@ void announce_module_loaded(State& s, RegisteredModule& m, int dev, uint64_t mid
+   }
+ }
+ 
+-// Loads (once) the runtime module for a registered fatbin on the current device.
+-uint64_t module_on_current(State& s, RegisteredModule& m) {
++// Round 30 part H (patch 0107, VGPU_HOST_GPU_FIRSTFWD, vgpu/host_gpu_r30_firstfwd.hpp): the module of `kernel` alone, a cut of the registered
++// module's cubin, loaded (once per device and kernel) on device `dev`; 0 when the module is to be loaded whole.
++uint64_t r30ff_module_on_current(State& s, RegisteredModule& m, int dev, const std::string& kernel) {
++  namespace ff = vgpu::hostgpu::r30ff;
++  if (m.r30ff_state == 2 || !ff::switch_on() || !vgpu::hostgpu::turbo_selected()) return 0;
++  if (const auto d = m.r30ff_mid.find(dev); d != m.r30ff_mid.end())
++    if (const auto it = d->second.find(kernel); it != d->second.end()) return it->second;
++  ff::Stats& st = ff::stats();
++  if (m.r30ff_state == 0) {
++    if (!registered_ptx(s, m)) return 0;
++    const auto t0 = std::chrono::steady_clock::now();
++    std::string why;
++    if (m.cubin.empty()) why = "PTX";
++    else if (vgpu::profiling::enabled() || vgpu::profiling::hooked()) why = "a profiler";
++    else if (std::any_of(s.managed_vars.begin(), s.managed_vars.end(), [&](const State::ManagedVar& v) { return v.mod == &m; })) why = "a __managed__ variable";
++    else {
++      m.r30ff_plan = ff::plan(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size());
++      if (!m.r30ff_plan.ok) why = m.r30ff_plan.why;
++    }
++    ++st.planned;
++    st.plan_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++    if (!why.empty()) {
++      m.r30ff_state = 2;
++      m.r30ff_plan = ff::Plan();
++      ++st.whole;
++      if (!st.first_why[0])
++        for (size_t i = 0; i < why.size() && i + 1 < sizeof st.first_why; ++i) st.first_why[i] = why[i] == ' ' ? '_' : why[i];
++      return 0;
++    }
++    m.r30ff_state = 1;
++    ++st.split;
++    st.whole_bytes += m.cubin.size();
++  }
++  if (!m.r30ff_plan.kernel_ix.count(kernel)) return 0;
++  auto ci = m.r30ff_cut.find(kernel);
++  if (ci == m.r30ff_cut.end()) {
++    const auto t0 = std::chrono::steady_clock::now();
++    ci = m.r30ff_cut.emplace(kernel, ff::cut(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size(), m.r30ff_plan, kernel)).first;
++    st.cut_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
++    ++st.cuts;
++    st.cut_bytes += ci->second.size();
++  }
++  if (ci->second.empty()) return 0;
++  vgpu::runtime::Device& d = s.rt->device(dev);
++  vgpu::sass::borrow_next_image(true);   // (the cut lives as long as the process, as m.cubin does)
++  const uint64_t mid = d.load_cubin(reinterpret_cast<const uint8_t*>(ci->second.data()), ci->second.size());
++  vgpu::sass::borrow_next_image(false);
++  vgpu::cuda::CutCardCtx& cc = m.r30ff_card[kernel];
++  cc.fatbin = m.fatbin;
++  cc.image = &ci->second;
++  cc.sim_cc = static_cast<uint32_t>(d.profile().cc_major * 10 + d.profile().cc_minor);
++  if (auto card = vgpu::cuda::card_source_for_cut(&cc)) d.set_card_source(mid, card);
++  m.r30ff_mid[dev][kernel] = mid;
++  return mid;
++}
++
++// Loads (once) the runtime module for a registered fatbin on the current device. `kernel`: the kernel the caller wants of it (round 30 part H,
++// patch 0107: with VGPU_HOST_GPU_FIRSTFWD that kernel's cut of the module may be loaded instead of the whole module).
++uint64_t module_on_current(State& s, RegisteredModule& m, const std::string* kernel = nullptr) {
+   int dev = t_current_device;
++  if (kernel)
++    if (const uint64_t cut = r30ff_module_on_current(s, m, dev, *kernel)) return cut;
+   auto it = m.module_per_device.find(dev);
+   if (it != m.module_per_device.end()) return it->second;
+   if (!registered_ptx(s, m)) throw vgpu::Error::make(vgpu::Err::UnsupportedPtx, "no SASS or PTX in this fatbin");
+@@ -1504,6 +1570,11 @@ cudaError_t symbol_address(State& s, const void* symbol, uint64_t* addr, size_t*
+   }
+   VarInfo& v = it->second;
+   if (!v.mod || !registered_ptx(s, *v.mod)) return cudaErrorInvalidSymbol;
++  if (v.mod->r30ff_state == 1) {   // (round 30 part H, patch 0107: a variable the program reaches is the whole module's; from now on its kernels run from it)
++    v.mod->r30ff_state = 2;
++    v.mod->r30ff_mid.clear();
++    ++vgpu::hostgpu::r30ff::stats().sym_whole;
++  }
+   const uint64_t mid = module_on_current(s, *v.mod);
+   const vgpu::exec::SymbolTable* syms = current(s).symbols(mid);
+   if (!syms) return cudaErrorInvalidSymbol;
+@@ -2027,7 +2098,7 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
+       return cudaErrorNoKernelImageForDevice;
+     }
+     const uint64_t load_start = profiling ? vgpu::profiling::host_ns() : 0;
+-    uint64_t mid = module_on_current(s, *ki.mod);
++    uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+     vgpu::runtime::Device& dev = current(s);
+     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
+     if (behind && !async_launch_eligible(s, api, stream, cooperative, cluster, *fn, env, profiling, true)) {
+@@ -2622,7 +2693,10 @@ static cudaError_t cudaDeviceReset_body(void) {
+   });
+   // Registered fatbins load again on the next launch, as they would into a
+   // freshly created context.
+-  for (auto& m : s.modules) m->module_per_device.erase(dev);
++  for (auto& m : s.modules) {
++    m->module_per_device.erase(dev);
++    m->r30ff_mid.erase(dev);   // (round 30 part H, patch 0107: the kernels' cuts too)
++  }
+   forget_arrays_on(dev);
+   s.limits.erase(dev);   // a fresh context starts from the default limits
+   try {
+@@ -2891,7 +2965,7 @@ static cudaError_t cudaFuncGetAttributes_body(cudaFuncAttributes* attr, const vo
+                      ki.entry_name.c_str());
+       return cudaErrorInvalidDeviceFunction;
+     }
+-    uint64_t mid = module_on_current(s, *ki.mod);
++    uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+     vgpu::runtime::Device& dev = current(s);
+     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
+     const vgpu::DeviceProfile& p = dev.profile();
+@@ -2952,7 +3026,7 @@ static cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor_traced(int* num
+                      ki.entry_name.c_str());
+       return cudaErrorInvalidDeviceFunction;
+     }
+-    uint64_t mid = module_on_current(s, *ki.mod);
++    uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+     vgpu::runtime::Device& dev = current(s);
+     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
+     // More dynamic shared memory than the kernel may ask for is a launch that cannot happen: 0 blocks, with
+@@ -3030,7 +3104,7 @@ static cudaError_t cluster_occupancy_query(const char* api, bool active, int* ou
+     uint32_t blocks_per_sm = 0;
+     if (vgpu::exec::supports_clusters(p)) {
+       if (!ki.mod || !registered_ptx(s, *ki.mod)) return cudaErrorInvalidDeviceFunction;
+-      const uint64_t mid = module_on_current(s, *ki.mod);
++      const uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+       const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
+       required = fn->req_cluster;
+       const uint64_t threads = uint64_t{config->blockDim.x} * config->blockDim.y * config->blockDim.z;
+@@ -3087,7 +3161,7 @@ cudaError_t kernel_function(State& s, const void* func, const char* api, const v
+     return cudaErrorInvalidDeviceFunction;
+   }
+   vgpu::runtime::Device& dev = current(s);
+-  *fn = resolved_function(dev, ki, module_on_current(s, *ki.mod));
++  *fn = resolved_function(dev, ki, module_on_current(s, *ki.mod, &ki.entry_name));
+   return cudaSuccess;
+ }
+ }  // namespace
+@@ -5370,7 +5444,7 @@ static cudaError_t cudaFuncSetAttribute_traced(const void* func, int attr, int v
+     KernelInfo& ki = it->second;
+     // The limits depend on the kernel's static shared memory and the part: its code has to be there.
+     if (!ki.mod || !registered_ptx(s, *ki.mod)) return cudaErrorInvalidDeviceFunction;
+-    const vgpu::ptx::EntryFn* fn = current(s).get_function(module_on_current(s, *ki.mod), ki.entry_name);
++    const vgpu::ptx::EntryFn* fn = current(s).get_function(module_on_current(s, *ki.mod, &ki.entry_name), ki.entry_name);
+     if (!vgpu_funcattr::set(ki.attrs[t_current_device], current(s).profile(), fn->static_shared_size, attr, value,
+                             /*driver=*/false))
+       return cudaErrorInvalidValue;
+@@ -9482,7 +9556,7 @@ bool kernel_launches_kernels(const void* func) {
+   if (!s.rt) return false;
+   auto it = find_kernel(s, func);
+   if (it == s.kernels.end() || !it->second.mod || !registered_ptx(s, *it->second.mod)) return false;
+-  const uint64_t mid = module_on_current(s, *it->second.mod);
++  const uint64_t mid = module_on_current(s, *it->second.mod, &it->second.entry_name);
+   const vgpu::ptx::EntryFn* fn = current(s).get_function(mid, it->second.entry_name);
+   if (!fn) return false;
+   const auto launches = [](const std::string& callee) {
+@@ -10310,7 +10384,7 @@ bool kernel_param_sizes(const void* func, std::vector<uint32_t>* out) {
+   if (!s.rt) return false;
+   auto it = find_kernel(s, func);
+   if (it == s.kernels.end() || !it->second.mod || !registered_ptx(s, *it->second.mod)) return false;
+-  const uint64_t mid = module_on_current(s, *it->second.mod);
++  const uint64_t mid = module_on_current(s, *it->second.mod, &it->second.entry_name);
+   const vgpu::ptx::EntryFn* fn = current(s).get_function(mid, it->second.entry_name);
+   if (!fn) return false;
+   out->resize(fn->params.size());
+diff --git a/nvidia/src/runtime_sweep.inc b/nvidia/src/runtime_sweep.inc
+index 3d2e70d..7c00daf 100644
+--- a/nvidia/src/runtime_sweep.inc
++++ b/nvidia/src/runtime_sweep.inc
+@@ -132,7 +132,7 @@ static cudaError_t cudaOccupancyAvailableDynamicSMemPerBlock_traced(size_t* dyna
+     if (numBlocks <= 0 || blockSize <= 0) return cudaErrorInvalidValue;
+     vgpu::runtime::Device& dev = current(s);
+     const vgpu::DeviceProfile& p = dev.profile();
+-    const vgpu::ptx::EntryFn* fn = dev.get_function(module_on_current(s, *ki.mod), ki.entry_name);
++    const vgpu::ptx::EntryFn* fn = dev.get_function(module_on_current(s, *ki.mod, &ki.entry_name), ki.entry_name);
+     if (static_cast<uint32_t>(blockSize) > p.limits.max_threads_per_block) return cudaErrorInvalidValue;
+     // Resident, with no dynamic shared memory: the occupancy rules of the launch path.
+     const auto res = vgpu::exec::kernel_resources(*fn, p, static_cast<uint32_t>(blockSize), 0);
+@@ -205,7 +205,7 @@ static cudaError_t cudaGetFuncBySymbol_traced(cudaFunction_t* functionPtr, const
+     if (!fn) return refuse("cudaGetFuncBySymbol", "the driver shim (libcuda) is not loaded, and a CUfunction is its handle");
+     void* function = nullptr;
+     void* module = nullptr;
+-    const uint64_t mid = module_on_current(s, *ki.mod);
++    const uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+     if (const int rc = fn(t_current_device, mid, ki.entry_name.c_str(), &function, &module); rc != 0)
+       return static_cast<cudaError_t>(rc);
+     *functionPtr = reinterpret_cast<cudaFunction_t>(function);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 63f597b..ec10183 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -62,6 +62,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
+ #include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
+ #include "vgpu/host_gpu_r30_launch.hpp"   // (round 30 part A, patch 0100)
++#include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107)
+ #include "host_gpu_r29_ergo2_ptx.inc"   // (round 29 part D: kR29Ergo2Ptx, tools/card-ergo2/regen.sh)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+@@ -2330,6 +2331,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+     if (turbo) im->r29p4_summary();   // (round 29 part B)
+     if (turbo) im->r29ergo2_summary();   // (round 29 part D)
++    if (turbo) r30ff::summary();   // (round 30 part H, patch 0107)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+diff --git a/src/sass/cubin.cpp b/src/sass/cubin.cpp
+index a963fe0..eae57cb 100644
+--- a/src/sass/cubin.cpp
++++ b/src/sass/cubin.cpp
+@@ -225,6 +225,7 @@ Cubin parse_cubin(const uint8_t* data, size_t size) {
+   // .nv.info.<name> section (device functions have code but no info).
+   for (const CubinSection& s : c.sections) {
+     if (s.name.rfind(".nv.info.", 0) != 0) continue;
++    if (s.bytes.empty()) continue;   // (round 30 part H, patch 0107: a kernel cut out of the image keeps its sections with no bytes, vgpu/host_gpu_r30_firstfwd.hpp)
+     CubinKernel k;
+     k.name = s.name.substr(9);
+     k.text_section = ".text." + k.name;
+diff --git a/src/sass/module.cpp b/src/sass/module.cpp
+index a031820..e86efe5 100644
+--- a/src/sass/module.cpp
++++ b/src/sass/module.cpp
+@@ -206,6 +206,7 @@ static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, Memo
+   for (size_t si = 0; si < c.sections.size(); ++si) {
+     const CubinSection& s = c.sections[si];
+     if (s.name.rfind(".text.", 0) != 0) continue;
++    if (s.bytes.empty()) continue;   // (round 30 part H, patch 0107: another kernel's code, cut out of the image; a real one is never empty)
+     Code code;
+     code.section = s.name;
+     code.base = code_va;

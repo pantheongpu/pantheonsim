@@ -1,0 +1,177 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh b/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
+index 1b7365e..8193c5c 100755
+--- a/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
+@@ -164,6 +164,17 @@ else
+   srun sver VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LIBSPAN=1 VGPU_HOST_GPU_LIBS_VERIFY=1 || { echo "FAIL: the libspan run with LIBS_VERIFY=1 failed"; fails=1; }
+   ssame sver "VGPU_HOST_GPU_LIBSPAN=1 with VGPU_HOST_GPU_LIBS_VERIFY=1"
+   grep -q '^host_gpu_libs_verify: calls=1 calls_differing=0 ' "$work/sver.err" || { echo "FAIL: LIBSPAN=1, verify: $(grep -m1 '^host_gpu_libs_verify: calls' "$work/sver.err"); $(sline sver)"; fails=1; }
++  # 9. (round 37 part C, patch 0198, docs/settle-r37.md) a run the history holds in the simulator counts its library calls on the host: with them past the bound for a tiny
++  #    program (half of VGPU_HOST_GPU_START_COST) the record becomes long, and the next run is not held; below the bound it is tiny. (Without LIBS_FORCE step 8's call goes around the starting driver, and the first run leaves a candidate.)
++  hs=(VGPU_HOST_GPU=turbo VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_ROUTE_DIR=off VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_HISTORY_CARD=stub-card VGPU_HOST_GPU_LIBSPAN=1 VGPU_HOST_GPU_LIBS_FORCE=0 VGPU_MEMO=0)
++  sh() { sed -n "s/^host_gpu_history: key=[0-9a-f]* \(before=.*\)/\1/p" "$work/$1.err" | tail -1; }
++  for w in "hl 0.0000002 long 0" "hs 0.25 tiny 1"; do read -r ht hc hv he <<< "$w"
++    for n in 1 2 3; do srun $ht$n "${hs[@]}" VGPU_HOST_GPU_START_COST=$hc VGPU_HOST_GPU_HISTORY="$work/$ht" || { echo "FAIL: step 9, $ht: run $n failed"; tail -5 "$work/$ht$n.err"; fails=1; }; done
++    [[ "$(sh ${ht}1)" == before=none\ after=candidate\ held=0* ]] || { echo "FAIL: step 9, $ht: a run whose library call stayed on the host left: $(sh ${ht}1)"; fails=1; }
++    [[ "$(sh ${ht}2)" == before=candidate\ after=$hv\ held=1* ]] || { echo "FAIL: step 9, $ht: a held run with a library call left: $(sh ${ht}2)"; fails=1; }
++    [[ "$(sh ${ht}3)" == before=$hv\ *held=$he* ]] || { echo "FAIL: step 9, $ht: the run after it: $(sh ${ht}3)"; fails=1; }
++    ssame ${ht}2 "a held run"
++  done
+ fi
+ (( fails == 0 )) && { echo "PASS: library calls on the stand-in card library: $(line force | cut -d' ' -f2-10)"; exit 0; }
+ exit 1
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index b04705a..ea7f098 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1682,6 +1682,22 @@ run co_fail copyov "${co[@]}" VGPU_HOST_GPU_PULLPIPE=1 STUB_DTOH_ASYNC_FAIL=1; c
+ [[ $co_rc == "$co_rc_ref" ]] || { echo "FAIL: step 141: a card that answers no read ended the program with $co_rc_ref without the switch and $co_rc with PULLPIPE"; fails=1; }
+ diff -q "$work/co_fail_ref.out" "$work/co_fail.out" > /dev/null || { echo "FAIL: step 141: the failed-read runs print different lines: $(cat "$work/co_fail_ref.out") / $(cat "$work/co_fail.out")"; fails=1; }
+ grep -q "reading the card's memory back failed" "$work/co_fail.err" || { echo "FAIL: step 141: the failed copy back gave: $(tail -2 "$work/co_fail.err")"; fails=1; }
++# 198. (round 37 part C, patch 0198, docs/settle-r37.md) a run the router planned on the CPU never starts the driver, by the router's choice: the program's history takes it for a short
++#      program only by its own work. Runs 1 to 3 are the router's own cold run, card trial and cpu trial; the history is given from run 3 on. fl: a bound for a tiny program (half of
++#      VGPU_HOST_GPU_START_COST) that `tiny` exceeds: nothing is noted and run 4 is not held. fs: the usual bound: run 3 leaves a candidate, and run 4 is held and leaves tiny.
++#      (STUB_INIT_MS=0: a driver start longer than the program's launches gives the card's record a score below 0, which the table's reader refuses.)
++if [[ -n "${hh+x}" ]]; then
++  for w in "fl 0.0000002 unknown 0" "fs 0.25 candidate 1"; do read -r ft fc fv fe <<< "$w"
++    fu=("${hh[@]}" "${pol[@]}" STUB_INIT_MS=0 VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt198$ft" VGPU_MEMO=0 VGPU_HOST_GPU_START_COST=$fc)
++    for n in 1 2 3 4; do
++      fh=(); (( n < 3 )) || fh=(VGPU_HOST_GPU_HISTORY="$work/hist198$ft")
++      PROG=fit run ${ft}_$n tiny "${fu[@]}" "${fh[@]}" || { echo "FAIL: step 198, run $n of $ft failed"; tail -5 "$work/${ft}_$n.err"; fails=1; }
++    done
++    grep -q '^host_gpu_route2: on=3 plan=trial policy=cpu .* ended=0 ' "$work/${ft}_3.err" || { echo "FAIL: step 198, $ft: the third run was not a whole one planned on the CPU: $(grep -m1 '^host_gpu_route2:' "$work/${ft}_3.err")"; fails=1; }
++    [[ ! -s "$work/${ft}_3.log" && "$(hline ${ft}_3)" == before=none\ after=$fv\ held=0* ]] || { echo "FAIL: step 198, $ft: a run planned on the CPU left: $(hline ${ft}_3); $(calls ${ft}_3)"; fails=1; }
++    [[ "$(hline ${ft}_4)" == before=$fv\ *held=$fe* ]] || { echo "FAIL: step 198, $ft: the run after a run planned on the CPU: $(hline ${ft}_4)"; fails=1; }
++  done
++fi
+ # 184. (round 36 part U7, patch 0184, docs/launchpath-r36.md) VGPU_HOST_GPU_LAUNCHPATH=1 under the new defaults, with pass-through from the 4th launch: the same lines, the same 16
+ #      launches on the card, some of them by a launch site, and in `streakread` the 128-byte copies answered by the card. Without the switch there is no summary line.
+ lp=("${dflt_pt[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_PASSTHRU_N=4 VGPU_HOST_GPU_LAUNCHPATH=0)   # (the new defaults: a site needs VGPU_HOST_GPU_LAUNCHCOST, which is one of them)
+diff --git a/src/runtime/host_gpu_r28_launchq_members.inc b/src/runtime/host_gpu_r28_launchq_members.inc
+index e132037..327ac20 100644
+--- a/src/runtime/host_gpu_r28_launchq_members.inc
++++ b/src/runtime/host_gpu_r28_launchq_members.inc
+@@ -291,6 +291,16 @@
+   }
+   // (4) hist_commit, after the run was folded into the record.
+   void r28launchq_hist(history::Record* rec, const history::Observed& o) {
++    // (round 37 part C, patch 0198, docs/settle-r37.md) The router planned this run on the CPU: that the driver was never started says nothing of the program, only the
++    // run's own work does. Every such program was taken for a short one: the next run, often the card's trial, was held in the simulator for its first 0.25 s and
++    // priced so for good, and a program of library calls alone was held in every later run.
++    double lib_host_s = lks.host_s;
++    for (const auto& k : r28libs2_ks) lib_host_s += k.host_s;
++    if (o.held) {
++      if (r28launchq_hist_on && rec->verdict == history::Verdict::Tiny && r28q::held_is_long(o.sim_s, lib_host_s, hist_lim.tiny_s)) rec->verdict = history::Verdict::Long;
++      return;   // (a held run has its own verdict)
++    }
++    if (r28route2_no_prestart() && !r28q::planned_cpu_short(o.sim_s, lib_host_s, hist_lim.tiny_s)) return;
+     bool any_fault = false;
+     for (const history::Kernel& k : o.kernels) any_fault = any_fault || k.faulted;
+     if (!r28q::never_used_candidate(r28launchq_hist_on, o.held, rec->verdict == history::Verdict::Unknown, start_ready || start_failed, any_fault)) return;
+diff --git a/include/vgpu/host_gpu_r28_route2.hpp b/include/vgpu/host_gpu_r28_route2.hpp
+index d821268..b0b23c2 100644
+--- a/include/vgpu/host_gpu_r28_route2.hpp
++++ b/include/vgpu/host_gpu_r28_route2.hpp
+@@ -103,6 +103,7 @@ struct Config2 {
+   // (round 37 part K, patch 0205, docs/helpkeep-r37.md; route3 only) A run planned whole on the card with no reference (a steady run) is ended by nothing. It
+   // leaves the card once its copies back alone took this many times the other policy's whole work, and cardback_floor_s; 0: never.
+   double cardback_ratio = 1.0, cardback_floor_s = 2.0;
++  bool first_use = false;      // (round 37 part C, patch 0198, VGPU_HOST_GPU_ROUTE_FIRSTUSE; route3 only) a run lost through its one-time loads alone is run once more
+   uint64_t cold_min_units = 0; // (round 30 fold, ASFIXED) a cold-run score from fewer of the policy's own units is recorded as unknown (r30router)
+ };
+ 
+@@ -126,6 +127,7 @@ struct Price {
+   double end_ratio = 0;   // an ended trial: its busy time over the reference's at the same unit when it ended (the largest), 0 none
+   int start_calls = -1;   // library calls that went around the starting driver in this policy's first run (LibFix::divert), -1 none yet
+   uint32_t held = 0;      // (round 35 part A, patch 0145) runs of this policy held out of its price: they waited on held work (the table's H line)
++  double once_s = 0;      // (round 37 part C, patch 0198) while one whole run is priced: its one-time seconds, in wall_s (the table's L line)
+ };
+ 
+ struct LibCell {
+@@ -499,6 +501,7 @@ class Meter {
+     q.units = units_;
+     q.busy_s = c_.route3 ? std::max(0.0, busy_ - onetime_) : busy_;
+     if (wall >= 0) {
++      q.once_s = c_.first_use && q.wall_n == 0 ? std::max(0.0, onetime_ - held()) : 0;   // (round 37 part C; held() is not in `wall`)
+       q.wall_s = q.wall_n == 0 ? wall : q.wall_n == 1 ? std::min(q.wall_s, wall) : 0.5 * q.wall_s + 0.5 * wall;
+       ++q.wall_n;
+       if (c_.route3) {
+@@ -1049,6 +1052,11 @@ inline std::string format_table2(const Table2& t, bool r3 = false) {
+         std::snprintf(buf, sizeof buf, "H %016llx %d %u\n", k, p, r.p[p].held);
+         s += buf;
+       }
++    for (int p = 0; p < kPure; ++p)   // (round 37 part C, patch 0198: only with ROUTE_FIRSTUSE)
++      if (r3 && r.p[p].once_s > 0) {
++        std::snprintf(buf, sizeof buf, "L %016llx %d %.9g\n", k, p, r.p[p].once_s);
++        s += buf;
++      }
+     if (r3 && r.start_s > 0) {   // (round 36 part B4: only once a run with ROUTE_ENDCOST started the driver)
+       std::snprintf(buf, sizeof buf, "S %016llx %.9g\n", k, r.start_s);
+       s += buf;
+@@ -1171,6 +1179,11 @@ inline bool parse_table2(const std::string& text, Table2* out, bool r3 = false)
+       unsigned h = 0;
+       if (std::sscanf(line.c_str(), "H %llx %d %u%n", &key, &p, &h, &n) != 3 || static_cast<size_t>(n) != line.size() || p < 0 || p >= kPure || h > 1000 || !out->count(key)) return bad();
+       (*out)[key].p[p].held = h;
++    } else if (r3 && line[0] == 'L') {   // (round 37 part C, patch 0198)
++      int p = -1;
++      double o = -1;
++      if (std::sscanf(line.c_str(), "L %llx %d %lf%n", &key, &p, &o, &n) != 3 || static_cast<size_t>(n) != line.size() || p < 0 || p >= kPure || !fin(o) || !out->count(key)) return bad();
++      (*out)[key].p[p].once_s = o;
+     } else if (r3 && line[0] == 'S') {   // (round 36 part B4)
+       double st = -1;
+       if (std::sscanf(line.c_str(), "S %llx %lf%n", &key, &st, &n) != 2 || static_cast<size_t>(n) != line.size() || !fin(st) || !out->count(key)) return bad();
+diff --git a/include/vgpu/host_gpu_r29_router3.hpp b/include/vgpu/host_gpu_r29_router3.hpp
+index bcd77d1..24f10f7 100644
+--- a/include/vgpu/host_gpu_r29_router3.hpp
++++ b/include/vgpu/host_gpu_r29_router3.hpp
+@@ -33,6 +33,7 @@
+ #include <cstdint>
+ #include <unordered_set>   // (the runtime's members: allocations pushed once)
+ 
++#include "vgpu/host_gpu_r37_firstuse.hpp"   // (round 37 part C, patch 0198: VGPU_HOST_GPU_ROUTE_FIRSTUSE)
+ #include "vgpu/host_gpu_r35_steadyload.hpp"   // (round 35 part C: VGPU_HOST_GPU_STEADYLOAD, rule 4 only over a common load)
+ 
+ namespace vgpu::hostgpu::r28route2 {
+@@ -130,6 +131,11 @@ inline bool card_loose_again(const Record2& r, const Config2& c) {
+ // Priced, or held out of its price (it waited on held loads). Only until the default has a price of its own: the usual rules apply from there.
+ inline bool card_first(const Record2& r) { return cold_price(r).n == 0 && r.p[kDefault].n == 0 && (r.p[kCard].n > 0 || r.p[kCard].held > 0); }
+ 
++// (round 37 part C, patch 0198, VGPU_HOST_GPU_ROUTE_FIRSTUSE) The policy's one whole run lost to `best`, but not without its one-time loads.
++inline bool lost_by_first_use(const Price& q, const Price& best, const Config2& c) {
++  return c.first_use && q.n == 1 && q.wall_n == 1 && best.wall_n > 0 && r37fu::explains(q.wall_s, q.once_s, best.wall_s);
++}
++
+ // The run's plan with the switch on (route2's plan() otherwise). A record with runs > 0.
+ inline Plan plan3(const Record2& r, const Config2& c) {
+   Plan pl;
+@@ -191,7 +197,7 @@ inline Plan plan3(const Record2& r, const Config2& c) {
+     if (best < 0 || best == p || r.p[p].n != 1 || r.p[p].aborted != 0 || lost(r.p[p], p)) continue;
+     const double rr = ratio(r.p[p], r.p[best], c);
+     const double lim = p == kDefault ? (c.again_ratio > 0 ? c.again_ratio : c.skip_ratio) : c.retry_ratio;   // (the default's second run is rule 2's, held by the loose bound; round 30 part G: within again_ratio with ASFIXED)
+-    if (lim > 0 && rr > lim) continue;
++    if (lim > 0 && rr > lim && !lost_by_first_use(r.p[p], r.p[best], c)) continue;
+     pl.policy = p;
+     pl.ref = best;
+     return pl;
+diff --git a/src/runtime/host_gpu_r28_route2_members.inc b/src/runtime/host_gpu_r28_route2_members.inc
+index 4dc5818..4222709 100644
+--- a/src/runtime/host_gpu_r28_route2_members.inc
++++ b/src/runtime/host_gpu_r28_route2_members.inc
+@@ -65,6 +65,7 @@
+       num("VGPU_HOST_GPU_ROUTE3_CARDBACK_FLOOR_S", &r28route2_cfg.cardback_floor_s);
+       r30rt_init();   // (round 30 part G, patch 0106: VGPU_HOST_GPU_ROUTE3_ASFIXED; after the ratios: it reads retry_ratio)
+       r28route2_cfg.end_cost = r36cv::rule(want_sm).endcost;   // (round 36 part B4, VGPU_HOST_GPU_ROUTE_ENDCOST; patch 0182: with the cut under CUTVER)
++      r28route2_cfg.first_use = r37fu::on(r36rt_getenv);   // (round 37 part C, patch 0198)
+       if (r35cr_on()) r28route2_cfg.card_loose_ratio = r35cr::kCardLooseRatio;   // (round 35 part A, patch 0145)
+       num("VGPU_HOST_GPU_COLDROUTE_CARD_RATIO", &r28route2_cfg.card_loose_ratio);
+     }
+@@ -260,5 +261,9 @@
+     r30rt_summary();
+     r35cr_summary();
+     r36rt_summary();   // (round 36 part L, patch 0161)
++    if (r28route2_cfg.first_use) {   // (round 37 part C, patch 0198)
++      const r28route2::Record2& r = s.record();
++      std::fprintf(stderr, "host_gpu_route_firstuse: on=1 once_s=%.3f/%.3f/%.3f this_run_s=%.3f\n", r.p[0].once_s, r.p[1].once_s, r.p[2].once_s, std::max(0.0, m.onetime() - m.held()));
++    }
+     r36tf_summary();   // (round 36 part L5, patch 0176)
+   }

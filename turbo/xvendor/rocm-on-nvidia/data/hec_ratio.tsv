@@ -1,0 +1,49 @@
+asmooth-cuda	MATCH	3/3 dumps byte-identical stdout same	0.223	0.119	1.87
+atan2-cuda	MATCH	3/3 dumps byte-identical stdout same	0.049	0.048	1.00
+atomicCost-cuda	FAIL-RUN rc=137	Killed			
+babelstream-cuda	MATCH	204/204 dumps byte-identical stdout differs	1325.304	1317.018	1.01
+background-subtract-cuda	MATCH	2/2 dumps byte-identical stdout same			
+backprop-cuda	MATCH	2/2 dumps byte-identical stdout same	0.039	0.058	0.67
+bitonic-sort-cuda	MATCH	1/1 dumps byte-identical stdout same	0.861	0.850	1.01
+blockAccess-cuda	MATCH	2/2 dumps byte-identical stdout same	0.051	0.035	1.45
+bspline-vgh-cuda	MATCH	3/3 dumps byte-identical stdout same	131.067	154.110	0.85
+car-cuda	MATCH	1/1 dumps byte-identical stdout same	31.104	31.652	0.98
+cbsfil-cuda	MATCH	1/1 dumps byte-identical stdout same	0.532	0.473	1.12
+channelShuffle-cuda	MATCH	24/24 dumps byte-identical stdout same	2.377	2.374	1.00
+chemv-cuda	MATCH-NaNbits	0 identical + 1 differ only in NaN sign/payload	780.359	680.536	1.15
+chi2-cuda	MATCH	1/1 dumps byte-identical stdout same	0.154	0.114	1.35
+cmembench-cuda	MATCH	3/3 dumps byte-identical stdout same	11.908	0.148	80.24
+cobahh-cuda	MATCH-stdout	no D2H dump; filtered stdout identical	0.027	0.027	1.00
+complex-cuda	MATCH	4/4 dumps byte-identical stdout same	0.607	0.429	1.41
+compute-score-cuda	MATCH	1/1 dumps byte-identical stdout same	31.209	20.108	1.55
+concat-cuda	MATCH	4/4 dumps byte-identical stdout same	24.678	24.803	0.99
+contract-cuda	MATCH	2/2 dumps byte-identical stdout same	2479.269	1319.464	1.88
+convolutionSeparable-cuda	MATCH	1/1 dumps byte-identical stdout same	0.057	0.053	1.07
+cross-cuda	MATCH	6/6 dumps byte-identical stdout same	0.146	0.109	1.34
+doh-cuda	MATCH	1/1 dumps byte-identical stdout same	0.025	0.024	1.04
+ecdh-cuda	MATCH	4/4 dumps byte-identical stdout same	0.069	0.053	1.30
+extrema-cuda	MATCH	96/96 dumps byte-identical stdout same	20.164	13.350	1.51
+fdtd3d-cuda	MATCH	1/1 dumps byte-identical stdout same	2.209	2.075	1.06
+floydwarshall-cuda	MATCH	1/1 dumps byte-identical stdout same	0.696	0.799	0.87
+fluidSim-cuda	MATCH	3/3 dumps byte-identical stdout same	0.769	0.675	1.14
+ga-cuda	MATCH	10/10 dumps byte-identical stdout same	0.732	0.377	1.94
+gaussian-cuda	MATCH	3/3 dumps byte-identical stdout same	2.685	2.985	0.90
+goulash-cuda	MATCH	1/1 dumps byte-identical stdout same	38.667	34.545	1.12
+haccmk-cuda	MATCH	3/3 dumps byte-identical stdout same	2.686	2.226	1.21
+hausdorff-cuda	MATCH	1/1 dumps byte-identical stdout same	0.205		
+heat2d-cuda	MATCH	1/1 dumps byte-identical stdout same	0.073	0.075	0.98
+hellinger-cuda	MATCH	1/1 dumps byte-identical stdout same	11.619	11.570	1.00
+histogram-cuda	MATCH	6/6 dumps byte-identical stdout same	1.276	1.293	0.99
+hmm-cuda	MATCH	2/2 dumps byte-identical stdout same	168.581	160.092	1.05
+hwt1d-cuda	MATCH	4/4 dumps byte-identical stdout same	0.036	0.033	1.07
+hybridsort-cuda	MATCH	4/4 dumps byte-identical stdout same	111.521	101.893	1.09
+idivide-cuda	MATCH	199998/199998 dumps byte-identical stdout same	4062.112	2076.361	1.96
+interleave-cuda	MATCH	2/2 dumps byte-identical stdout same	19.098	16.594	1.15
+inversek2j-cuda	MATCH	1/1 dumps byte-identical stdout same	4.213	4.631	0.91
+jenkins-hash-cuda	MATCH	1/1 dumps byte-identical stdout same	0.032	0.031	1.04
+knn-cuda	MATCH	2/2 dumps byte-identical stdout differs	6.147	5.560	1.11
+laplace3d-cuda	MATCH	1/1 dumps byte-identical stdout same	0.301	0.275	1.10
+layout-cuda	MATCH	2/2 dumps byte-identical stdout same	0.840	0.824	1.02
+lid-driven-cavity-cuda	FAIL-RUN rc=124	TIMEOUT			
+mask-cuda	MATCH	6/6 dumps byte-identical stdout same	9.010	10.627	0.85
+maxpool3d-cuda	MATCH	1/1 dumps byte-identical stdout same	2.540	1.483	1.71

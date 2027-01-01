@@ -1,0 +1,85 @@
+--- a/include/vgpu/host_gpu_resident.hpp
++++ b/include/vgpu/host_gpu_resident.hpp
+@@ -212,6 +212,10 @@
+   }
+   uint64_t scans() const { return scans_; }
+   uint64_t arms() const { return arms_; }
++  // Round 35 part B (patch 0146, vgpu/host_gpu_r35_settle.hpp): whether one registration covers [lo, hi), and the pagemap descriptor, for the
++  // keep walk that scans joined spans (VGPU_HOST_GPU_SETTLESCAN).
++  bool covers(uint64_t lo, uint64_t hi) const { return ok_ && covered(lo, hi); }
++  int pagemap_fd() const { return ok_ ? pagemap_ : -1; }
+   size_t registrations() const { return reg_.size(); }
+ 
+   static constexpr uint64_t kBlock = 2ull << 20;
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -91,6 +91,7 @@
+ #include "vgpu/host_gpu_r32_wmapscan.hpp"   // (round 32 part D, patch 0120: VGPU_HOST_GPU_WMAPSCAN)
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+ #include "vgpu/host_gpu_r34_coldstart.hpp"   // (round 34 part S, patch 0139: VGPU_HOST_GPU_COLDSTART)
++#include "vgpu/host_gpu_r35_settle.hpp"   // (round 35 part B, patch 0146: VGPU_HOST_GPU_SETTLESCAN, VGPU_HOST_GPU_SIMFLOOR)
+ #include "vgpu/host_gpu_r33_warmlock.hpp"   // (round 33 part F, patch 0125: VGPU_HOST_GPU_WARMLOCK)
+ #include "vgpu/host_gpu_r34_safewarm.hpp"   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM)
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
+@@ -986,12 +987,14 @@
+       }
+     }
+     if (!raised.empty()) gate_mem->card_void_lookups(raised);
++    const auto r35_t0 = std::chrono::steady_clock::now();   // (round 35 part B, patch 0146: the walk timed; SETTLESCAN judges every keep at once)
++    if (r35st_scan) r35st_settle_all();
+     for (auto& [base, k] : keeps) {
+-      if (!k.kept) continue;
++      if (r35st_scan ? !r35st_judged(base) : !k.kept) continue;
+       const auto it = res.find(base);
+       if (it == res.end()) continue;
+       Res& a = it->second;
+-      settle_span(a, k, 0, k.state.size() - 1);
++      if (!r35st_scan) settle_span(a, k, 0, k.state.size() - 1);
+       for (uint64_t c = 0; c < k.state.size(); ++c)
+         if (k.state[c] == Keep::kKept) {
+           if (a.r.at(c) == Where::Host) {
+@@ -1003,6 +1006,8 @@
+       k.kept = 0;
+       update_slot(a);
+     }
++    r35st_walk_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - r35_t0).count();
++    ++r35st_walks_timed;
+     r30launch_walked(r30_at);
+   }
+   // Round 30 part B (patch 0101, VGPU_HOST_GPU_LIBSPAN, host_gpu_r30_ollbig.hpp): library calls whose operands were cut at allocations' ends.
+@@ -1068,6 +1073,7 @@
+ #include "host_gpu_r33_allback1_members.inc"  // (round 33 part E, patch 0124, docs/allback1-r33.md)
+ #include "host_gpu_r34_kahead_members.inc"  // (round 34 part Q, patch 0137, docs/kcache-r34.md)
+ #include "host_gpu_r34_copyov_members.inc"  // (round 34 part U, patch 0141, docs/copyoverlap-r34.md)
++#include "host_gpu_r35_settle_members.inc"  // (round 35 part B, patch 0146, docs/qwen4b-r35.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2392,6 +2398,7 @@
+       std::fprintf(stderr, "host_gpu_side: changes=%llu moved_mib=%.1f rule=%d paying=%d\n", ull(im->side.changes), im->side.moved / 1048576.0, im->side.enabled ? 1 : 0, im->side.paying() ? 1 : 0);
+     if (turbo)
+       std::fprintf(stderr, "host_gpu_policy: min_threads=%llu min_work=%llu cost=%d kept=%llu kept_cost=%llu kept_early=%llu\n", ull(im->policy.min_threads), ull(im->policy.min_work), im->policy.cost ? 1 : 0, ull(im->policy_kept), ull(im->policy_cost_kept), ull(im->policy_early));
++    if (turbo) im->r35st_print();   // (round 35 part B, patch 0146)
+     if (turbo)
+       std::fprintf(stderr,
+                    "host_gpu_resident: keep=%d watch=%d vmm=%d layout_syncs=%llu layout_reuses=%llu marked=%llu settles=%llu still=%llu lapsed=%llu saved_push_mib=%.1f watch_arms=%llu watch_scans=%llu watch_regs=%zu\n",
+@@ -3527,7 +3534,8 @@
+       !im.eligible.count(std::make_pair(im.module_key(fn), fn.name))) {
+     const uint64_t threads = uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2] * cfg.block[0] * cfg.block[1] * cfg.block[2];
+     const Impl::SimShape sh = im.sim_shape(fn);
+-    if (sh.known && !im.policy.admits(threads, 2 * sh.instrs, sh.loop)) {
++    if (sh.known && !im.policy.admits(threads, 2 * sh.instrs, sh.loop) &&
++        !im.r35st_floor_passes(fn.name, uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2])) {   // (patch 0146: VGPU_HOST_GPU_SIMFLOOR)
+       if (im.hist_on) {
+         if (!sh.loop) im.hist_loopfree_work += static_cast<double>(threads) * static_cast<double>(sh.instrs);
+         im.hist_kernels[fn.name].loop = sh.loop;
+@@ -3638,7 +3646,8 @@
+   }
+   // Round 12: the size policy. A small launch stays in the simulator before anything about the card is looked at (not asked of a sampled launch, nor of a verify run).
+   if (im.mode == Mode::Turbo && !forced && !im.verify && im.size_rules() && !ahead &&
+-      !im.policy.admits(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], static_instrs, dec.loop)) {
++      !im.policy.admits(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], static_instrs, dec.loop) &&
++      !im.r35st_floor_passes(fn.name, blocks)) {   // (patch 0146: VGPU_HOST_GPU_SIMFLOOR)
+     ++im.policy_kept;
+     ++im.stats.simulated;
+     if (logging()) {

@@ -1,0 +1,224 @@
+diff --git a/include/vgpu/host_gpu_r26_graph.hpp b/include/vgpu/host_gpu_r26_graph.hpp
+index d7662bc..717c73c 100644
+--- a/include/vgpu/host_gpu_r26_graph.hpp
++++ b/include/vgpu/host_gpu_r26_graph.hpp
+@@ -20,6 +20,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
++
+ namespace vgpu::hostgpu::r26g {
+ 
+ // One kernel node of a graph the runtime is about to replay, in the order the replay runs them. Pointers into the runtime's record, valid during the call.
+@@ -63,9 +65,11 @@ struct NodeKey {
+       if (v.grid[i] != grid[i] || v.block[i] != block[i]) return false;
+     const size_t n = v.args ? v.args->size() : 0;
+     if (n != args.size()) return false;
++    const bool r28lean = r28lean::lean_env_on();   // (round 28 part Y, patch 0081: the same comparison, 4- and 8-byte arguments without a library call)
+     for (size_t i = 0; i < n; ++i) {
+       const std::vector<uint8_t>& a = (*v.args)[i];
+-      if (a.size() != args[i].size() || (!a.empty() && std::memcmp(a.data(), args[i].data(), a.size()) != 0)) return false;
++      if (a.size() != args[i].size()) return false;
++      if (r28lean ? !r28lean::bytes_equal(a.data(), args[i].data(), a.size()) : (!a.empty() && std::memcmp(a.data(), args[i].data(), a.size()) != 0)) return false;
+     }
+     return true;
+   }
+diff --git a/nvidia/src/driver_api.cpp b/nvidia/src/driver_api.cpp
+index 43df92b..6ad7305 100644
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -47,6 +47,7 @@
+ #include "vgpu_cuda_graph.h"
+ #include "error_names.hpp"
+ #include "vgpu/exec/cluster.hpp"
++#include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
+ #include "kept_args.hpp"
+ #include "vgpu/exec/devrt.hpp"
+ #include "fatbin.hpp"
+@@ -364,9 +365,18 @@ bool quiet() {
+ // statically linked runtime runs a self-test before it will report a device,
+ // and this is how you find out what the self-test asks for.
+ int trace_level() {
+-  const char* t = std::getenv("VGPU_TRACE");
+-  if (!t || !t[0]) return 0;
+-  return t[0] - '0';
++  const auto read = [] {
++    const char* t = std::getenv("VGPU_TRACE");
++    if (!t || !t[0]) return 0;
++    return t[0] - '0';
++  };
++  // (round 28 part Y, patch 0081: every driver call asks twice, a scan of the environment each; with VGPU_HOST_GPU_LEAN the variable is read once
++  // a process, so a program that sets VGPU_TRACE after its first driver call is not traced)
++  if (vgpu::hostgpu::r28lean::lean_env_on()) {
++    static const int once = read();
++    return once;
++  }
++  return read();
+ }
+ bool trace() { return trace_level() >= 1; }
+ bool trace_calls() { return trace_level() >= 2; }
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 3bd62f3..fd7c3e0 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -61,6 +61,7 @@
+ #include "func_attrs.hpp"
+ #include "device_limits.hpp"
+ #include "kept_args.hpp"
++#include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
+ #include "error_names.hpp"
+ #include "texture_formats.hpp"
+ #include "fatbin.hpp"
+@@ -1919,7 +1920,13 @@ static bool async_launch_eligible(State& s, const char* api, cudaStream_t stream
+   if (!s.managed_allocs.empty() || !s.managed_vars.empty()) return false;
+   using Probe = int (*)();
+   // Looked up each time: the driver shim may be loaded after the first launch.
+-  const Probe driver_managed = reinterpret_cast<Probe>(driver_dlsym("vgpu_driver_has_managed_v1"));
++  // (round 28 part Y, patch 0081, VGPU_HOST_GPU_LEAN: the answer is kept while the loader has loaded and unloaded nothing since)
++  static vgpu::hostgpu::r28lean::SymbolMemo r28lean_managed;
++  bool r28lean_kept = false;
++  const Probe driver_managed = reinterpret_cast<Probe>(
++      vgpu::hostgpu::r28lean::lean_env_on() ? r28lean_managed.get(vgpu::hostgpu::r28lean::dl_stamp, [] { return driver_dlsym("vgpu_driver_has_managed_v1"); }, &r28lean_kept)
++                                            : driver_dlsym("vgpu_driver_has_managed_v1"));
++  ++(r28lean_kept ? vgpu::hostgpu::r28lean::counts().sym_kept : vgpu::hostgpu::r28lean::counts().sym_lookups);
+   if (driver_managed && driver_managed()) return false;
+   if (!(behind ? async_runtime_stream(stream) : async_launch_stream_ok(stream))) return false;
+   return !async_libraries_loaded();
+@@ -2040,7 +2047,10 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
+       return cudaErrorLaunchFailure;
+     }
+ 
+-    std::vector<std::vector<uint8_t>> kargs(fn->params.size());
++    // (round 28 part Y, patch 0081, VGPU_HOST_GPU_LEAN: the copy is made in a buffer the thread keeps, when no launch on this thread holds it)
++    vgpu::hostgpu::r28lean::ArgsLease r28lean_args;
++    std::vector<std::vector<uint8_t>>& kargs = r28lean_args.get(fn->params.size(), vgpu::hostgpu::r28lean::lean_env_on());
++    ++(r28lean_args.leased() ? vgpu::hostgpu::r28lean::counts().arg_leases : vgpu::hostgpu::r28lean::counts().arg_own);
+     for (size_t i = 0; i < fn->params.size(); ++i) {
+       kargs[i].resize(fn->params[i].size);
+       std::memcpy(kargs[i].data(), args[i], fn->params[i].size);
+diff --git a/nvidia/src/runtime_r26_graph.inc b/nvidia/src/runtime_r26_graph.inc
+index 0e1dad6..11364a4 100644
+--- a/nvidia/src/runtime_r26_graph.inc
++++ b/nvidia/src/runtime_r26_graph.inc
+@@ -8,6 +8,8 @@
+ #include "vgpu/host_gpu_r28_passthru.hpp"   // (round 28 part U, patch 0077)
+ #include "vgpu/host_gpu_r28_passthru_graph.hpp"
+ #include "vgpu/host_gpu_r28_fold.hpp"   // (the fold: part N's edge rule for the edges into part U's copy node)
++#include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
++#include <mutex>
+ 
+ namespace r26g_rt {
+ 
+@@ -75,8 +77,42 @@ bool plain(const GraphRec& g) {
+ // The kernel nodes in the order run_graph runs them.
+ // Round 28 part U (patch 0077, docs/passthru-r28.md): topological_order's order in linear time (vgpu::hostgpu::r28pt::topo_order; the runtime's own is
+ // quadratic with two ordered maps, and ran before every replay of a card graph). VGPU_HOST_GPU_PASSTHRU=1; a node the index does not know: the runtime's.
+-std::vector<GraphNodeRec*> r28_order(const GraphRec& g) {
++// Round 28 part Y (patch 0081, docs/lean-r28.md; VGPU_HOST_GPU_LEAN=1): `keep`, for a graph offered to the card: the order is kept with the graph's
++// signature (every node's address, the count of its dependencies and their addresses, in the graph's order) and given again while a replay's
++// signature is the same; the order is a function of exactly that (vgpu::hostgpu::r28lean::OrderMemo).
++struct R28LeanExit {   // the items' counts, said once at the process's end
++  ~R28LeanExit() {
++    if (!vgpu::hostgpu::r28lean::lean_env_on() || quiet()) return;
++    char line[320];
++    vgpu::hostgpu::r28lean::summary_line(vgpu::hostgpu::r28lean::counts(), line, sizeof line);
++    std::fprintf(stderr, "%s\n", line);
++  }
++};
++R28LeanExit r28lean_exit;
++std::vector<GraphNodeRec*> r28_order(const GraphRec& g, bool keep = false) {
+   if (!vgpu::hostgpu::r28pt::passthru_env_on()) return topological_order(g);
++  static std::mutex r28lean_mu;
++  static vgpu::hostgpu::r28lean::OrderMemo r28lean_memo;
++  static std::vector<uintptr_t> r28lean_sig;
++  const bool r28lean = keep && vgpu::hostgpu::r28lean::lean_env_on();
++  std::unique_lock<std::mutex> r28lean_lock(r28lean_mu, std::defer_lock);
++  if (r28lean) {
++    r28lean_lock.lock();
++    r28lean_sig.clear();
++    for (const auto& up : g.nodes) {
++      r28lean_sig.push_back(reinterpret_cast<uintptr_t>(up.get()));
++      r28lean_sig.push_back(up->deps.size());
++      for (const GraphNodeRec* d : up->deps) r28lean_sig.push_back(reinterpret_cast<uintptr_t>(d));
++    }
++    if (const std::vector<uint32_t>* kept = r28lean_memo.find(&g, r28lean_sig)) {
++      ++vgpu::hostgpu::r28lean::counts().order_hits;
++      std::vector<GraphNodeRec*> out;
++      out.reserve(kept->size());
++      for (uint32_t i : *kept) out.push_back(g.nodes[i].get());
++      return out;
++    }
++    ++vgpu::hostgpu::r28lean::counts().order_misses;
++  }
+   std::unordered_map<const GraphNodeRec*, uint32_t> index;
+   index.reserve(g.nodes.size());
+   for (size_t i = 0; i < g.nodes.size(); ++i) index.emplace(g.nodes[i].get(), static_cast<uint32_t>(i));
+@@ -89,13 +125,15 @@ std::vector<GraphNodeRec*> r28_order(const GraphRec& g) {
+     }
+   std::vector<GraphNodeRec*> out;
+   out.reserve(g.nodes.size());
+-  for (uint32_t i : vgpu::hostgpu::r28pt::topo_order(deps)) out.push_back(g.nodes[i].get());
++  const std::vector<uint32_t> r28lean_order = vgpu::hostgpu::r28pt::topo_order(deps);
++  for (uint32_t i : r28lean_order) out.push_back(g.nodes[i].get());
++  if (r28lean) r28lean_memo.store(&g, r28lean_sig, r28lean_order);   // (round 28 part Y)
+   return out;
+ }
+ 
+-void views(const GraphRec& g, std::vector<vgpu::hostgpu::r26g::NodeView>* out) {
++void views(const GraphRec& g, std::vector<vgpu::hostgpu::r26g::NodeView>* out, bool r28lean_keep = false) {
+   out->clear();
+-  for (const GraphNodeRec* n : r28_order(g)) {
++  for (const GraphNodeRec* n : r28_order(g, r28lean_keep)) {
+     vgpu::hostgpu::r26g::NodeView v;
+     if (n->type == cudaGraphNodeTypeMemcpy) {   // (round 28 part U: plain() has let it through)
+       v.copy = true;
+@@ -152,7 +190,7 @@ bool offer(cudaGraphExec_t exec, cudaStream_t stream, Learning* l) {
+     if (it == g_graph_execs.end() || stream_capture(stream) || g_device_graphs.count(static_cast<void*>(exec)) ||
+         g_exec_auto_free.count(static_cast<void*>(exec)) || !plain(*it->second))
+       return false;
+-    views(*it->second, &l->v);
++    views(*it->second, &l->v, true);   // (round 28 part Y: the order kept, VGPU_HOST_GPU_LEAN)
+   }
+   bool done = false;
+   const cudaError_t e = guard("cudaGraphLaunch", [&](State&) -> cudaError_t {
+diff --git a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+index f6c7f06..4ac29b0 100755
+--- a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+@@ -14,6 +14,10 @@
+ #   7. (round 28 part U, patch 0077, docs/passthru-r28.md) a graph with a device-to-device copy node (the program's "copy" form): node by node without
+ #      VGPU_HOST_GPU_PASSTHRU and with VGPU_HOST_GPU_GRAPH_COPY=0; with VGPU_HOST_GPU_PASSTHRU=1 the card graph holds the copy in its place (seven nodes,
+ #      "capture copy" in the stand-in's log) and its replays are graph launches; the mode-off output every way.
++#   7. (round 28 part Y, patch 0081, docs/lean-r28.md) VGPU_HOST_GPU_LEAN=1 on top of VGPU_HOST_GPU_PASSTHRU=1, both forms of the program: the mode-off
++#      output, and the driver sees what it sees without the switch (as many graph launches, captures and kernel launches); the graph's order was kept
++#      (host_gpu_lean: order_hits) and the launches' arguments were copied in the thread's buffer (arg_leases); without VGPU_HOST_GPU_PASSTHRU the
++#      switch does nothing and says nothing.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -118,5 +122,24 @@ gc="$(count copy_on cuGraphLaunch)"
+ grep -q '^graph_nodes 7$' "$work/copy_on.log" || { echo "FAIL: copy_on: a card graph does not have the six kernels and the copy: $(grep -m2 graph_nodes "$work/copy_on.log")"; fails=1; }
+ (( $(count copy_on 'capture copy') >= 2 )) || { echo "FAIL: copy_on: the copy node was not captured into the card graphs"; fails=1; }
+ grep -Eq '^host_gpu_passthru_graph: copy=1 copy_graphs=[1-9]' "$work/copy_on.err" || { echo "FAIL: copy_on: $(grep -m1 '^host_gpu_passthru_graph' "$work/copy_on.err")"; fails=1; }
++# 8. VGPU_HOST_GPU_LEAN (round 28 part Y, patch 0081; its step 7 on its own branch: 7 is 0077's copy step in the fold)
++run pt VGPU_HOST_GPU_PASSTHRU=1 || { echo "FAIL: the pass-through run failed"; tail -5 "$work/pt.err"; fails=1; }
++run lean VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_LEAN=1 || { echo "FAIL: the lean run failed"; tail -5 "$work/lean.err"; fails=1; }
++same pt
++same lean
++for call in cuGraphLaunch cuStreamEndCapture cuLaunchKernel; do
++  (( $(count lean $call) == $(count pt $call) )) || { echo "FAIL: lean: $(count lean $call) $call, $(count pt $call) without the switch"; fails=1; }
++done
++grep -Eq '^host_gpu_lean: on=1 order_hits=[1-9][0-9]* order_misses=[1-9][0-9]* arg_leases=[1-9]' "$work/lean.err" || { echo "FAIL: lean: $(grep -m1 '^host_gpu_lean' "$work/lean.err" || echo 'no host_gpu_lean line')"; fails=1; }
++grep -q '^host_gpu_lean' "$work/pt.err" && { echo "FAIL: pt: a host_gpu_lean line without the switch"; fails=1; }
++GARG=copy run copy_lean VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_LEAN=1 || { echo "FAIL: the copy run with VGPU_HOST_GPU_LEAN=1 failed"; tail -5 "$work/copy_lean.err"; fails=1; }
++same_copy copy_lean
++for call in cuGraphLaunch cuStreamEndCapture cuLaunchKernel 'capture copy'; do
++  (( $(count copy_lean "$call") == $(count copy_on "$call") )) || { echo "FAIL: copy_lean: $(count copy_lean "$call") $call, $(count copy_on "$call") without the switch"; fails=1; }
++done
++run lean_alone VGPU_HOST_GPU_LEAN=1 || { echo "FAIL: the run with VGPU_HOST_GPU_LEAN=1 alone failed"; tail -5 "$work/lean_alone.err"; fails=1; }
++same lean_alone
++grep -q '^host_gpu_lean' "$work/lean_alone.err" && { echo "FAIL: lean_alone: the switch acted without VGPU_HOST_GPU_PASSTHRU"; fails=1; }
++(( $(count lean_alone cuGraphLaunch) == g )) || { echo "FAIL: lean_alone: $(count lean_alone cuGraphLaunch) graph launches, $g without the switch"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: graphs on the stand-in card: $g graph launches, $m graphs made; $(grep -m1 '^host_gpu_graph: ' "$work/on.err"); programmatic edges: ${gp:-?} graph launches"; exit 0; }
+ exit 1

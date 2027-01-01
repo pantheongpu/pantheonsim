@@ -1,0 +1,519 @@
+diff --git a/include/vgpu/host_gpu_r28_route2.hpp b/include/vgpu/host_gpu_r28_route2.hpp
+index fd9dd64..2bdb6cb 100644
+--- a/include/vgpu/host_gpu_r28_route2.hpp
++++ b/include/vgpu/host_gpu_r28_route2.hpp
+@@ -35,11 +35,13 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <iterator>
+ #include <map>
+ #include <string>
+ #include <unordered_map>
+@@ -151,13 +153,32 @@ struct Record2 {
+   double cold_score[kPure] = {};
+   uint32_t cold_ck = 0;
+   double cold_prof[kCheckpoints] = {};
++  // (round 37 part I, patch 0211: the table's M line) With a policy at kLostMemory: what backing::last_shortage said of the run that set it aside.
++  uint64_t mem_got = 0, mem_settings = 0;
++  uint8_t mem_limited = 0;
+ };
+ 
+ using Table2 = std::unordered_map<uint64_t, Record2>;
+ 
++inline constexpr uint8_t kLostMemory = 3;    // ... of a policy under which the simulator ran out of host memory for the program (Session::store, round 37 part I)
+ inline constexpr uint8_t kLostRefused = 2;   // Price::lost of the card: turbo refused a kernel of the program (Session::refused)
+ inline bool lost(const Price& p, int policy) { return p.lost != 0 || p.aborted >= (policy == kCard ? 2u : 1u); }
+ 
++inline bool memory_marks(const Record2& r) {
++  bool any = false;
++  for (const Price& q : r.p) any = any || q.lost == kLostMemory;
++  return any;
++}
++inline void drop_memory_marks(Record2& r) {
++  for (Price& q : r.p)
++    if (q.lost == kLostMemory) q.lost = 0;
++}
++inline bool all_lost(const Record2& r) {
++  for (int p = 0; p < kPure; ++p)
++    if (!lost(r.p[p], p)) return false;
++  return true;
++}
++
+ // The busy time of `p` at `units` units, from its profile; -1 when the profile does not reach that far (and the run was shorter).
+ inline double profile_at(const Price& p, uint64_t units) {
+   if (p.ck == 0 || units < checkpoint_units(0)) return -1;
+@@ -646,9 +667,14 @@ class Session {
+   // The program's record was found (before the first unit, or at the signature's units for a program whose data files open late): its library
+   // cells, and its plan from here on.
+   // `retry` (VGPU_HOST_GPU_ROUTE2_RETRY=1): every policy ruled out by an ended trial or a refused kernel may be tried again.
+-  void take(const Record2& rec, bool retry = false) {
++  // `memory_back` (patch 0211): what set policies aside for memory is over (backing::shortage_over): they are open again.
++  void take(const Record2& rec, bool retry = false, bool memory_back = false) {
+     first_back();   // (round 36 part L5: a record found late, by its data files, plans the run)
+     rec_ = rec;
++    if (memory_marks(rec_) && (memory_back || all_lost(rec_))) {   // (or nothing else is left: the card was ruled out since)
++      drop_memory_marks(rec_);
++      drop_marks_ = true;
++    }
+     if (retry)
+       for (Price& q : rec_.p) q.aborted = q.lost = 0;
+     retry_ = retry;
+@@ -773,6 +799,7 @@ class Session {
+ 
+   // A unit began at `t` (after the router's begin). True when the trial ended here: the router is now fixed on the reference's policy.
+   bool unit(double t, double cpu, double waits, double onetime, double wall, double pred) {
++    see_stops();
+     meter_.unit(t, cpu, waits, onetime);
+     pred_cpu_ += pred;
+     if (user_) return false;
+@@ -789,6 +816,7 @@ class Session {
+       last_check_ = t;
+       return unit(t, cpu, waits, onetime, wall, 0);
+     }
++    see_stops();
+     meter_.unit(t, cpu, waits, onetime);
+     return false;
+   }
+@@ -830,8 +858,50 @@ class Session {
+     return meter_.take_checkpoint() || d;
+   }
+ 
++  // (round 37 part I, patch 0211, docs/coldrun-r37.md) The process's counts of what ends a program for the engine's own reason: device memory the host
++  // could not back (backing::refusals) and kernels that faulted (kernel_faults). A run that stopped there covered part of the program: its time is no price.
++  void watch_stops(const std::atomic<uint64_t>* memory, const std::atomic<uint64_t>* faults) {
++    stops_[0] = memory;
++    stops_[1] = faults;
++    for (int i = 0; i < 2; ++i) stop_seen_[i] = stops_[i] ? stops_[i]->load(std::memory_order_relaxed) : 0;
++  }
++  void see_stops() {
++    for (int i = 0; i < 2; ++i)
++      if (stops_[i])
++        if (const uint64_t n = stops_[i]->load(std::memory_order_relaxed); n != stop_seen_[i]) [[unlikely]] {
++          stop_seen_[i] = n;
++          stop_ = true;
++          stop_memory_ = i == 0;
++          stop_unit_ = meter_.units();
++        }
++  }
++  // A program that caught the error and went on for longer than it had run before is priced as ever.
++  bool stopped() const { return stop_ && meter_.units() - stop_unit_ <= stop_unit_; }
++  bool stopped_by_memory() const { return stopped() && stop_memory_; }
++  bool set_aside() const { return set_aside_; }   // (after a store: this run set its policy aside)
++  // Before each save of a run stopped by memory: backing::last_shortage.
++  void set_shortage(uint64_t got, uint64_t settings, bool limited) {
++    mem_got_ = got;
++    mem_settings_ = settings;
++    mem_limited_ = limited;
++  }
++
+   // This run merged into the record `r` (as read from the table now). `exit_wall`: the whole wall time at the program's exit, < 0 before it.
++  // r.runs is 0 after it when nothing of the program is known: the record is not to be written.
+   void store(Record2& r, double exit_wall) {
++    see_stops();
++    if (drop_marks_) {   // (once: the next save reads what this one wrote)
++      drop_memory_marks(r);
++      drop_marks_ = false;
++    }
++    if (!user_ && stopped()) {
++      store_stopped(r);
++      return;
++    }
++    if (set_aside_) {   // (it went on after all)
++      for (int p = 0; p < kPure; ++p) r.p[p].lost = rec_.p[p].lost;
++      set_aside_ = false;
++    }
+     if (!counted_) ++r.runs;
+     counted_ = true;
+     if (start_s_ > 0) r.start_s = start_s_;   // (round 36 part B4)
+@@ -956,6 +1026,48 @@ class Session {
+   static constexpr uint32_t kMaxDefer = 3;   // (round 36 part Q, patch 0152: the runs one policy's trial is put off, held ones included)
+ 
+  private:
++  // What an earlier save of this run (a checkpoint) wrote of its price goes back to what it was. A fault is the program's under any policy: nothing is
++  // left of the run, the next one is planned as this one was. Memory is the policy's: a program that needs the card's memory on the host may fit when it stays on
++  // the card, so the policy is set aside (and the cpu's with the default's: it keeps at least as much on the host), unless it has run whole before: then the host
++  // was short this time. When that leaves no policy the marks go, and the next run starts over.
++  void store_stopped(Record2& r) {
++    const int pol = applied_ ? plan_.policy : kDefault;
++    if (priced_) {
++      const uint32_t h = r.p[pol].held;
++      r.p[pol] = rec_.p[pol];
++      r.p[pol].held = h;
++      priced_ = false;
++    }
++    if (counted_) {
++      if (r.runs > 0) --r.runs;
++      counted_ = false;
++      r.choice = rec_.choice;
++      r.steady = rec_.steady;
++      r.pred_cpu_s = rec_.pred_cpu_s;
++      r.pred_base_s = rec_.pred_base_s;
++      r.cold_wall_s = rec_.cold_wall_s;
++      r.cold_busy_s = rec_.cold_busy_s;
++      r.cold_units = rec_.cold_units;
++      r.cold_ck = rec_.cold_ck;
++      std::copy(std::begin(rec_.cold_prof), std::end(rec_.cold_prof), std::begin(r.cold_prof));
++      r.cold_inc = rec_.cold_inc;
++      r.cold_elig = rec_.cold_elig;
++      std::copy(std::begin(rec_.cold_score), std::end(rec_.cold_score), std::begin(r.cold_score));
++    }
++    if (!stop_memory_ || ended_ || r.p[pol].n > 0) return;
++    ++r.runs;
++    counted_ = set_aside_ = true;
++    r.p[pol].lost = kLostMemory;
++    if (pol == kDefault && r.p[kCpu].n == 0) r.p[kCpu].lost = kLostMemory;
++    r.mem_got = mem_got_;
++    r.mem_settings = mem_settings_;
++    r.mem_limited = mem_limited_ ? 1 : 0;
++    if (all_lost(r)) drop_memory_marks(r);
++  }
++
++  const std::atomic<uint64_t>* stops_[2] = {};
++  uint64_t stop_seen_[2] = {}, stop_unit_ = 0, mem_got_ = 0, mem_settings_ = 0;
++  bool stop_ = false, stop_memory_ = false, set_aside_ = false, mem_limited_ = false, drop_marks_ = false;
+   Config2 c_;
+   r27::Router* r_;
+   bool user_;
+@@ -1026,6 +1138,10 @@ inline std::string format_table2(const Table2& t, bool r3 = false) {
+       std::snprintf(buf, sizeof buf, "S %016llx %.9g\n", k, r.start_s);
+       s += buf;
+     }
++    if (memory_marks(r)) {
++      std::snprintf(buf, sizeof buf, "M %016llx %llu %llu %u\n", k, static_cast<unsigned long long>(r.mem_got), static_cast<unsigned long long>(r.mem_settings), static_cast<unsigned>(r.mem_limited));
++      s += buf;
++    }
+     for (const auto& [id, c] : r.cells) {
+       std::snprintf(buf, sizeof buf, "C %016llx %u %u\n", k, id, static_cast<unsigned>(c.pick));
+       s += buf;
+@@ -1097,6 +1213,14 @@ inline bool parse_table2(const std::string& text, Table2* out, bool r3 = false)
+         s = e;
+       }
+       if (*s) return bad();
++    } else if (line[0] == 'M') {
++      unsigned long long got = 0, set = 0;
++      unsigned lim = 9;
++      if (std::sscanf(line.c_str(), "M %llx %llu %llu %u%n", &key, &got, &set, &lim, &n) != 4 || static_cast<size_t>(n) != line.size() || lim > 1 || !out->count(key)) return bad();
++      Record2& r = (*out)[key];
++      r.mem_got = got;
++      r.mem_settings = set;
++      r.mem_limited = static_cast<uint8_t>(lim);
+     } else if (r3 && line[0] == 'X') {
+       double cw = -1, cb = -1, s0 = -1, s1 = -1, s2 = -1;
+       unsigned long long cu = 0;
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index 493202e..0c16d82 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -2,10 +2,12 @@
+ // runs with VGPU_HOST_GPU=exact or =turbo (docs/perf-design/12-host-gpu-turbo.md); the decisions are in vgpu/host_gpu.hpp.
+ #pragma once
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <vector>
+ 
+ #include "vgpu/host_gpu_r36_launchpath.hpp"   // (patch 0184)
++#include "vgpu/error.hpp"
+ #include "vgpu/exec/launch.hpp"
+ #include "vgpu/host_gpu.hpp"
+ #include "vgpu/host_gpu_cardops.hpp"
+@@ -19,6 +21,11 @@
+ 
+ namespace vgpu::hostgpu {
+ 
++// (round 37 part I, patch 0211) Kernels of this process that ended with an error a card ends the context for (a bad address, a trap, a failed assert, ...), or that
++// failed on the card when it held the only copy of the data. Not counted: a launch refused before it ran.
++std::atomic<uint64_t>& kernel_faults();
++void note_launch_error(const Error& e);
++
+ struct Stats {
+   uint64_t offloaded = 0, simulated = 0;
+   uint64_t refused_kernel = 0, refused_size = 0, refused_launch = 0, failed = 0;
+diff --git a/include/vgpu/memory_backing.hpp b/include/vgpu/memory_backing.hpp
+index 9fb7a9f..ea740a6 100644
+--- a/include/vgpu/memory_backing.hpp
++++ b/include/vgpu/memory_backing.hpp
+@@ -41,6 +41,7 @@
+ //   VGPU_MEMORY_HOST_GUARD=0     switch the guard off: the old behaviour, where
+ //                                only the kernel decides when memory is gone.
+ #pragma once
++#include <atomic>
+ #include <cstdint>
+ #include <limits>
+ #include <string>
+@@ -89,6 +90,17 @@ void configure(const Config& config);
+ // no spill directory is that error too.) Disk space is reserved before a chunk is handed out,
+ // so a full disk is this error and never a SIGBUS in the middle of a write.
+ uint8_t* acquire();
++// Turbo (round 37 part I, patch 0211): how many times acquire() threw that error in this process. The router does not take the time of a run that ended there for a price.
++std::atomic<uint64_t>& refusals();
++// What the last of them knew: the memory this process had for the device by then (`limited`: chunks, under VGPU_MEMORY_RAM_MB; else all its own memory and the spill
++// file's, the host was short), and the settings in force.
++struct Shortage {
++  uint64_t got = 0, settings = 0;
++  bool limited = false;
++};
++Shortage last_shortage();
++// Whether it would end otherwise now: other settings, or room for over a tenth (and 256 MiB) more than `s.got`. `room`: what there is room for. Reads the host's figures.
++bool shortage_over(const Shortage& s, uint64_t* room);
+ 
+ // Gives a chunk back. A file chunk has its disk blocks released at once.
+ //
+diff --git a/src/core/memory_backing.cpp b/src/core/memory_backing.cpp
+index 9d1e77e..5478b90 100644
+--- a/src/core/memory_backing.cpp
++++ b/src/core/memory_backing.cpp
+@@ -3,11 +3,13 @@
+ #include <fcntl.h>
+ #include <malloc.h>
+ #include <sys/mman.h>
++#include <sys/statvfs.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <atomic>
+ #include <cstring>
+@@ -31,6 +33,10 @@
+ #endif
+ 
+ namespace vgpu::backing {
++std::atomic<uint64_t>& refusals() {   // (turbo patch 0211)
++  static std::atomic<uint64_t> n{0};
++  return n;
++}
+ namespace {
+ std::atomic<uint64_t> g_madvise_dontneed{0};   // see kernel_calls()
+ std::atomic<uint64_t> g_arena_maps{0};
+@@ -284,7 +290,27 @@ bool host_is_short(State& s) {
+   return s.low;
+ }
+ 
++uint64_t settings_id(const Config& c) {
++  uint64_t h = 1469598103934665603ull;
++  const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
++  mix(c.ram_limit_bytes), mix(c.host_guard), mix(c.host_reserve_bytes);
++  for (const char ch : c.spill_dir) mix(static_cast<unsigned char>(ch));
++  return h;
++}
++
++Shortage g_shortage;   // (under the state's lock)
++void note_refusal(const State& s, bool host) {
++  uint64_t own = s.ram;
++  char buf[256];
++  unsigned long long size = 0, resident = 0, shared = 0;
++  if (host && read_small("/proc/self/statm", buf, sizeof buf) && std::sscanf(buf, "%llu %llu %llu", &size, &resident, &shared) == 3 && resident > shared)
++    own = std::max<uint64_t>(own, (resident - shared) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)));   // (not the files it has mapped: the kernel drops those)
++  g_shortage = Shortage{own + s.spill, settings_id(s.config), !host};
++  refusals().fetch_add(1, std::memory_order_relaxed);
++}
++
+ [[noreturn]] void host_out_of_memory(const State& s) {
++  note_refusal(s, true);
+   const State::Look& l = s.last;
+   constexpr uint64_t kMB = 1024 * 1024;
+   std::string have;
+@@ -357,6 +383,7 @@ void adopt_after_fork(State& s) {
+ 
+ [[noreturn]] void cannot_spill(const State& s, const char* what) {
+   const int err = errno;
++  note_refusal(s, s.spilling_for_host);
+   if (s.spilling_for_host) {
+     constexpr uint64_t kMB = 1024 * 1024;
+     throw Error::make(Err::OutOfMemory, "device out of memory: the host has ", s.last.headroom / kMB,
+@@ -445,6 +472,26 @@ uint8_t* arena_chunk(State& s) {
+ }
+ #endif
+ 
++Shortage last_shortage() {
++  State& s = state();
++  std::lock_guard<std::mutex> lock(s.mu);
++  return g_shortage;
++}
++bool shortage_over(const Shortage& was, uint64_t* room) {
++  constexpr uint64_t kAny = std::numeric_limits<uint64_t>::max();
++  State& s = state();
++  std::lock_guard<std::mutex> lock(s.mu);
++  configure_from_env(s);
++  look_at_host(s);
++  const Config& c = s.config;
++  uint64_t r = !c.host_guard || !(s.last.have_available || s.last.have_cgroup) ? kAny : s.last.headroom > s.last.reserve ? s.last.headroom - s.last.reserve : 0;
++  if (was.limited) r = std::min(r, c.ram_limit_bytes);
++  struct statvfs fs;
++  if (!c.spill_dir.empty() && ::statvfs(c.spill_dir.c_str(), &fs) == 0 && r != kAny) r += static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
++  if (room) *room = r;
++  return settings_id(c) != was.settings || (r > was.got && r - was.got > std::max<uint64_t>(was.got / 10, 256ull << 20));
++}
++
+ uint8_t* acquire() {
+   State& s = state();
+   std::unique_lock<std::mutex> lock(s.mu);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 05c9701..15724f6 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -129,6 +129,32 @@ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/inte
+ #include "vgpu/sass/exec.hpp"
+ 
+ namespace vgpu::hostgpu {
++
++std::atomic<uint64_t>& kernel_faults() {   // (round 37 part I, patch 0211)
++  static std::atomic<uint64_t> n{0};
++  return n;
++}
++void note_launch_error(const Error& e) {
++  switch (e.code()) {
++    case Err::InvalidPointer:
++    case Err::UseAfterFree:
++    case Err::OutOfBounds:
++    case Err::MisalignedAccess:
++    case Err::UninitializedRegister:
++    case Err::DataRace:
++    case Err::Trap:
++    case Err::IllegalInstruction:
++    case Err::DeviceAssert:
++    case Err::ExecLimit:
++    case Err::EccUncorrectable:
++    case Err::DeviceLost:
++    case Err::Internal:
++      kernel_faults().fetch_add(1, std::memory_order_relaxed);
++      break;
++    default:
++      break;
++  }
++}
+ namespace {
+ 
+ // The few driver types and calls used, declared here so that this file needs no CUDA header (the simulator builds without one).
+@@ -792,6 +818,7 @@ struct Runtime::Impl : CardGate {
+     if (r26_settled(r)) return;   // (round 26: the write map of queued recorded launches; a queued kernel's assert or trap)
+     if (r) {
+       dead = true;
++      kernel_faults().fetch_add(1, std::memory_order_relaxed);   // (round 37 part I, patch 0211: this may be thrown from a copy)
+       throw Error(Err::Internal, "host_gpu: " + inflight_kernel + " failed on the card (error " + std::to_string(r) + ") after its launch had returned, and the card holds data the simulator does not, so the process ends "
+                   "(several simulated devices queue their launches on the cards; VGPU_HOST_GPU_DEVICES=<one device> or VGPU_DEVICE_COUNT=1 waits for each launch)");
+     }
+@@ -1271,6 +1298,10 @@ struct Runtime::Impl : CardGate {
+   // At exit: this run folded into the record as it is now on disk (another process may have written since this one read it).
+   void hist_commit() {
+     if (!hist_on || verify) return;
++    if (r28route2) {   // (round 37 part I, patch 0211: a stopped run is not a short program; a kernel that failed on the card is in the record already)
++      r28route2->see_stops();
++      if (r28route2->stopped()) return;
++    }
+     history::Observed o;
+     o.held = hist_hold;
+     o.released = hist_released;
+diff --git a/src/runtime/host_gpu_r28_route2_members.inc b/src/runtime/host_gpu_r28_route2_members.inc
+index f3f2dec..7783537 100644
+--- a/src/runtime/host_gpu_r28_route2_members.inc
++++ b/src/runtime/host_gpu_r28_route2_members.inc
+@@ -28,6 +28,17 @@
+   double r28route2_onetime() const { return ks.start_wait_s + ks.gemm_load_s + ks.mod_load_s + lks.load_s + r29r3_first_push_s; }   // (route3: and the first pushes)
+   std::string r28route2_path() const { return r27_table_path() + (r29r3_on ? "3" : "2"); }   // (<hex>.route2, beside 0067's <hex>.route; route3: <hex>.route3)
+ 
++  // (round 37 part I, patch 0211) A record with policies set aside for memory: whether that is over. Said, unless quiet.
++  bool r37stop_over(const r28route2::Record2& r) {
++    if (!r28route2::memory_marks(r)) return false;
++    uint64_t room = 0;
++    const bool over = backing::shortage_over({r.mem_got, r.mem_settings, r.mem_limited != 0}, &room);
++    if (over && !quiet())
++      std::fprintf(stderr, "host_gpu: route: an earlier run of this program ran out of host memory with %.1f GiB; there is room for %.1f GiB now, or the limits changed: the CPU side may be tried again\n",
++                   r.mem_got / 1073741824.0, room / 1073741824.0);
++    return over;
++  }
++
+   // From r27_init, once the router is made and the program's key read: the switch, the tuning, the record and the run's plan. `setting`:
+   // r27::route_setting's answer.
+   void r28route2_init(int setting) {
+@@ -67,6 +78,7 @@
+       num("VGPU_HOST_GPU_COLDROUTE_CARD_RATIO", &r28route2_cfg.card_loose_ratio);
+     }
+     r28route2 = std::make_unique<r28route2::Session>(r28route2_cfg, r27.get(), setting >= 0);
++    r28route2->watch_stops(&backing::refusals(), &kernel_faults());   // (round 37 part I, patch 0211)
+     // The process's start: /proc/self/stat's start time (clock ticks since boot) against the boot clock now.
+     if (FILE* f = std::fopen("/proc/self/stat", "rb")) {
+       char buf[2048] = {};
+@@ -80,7 +92,7 @@
+       const r28route2::Table2 t = r28route2::read_table2(r28route2_path(), r29r3_on);
+       if (const auto it = t.find(r27_sig); it != t.end()) {
+         r28route2->set_defer(r36ar_defer());   // (round 36 part Q, patch 0152)
+-        r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1");
++        r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1", r37stop_over(it->second));
+       }
+     }
+     r36tf_init();   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+@@ -101,7 +113,7 @@
+     const r28route2::Table2 t = r28route2::read_table2(r28route2_path(), r29r3_on);
+     if (const auto it = t.find(r27_sig); it != t.end()) {
+       r28route2->set_defer(r36ar_defer());   // (round 36 part Q, patch 0152)
+-      r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1");
++      r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1", r37stop_over(it->second));
+     }
+     r30rt_live(why);
+     return true;
+@@ -179,7 +191,13 @@
+     r29r3_before_save();
+     r35cr_before_save(exit_wall);   // (round 35 part A, patch 0145: a run that waited on held work is not its policy's sample)
+     if (r28route2_cfg.end_cost) r28route2->set_start_s(r36rt_start_s());   // (round 36 part B4)
++    r28route2->see_stops();
++    if (r28route2->stopped_by_memory()) {
++      const backing::Shortage m = backing::last_shortage();
++      r28route2->set_shortage(m.got, m.settings, m.limited);
++    }
+     r28route2->store(t[r27_sig], exit_wall);
++    if (t[r27_sig].runs == 0) t.erase(r27_sig);   // (round 37 part I, patch 0211: the program's first run, and a kernel of it faulted)
+     if (r28route2::write_table2(r27_dir, path, t, r29r3_on)) ++r28route2_saves;
+     r30rt_live("save");
+   }
+@@ -254,6 +272,12 @@
+         std::fprintf(stderr, " %s:n=%u,wall=%.3f(%u),busy=%.3f,units=%llu,ended=%u,out=%u", r27::policy_name(p), r.p[p].n, r.p[p].wall_s, r.p[p].wall_n, r.p[p].busy_s, ull(r.p[p].units), r.p[p].aborted, static_cast<unsigned>(r.p[p].lost));
+       std::fprintf(stderr, "\n");
+     }
++    if (s.stopped() && !s.user()) {   // (round 37 part I, patch 0211)
++      std::fprintf(stderr, "host_gpu_route2_stopped: by=%s set_aside=%d\n", s.stopped_by_memory() ? "memory" : "fault", s.set_aside() ? 1 : 0);
++      if (s.set_aside() && !quiet())
++        std::fprintf(stderr, "host_gpu: route: the host had no more memory for this program's device memory (%.1f GiB): its next runs keep that on the card, until more is free or VGPU_MEMORY_* change\n",
++                     backing::last_shortage().got / 1073741824.0);
++    }
+     r29r3_summary();
+     r30rt_summary();
+     r35cr_summary();
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index f9b0cdf..f58295c 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -1759,6 +1759,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     }
+     digest_launch(mem_, fn.name, args);
+   } catch (const Error& e) {
++    hostgpu::note_launch_error(e);   // (round 37 part I, patch 0211)
+     if (fault_) {
+       try {
+         fault_->report_kernel_fault(e);
+@@ -1927,6 +1928,7 @@ bool Device::launch_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   try {
+     if (!hg->try_repeat(fn, cfg, args, mem_, syms)) return false;
+   } catch (const Error& e) {   // (as launch())
++    hostgpu::note_launch_error(e);
+     if (fault_) try { fault_->report_kernel_fault(e); } catch (const std::exception&) {}
+     throw;
+   }
+@@ -1954,6 +1956,7 @@ hostgpu::r36lp::Sent Device::launch_site(hostgpu::r36lp::Site& s, void** args) {
+     if (r == hostgpu::r36lp::Sent::Yes && telemetry_) telemetry_->note_kernel_later(static_cast<uint32_t>(physical_), hostgpu::r36lp::kTelemetryBatch);
+     return r;
+   } catch (const Error& e) {   // (as launch())
++    hostgpu::note_launch_error(e);
+     if (fault_) try { fault_->report_kernel_fault(e); } catch (const std::exception&) {}
+     throw;
+   }

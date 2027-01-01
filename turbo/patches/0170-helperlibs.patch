@@ -1,0 +1,137 @@
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -133,6 +133,13 @@
+       if (!ok && (logging() || !quiet())) std::fprintf(stderr, "host_gpu: the card's cuBLAS is not used (%s): products go as before\n", why.c_str());
+       return ok;
+     };
++    if (g_r36h) {   // (round 36, patch 0170: VGPU_HOST_GPU_HELPER_LIBS, the libraries of patch 0158's helper)
++      const char* wm = std::getenv("VGPU_HOST_GPU_LIBS_WS_MIB");
++      lib_ws_bytes = static_cast<size_t>((wm && *wm ? std::max(1.0, std::strtod(wm, nullptr)) : 32.0) * 1048576.0);
++      const char* no = r36hl_load(&libs_dir, lib_ws_bytes);
++      if (!no) r36hl_note(libs_dir, lib_ws_bytes, va_base, kDeviceVaStride);
++      return done(!no, no ? no : "");
++    }
+     {
+       std::lock_guard<std::mutex> g(g_r26_ns_mu);
+       if (!g_r26_driver || api.lib != g_r26_driver) return done(false, g_r26_ns_why.empty() ? "the driver is not in a namespace of its own" : g_r26_ns_why);
+@@ -188,6 +195,7 @@
+     lf.set_ws(lib_blas, reinterpret_cast<void*>(lib_ws), lib_ws_bytes);
+     lf.set_pointer(lib_blas, 0);   // CUBLAS_POINTER_MODE_HOST: the shims pass the values
+     if (logging()) std::fprintf(stderr, "host_gpu: the card's cuBLAS and cuBLASLt from %s\n", libs_dir.c_str());
++    if (slot == 0) r36hl_note(libs_dir, lib_ws_bytes, va_base, kDeviceVaStride);   // (round 36, patch 0170)
+     return done(true, "");
+   }
+ 
+@@ -229,8 +237,20 @@
+     }
+   }
+ 
++  // (round 36, patch 0170) Whether the card has bytes the simulator does not (as Runtime::launch's card_holds_data).
++  bool r36hl_card_holds() const {
++    if (r26_map_due.load(std::memory_order_relaxed) || inflight) return true;
++    for (const auto& [b, a] : res)
++      if (a.r.count(Where::Card) > 0) return true;
++    return false;
++  }
++
+   // Runs the call's library work on the card (context current, operands there). 0: done.
+   int lib_run(const LibCall& c) {
++    if (g_r36h) {   // (round 36, patch 0170: in the helper, or on this process's own driver after it. A driver's error is the next synchronize's too)
++      int st = 0;
++      return g_r36h->lib(c, !resident || !r36hl_card_holds(), &st) ? 999 : st;
++    }
+     if (c.kind == LibCall::kTrsm) return r29p4_run(c);   // (round 29 part B, patch 0092)
+     if (c.kind == LibCall::kGemm) {
+       if (c.math_mode != lib_math) {
+@@ -518,7 +538,7 @@
+   }
+   // The driver has started (await_start, mu held): every recorded shape not seen nor warming yet is queued on the warm thread.
+   void r33pw_begin() {
+-    if (!r33pw_on || !libs.on || !libs.gemm || dead || (libs_tried && !libs_ok)) return;
++    if (!r33pw_on || g_r36h || !libs.on || !libs.gemm || dead || (libs_tried && !libs_ok)) return;
+     r33pw_open();
+     for (const std::string& s : r33pw_lines) {
+       r33pw::Shape sh;
+@@ -621,7 +641,7 @@
+   }
+   // From the driver's start thread (context current, address window made). before_done: hold's warms, before the start is reported done; after: queue's.
+   void r34sw_at_start(bool before_done) {
+-    if (!r34sw_mode || !libs.on || !libs.gemm || before_done != (r34sw_mode == r34sw::kHold)) return;
++    if (!r34sw_mode || g_r36h || !libs.on || !libs.gemm || before_done != (r34sw_mode == r34sw::kHold)) return;
+     if (before_done) {
+       // Nothing else reaches the card or these members yet: every card path of this runtime starts with await_start (launch, card_gemm, the held
+       // product, lib_call, libs2) or is gated on start_ready (graphs, passthru, LOAD, prefill, thin, multi2), which await_start sets only after the start
+@@ -842,7 +862,7 @@
+     r26_thread_enter();
+     if (!libs_load()) return refuse("the card's libraries are not loaded");
+     r34sr_note_lib(c);   // (round 34 part K, patch 0132: VGPU_HOST_GPU_SECONDRUN, the shape for the helper's replay)
+-    if (libs.warm && !lib_no_old_way(libs, c, r33tw::kShape) && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (round 33 part C, patch 0123: `!r31forced`, and the class unless VGPU_HOST_GPU_LIBS_TF32_WARM keeps this old way)   // (a new shape: patch 0029 now, the library warms it meanwhile)
++    if (libs.warm && !g_r36h && !lib_no_old_way(libs, c, r33tw::kShape) && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (round 33 part C, patch 0123: `!r31forced`, and the class unless VGPU_HOST_GPU_LIBS_TF32_WARM keeps this old way)   // (a new shape: patch 0029 now, the library warms it meanwhile)
+       const uint64_t shape = lib_shape(c);
+       if (r28route2_lib_old_way(shape, lib_seen.count(shape) != 0)) {   // (round 28 part V: with VGPU_HOST_GPU_ROUTE2 only the shape's first calls, a fixed number)
+         if (!lib_warming.count(shape) && !lib_seen.count(shape)) {
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -115,7 +115,20 @@
+         std::fprintf(stderr, "host_gpu: the card's %s library is not used (%s): its calls are computed on the host for the rest of this process, which can be hundreds of times slower\n", lib2_family_name(family), why.c_str());
+       return ok;
+     };
++    if (g_r36h && family != kL2Conv && family != kL2Norm) return done(false, "the driver is the helper's");   // (round 36, patch 0170)
+     if (!libs_load()) return done(false, "the card's cuBLAS is not loaded: " + libs_why);
++    if (g_r36h) {   // (round 36, patch 0170: VGPU_HOST_GPU_HELPER_LIBS, patch 0158's helper has the library)
++      for (const std::string& dir : lib2_dirs(std::getenv("VGPU_HOST_GPU_LIBS2_DIR"), std::getenv("VGPU_HOST_GPU_LIBS_DIR"), libs_dir, r28libs2_torch_lib(), std::getenv("CUDA_HOME"))) {
++        bool all = true;
++        for (const Lib2File& f : lib2_files(family)) all = all && (!f.need || access((dir + "/" + f.name).c_str(), R_OK) == 0);
++        if (!all) continue;
++        r28libs2_dir[family] = dir;
++        const bool ok = g_r36h->lib_open(dir, 0, 0) == 0;
++        if (ok) r36hl_note_dnn(dir);
++        return done(ok, ok ? "" : "neither the helper nor this process could load it");
++      }
++      return done(false, "no libcudnn.so.9 in the search list (VGPU_HOST_GPU_LIBS2_DIR)");
++    }
+     Lmid_t ns = 0;
+     if (dlinfo(api.lib, RTLD_DI_LMID, &ns)) return done(false, "dlinfo failed");
+     const std::vector<Lib2File> files = lib2_files(family);
+@@ -198,6 +211,7 @@
+       if (!r26_ns_keys_ok()) return done(false, "the namespace took thread keys outside those set apart for it (" + r28_ns_keys_text() + ")");
+     }
+     if (logging()) std::fprintf(stderr, "host_gpu: the card's %s library from %s\n", lib2_family_name(family), r28libs2_dir[family].c_str());
++    if (slot == 0 && (family == kL2Conv || family == kL2Norm)) r36hl_note_dnn(r28libs2_dir[family]);   // (round 36, patch 0170)
+     return done(true, "");
+   }
+ 
+@@ -389,7 +403,13 @@
+   }
+ 
+   // Runs the call's library work on the card (context current, operands there). 0: done.
++  std::set<uint64_t> r36hl_seen2;   // (round 36, patch 0170) the shapes this process has had made in the helper
+   int r28libs2_run(const Lib2Call& c, bool* fresh_out) {
++    if (g_r36h) {   // (round 36, patch 0170, as lib_run)
++      int st = 0;
++      *fresh_out = r36hl_seen2.insert(lib2_plan_key(c)).second;
++      return g_r36h->lib(c, !resident || !r36hl_card_holds(), &st) ? 999 : st;
++    }
+     if (c.family == kL2Solver) return r28libs2_run_solver(c, fresh_out);
+     if (c.family == kL2Sparse) return r28libs2_run_sparse(c, fresh_out);
+     const uint64_t key = ((c.plan_key ? c.plan_key : lib2_plan_key(c)) & 0x0fffffffffffffffull) | static_cast<uint64_t>(c.family) << 60;
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -3904,7 +3904,7 @@
+       return false;
+     }
+   // (round 36 part V, patch 0158: what the helper cannot do for the program, the driver's printf, a trap's report, the program's own memory: its own driver)
+-  if (r36h_remote() && (dec.printf || dec.trap || dec.host_args) && !g_r36h->leave("kernel")) {
++  if (r36h_remote() && (dec.printf || (dec.trap && !r36hl_on()) || dec.host_args) && !g_r36h->leave("kernel")) {
+     ++im.stats.simulated;
+     return false;
+   }
+@@ -4069,7 +4069,7 @@
+   const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify, dec.printf && !im.r29thin_print_queued(), dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
+   im.watchdog.arm(fn.name);
+   CUresult r = im.r28fusion_copy(params);   // (patch 0076: the overlapped input's copy, queued ahead of the kernel)
+-  if (r36h_remote()) g_r36h->next_launch(&args, !im.resident || !card_holds_data());   // (round 36 part V, patch 0158: what a launch lost with the helper needs)
++  if (r36h_remote()) g_r36h->next_launch(&args, !im.resident || !card_holds_data(), dec.trap);   // (round 36 part V, patch 0158: what a launch lost with the helper needs)
+   if (!r) r = cfg.cooperative ? im.api.cuLaunchCooperativeKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data())
+                                : im.api.cuLaunchKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data(), nullptr);
+   if (!r && !queue) r = im.api.cuCtxSynchronize();

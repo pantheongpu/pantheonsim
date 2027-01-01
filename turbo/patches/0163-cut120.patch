@@ -1,0 +1,65 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1836,6 +1836,8 @@
+   set_tests_properties(test_turbo_firstfwd_r30_on PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD=1")
+   add_test(NAME test_turbo_firstfwd_r30_off COMMAND test_turbo_firstfwd_r30)
+   set_tests_properties(test_turbo_firstfwd_r30_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_DEFAULTS=0")
++  add_test(NAME test_turbo_firstfwd_r30_merc COMMAND test_turbo_firstfwd_r30)   # patch 0163 (docs/cut120-r36.md): Mercury cubins cut too
++  set_tests_properties(test_turbo_firstfwd_r30_merc PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD_MERC=1")
+ endif()
+ if(TARGET test_turbo_pick_r33)   # patch 0122 (docs/parseahead-r33.md): extract_ptx_picked against pick_ptx(extract_ptx); the fatbin walk is the shim's
+   target_include_directories(test_turbo_pick_r33 PRIVATE nvidia/src)
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -185,6 +185,7 @@
+   CUresult (*cuEventSynchronize)(CUevent) = nullptr;
+   // (round 27, patch 0065: the PTX .version the driver takes; not required: without it nothing is lowered)
+   CUresult (*cuDriverGetVersion)(int*) = nullptr;
++  CUresult (*cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**) = nullptr;   // (round 36, patch 0163; not required)
+ 
+   bool load(const char* path) {
+     lib = r26_open_driver(path);   // (round 26: dlopen as before, or dlmopen in turbo mode with the card's libraries)
+@@ -216,6 +217,7 @@
+     cuEventRecord = reinterpret_cast<decltype(cuEventRecord)>(dlsym(lib, "cuEventRecord"));
+     cuEventSynchronize = reinterpret_cast<decltype(cuEventSynchronize)>(dlsym(lib, "cuEventSynchronize"));
+     cuDriverGetVersion = reinterpret_cast<decltype(cuDriverGetVersion)>(dlsym(lib, "cuDriverGetVersion"));   // (round 27)
++    cuModuleLoadDataEx = reinterpret_cast<decltype(cuModuleLoadDataEx)>(dlsym(lib, "cuModuleLoadDataEx"));   // (round 36, patch 0163)
+     return true;
+   }
+ };
+@@ -1666,6 +1668,24 @@
+     return mc.refuse.empty() && !mc.is_ptx && !r27_kref.count(&mc);   // (the kernels were judged on the cut, whose code is the whole image's)
+   }
+ 
++  // Round 36 part N (patch 0163, docs/cut120-r36.md): a FIRSTFWD cut of an sm_100+ cubin (Mercury sections) is loaded with the driver's error log. A cut its
++  // finalizer rejects still loads (CUDA_SUCCESS, the SASS unfinalized) and fails the process's NEXT module load, whoever makes it (docs/cutfix-r32.md): a message
++  // in the log counts as a refusal here, the leftover error is taken by a second load of the same bytes, and r36_whole_after_cut gives the card the whole module.
++  bool r36_merc_cut(const ptx::EntryFn& fn, const ModuleCard& mc) const {
++    return r30ff::merc_on() && mode == Mode::Turbo && !mc.is_ptx && mc.same_as_sim && !mc.from_cut && fn.card && fn.card->whole && fn.sass && fn.sass->sm >= 100 && api.cuModuleLoadDataEx;
++  }
++  CUresult r36_merc_load(CUmodule* mod, const void* bytes) {
++    char err[512] = {0};
++    int opt[] = {5, 6};   // CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
++    void* val[] = {err, reinterpret_cast<void*>(sizeof err)};
++    const CUresult r = api.cuModuleLoadDataEx(mod, bytes, 2, opt, val);
++    if (r || !err[0]) return r;
++    CUmodule again = nullptr;
++    (void)api.cuModuleLoadData(&again, bytes);
++    if (logging()) std::fprintf(stderr, "host_gpu: the driver rejected a cut's Mercury code: %.300s\n", err);
++    return CUresult{200};   // CUDA_ERROR_INVALID_IMAGE
++  }
++
+   ModuleCard& module_card(const ptx::EntryFn& fn) {
+     const void* key = module_key(fn);
+     if (const auto it = module_cards.find(key); it != module_cards.end()) return it->second;
+@@ -2288,7 +2308,9 @@
+         }
+       }
+       const auto load_t0 = std::chrono::steady_clock::now();
+-      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999} : r27_load(&mod, bytes, mc.is_ptx && mc.use_own);   // (round 27)
++      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999}
++                        : r36_merc_cut(fn, mc) ? r36_merc_load(&mod, bytes)   // (round 36, patch 0163)
++                                               : r27_load(&mod, bytes, mc.is_ptx && mc.use_own);   // (round 27)
+       ks.mod_load_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+       if (!load_r && !mc.is_ptx && !rewritten)   // (round 34 part F, patch 0132)
+         r34sr_note(bytes, mc.patched ? mc.image.bytes.size() : mc.use_own ? mc.own.size() : m ? m->image.size() : 0,

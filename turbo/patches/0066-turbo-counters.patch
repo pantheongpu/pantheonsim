@@ -1,0 +1,167 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0fdd7f8..3833440 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1807,6 +1807,23 @@ if(TARGET test_turbo_amd)   # the AMD tier's hook (docs/turbo-amd.md): the test'
+   add_test(NAME test_turbo_amd_on_avx2 COMMAND test_turbo_amd)
+   set_tests_properties(test_turbo_amd_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
+ endif()
++if(TARGET test_turbo_counters)   # patch 0066 (docs/turbo-jit-r27.md): memory counters skipped in turbo without a reader, kept in simple and with each reader
++  set_tests_properties(test_turbo_counters PROPERTIES ENVIRONMENT "TEST_COUNTERS=kept")
++  add_test(NAME test_turbo_counters_simple COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_simple PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=simple;TEST_COUNTERS=kept")
++  add_test(NAME test_turbo_counters_turbo COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;TEST_COUNTERS=skipped")
++  add_test(NAME test_turbo_counters_turbo_tier0 COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo_tier0 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TIER=0;TEST_COUNTERS=skipped")
++  add_test(NAME test_turbo_counters_turbo_jit COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo_jit PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_JIT=1;VGPU_JIT_THRESHOLD=1;VGPU_JIT_HOT_PERMILLE=0;VGPU_JIT_SYNC=1;TEST_COUNTERS=skipped")
++  add_test(NAME test_turbo_counters_turbo_counters COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo_counters PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_COUNTERS=1;TEST_COUNTERS=kept")
++  add_test(NAME test_turbo_counters_turbo_counters_file COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo_counters_file PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_COUNTERS_FILE=${CMAKE_CURRENT_BINARY_DIR}/test_turbo_counters.jsonl;TEST_COUNTERS=kept")
++  add_test(NAME test_turbo_counters_turbo_keep COMMAND test_turbo_counters)
++  set_tests_properties(test_turbo_counters_turbo_keep PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_COUNTERS=1;TEST_COUNTERS=kept")
++endif()
+ if(TARGET test_turbo_launch_setup)   # round 15 (docs/ergo-launch.md): the same checks with the interpreter's LDC, and with the launch set-up worked out by every launch
+   add_test(NAME test_turbo_launch_setup_tier0 COMMAND test_turbo_launch_setup)
+   set_tests_properties(test_turbo_launch_setup_tier0 PROPERTIES ENVIRONMENT "VGPU_TIER=0")
+diff --git a/include/vgpu/exec/launch.hpp b/include/vgpu/exec/launch.hpp
+index 2864ee6..511ce47 100644
+--- a/include/vgpu/exec/launch.hpp
++++ b/include/vgpu/exec/launch.hpp
+@@ -350,6 +350,9 @@ struct LaunchStats {
+   // give it its own handling instead of letting this reach it.
+   // Defined out of line: it needs offsetof, which needs the complete type.
+   void add(const LaunchStats& other);
++  // Enterprise turbo (patch 0066, vgpu/exec/turbo_counters.hpp): the executor does not keep the memory counters of this block (set per
++  // block by the SASS executor; not a counter, so after the counter block and not folded in by add()).
++  bool skip_memory_counts = false;
+ };
+ 
+ // Where the plain-counter block ends. Everything before `inst_by_opcode` is a
+diff --git a/src/runtime/memo.cpp b/src/runtime/memo.cpp
+index 8573db9..35867af 100644
+--- a/src/runtime/memo.cpp
++++ b/src/runtime/memo.cpp
+@@ -25,6 +25,7 @@
+ #include "vgpu/ptx/ast.hpp"
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/simd/turbo.hpp"
++#include "vgpu/exec/turbo_counters.hpp"
+ 
+ extern char** environ;
+ 
+@@ -550,6 +551,8 @@ Hash128 DeviceMemo::env_key() {
+   // every launch: a process that started in turbo and then changed VGPU_ENTERPRISE_MODE still computes with the turbo kernels, and must not store
+   // under the key of a simple run. Nothing is added when turbo is off, so a simple run's key is the public engine's.
+   if (vgpu::simd::turbo::cpu_turbo_enabled()) h.str("cpu-turbo");
++  // Patch 0066: a process that skips the memory counters stores launches without them; a run that reads counters must not be given those.
++  if (vgpu::exec::turbo_counters::skip_memory_counts()) h.str("no-memory-counts");
+   return h.done();
+ }
+ 
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index 2ec2770..7cfd0ab 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -58,6 +58,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ 
+ #include "vgpu/error.hpp"
+ #include "vgpu/exec/device_printf.hpp"
++#include "vgpu/exec/turbo_counters.hpp"
+ #include "vgpu/exec/f32x2.hpp"
+ #include "vgpu/exec/host_atomic.hpp"
+ #include "vgpu/exec/ldmatrix.hpp"
+@@ -818,6 +819,7 @@ class Runner {
+ 
+   exec::LaunchStats run();
+   void set_launches(Launches* dl) { dl_ = dl; }
++  void keep_memory_counts() { memskip_ = false; }   // a launch whose counters are read (patch 0066)
+   // kernel_poll_kinds and kernel_sees_block_order, from the kernel's statics once a launch has asked (round 15): each used to take the
+   // module's lock and look the kernel's name up in a map for every launch.
+   unsigned poll_kinds_kept() {
+@@ -1025,6 +1027,7 @@ class Runner {
+   exec::LaunchEnv env_;   // the launch's environment variables, read once at its start
+   bool fast_ = true;   // VGPU_FASTPATH, sampled at launch
+   bool kept_ = true;   // Module::launch_setup_kept(), sampled at launch
++  bool memskip_ = exec::turbo_counters::skip_memory_counts();   // turbo without a reader: no memory counters (patch 0066)
+   bool fastcount_ = exec::memcount::fast();   // VGPU_FASTCOUNT, sampled at launch (the tier asks it for every global access: the function-static answer is two loads through the GOT)
+   // The pre-decoded tier (src/sass/tier.hpp): on unless VGPU_TIER=0, with the fast paths and the SIMD kernels it is held to on and
+   // no per-instruction trace. tier_stats_: VGPU_TIER_STATS=1 counts what ran where.
+@@ -1681,6 +1684,7 @@ void Runner::init_block(Block& blk, uint64_t linear) {
+   blk.st.inst_by_opcode.clear();
+   const uint32_t nwarps = (block_threads_ + 31) / 32;
+   blk.st.warps = nwarps;
++  blk.st.skip_memory_counts = memskip_;
+   blk.warps.resize(nwarps);
+   const uint32_t nregs = std::max<uint32_t>(k_.regs + 8, 16);
+   // The uniform registers an instruction of this module can write: a 6-bit field (UR63 is URZ) before sm_100, and 8 bits (UR255)
+@@ -2971,6 +2975,7 @@ exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec:
+   {
+     Runner r(m, m.cubin.kernels[index], cfg, args, mem, profile);
+     r.set_launches(&dl);
++    if (fp4.reads_stats() || small.reads_stats() || fp4g.reads_stats()) r.keep_memory_counts();   // their checks read the counters (patch 0066)
+     stats = r.run();
+   }
+   fp4.check(stats);
+diff --git a/src/sass/exec_ops.inc b/src/sass/exec_ops.inc
+index 861c9a9..d488a90 100644
+--- a/src/sass/exec_ops.inc
++++ b/src/sass/exec_ops.inc
+@@ -3216,6 +3216,7 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
+ 
+ // A warp's shared-memory access of `n` lanes of `bytes` bytes, taking `passes` passes through the banks.
+ inline void count_shared(exec::LaunchStats& st, bool store, uint64_t n, uint32_t bytes, uint64_t passes) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   (store ? st.shared_stores : st.shared_loads) += n;
+   (store ? st.shared_bytes_written : st.shared_bytes_read) += n * bytes;
+   ++st.shared_requests;
+@@ -3226,6 +3227,7 @@ inline void count_shared(exec::LaunchStats& st, bool store, uint64_t n, uint32_t
+ 
+ // A warp's global access of `n` lanes of `bytes` bytes touching `distinct` sectors.
+ inline void count_global(exec::LaunchStats& st, bool store, uint64_t n, uint32_t bytes, uint64_t distinct) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   (store ? st.global_stores : st.global_loads) += n;
+   (store ? st.global_bytes_written : st.global_bytes_read) += n * bytes;
+   st.global_sectors += distinct;
+@@ -3239,6 +3241,7 @@ inline void count_global(exec::LaunchStats& st, bool store, uint64_t n, uint32_t
+ // sectors the lanes' addresses touch, and shared-memory bank conflicts.
+ void count_access(exec::LaunchStats& st, int space /* 0 global, 1 shared, 2 local */, bool store,
+                   const uint64_t* addr, Mask lanes, uint32_t bytes) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   const uint64_t n = popc(lanes);
+   if (!n) return;
+   switch (space) {
+@@ -3273,6 +3276,7 @@ exec::memcount::BankMemo& thread_bank_memo() {
+ }
+ 
+ void count_shared_access(exec::LaunchStats& st, bool store, const uint64_t* addr, Mask lanes, uint32_t bytes) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   const uint64_t n = popc(lanes);
+   if (!n) return;
+   exec::memcount::BankMemo* const memo = &thread_bank_memo();
+@@ -3282,6 +3286,7 @@ void count_shared_access(exec::LaunchStats& st, bool store, const uint64_t* addr
+ // count_shared_access for a warp given as 32-bit offsets (the tier's shared-memory handler): the same counts, without widening them.
+ // (`hint`: the instruction's own place to look first in the table, MOp::way; `fast`: VGPU_FASTCOUNT is not off.)
+ void count_shared_offsets(exec::LaunchStats& st, bool store, const uint32_t* offs, Mask lanes, uint32_t bytes, uint8_t* hint, bool fast) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   const uint64_t n = popc(lanes);
+   if (!n) return;
+   exec::memcount::BankMemo* const memo = &thread_bank_memo();
+@@ -3295,6 +3300,7 @@ void count_shared_offsets(exec::LaunchStats& st, bool store, const uint32_t* off
+ // byte's to the last's (memcount::run_sectors), so no address array is built; when that closed form does not apply
+ // (VGPU_FASTCOUNT=0, or a run that would wrap) the addresses are built and counted as count_access does.
+ void count_run(exec::LaunchStats& st, bool store, uint64_t g0, unsigned first, unsigned count, Mask ex, uint32_t bytes) {
++  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
+   uint64_t distinct;
+   if (!exec::memcount::run_sectors(g0, uint64_t{count} * bytes, distinct)) {
+     uint64_t addrs[32] = {};
+@@ -3311,6 +3317,7 @@ void count_run(exec::LaunchStats& st, bool store, uint64_t g0, unsigned first, u
+ // (Inlined into the tier's global-access handler: as a function of its own it saved and restored six registers for a dozen operations, and asked
+ // VGPU_FASTCOUNT through the GOT; the caller asks `fast` of the launch's own copy.)
+ [[gnu::always_inline]] inline bool count_global_progression(exec::LaunchStats& st, bool store, uint64_t a0, uint64_t stride, uint32_t bytes, bool fast) {
++  if (st.skip_memory_counts) return true;   // turbo, nothing reads them (patch 0066): counted, as far as the caller is concerned
+   uint64_t distinct;
+   if (!fast || !exec::memcount::detail::full_warp_progression_sectors(a0, stride, bytes, distinct)) return false;
+   count_global(st, store, 32, bytes, distinct);

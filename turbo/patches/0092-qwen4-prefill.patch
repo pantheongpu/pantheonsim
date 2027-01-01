@@ -1,0 +1,327 @@
+diff --git a/include/vgpu/host_gpu_r26_libs.hpp b/include/vgpu/host_gpu_r26_libs.hpp
+index 7de72ff..5909d8f 100644
+--- a/include/vgpu/host_gpu_r26_libs.hpp
++++ b/include/vgpu/host_gpu_r26_libs.hpp
+@@ -107,7 +107,7 @@ struct LibLt {
+ };
+ 
+ struct LibCall {
+-  enum Kind : int32_t { kGemm = 1, kLt = 2 };
++  enum Kind : int32_t { kGemm = 1, kLt = 2, kTrsm = 3 };   // (kTrsm: round 29 part B, patch 0092, host_gpu_r29_prefill4.hpp)
+   int32_t kind = 0;
+   int32_t math_mode = 0;   // the cuBLAS handle's (kGemm)
+   std::vector<LibGemm> gemms;   // kGemm: one hand-over for all (a grouped call is one entry per group)
+@@ -116,6 +116,7 @@ struct LibCall {
+   double work = 0;   // multiply-adds
+   int32_t path = 0;  // LibPath, for the measured card/host rule
+   int64_t rows = 1;  // the rule's row bucket (columns of the product)
++  const void* r29 = nullptr;   // kTrsm: the r29p4::R29Trsm (the shim's, for the call's length)
+ };
+ // The measured rule's paths (vgpu/host_gpu_rates.hpp's cells, a RateBook of their own): one per kind of call.
+ enum LibPath : int32_t { kLibGemv = 0, kLibWide = 1, kLibLt = 2, kLibBatched = 3, kLibF32Gemm = 4 };
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index 5da4965..aca74b6 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -1449,6 +1449,7 @@ VGPU_EXPORT cublasStatus_t cublasUint8gemmBias(cublasHandle_t h, cublasOperation
+ }
+ 
+ #include "cublas_r26_libs.inc"   // (round 26 part D, docs/card-libs-r26.md: the products on the card's own cuBLAS in turbo mode)
++#include "cublas_r29_prefill4.inc"   // (round 29 part B, patch 0092: the triangular solves on the card's cuBLAS, VGPU_HOST_GPU_PREFILL4)
+ 
+ VGPU_EXPORT cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta,
+                                           cublasOperation_t tb, int m, int n, int k,
+@@ -1748,6 +1749,8 @@ cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side, cublasFillM
+     return CUBLAS_STATUS_SUCCESS;
+   const auto pa = fetch<const T*>(Aarray, (size_t)batch);
+   const auto pb = fetch<T*>(Barray, (size_t)batch);
++  R26Try r29;   // (round 29 part B, patch 0092)
++  if (batch > 0 && r29p4_trsm<T>(r29, h, side, uplo, trans, diag, m, n, al, nullptr, lda, nullptr, ldb, &pa, &pb)) return CUBLAS_STATUS_SUCCESS;
+   for (int b = 0; b < batch; ++b) trsm_one<T>(side, uplo, trans, diag, m, n, al, pa[b], lda, pb[b], ldb);
+   return CUBLAS_STATUS_SUCCESS;
+ }
+@@ -1761,6 +1764,8 @@ cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t up
+   const T al = scalar(h, alpha);
+   if (deferred_to_graph(h, [=] { trsm_one<T>(side, uplo, trans, diag, m, n, al, A, lda, B, ldb); }))
+     return CUBLAS_STATUS_SUCCESS;
++  R26Try r29;   // (round 29 part B, patch 0092)
++  if (r29p4_trsm<T>(r29, h, side, uplo, trans, diag, m, n, al, A, lda, B, ldb)) return CUBLAS_STATUS_SUCCESS;
+   return trsm_one<T>(side, uplo, trans, diag, m, n, al, A, lda, B, ldb);
+ }
+ 
+diff --git a/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c b/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
+index 6f92326..620e1bd 100644
+--- a/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
++++ b/nvidia/tests/e2e/host_gpu_r28_libs2_stub_lib.c
+@@ -70,3 +70,50 @@ int cufftXtExec(int plan, void* in, void* out, int direction) {
+   return r ? 11 : 0;
+ }
+ int cufftDestroy(int plan) { (void)plan; return 0; }
++
++/* Round 29 part B (patch 0092, docs/qwen4prefill-r29.md): the triangular solves VGPU_HOST_GPU_PREFILL4 hands to the card's cuBLAS, side left only (side
++ * right answers CUBLAS_STATUS_NOT_SUPPORTED: the shim computes it), solved in double through the stand-in driver's copies. STUB_TRSM_MARK=1 adds 1000 to
++ * every solution, so a program's output shows that the stand-in's result reached it. */
++static int trsm_left(int uplo, int trans, int diag, int m, int n, double alpha, uint64_t a, int lda, uint64_t b, int ldb) {
++  float* A = (float*)malloc((size_t)lda * m * sizeof(float));
++  float* B = (float*)malloc((size_t)ldb * n * sizeof(float));
++  int r = !A || !B || g_dtoh(A, a, (size_t)lda * m * sizeof(float)) || g_dtoh(B, b, (size_t)ldb * n * sizeof(float));
++  const int mark = getenv("STUB_TRSM_MARK") && atoi(getenv("STUB_TRSM_MARK"));
++  for (int j = 0; !r && j < n; ++j) {
++    double x[64];
++    if (m > 64) { r = 1; break; }
++    const int lower_op = (uplo == 0) != (trans != 0);   /* op(A) is lower triangular (CUBLAS_FILL_MODE_LOWER = 0): forward */
++    for (int s = 0; s < m; ++s) {
++      const int i = lower_op ? s : m - 1 - s;
++      double v = alpha * B[(size_t)j * ldb + i];
++      for (int t = 0; t < s; ++t) {
++        const int k = lower_op ? t : m - 1 - t;
++        const double aik = trans ? A[(size_t)i * lda + k] : A[(size_t)k * lda + i];
++        v -= aik * x[k];
++      }
++      x[i] = diag ? v : v / (double)A[(size_t)i * lda + i];
++    }
++    for (int i = 0; i < m; ++i) B[(size_t)j * ldb + i] = (float)(x[i] + (mark ? 1000.0 : 0.0));
++  }
++  if (!r) r = g_htod(b, B, (size_t)ldb * n * sizeof(float));
++  free(A);
++  free(B);
++  return r ? 14 : 0;   /* (CUBLAS_STATUS_INTERNAL_ERROR) */
++}
++int cublasStrsm_v2(void* h, int side, int uplo, int trans, int diag, int m, int n, const float* alpha, const float* a, int lda, float* b, int ldb) {
++  (void)h;
++  if (side != 0) return 15;
++  if (driver()) return 14;
++  return trsm_left(uplo, trans, diag, m, n, *alpha, (uint64_t)(uintptr_t)a, lda, (uint64_t)(uintptr_t)b, ldb);
++}
++int cublasStrsmBatched(void* h, int side, int uplo, int trans, int diag, int m, int n, const float* alpha, const float* const* a, int lda, float* const* b, int ldb,
++                       int batch) {
++  (void)h;
++  if (side != 0) return 15;
++  if (driver() || batch <= 0 || batch > 1024) return 14;
++  uint64_t pa[1024], pb[1024];
++  if (g_dtoh(pa, (uint64_t)(uintptr_t)a, (size_t)batch * 8) || g_dtoh(pb, (uint64_t)(uintptr_t)b, (size_t)batch * 8)) return 14;
++  for (int i = 0; i < batch; ++i)
++    if (trsm_left(uplo, trans, diag, m, n, *alpha, pa[i], lda, pb[i], ldb)) return 14;
++  return 0;
++}
+diff --git a/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh b/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
+index 88f6b92..3fc93e0 100755
+--- a/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh
+@@ -94,5 +94,34 @@ line nosym | grep -q ' loaded=0 .* card=0 .*why=a cuFFT function is missing' ||
+ # 6.
+ run rule VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LIBS2=1 || { echo "FAIL: the run under the measured rule failed"; tail -5 "$work/rule.err"; fails=1; }
+ line rule | grep -Eq ' loaded=1 .* card=[12] ' || { echo "FAIL: the measured rule did not try the card first: $(line rule)"; fails=1; }
++# 7. (round 29 part B, patch 0092) cuBLAS triangular solves (host_gpu_r29_trsm.cu) under VGPU_HOST_GPU_PREFILL4: unset, nothing of it and the mode-off
++#    output; =1, the batched and the single side-left solves run in the stand-in cuBLAS (trsm_calls=2 entries=5), the side-right one it refuses
++#    (refused=1) and the shim computes, the output the mode-off output; with STUB_TRSM_MARK=1 the stand-in's results reach the program (marked=1).
++blas=("$shim"/libcublas.so.[0-9]*)
++if [[ ! -e ${blas[0]} ]]; then
++  echo "(step 7 skipped: no libcublas shim)"
++elif ! "$nvcc_bin" -std=c++17 -arch="sm_$cc" -cudart shared -w -Wno-deprecated-gpu-targets $(shim_sanitizer_nvcc_flags "$shim") "$e2e/host_gpu_r29_trsm.cu" -o "$work/trsm" -L"$shim" -lcublas; then
++  echo "FAIL: host_gpu_r29_trsm.cu does not compile"; fails=1
++else
++  trun() {   # <tag> [env...]
++    local tag=$1
++    shift
++    : > "$work/$tag.log"
++    env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_LOG="$work/$tag.log" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=0 STUB_KEEP_MEMORY=1 STUB_CARD_OK=1 \
++        VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" \
++        VGPU_HOST_GPU_MIN_THREADS=16384 VGPU_HOST_GPU_MIN_WORK=67108864 "$@" "$work/trsm" > "$work/$tag.out" 2> "$work/$tag.err"
++  }
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/trsm" > "$work/toff.out" 2> "$work/toff.err" || { echo "FAIL: the trsm run with the mode off failed"; tail -5 "$work/toff.err"; fails=1; }
++  grep -q 'status=0 marked=0' "$work/toff.out" || { echo "FAIL: the trsm mode-off output: $(cat "$work/toff.out")"; fails=1; }
++  tsame() { diff -q "$work/toff.out" "$work/$1.out" > /dev/null || { echo "FAIL: $2 changes the trsm output: $(cat "$work/$1.out")"; fails=1; }; }
++  trun tunset VGPU_HOST_GPU=turbo || { echo "FAIL: the trsm turbo run with PREFILL4 unset failed"; tail -5 "$work/tunset.err"; fails=1; }
++  tsame tunset "turbo with VGPU_HOST_GPU_PREFILL4 unset"
++  ! grep -q '^host_gpu_prefill4' "$work/tunset.err" || { echo "FAIL: a host_gpu_prefill4 line with the switch unset"; fails=1; }
++  trun ton VGPU_HOST_GPU=turbo VGPU_HOST_GPU_PREFILL4=1 || { echo "FAIL: the trsm run with PREFILL4=1 failed"; tail -5 "$work/ton.err"; fails=1; }
++  tsame ton "VGPU_HOST_GPU_PREFILL4=1"
++  grep -q '^host_gpu_prefill4: on=1 trsm_calls=2 entries=5 refused=1 ' "$work/ton.err" || { echo "FAIL: PREFILL4=1: $(grep -m1 '^host_gpu_prefill4' "$work/ton.err")"; fails=1; }
++  trun tmark VGPU_HOST_GPU=turbo VGPU_HOST_GPU_PREFILL4=1 STUB_TRSM_MARK=1 || { echo "FAIL: the trsm run with the stand-in's mark failed"; fails=1; }
++  grep -q 'status=0 marked=1' "$work/tmark.out" || { echo "FAIL: the stand-in's trsm results did not reach the program: $(cat "$work/tmark.out")"; fails=1; }
++fi
+ (( fails == 0 )) && { echo "PASS: library calls on the stand-in card library: $(line force | cut -d' ' -f2-10)"; exit 0; }
+ exit 1
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index c8c73e0..c1ab7b2 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1168,6 +1168,26 @@ if [[ "$cc" == 86 ]]; then
+   PROG=trap run ca_aoff assert2ok VGPU_HOST_GPU=turbo STUB_CARD_OK=1 VGPU_HOST_GPU_CALLABS=1 VGPU_HOST_GPU_TURBO_OFF=assert || { echo "FAIL: the CALLABS run with assert off failed"; fails=1; }
+   ! grep -q '^cuLaunchKernel$' "$work/ca_aoff.log" || { echo "FAIL: VGPU_HOST_GPU_TURBO_OFF=assert did not keep the two-assert kernel in the simulator under CALLABS: $(calls ca_aoff)"; fails=1; }
+ fi
++# 59c. (round 29 part B, patch 0092, vgpu/host_gpu_r29_verify.hpp) VGPU_HOST_GPU_VERIFY_NARROW: a verify run that copies back and compares only the launch's own
++# allocations, the others keeping their card copy through the simulator's run (the gate makes what it writes there its own). Against a stand-in card that
++# computes nothing: the output is the mode-off output, the card's empty results are still reported outside tolerance (mufu), the contended atomics of hist
++# lose no update (five runs), and `check` (the full compare after the narrow one) finds no chunk the rule missed.
++run nv_mufu mufu VGPU_QUIET=1 VGPU_HOST_GPU=turbo VGPU_HOST_GPU_VERIFY=1 VGPU_HOST_GPU_VERIFY_NARROW=1 STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the narrow verify run of mufu failed"; tail -5 "$work/nv_mufu.err"; fails=1; }
++diff -q "$work/off_mufu.out" "$work/nv_mufu.out" > /dev/null || { echo "FAIL: narrow verify changes the output of mufu"; fails=1; }
++line="$(grep '^host_gpu_turbo:' "$work/nv_mufu.err" | tail -1)"
++wo="$(field words_outside)"; ko="$(field kernels_outside)"; lc="$(field launches_card)"
++(( ${lc:-0} == 4 && ${wo:-0} > 0 && ${ko:-0} == 1 )) || { echo "FAIL: narrow verify did not report the empty card's results: $line"; fails=1; }
++grep -Eq '^host_gpu_verify_narrow: on=1 check=0 launches=4 ' "$work/nv_mufu.err" || { echo "FAIL: narrow verify's summary: $(grep host_gpu_verify_narrow "$work/nv_mufu.err")"; fails=1; }
++for prog in mufu big hist; do
++  [[ -f "$work/off_$prog.out" ]] || env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" $prog > "$work/off_$prog.out" 2> /dev/null
++  run "nvc_$prog" $prog VGPU_HOST_GPU=turbo VGPU_HOST_GPU_VERIFY=1 VGPU_HOST_GPU_VERIFY_NARROW=check STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the narrow check run of $prog failed"; tail -5 "$work/nvc_$prog.err"; fails=1; }
++  diff -q "$work/off_$prog.out" "$work/nvc_$prog.out" > /dev/null || { echo "FAIL: narrow verify (check) changes the output of $prog"; fails=1; }
++  grep -Eq '^host_gpu_verify_narrow: on=1 check=1 launches=[1-9][0-9]* .* missed=0 ' "$work/nvc_$prog.err" || { echo "FAIL: narrow verify missed a chunk of $prog or did not run: $(grep host_gpu_verify_narrow "$work/nvc_$prog.err")"; fails=1; }
++done
++for i in 1 2 3 4 5; do
++  run nv_hist hist VGPU_HOST_GPU=turbo VGPU_HOST_GPU_VERIFY=1 VGPU_HOST_GPU_VERIFY_NARROW=1 STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the narrow verify run of hist failed"; fails=1; }
++  diff -q "$work/off_hist.out" "$work/nv_hist.out" > /dev/null || { echo "FAIL: narrow verify changes the sums of an integer reduction (run $i): the simulator lost updates"; fails=1; break; }
++done
+ # 58. (#660, #662) what a kernel kept in the simulator costs the mode: 50 kernels of one launch each and a looping kernel stay in the simulator and say so. These pin the size rules, which
+ # turbo mode asks with VGPU_HOST_GPU_FIT=0 (the default FIT=1 would send every one of them to the card).
+ for arg in kernels repeat; do
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 789b355..39ca078 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -66,6 +66,8 @@ extern char** environ;
+ #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
+ #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
+ #include "vgpu/host_gpu_r28_callabs.hpp"   // (round 28 part AC, patch 0085)
++#include "vgpu/host_gpu_r29_verify.hpp"   // (round 29 part B, patch 0092)
++#include "vgpu/host_gpu_r29_prefill4.hpp"   // (round 29 part B, patch 0092)
+ #include "vgpu/host_gpu_r28_passthru_graph.hpp"   // (round 28 part U, patch 0077: pass-through, copy nodes in card graphs)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+@@ -999,6 +1001,8 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
+ #include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
++#include "host_gpu_r29_verify_members.inc"  // (round 29 part B, patch 0092, docs/qwen4prefill-r29.md)
++#include "host_gpu_r29_prefill4_members.inc"  // (round 29 part B, patch 0092)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2301,6 +2305,8 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28pf_summary();   // (round 28 part AA)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
+     if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
++    if (turbo) im->r29v_summary();   // (round 29 part B)
++    if (turbo) im->r29p4_summary();   // (round 29 part B)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+@@ -2701,6 +2707,7 @@ void Runtime::before_simulated(MemoryManager& mem) {
+     impl_->verify_card_ran = false;
+     for (auto& [b, a] : impl_->res) {
+       if (a.slot->load(std::memory_order_relaxed) == 0) continue;
++      if (impl_->r29v_keeps(a) && a.r.count(Where::Card) == 0) continue;   // (patch 0092: not the launch's: the card's copy is still the simulator's bytes)
+       a.r = Residency(a.r.chunks());
+       impl_->update_slot(a);
+     }
+@@ -2777,6 +2784,16 @@ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& c
+     // docs/perf-design/10-host-gpu-hooks.md section 8). This is an exclusive section of the gate's lock (held since the top of this function).
+     if (impl_->resident && impl_->gate_mem == mem)
+       keep_verified_chunks(impl_->res, *impl_->gate_mem, p.ranges, impl_->verify_equal, [&](Tracked& a) { impl_->update_slot(a); });
++    impl_->r29v_after(   // (patch 0092: what the simulator wrote outside the launch's own allocations, compared after its run)
++        *mem,
++        [&](uint64_t addr, uint64_t n) {
++          if (turbo) rep.words += tol_word_count(addr, n);
++        },
++        [&](uint64_t addr, const uint8_t* card, const uint8_t* sim, uint64_t n) {
++          same = false;
++          ++bad_chunks;
++          if (turbo) compare_words(card, sim, addr, n, impl_->tol, rep);
++        });
+     Stats& st = impl_->stats;
+     ++(p.in_exact_set ? (same ? st.same_exact_set : st.differ_exact_set) : (same ? st.same_other : st.differ_other));
+     if (turbo) {
+@@ -3749,6 +3766,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   } card_time{im.stats, t0};
+   bool launch_recorded = false, deferred_map = false;
+   uint64_t launch_written = 0;
++  im.r29v_begin(args, mem);   // (round 29 part B, patch 0092: a verify run with VGPU_HOST_GPU_VERIFY_NARROW, the launch's own allocations)
+   if (im.resident) {   // the kernel may have written any live chunk: every one is the card's now ...
+     // ... unless its module records its stores (round 17): then the chunks the write map names are the card's, and the others are as they were (on both sides).
+     if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.recorded && !im.verify && !queue && !im.r28passthru_live()) {
+@@ -3778,7 +3796,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       if (!steady || !im.steady_now(nullptr))   // (round 26 part C: unchanged since the last launch, every chunk the card's already)
+       for (auto& [b, a] : im.res) {
+         const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+-        if (!launch_recorded) a.r.card_launched();
++        if (!launch_recorded && !im.r29v_keeps(a)) a.r.card_launched();   // (patch 0092: a narrow verify run leaves the others as they were)
+         im.update_slot(a);
+         if (!was) newly.push_back(a.base);
+       }
+@@ -3798,10 +3816,11 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     im.pending.active = true;
+     im.pending.in_exact_set = in_exact_set;
+     im.pending.kernel = fn.name;
+-    im.pending.ranges = ranges;
+-    im.pending.card.resize(ranges.size());
+-    for (size_t i = 0; i < ranges.size(); ++i) {
+-      const auto [rb, rs] = ranges[i];
++    const std::vector<std::pair<uint64_t, uint64_t>>& vranges = im.r29v_active ? im.r29v_pick(ranges) : ranges;   // (patch 0092: the launch's own allocations)
++    im.pending.ranges = vranges;
++    im.pending.card.resize(vranges.size());
++    for (size_t i = 0; i < vranges.size(); ++i) {
++      const auto [rb, rs] = vranges[i];
+       std::vector<uint8_t>& to = im.pending.card[i];
+       to.resize(rs);   // (the buffer of the last launch's range i: no new memory when the ranges did not grow)
+       for (uint64_t at = 0; at < rs; at += (32ull << 20))
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index a422df1..7c9b491 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -9,7 +9,7 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   std::lock_guard<GateLock> lock(im.mu);
+   im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+-  if (c.work < im.libs.min_work && !im.r28torchk_small(mem)) {   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
++  if (c.work < im.libs.min_work && c.kind != LibCall::kTrsm && !im.r28torchk_small(mem)) {   // (kTrsm, round 29 part B: its operands are on the card already)   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
+     ++im.lks.small;
+     return -1;
+   }
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 66e33b4..cfeaff7 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -153,6 +153,7 @@
+     sym(hbl, "cublasCreate_v2", lf.create); sym(hbl, "cublasSetMathMode", lf.set_math); sym(hbl, "cublasSetPointerMode_v2", lf.set_pointer);
+     sym(hbl, "cublasSetWorkspace_v2", lf.set_ws); sym(hbl, "cublasGemmEx", lf.gemm); sym(hbl, "cublasGemmStridedBatchedEx", lf.gemm_strided);
+     sym(hbl, "cublasGemmBatchedEx", lf.gemm_batched); sym(api.lib, "cuMemFree_v2", lf.mem_free);
++    r29p4_syms(hbl);   // (round 29 part B, patch 0092: the triangular solves, VGPU_HOST_GPU_PREFILL4)
+     sym(hlt, "cublasLtCreate", lf.lt_create); sym(hlt, "cublasLtMatmulDescCreate", lf.desc_create); sym(hlt, "cublasLtMatmulDescSetAttribute", lf.desc_set);
+     sym(hlt, "cublasLtMatmulDescDestroy", lf.desc_destroy); sym(hlt, "cublasLtMatrixLayoutCreate", lf.layout_create);
+     sym(hlt, "cublasLtMatrixLayoutSetAttribute", lf.layout_set); sym(hlt, "cublasLtMatrixLayoutDestroy", lf.layout_destroy);
+@@ -216,6 +217,7 @@
+ 
+   // Runs the call's library work on the card (context current, operands there). 0: done.
+   int lib_run(const LibCall& c) {
++    if (c.kind == LibCall::kTrsm) return r29p4_run(c);   // (round 29 part B, patch 0092)
+     if (c.kind == LibCall::kGemm) {
+       if (c.math_mode != lib_math) {
+         if (int r = lf.set_math(lib_blas, c.math_mode)) return r;
+@@ -488,7 +490,7 @@
+     }
+     // (round 28 part V, VGPU_HOST_GPU_ROUTE2: a cell's route is fixed after a fixed number of calls, and comes from the route table in later runs; -1: the rule)
+     // (round 28 part X, VGPU_HOST_GPU_TORCHK: when it skips the rule the card takes the call, and ROUTE2 neither fixes nor notes it: as libs.force)
+-    const bool r28_norule = libs.force || libs.verify || r28torchk_no_rule(mem);
++    const bool r28_norule = libs.force || libs.verify || c.kind == LibCall::kTrsm || r28torchk_no_rule(mem);   // (kTrsm: round 29 part B, patch 0092)
+     const int r28_fix = r28_norule ? -1 : r28route2_lib_pick(c);
+     const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !r28_norule &&
+                                            lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card &&
+@@ -504,7 +506,9 @@
+     const bool lib_slow_on_host = lib_waits_for_start(c, libs.host_ceiling, libs.host_ceiling_fp8);
+     // (round 28 part V: with a record of VGPU_HOST_GPU_ROUTE2 the calls that go around the starting driver are the record's count, the same calls in
+     // every run: r28route2_lib_divert; without one, the calls that find it still starting, as before)
+-    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !libs.force && !lib_slow_on_host) {   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
++    // (kTrsm, round 29 fold: a triangular solve waits for the starting driver as force and verify do; around it, a short program's solves all went to
++    // the host before the libraries were loaded, and stand-in step 7 of run_host_gpu_r28_libs2_stub.sh saw trsm_calls=0 syms=0000 on a slower start)
++    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !libs.force && c.kind != LibCall::kTrsm && !lib_slow_on_host) {   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
+       if (!start_ready) begin_start();
+       bool up = start_ready;
+       if (!up) {
+@@ -632,7 +636,7 @@
+     lapse_written();
+     stats.pulled_bytes += static_cast<uint64_t>(pull);
+     const double all_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+-    if (!lib_seen.insert(lib_shape(c)).second) lib_rates.note_card(static_cast<RatePath>(c.path), c.rows, c.work, kernel_s);
++    if (c.kind != LibCall::kTrsm && !lib_seen.insert(lib_shape(c)).second) lib_rates.note_card(static_cast<RatePath>(c.path), c.rows, c.work, kernel_s);
+     lib_rates.move_note(static_cast<double>(pushed), std::chrono::duration<double>(k0 - t0).count());
+     lks.kernel_s += kernel_s;
+     lks.s += all_s;

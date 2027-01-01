@@ -1,0 +1,89 @@
+diff --git a/nvidia/tests/e2e/host_gpu_fit.cu b/nvidia/tests/e2e/host_gpu_fit.cu
+--- a/nvidia/tests/e2e/host_gpu_fit.cu
++++ b/nvidia/tests/e2e/host_gpu_fit.cu
+@@ -6,6 +6,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <ctime>
+ #include <cuda_runtime.h>
+ 
+ __global__ void tiny(int* p, int n) {
+@@ -126,6 +127,17 @@
+ #endif
+     if (!std::strcmp(mode, "tiny") && std::getenv("FIT_RED")) fred<<<1, 32>>>(reinterpret_cast<float*>(d) + 4096);   // (a launch in the module with the reduction)
+     for (int i = 0; i < 3; ++i) tiny<<<1, 32>>>(d, 32);
++#ifndef FIT_NO_ATOM
++  } else if (!std::strcmp(mode, "coldpair")) {   // (round 34 part B) tiny, a pause for its compile, tiny, then the atomic's kernel (a second compile) and tiny again
++    tiny<<<1, 32>>>(d, 32);
++    const char* ms = std::getenv("FIT_PAUSE_MS");
++    const long pause = ms ? std::atol(ms) : 600;
++    const timespec t = {pause / 1000, (pause % 1000) * 1000000L};
++    nanosleep(&t, nullptr);
++    tiny<<<1, 32>>>(d, 32);
++    fatom<<<1, 32>>>(reinterpret_cast<float*>(d) + 4096);
++    for (int i = 0; i < 2; ++i) tiny<<<1, 32>>>(d, 32);
++#endif
+   } else if (!std::strcmp(mode, "wide")) {
+     wide<<<2, 1024>>>(d, 2048);
+   } else if (!std::strcmp(mode, "shared")) {
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -10,12 +10,17 @@
+ #include <pthread.h>
+ 
+ typedef unsigned long long u64;
++/* (round 34 part B, docs/coldlock-r34.md) while a PTX text is being "compiled" (the STUB_PTX_LOAD_MS sleep of cuModuleLoadData), every call another
++ * thread makes is also logged as "during_ptx_load <name>": which card calls run beside a compile on patch 0075's worker. */
++static int g_ptx_busy;
++static pthread_t g_ptx_thread;
+ static void note(const char* name) {
+   const char* f = getenv("STUB_LOG");
+   if (!f) return;
+   FILE* o = fopen(f, "a");
+   if (!o) return;
+   fprintf(o, "%s\n", name);
++  if (__atomic_load_n(&g_ptx_busy, __ATOMIC_ACQUIRE) && !pthread_equal(pthread_self(), g_ptx_thread)) fprintf(o, "during_ptx_load %s\n", name);
+   fclose(o);
+ }
+ static int env_int(const char* n, int d) { const char* v = getenv(n); return v && *v ? atoi(v) : d; }
+@@ -345,7 +350,13 @@
+       snprintf(line, sizeof line, "ptx_entries %d", n);
+       note(line);
+       const int ms = env_int("STUB_PTX_LOAD_MS", 0);
+-      if (ms > 0) { struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&t, 0); }
++      if (ms > 0) {
++        g_ptx_thread = pthread_self();
++        __atomic_store_n(&g_ptx_busy, 1, __ATOMIC_RELEASE);
++        struct timespec t = {ms / 1000, (long)(ms % 1000) * 1000000L};
++        nanosleep(&t, 0);
++        __atomic_store_n(&g_ptx_busy, 0, __ATOMIC_RELEASE);
++      }
+       note("ptx_loaded");
+     }
+     g_img = 0;
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1608,5 +1608,20 @@
+ wl_line wl_dflt | grep -Eq '^host_gpu_wload: direct_on=1 par_on=1 threads=[0-9]+ direct=2 ' || { echo "FAIL: step 104b: WLOAD not on with ALL under the defaults: $(wl_line wl_dflt)"; fails=1; }
+ run wl_dflt0 wload "${wl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_WLOAD=0 || { echo "FAIL: step 104b, wload with WLOAD=0 failed"; tail -5 "$work/wl_dflt0.err"; fails=1; }
+ ! grep -q '^host_gpu_wload:' "$work/wl_dflt0.err" || { echo "FAIL: step 104b: a host_gpu_wload line with VGPU_HOST_GPU_WLOAD=0"; fails=1; }
++# 129. (round 34 part B, patch 0129, docs/coldlock-r34.md) patch 0075's COLD worker gives the driver a kernel's PTX without the runtime's lock `mu`.
++#      With the default wait (VGPU_HOST_GPU_COLD_WAIT=1) the launch that asked for the compile waits for it inside try_launch, with mu held, so no card
++#      call of the program runs beside a compile: `coldpair` (tiny, a pause, tiny, the atomic's kernel: a second compile, tiny twice) under the 0090
++#      defaults, the stand-in's compile 400 ms, has two compiles, both waited for, and no call logged as "during_ptx_load". With COLD_WAIT=0
++#      COLD_HOLD=0 (the overlap 0075 allows when asked; =auto waits here, as the card holds the program's memory) the second compile runs while tiny,
++#      compiled in the pause, goes on to the card: the stand-in logs it, which shows the check sees an overlap when there is one.
++if [[ -x "$work/fit75p" ]]; then
++  cl=(STUB_SM=86 VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_ROUTE_DIR=off STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_PTX_LOAD_MS=400)
++  clline() { sed -n "s/^host_gpu_cold:.* $2=\([0-9a-z.-]*\).*/\1/p" "$work/$1.err" | tail -1; }
++  PROG=fit75p run cl_dflt coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 FIT_PAUSE_MS=0 || { echo "FAIL: step 129, coldpair under the defaults failed"; tail -5 "$work/cl_dflt.err"; fails=1; }
++  [[ "$(clline cl_dflt on)" == 1 && "$(clline cl_dflt compiles)" == 2 && "$(clline cl_dflt waited_launches)" == 2 && "$(clline cl_dflt kept_launches)" == 0 ]] || { echo "FAIL: step 129: the defaults did not compile and wait twice: $(grep '^host_gpu_cold:' "$work/cl_dflt.err")"; fails=1; }
++  ! grep -q '^during_ptx_load ' "$work/cl_dflt.log" || { echo "FAIL: step 129: a card call ran beside a compile under the defaults: $(grep '^during_ptx_load ' "$work/cl_dflt.log" | sort | uniq -c | tr -s ' ' | tr '\n' ';')"; fails=1; }
++  PROG=fit75p run cl_w0 coldpair "${cl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_COLD_WAIT=0 VGPU_HOST_GPU_COLD_HOLD=0 FIT_PAUSE_MS=900 || { echo "FAIL: step 129, coldpair with COLD_WAIT=0 failed"; tail -5 "$work/cl_w0.err"; fails=1; }
++  grep -q '^during_ptx_load cuLaunchKernel$' "$work/cl_w0.log" || { echo "FAIL: step 129: with COLD_WAIT=0 COLD_HOLD=0 no launch was seen beside the second compile: $(calls cl_w0)"; fails=1; }
++fi
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1

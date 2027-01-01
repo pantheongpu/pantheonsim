@@ -1,0 +1,12 @@
+tf32  class 0: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0034 s = 58.7 M mma/s
+tf32  class 1: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0033 s = 60.4 M mma/s
+tf32  class 2: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0033 s = 61.3 M mma/s
+tf32  class 3: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0033 s = 60.7 M mma/s
+tf32  class 4: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0040 s = 49.6 M mma/s
+tf32  class 5: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k8) in 0.0036 s = 55.1 M mma/s
+f16   class 0: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0056 s = 35.8 M mma/s
+f16   class 1: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0058 s = 34.5 M mma/s
+f16   class 2: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0055 s = 36.3 M mma/s
+f16   class 3: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0056 s = 35.4 M mma/s
+f16   class 4: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0063 s = 31.8 M mma/s
+f16   class 5: 200000 of 200000 mma (25600000 outputs) byte-identical; mismatching cases 0 first [] | emulated 200000 mma (m16n8k16) in 0.0055 s = 36.4 M mma/s

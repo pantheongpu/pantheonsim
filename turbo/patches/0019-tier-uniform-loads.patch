@@ -1,0 +1,338 @@
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index f4d8f4f..4eea910 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -2818,7 +2818,7 @@ const tier::Program* Code::tier_program() const {
+         prog->max_reg = std::max(prog->max_reg, op.maxreg);
+       }
+       op.cont = op.fn && !op.straight &&
+-                (op.form == tier::Form::S2r || op.form == tier::Form::Uldc || op.form == tier::Form::Umov || op.form == tier::Form::Usel ||
++                (op.form == tier::Form::S2r || op.form == tier::Form::Uldc || op.form == tier::Form::Ldcu || op.form == tier::Form::Iadd64 || op.form == tier::Form::S2ur || op.form == tier::Form::Umov || op.form == tier::Form::Usel ||
+                  op.form == tier::Form::Plop3 || op.form == tier::Form::Sel);
+     }
+     prog->const_index.clear();
+diff --git a/src/sass/tier.cpp b/src/sass/tier.cpp
+index 4f8e9cc..13065da 100644
+--- a/src/sass/tier.cpp
++++ b/src/sass/tier.cpp
+@@ -277,7 +277,7 @@ const char* form_name(Form f) {
+                                       "stl",   "lop3",  "lea",    "shf",    "isetp", "fsetp",  "fsel",     "ffma",
+                                       "fadd",  "fmul",  "dop",    "bra",   "bssy",  "nop",    "plop3", "s2r",   "cs2r", "sel",   "prmt",  "imnmx",
+                                       "fmnmx", "mufu",  "f2i",   "i2f",    "f2fp",  "dsetp", "hop2",    "unary", "iabs", "ldc",
+-                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp", "movm"};
++                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp", "movm", "ldcu", "iadd64", "isetp64", "mov64", "s2ur"};
+   const unsigned i = static_cast<unsigned>(f);
+   return i < sizeof names / sizeof names[0] ? names[i] : "?";
+ }
+@@ -362,6 +362,11 @@ const FormImpl& form_impl(Form f) {
+       {Impl::Kernel, "f2f_widen, f2f_narrow, i2d (the kernels Runner::fast_float calls; a directed rounding mode is the host's around f2f_narrow)"},
+       {Impl::Interp, "F2F, I2F and MUFU.RCP64H/RSQ64H that cvt64 and the f32 forms leave: fast_float, then exec_float (Interp)"},
+       {Impl::Own, "MOVM.16.MT88: a transpose of an 8x8 matrix of 16-bit elements across the lanes, no number format"},
++      {Impl::Own, "LDCU: uniform datapath, a constant-bank word (or a narrow field, or two or four words) at a uniform register + offset (Runner::cbank32)"},
++      {Impl::Own, "IADD.64: 64-bit integer sum with carries, no format"},
++      {Impl::Own, "ISETP.S64 / .U64: 64-bit integer comparison"},
++      {Impl::Own, "MOV.64: a copy of a pair of rows"},
++      {Impl::Own, "S2UR: uniform datapath, a special register of the first executing lane"},
+   };
+   static_assert(sizeof table / sizeof table[0] == static_cast<size_t>(Form::Count_), "form_impl: one entry per Form");
+   const unsigned i = static_cast<unsigned>(f);
+@@ -482,6 +487,7 @@ bool pure_register_form(Form f) {
+     case Form::Imnmx: case Form::Fmnmx: case Form::Mufu: case Form::F2i: case Form::I2f: case Form::F2fp: case Form::Dsetp:
+     case Form::Hop2: case Form::Unary: case Form::Iabs: case Form::Umov: case Form::Uldc: case Form::Uiadd3: case Form::Uimad:
+     case Form::Uisetp: case Form::Ulea: case Form::Ulop3: case Form::Ushf: case Form::Uunary: case Form::Usel:
++    case Form::Ldcu: case Form::Iadd64: case Form::Isetp64: case Form::Mov64:
+       return true;
+     default:
+       return false;
+@@ -905,6 +911,24 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+       accept(Form::S2r);
+       return;
+     }
++    case Op::S2UR: {   // S2UR (not CS2UR, whose 64-bit form is the interpreter's): a special register into a uniform register
++      if (ins.mnemonic != "S2UR" || ins.dst.empty() || ins.dst[0].kind != Kind::UReg || (ins.f[0] >= 0x64 && ins.f[0] <= 0x73)) return;
++      m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
++      m.a = ins.f[0];
++      accept(Form::S2ur);
++      return;
++    }
++    case Op::VIMNMX: {   // the plain 32-bit form is IMNMX: the predicate chooses the minimum (not .S16x2, not .RELU, no modifier on b)
++      if (ins.mnemonic != "VIMNMX" || ins.guard_uniform || ins.f[1] || ins.f[2] || ins.src.size() < 3 || ins.dst.empty() || ins.dst[0].kind != Kind::Reg) return;
++      if (!plain_kind(ins.src[0]) || !plain_kind(ins.src[1]) || ins.src[1].neg || ins.src[1].bnot) return;
++      if (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred) return;
++      if (!src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) || !src32(b, ins.src[1], Dom::Plain, m.s[1], maxreg)) return;
++      m.p = pred_src(ins.src[2]);
++      m.c = ins.f[0] ? 1 : 0;   // signed
++      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
++      accept(Form::Imnmx);
++      return;
++    }
+     case Op::CS2R: {   // a special register (not a performance-monitor counter: refused), or SRZ (0), into a register or a pair
+       if (ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || (ins.f[0] >= 0x64 && ins.f[0] <= 0x73)) return;
+       const bool pair = ins.dst[0].width == 2;
+@@ -922,6 +946,20 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+   switch (ins.op) {
+     case Op::ISETP: {
+       const unsigned cmp = ins.f[0];
++      if (ins.f[4]) {   // sm_100 and later: a 64-bit compare (S64 or U64) of two register pairs, values, constants or uniform pairs
++        if (ins.dst.size() < 2 || !pred_dst(ins.dst[0]) || !pred_dst(ins.dst[1]) || ins.src.size() < 3 || cmp < 1 || cmp > 6 || ins.f[3]) return;
++        if (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred) return;
++        for (int i = 0; i < 2; ++i)
++          if (!src64i(b, ins.src[i], 0, m.s[i], maxreg)) return;
++        m.p = pred_src(ins.src[2]);
++        m.a = cmp;
++        m.b = ins.f[2];
++        m.c = ins.f[1] ? 1 : 0;   // signed
++        m.dst = static_cast<uint16_t>(ins.dst[0].reg);
++        m.dst2 = static_cast<uint16_t>(ins.dst[1].reg);
++        accept(Form::Isetp64);
++        return;
++      }
+       if (ins.f[4] || ins.dst.size() < 2 || !pred_dst(ins.dst[0]) || !pred_dst(ins.dst[1]) || ins.src.size() < 3)
+         return;
+       if (cmp < 1 || cmp > 6) return;   // false and true: the interpreter's loop
+@@ -976,7 +1014,37 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+       accept(Form::Umov);
+       return;
+     }
++    case Op::IADD: {   // the 64-bit form: a + b (each complemented, or negated as its complement plus one), + the carry in, into a pair, and the carry out
++      if (!ins.f[0] || ins.guard_uniform || ins.src.size() < 2 || ins.dst.empty() || ins.dst.size() > 2) return;
++      const bool x = ins.f[1];
++      if (x && (ins.src.size() < 3 || (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred))) return;
++      if (ins.dst.size() == 2 && !pred_dst(ins.dst[1])) return;
++      if (ins.dst[0].kind != Kind::Reg) return;
++      unsigned aux = x ? 1u : 0u;
++      for (int i = 0; i < 2; ++i) {   // (the modifiers are applied when the instruction runs: a folded -x would lose the carry's meaning)
++        if (!src64i(b, ins.src[i], 0, m.s[i], maxreg)) return;
++        aux |= (ins.src[i].neg ? 2u : 0u) << (2 * i) | (ins.src[i].bnot ? 4u : 0u) << (2 * i);
++      }
++      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
++      if (ins.dst[0].reg != kRZ) maxreg = std::max<uint16_t>(maxreg, static_cast<uint16_t>(ins.dst[0].reg + (ins.dst[0].reg + 1 == kRZ ? 1 : 2)));
++      if (x) m.p = pred_src(ins.src[2]);
++      m.dst2 = ins.dst.size() == 2 ? static_cast<uint16_t>(ins.dst[1].reg) : kNoReg;
++      m.aux = static_cast<uint8_t>(aux);
++      accept(Form::Iadd64);
++      return;
++    }
+     case Op::ULDC: {   // the plain forms: a word, a narrow field of one, or two words, of a constant bank
++      if (ins.f[1] == 2) {   // LDCU: c[bank][URa + offset] into one to four URs (exec_int's indexed form, which does not wrap in the bank)
++        if (ins.dst[0].kind != Kind::UReg || ins.src.empty() || ins.f[0] > 6 || ins.f[0] == 7) return;
++        m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
++        m.dst2 = ins.src[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.src[0].reg);   // the index register (URZ: none)
++        m.a = ins.f[2];   // the bank
++        m.imm = ins.src[0].imm;
++        m.b = ins.f[0];   // the size
++        m.c = b.urz();
++        accept(Form::Ldcu);
++        return;
++      }
+       if (ins.f[1] || ins.dst[0].kind != Kind::UReg || ins.src.empty() || ins.src[0].kind != Kind::CBank) return;
+       const unsigned size = ins.f[0];
+       m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
+@@ -1154,6 +1222,12 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+ 
+   switch (ins.op) {
+     case Op::MOV: {
++      if (ins.mnemonic == "MOV" && ins.f[1] && ins.src.size() == 1 && ins.dst[0].kind == Kind::Reg) {   // MOV.64 (sm_120)
++        if (!src64i(b, ins.src[0], 0, m.s[0], maxreg) || !reg_dst(ins.dst[0], m.dst, maxreg)) return;
++        if (ins.dst[0].reg != kRZ) maxreg = std::max<uint16_t>(maxreg, static_cast<uint16_t>(ins.dst[0].reg + (ins.dst[0].reg + 1 == kRZ ? 1 : 2)));
++        accept(Form::Mov64);
++        return;
++      }
+       if (ins.mnemonic != "MOV" || ins.f[1] || ins.f[0] != 0xf || ins.src.empty() || !plain_kind(ins.src[0])) return;
+       if (!src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) || !reg_dst(ins.dst[0], m.dst, maxreg)) return;
+       accept(Form::Mov);
+diff --git a/src/sass/tier.hpp b/src/sass/tier.hpp
+index 630a42e..2f79201 100644
+--- a/src/sass/tier.hpp
++++ b/src/sass/tier.hpp
+@@ -141,6 +141,12 @@ enum class Form : uint8_t {
+   Cvt64,     // F2F between f32 and f64, I2F from a 32-bit integer to f64: the SIMD kernels of fast_float (a pair of rows on one side)
+   FltInterp, // F2F, I2F and MUFU.RCP64H/RSQ64H that Cvt64 and the f32 forms leave: fast_float, then exec_float, as the interpreter runs them
+   Movm,      // MOVM.16.MT88 (movmatrix): ends a run, has a handler (the 4-bit M832 form is the interpreter's)
++  Ldcu,      // LDCU (sm_100 and later): a constant-bank word, narrow field, two words or four, at a uniform register + offset, into UR(s); like Uldc it only
++             // reads the warp's uniform registers and writes its own, so the loop goes on past it
++  Iadd64,    // IADD.64 (sm_100 and later): a 64-bit sum of two sources, with .X and a carry out; not a straight op (class Misc), so the loop goes on past it
++  Isetp64,   // ISETP.<cmp>.S64 / .U64: a 64-bit compare into two predicates
++  Mov64,     // MOV.64 (sm_120): a register pair from a pair, a uniform pair, a constant or a 64-bit value
++  S2ur,      // S2UR: a special register, the lowest executing lane's, into a uniform register; not a straight op, so the loop goes on past it
+   Count_,
+ };
+ const char* form_name(Form f);
+diff --git a/src/sass/tier_ops.inc b/src/sass/tier_ops.inc
+index 0438c4d..2bcaf3b 100644
+--- a/src/sass/tier_ops.inc
++++ b/src/sass/tier_ops.inc
+@@ -732,6 +732,120 @@ TIER_HANDLER(h_uldc) {
+   tier_wur(c, op.dst, tier_extend(size, v));
+ }
+ 
++// LDCU: exec_int's ULDC with f[1] == 2. The address is the index register's word (none for URZ) plus the offset, not wrapped in the bank.
++TIER_HANDLER(h_ldcu) {
++  TIER_PRELUDE
++  const unsigned bank = op.a, size = op.b;
++  const uint64_t o = (op.dst2 != tier::kNoReg ? static_cast<uint64_t>(c.w->ur[op.dst2]) : 0) + static_cast<uint64_t>(op.imm);
++  if (size >= 5) {   // two or four words, into consecutive URs (the ones at and after URZ are dropped, as write32_slow drops them)
++    const unsigned words = size == 6 ? 4 : 2;
++    for (unsigned i = 0; i < words; ++i) {
++      const uint32_t v = c.r->tier_cbank32(bank, o + 4 * i);
++      if (op.dst != tier::kNoReg && op.dst + i < op.c) c.w->ur[op.dst + i] = v;
++    }
++    return;
++  }
++  const uint32_t v = c.r->tier_cbank32(bank, o & ~3ull) >> (8 * (o & 3));
++  tier_wur(c, op.dst, tier_extend(size, v));
++}
++
++// IADD.64: exec_int's sum in 128 bits of a and b (a source with ~ is complemented; a negated one is added as its complement and a one, so that the carry
++// out is the sum's overflow), plus the carry in, the low 64 bits into a pair and bit 64 into a predicate. aux: bit 0 the carry in; the bits (neg, not)
++// of source i are bits 1 + 2i and 2 + 2i.
++TIER_HANDLER(h_iadd64) {
++  TIER_PRELUDE
++  alignas(32) uint32_t tl[2][32], th[2][32], rlo[32], rhi[32];
++  const uint32_t *lo[2], *hi[2];
++  tier_src64(c, op.s[0], tl[0], th[0], lo[0], hi[0]);
++  tier_src64(c, op.s[1], tl[1], th[1], lo[1], hi[1]);
++  if (!(op.aux & 0x1f)) {   // the plain sum (no carry in, nothing complemented or negated): 64-bit adds, the carry out where a predicate takes it
++    uint64_t r[32];
++    for (unsigned l = 0; l < 32; ++l)
++      r[l] = (lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32)) + (lo[1][l] | (static_cast<uint64_t>(hi[1][l]) << 32));
++    for (unsigned l = 0; l < 32; ++l) {
++      rlo[l] = static_cast<uint32_t>(r[l]);
++      rhi[l] = static_cast<uint32_t>(r[l] >> 32);
++    }
++    if (op.dst != tier::kNoReg) {
++      tier_store(c, op.dst, ex, rlo);
++      if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, rhi);
++    }
++    if (op.dst2 != tier::kNoReg) {
++      Mask carry = 0;   // (the sum is under an operand exactly when it wrapped)
++      for (unsigned l = 0; l < 32; ++l)
++        carry |= static_cast<Mask>(r[l] < (lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32))) << l;
++      tier_setp(c, op.dst2, ex, carry);
++    }
++    return;
++  }
++  const Mask cin = (op.aux & 1) ? tier_pmask(c, op.p) : 0;
++  Mask carry = 0;
++  for (unsigned l = 0; l < 32; ++l) {
++    unsigned __int128 sum = 0;
++    for (unsigned i = 0; i < 2; ++i) {
++      uint64_t v = lo[i][l] | (static_cast<uint64_t>(hi[i][l]) << 32);
++      if ((op.aux >> (2 + 2 * i)) & 1) v = ~v;
++      if ((op.aux >> (1 + 2 * i)) & 1) {
++        sum += ~v;
++        sum += 1;
++      } else {
++        sum += v;
++      }
++    }
++    sum += (cin >> l) & 1;
++    rlo[l] = static_cast<uint32_t>(sum);
++    rhi[l] = static_cast<uint32_t>(sum >> 32);
++    carry |= static_cast<Mask>((sum >> 64) != 0) << l;
++  }
++  if (op.dst != tier::kNoReg) {   // write64: R254's partner is RZ
++    tier_store(c, op.dst, ex, rlo);
++    if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, rhi);
++  }
++  if (op.dst2 != tier::kNoReg) tier_setp(c, op.dst2, ex, carry);
++}
++
++// ISETP with a 64-bit compare (S64 or U64): h_isetp's predicates from a lane-by-lane compare of the pairs.
++TIER_HANDLER(h_isetp64) {
++  TIER_PRELUDE
++  alignas(32) uint32_t tl[2][32], th[2][32];
++  const uint32_t *lo[2], *hi[2];
++  tier_src64(c, op.s[0], tl[0], th[0], lo[0], hi[0]);
++  tier_src64(c, op.s[1], tl[1], th[1], lo[1], hi[1]);
++  const unsigned cmp = op.a;
++  const bool sgn = op.c != 0;
++  Mask r = 0;
++  for (unsigned l = 0; l < 32; ++l) {
++    const uint64_t a = lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32), b = lo[1][l] | (static_cast<uint64_t>(hi[1][l]) << 32);
++    const bool v = sgn ? int_cmp(cmp, static_cast<int64_t>(a), static_cast<int64_t>(b)) : int_cmp(cmp, a, b);
++    r |= static_cast<Mask>(v) << l;
++  }
++  r &= ex;
++  const Mask acc = tier_pmask(c, op.p);
++  tier_setp(c, op.dst, ex, tier_combine(op.b, r, acc));
++  tier_setp(c, op.dst2, ex, tier_combine(op.b, ~r, acc));
++}
++
++// MOV.64: the pair is read whole before either row is written (the source may overlap the destination).
++TIER_HANDLER(h_mov64) {
++  TIER_PRELUDE
++  alignas(32) uint32_t tl[32], th[32], a[32], b[32];
++  const uint32_t *lo, *hi;
++  tier_src64(c, op.s[0], tl, th, lo, hi);
++  if (op.dst == tier::kNoReg) return;
++  tier_copy_row(a, lo);
++  tier_copy_row(b, hi);
++  tier_store(c, op.dst, ex, a);
++  if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, b);
++}
++
++// S2UR: exec_int runs a uniform instruction on the lowest executing lane.
++TIER_HANDLER(h_s2ur) {
++  TIER_PRELUDE
++  if (!ex) return;
++  if (op.a == 0x52) c.w->timer_extra += kGlobalTimerReadNs;   // (the global timer's read, as exec_ops.inc charges it)
++  tier_wur(c, op.dst, c.r->tier_sreg(*c.blk, *c.w, op.a, static_cast<unsigned>(std::countr_zero(ex))));
++}
++
+ TIER_HANDLER(h_uiadd3) {
+   TIER_PRELUDE
+   const unsigned l = static_cast<unsigned>(std::countr_zero(ex));
+@@ -2113,6 +2227,11 @@ tier::MOp::Fn tier_handler_for(tier::Form f) {
+     case F::Movm: return &h_movm;
+     case F::Umov: return &h_umov;
+     case F::Uldc: return &h_uldc;
++    case F::Ldcu: return &h_ldcu;
++    case F::Iadd64: return &h_iadd64;
++    case F::Isetp64: return &h_isetp64;
++    case F::Mov64: return &h_mov64;
++    case F::S2ur: return &h_s2ur;
+     case F::Uiadd3: return &h_uiadd3;
+     case F::Uimad: return &h_uimad;
+     case F::Uisetp: return &h_uisetp;
+diff --git a/tests/unit/test_tier.cpp b/tests/unit/test_tier.cpp
+index 0374f19..c95adf8 100644
+--- a/tests/unit/test_tier.cpp
++++ b/tests/unit/test_tier.cpp
+@@ -98,7 +98,8 @@ void check_corpus(const std::string& file, int sm) {
+     const bool terminal = op.form == sass::tier::Form::Plop3 || op.form == sass::tier::Form::S2r || op.form == sass::tier::Form::Sel ||
+                           op.form == sass::tier::Form::Shfl || op.form == sass::tier::Form::Vote || op.form == sass::tier::Form::Hmma ||
+                           op.form == sass::tier::Form::Umov || op.form == sass::tier::Form::Uldc || op.form == sass::tier::Form::Usel ||
+-                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Movm;   // end a run, and have handlers
++                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Movm ||
++                          op.form == sass::tier::Form::Ldcu || op.form == sass::tier::Form::Iadd64 || op.form == sass::tier::Form::S2ur;   // end a run, and have handlers
+     VCHECK(ins.straight != (ends || terminal));
+     VCHECK(op.maxreg <= 256);   // 0 is possible: constants into RZ
+     const std::string what = std::string(sass::tier::form_name(op.form)) + " " + sass::to_text(ins);
+@@ -106,13 +107,15 @@ void check_corpus(const std::string& file, int sm) {
+     const bool mem = (op.form >= sass::tier::Form::Ldg && op.form <= sass::tier::Form::Stl) || op.form == sass::tier::Form::Hmma || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Ld || op.form == sass::tier::Form::St;   // s[] holds raw register numbers there
+     // A double operand, and IMAD.WIDE's and IMAD.HI's addend, are pairs of rows.
+     for (int i = 0; i < 3 && !mem; ++i) {
+-      const bool pair = op.form == sass::tier::Form::Dop || op.form == sass::tier::Form::Dsetp || (i == 2 && (op.form == sass::tier::Form::ImadWide ||
++      const bool pair = op.form == sass::tier::Form::Dop || op.form == sass::tier::Form::Dsetp ||
++                        ((op.form == sass::tier::Form::Isetp64 || op.form == sass::tier::Form::Iadd64) && i < 2) || (op.form == sass::tier::Form::Mov64 && i == 0) ||
++                        (i == 2 && (op.form == sass::tier::Form::ImadWide ||
+                                                                        (op.form == sass::tier::Form::ImadHi && (op.aux & 4))));
+       check_src(op.s[i], prog, pair ? 1 : 0, what.c_str());
+     }
+     // A destination register the handler writes lies inside the file the op claims to need.
+     if (op.dst != sass::tier::kNoReg && op.form != sass::tier::Form::Isetp && op.form != sass::tier::Form::Fsetp &&
+-        op.form != sass::tier::Form::IsetpEx && op.form != sass::tier::Form::Plop3 && op.form != sass::tier::Form::Dsetp && op.form != sass::tier::Form::Vote && op.form != sass::tier::Form::Fchk && !uniform && !ends)
++        op.form != sass::tier::Form::IsetpEx && op.form != sass::tier::Form::Plop3 && op.form != sass::tier::Form::Dsetp && op.form != sass::tier::Form::Vote && op.form != sass::tier::Form::Fchk && op.form != sass::tier::Form::Isetp64 && op.form != sass::tier::Form::Ldcu && op.form != sass::tier::Form::S2ur && !uniform && !ends)
+       VCHECK(op.dst < op.maxreg);
+     if (ends) VCHECK(op.fn == nullptr);
+   }
+@@ -197,7 +200,7 @@ VTEST(tier_leaves_turing_global_memory_to_the_interpreter) {
+ // reads tier_ops.inc: a handler of a K form must call a kernel, one of an I form the interpreter, and no handler may contain the scalar
+ // float arithmetic a rule would be written in (the interpreter's functions for it are called, not copied).
+ const char* const kExpectedImpl =
+-    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I movm:O";
++    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I movm:O ldcu:O iadd64:O isetp64:O mov64:O s2ur:O";
+ 
+ std::string read_file(const std::string& path) {
+   std::ifstream in(path);

@@ -1,0 +1,557 @@
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -110,6 +110,11 @@
+   // Round 26 (docs/card-home-r26.md): the program waits for the device: launches queued on the card end, and their write map is read (settle). Throws as
+   // settle does when one failed.
+   void settle_queue();
++  // Round 37 part G (patch 0201, docs/fwspeed-r37.md): the program records an event that can be timed: recorded on the card too, behind the queued launches. Gives
++  // a ticket (`ticket`: the event's one from before, 0 none; 0 back: not on the card); *spinning: XLA's delay kernel holds the queue, so nobody may wait now.
++  int64_t card_stamp(int64_t ticket, bool* spinning);
++  void card_unstamp(int64_t ticket);
++  bool card_elapsed(int64_t a, int64_t b, float* ms);   // the card driver's cuEventElapsedTime; false: no answer
+   // Patch 0193 (docs/modkey-r36.md): the program unloaded a module: its keys (vgpu/turbo_modkey.hpp) in the tables of the card's side, either may be null.
+   void module_unloaded(const void* card_key, const void* sass_key);
+   // `mem`, when the mode is verifying, is the simulator's memory after the launch it just ran.
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -146,6 +146,9 @@
+   // Round 26 (enterprise turbo, docs/card-home-r26.md): the program waits for the device (a synchronize of the context, a stream or an event): launches
+   // turbo queued on the host GPU end first, and a failure of one is thrown here (vgpu::Error). Nothing when there is none.
+   void card_settle();
++  int64_t card_stamp(int64_t ticket, bool* spinning);   // (round 37 part G, patch 0201: hostgpu::Runtime's; 0, false and nothing without a card)
++  void card_unstamp(int64_t ticket);
++  bool card_elapsed(int64_t a, int64_t b, float* ms);
+   void card_module_unloaded(uint64_t module_id);   // (patch 0193, docs/modkey-r36.md: before unload_module, when it is the program that unloads)
+   void unload_module(uint64_t module_id);
+ 
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -1,3 +1,4 @@
++#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+ // Round 26 part D (patch 0061, docs/card-libs-r26.md): the cuBLAS shim's products offered to the card's own cuBLAS (turbo with a host GPU).
+ // A part of cublas_api.cpp (after Handle, scalar and fetch). Each hooked routine makes one R26Try before its host path: when the card takes the call the
+ // routine returns at once; otherwise the host path runs as before and, when it ends, R26Try tells the runtime what it took (the measured rule) or has it
+@@ -110,7 +111,8 @@
+ // (round 33 part C, patch 0123, vgpu/host_gpu_r33_tf32warm.hpp: under VGPU_HOST_GPU_LIBS_TF32_WARM too)
+ bool r31_same_tf32(int at, int bt, int cp, cublasHandle_t h) {
+   static const bool on = vgpu::hostgpu::r31st::on([](const char* n) -> const char* { return std::getenv(n); }) ||
+-                         vgpu::hostgpu::r33tw::mode([](const char* n) -> const char* { return std::getenv(n); }) != 0;
++                         vgpu::hostgpu::r33tw::mode([](const char* n) -> const char* { return std::getenv(n); }) != 0 ||
++                         (vgpu::hostgpu::r37fw::parts().tf32 && vgpu::hostgpu::r37fw::framework_loaded());   // (patch 0201)
+   return on && vgpu::hostgpu::r31st::gemm_reduced(at, bt, cp, r26_math(h));
+ }
+ 
+@@ -135,11 +137,16 @@
+   return t.offer(c);
+ }
+ 
++// (round 37 part G, patch 0201) A conjugate transpose of a real matrix is its transpose, and every product offered here is of real types: TensorFlow's
++// adjoint batched products say C, and stayed on the host.
++cublasOperation_t r37_real_op(cublasOperation_t t) { return t == CUBLAS_OP_C && vgpu::hostgpu::r37fw::parts().adjoint ? CUBLAS_OP_T : t; }
++
+ // A single, strided or pointer-batched product: the checks every form shares, then the offer.
+ bool r26_gemm(R26Try& t, cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int64_t m, int64_t n, int64_t k, const void* alpha, const void* A, int at,
+               int64_t lda, long long sa, const void* B, int bt, int64_t ldb, long long sb, const void* beta, void* C, int ct, int64_t ldc, long long sc, int batch, int cp,
+               int algo, const std::vector<const void*>* pa = nullptr, const std::vector<const void*>* pb = nullptr, const std::vector<void*>* pc = nullptr) {
+   if (!r26_wanted() || t_r26_depth > 0 || !valid(h) || m <= 0 || n <= 0 || k <= 0 || batch <= 0) return false;
++  ta = r37_real_op(ta), tb = r37_real_op(tb);
+   if (ta == CUBLAS_OP_C || tb == CUBLAS_OP_C || !r26_types(at, bt, ct, cp) || r26_capturing(h)) return false;
+   if (m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || lda > INT32_MAX || ldb > INT32_MAX || ldc > INT32_MAX) return false;
+   if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * batch < r26_min_work() && !vgpu::hostgpu::r36cs::gemm_on() && !r31_same_tf32(at, bt, cp, h)) return false;   // (round 31 part C, patch 0114: not a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
+@@ -188,7 +195,7 @@
+   for (I g = 0; g < group_count; ++g) {
+     const size_t cnt = static_cast<size_t>(group_size[g]);
+     if (cnt == 0) continue;
+-    if (m[g] <= 0 || n[g] <= 0 || k[g] <= 0 || ta[g] == CUBLAS_OP_C || tb[g] == CUBLAS_OP_C) return false;
++    if (m[g] <= 0 || n[g] <= 0 || k[g] <= 0 || r37_real_op(ta[g]) == CUBLAS_OP_C || r37_real_op(tb[g]) == CUBLAS_OP_C) return false;
+     if (m[g] > INT32_MAX || n[g] > INT32_MAX || k[g] > INT32_MAX || lda[g] > INT32_MAX || ldb[g] > INT32_MAX || ldc[g] > INT32_MAX) return false;
+     if (idx + cnt > a.size()) return false;
+     LibGemm x;
+@@ -207,7 +214,7 @@
+       x.alpha = fa;
+       x.beta = fb;
+     }
+-    x.ta = ta[g]; x.tb = tb[g];
++    x.ta = r37_real_op(ta[g]); x.tb = r37_real_op(tb[g]);
+     x.m = m[g]; x.n = n[g]; x.k = k[g];
+     x.atype = at; x.btype = bt; x.ctype = ct; x.compute = cp; x.algo = -1;
+     x.lda = lda[g]; x.ldb = ldb[g]; x.ldc = ldc[g];
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -74,6 +74,7 @@
+ #include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
+ #include <unistd.h>
+ #include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
++#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+ extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+ #include "vgpu/runtime/capture.hpp"
+@@ -124,6 +125,11 @@
+     if (id) vgpu_turbo_lib2_engines_drop_v1(static_cast<int>(id >> 48) - 1, id & ((1ll << 48) - 1));
+   }
+ };
++struct R37GraphPlan {   // round 37 part G (patch 0201): a plan's kept convolution, for its replays in a CUDA graph
++  std::mutex mu;
++  bool tried = false;
++  std::shared_ptr<const R36Conv> conv;
++};
+ struct Desc {
+   cudnnBackendDescriptorType_t type;
+   bool finalized = false;
+@@ -133,6 +139,7 @@
+   std::vector<std::unique_ptr<Desc>> owned;
+   std::shared_ptr<const R36Conv> r36_conv;   // (a plan's kept convolution, VGPU_HOST_GPU_CONVHOT; under g_mu; not copied with the descriptor)
+   bool r36_tried = false;
++  std::shared_ptr<R37GraphPlan> r37_graph;   // (what the graphs this plan is recorded in share, patch 0201; under g_mu; not copied with the descriptor)
+   std::shared_ptr<const R36Card> r36_card;   // (an engine or a configuration that stands for one of the card's, VGPU_HOST_GPU_CONVPLAN; copied with the descriptor)
+ 
+   const Attr* get(cudnnBackendAttributeName_t n) const {
+@@ -180,7 +187,7 @@
+   dst->type = src->type;
+   dst->finalized = src->finalized;
+   dst->attrs.clear();
+-  dst->r36_conv.reset(), dst->r36_tried = false;
++  dst->r36_conv.reset(), dst->r36_tried = false, dst->r37_graph.reset();
+   dst->r36_card = src->r36_card;
+   std::vector<std::unique_ptr<Desc>> keep;
+   keep.swap(dst->owned);  // src may be one of dst's own children
+@@ -3913,7 +3920,7 @@
+   auto* d = reinterpret_cast<Desc*>(desc);
+   d->finalized = false;
+   d->attrs.clear();
+-  d->r36_conv.reset(), d->r36_tried = false;
++  d->r36_conv.reset(), d->r36_tried = false, d->r37_graph.reset();
+   d->r36_card.reset();
+   return CUDNN_STATUS_SUCCESS;
+ }
+@@ -4395,11 +4402,42 @@
+   if (cudnnGetStream(handle, &stream) == CUDNN_STATUS_SUCCESS && stream &&
+       cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
+     std::shared_ptr<Desc> plan_copy = clone(p), pack_copy = clone(v);
+-    if (vgpu_record_host_op_if_capturing(stream, [plan_copy, pack_copy, stream] {
++    // (Round 37 part G, patch 0201, docs/fwspeed-r37.md: a replay waits for the simulator's work only, as sync_handle does outside a graph, and a plan
++    // of one convolution is prepared at its first replay.)
++    std::shared_ptr<R37GraphPlan> shared;
++    if (vgpu::hostgpu::r37fw::parts().graph && r28_wanted(vgpu::hostgpu::kL2Conv)) {
++      std::lock_guard<std::mutex> l(g_mu);
++      auto* mine = reinterpret_cast<Desc*>(plan);
++      if (!mine->r37_graph) mine->r37_graph = std::make_shared<R37GraphPlan>();
++      shared = mine->r37_graph;
++    }
++    if (vgpu_record_host_op_if_capturing(stream, [plan_copy, pack_copy, stream, shared, r36_on] {
++          if (shared && r36_on) {
++            std::shared_ptr<const R36Conv> conv;
++            {
++              std::lock_guard<std::mutex> l(shared->mu);
++              conv = shared->conv;
++            }
++            cudnnStatus_t st = CUDNN_STATUS_SUCCESS;
++            if (conv) {
++              vgpu_cudnn::sync_stream(stream);
++              if (r36_execute(nullptr, *conv, pack_copy.get(), &st)) return;
++            }
++          }
+           std::vector<Op> ops;
+           std::map<int64_t, void*> device_ptrs;
+           if (prepare_plan(plan_copy.get(), pack_copy.get(), &ops, &device_ptrs) != CUDNN_STATUS_SUCCESS) return;
+-          cudaStreamSynchronize(stream);
++          if (shared) vgpu_cudnn::sync_stream(stream);
++          else cudaStreamSynchronize(stream);
++          if (shared && r36_on) {
++            std::lock_guard<std::mutex> l(shared->mu);
++            if (!shared->tried) {
++              const Desc* cfg = plan_copy->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
++              const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
++              shared->conv = Runner::r36_conv_make(ops, device_ptrs, eng && r36_engine_tf32(eng));
++              shared->tried = true;
++            }
++          }
+           Runner runner(nullptr, device_ptrs);
+           runner.run(ops);
+         }))
+--- a/nvidia/src/cudnn_common.cpp
++++ b/nvidia/src/cudnn_common.cpp
+@@ -862,10 +862,7 @@
+   return cudaMemcpy(d->states, words.data(), T * 48, cudaMemcpyHostToDevice) == cudaSuccess;
+ }
+ 
+-void sync_handle(cudnnHandle_t h) {
+-  if (t_probe) throw ProbeCommit{};   // see defer_call
+-  if (t_replay) return;               // a graph runs its nodes in order
+-  cudaStream_t s = nullptr;
++void sync_stream(cudaStream_t s) {   // (sync_handle's wait: patch 0201 asks it for a stream)
+   // (round 30 part F, patch 0105, VGPU_HOST_GPU_LIBQ with its LIB2 part: the launches queued on the host GPU are not waited for here; the call on the
+   // card is queued behind them, and a host path reads what the card holds through the gate, which waits)
+   static const bool r30_libq = [] {
+@@ -873,10 +870,15 @@
+     const vgpu::hostgpu::R30LibqSwitches q = vgpu::hostgpu::r30libq_switches([](const char* n) -> const char* { return std::getenv(n); });
+     return v && std::string(v) == "turbo" && q.on && q.lib2;
+   }();
+-  if (cudnnGetStream(h, &s) == CUDNN_STATUS_SUCCESS) {
+-    if (r30_libq) vgpu_turbo_stream_wait_sim_v1(s);
+-    else cudaStreamSynchronize(s);
+-  }
++  if (r30_libq) vgpu_turbo_stream_wait_sim_v1(s);
++  else cudaStreamSynchronize(s);
++}
++
++void sync_handle(cudnnHandle_t h) {
++  if (t_probe) throw ProbeCommit{};   // see defer_call
++  if (t_replay) return;               // a graph runs its nodes in order
++  cudaStream_t s = nullptr;
++  if (cudnnGetStream(h, &s) == CUDNN_STATUS_SUCCESS) sync_stream(s);
+ }
+ 
+ }  // namespace vgpu_cudnn
+--- a/nvidia/src/cudnn_common.hpp
++++ b/nvidia/src/cudnn_common.hpp
+@@ -305,6 +305,7 @@
+ // computes on the host, and the inputs must be there first. (During a probe, or
+ // when a call is replayed from a graph, see defer_call below.)
+ void sync_handle(cudnnHandle_t h);
++void sync_stream(cudaStream_t s);   // (its wait, for a stream; round 37 part G, patch 0201)
+ 
+ /* ---- stream capture ------------------------------------------------------------- */
+ 
+--- a/nvidia/src/cufft_api.cpp
++++ b/nvidia/src/cufft_api.cpp
+@@ -54,6 +54,7 @@
+ #include "host_parallel.hpp"
+ #include "ptx_link.hpp"
+ #include "toolkit_nvjitlink.hpp"
++#include "vgpu/host_gpu_r37_fwspeed.hpp"
+ 
+ namespace {
+ 
+@@ -337,14 +338,24 @@
+   size_t in_span, out_span;         // elements a whole call touches, batches included
+ };
+ 
+-Geometry geometry(const Plan& p) {
++// (patch 0201) The offset of the last of those points alone: all that a call made by the card's cuFFT needs of them.
++std::vector<size_t> layout_last(const std::vector<int>& shape, const std::vector<long long>& embed, long long stride) {
++  size_t pitch = 1, off = 0;
++  for (size_t d = shape.size(); d-- > 0;) {
++    off += (size_t)(shape[d] - 1) * pitch;
++    if (d) pitch *= (size_t)(embed.empty() ? shape[d] : embed[d]);
++  }
++  return {off * (embed.empty() ? 1 : (size_t)stride)};
++}
++
++Geometry geometry(const Plan& p, bool last_only = false) {
+   const bool c2r = is_c2r(p.type), r2c = is_r2c(p.type);
+   Geometry g{Elems{p.prec, !r2c}, Elems{p.prec, !c2r}, p.n, {}, {}, 0, 0, 0, 0};
+   g.half.back() = g.half.back() / 2 + 1;
+   const std::vector<int>& ishape = c2r ? g.half : p.n;
+   const std::vector<int>& oshape = r2c ? g.half : p.n;
+-  g.ioff = layout(ishape, p.iembed, p.istride);
+-  g.ooff = layout(oshape, p.oembed, p.ostride);
++  g.ioff = last_only ? layout_last(ishape, p.iembed, p.istride) : layout(ishape, p.iembed, p.istride);
++  g.ooff = last_only ? layout_last(oshape, p.oembed, p.ostride) : layout(oshape, p.oembed, p.ostride);
+   g.idist = !p.iembed.empty() && p.idist ? (size_t)p.idist : logical_elems(ishape);
+   g.odist = !p.oembed.empty() && p.odist ? (size_t)p.odist : logical_elems(oshape);
+   // The exact number of elements the user's buffer must hold: the last batch's
+@@ -451,9 +462,11 @@
+     padded = host_plan(*plan, false);
+     p = &padded;
+   }
+-  const Geometry g = geometry(*p);
++  const bool plan_part = wait && vgpu::hostgpu::r37fw::parts().plan;   // (patch 0201: the offer looks at the buffers' lengths, not at every element)
++  Geometry g = geometry(*p, plan_part);
+   R28Try r28;   // (round 28 part Q, patch 0073)
+   if (wait && r28_fft(r28, *plan, g, idata, odata, direction)) return CUFFT_SUCCESS;
++  if (plan_part) g = geometry(*p);
+   // The output is read first so the gaps a strided or padded layout leaves
+   // keep what they held; an in-place transform reads the input just after.
+   std::vector<char> hout(g.out_span * g.oe.size()), hin(g.in_span * g.ie.size());
+--- a/nvidia/src/cusolver_api.cpp
++++ b/nvidia/src/cusolver_api.cpp
+@@ -326,6 +326,12 @@
+ 
+ /* ---- Cholesky ---- */
+ 
++#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
++namespace {
++bool r28_potrf(R28Try& t, cusolverDnHandle_t h, cudaDataType type, cublasFillMode_t uplo, int64_t n, void* A, int64_t lda, int* info);   // (cusolver_r28_libs2.inc, below)
++bool r28_syev(R28Try& t, cusolverDnHandle_t h, cudaDataType ta, cudaDataType tw, cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n, void* A, int64_t lda, void* W, int* info,
++              int64_t batch);
++}
+ #define VGPU_POTRF(P, T)                                                                       \
+   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrf_bufferSize(                                \
+       cusolverDnHandle_t h, cublasFillMode_t, int n, T*, int, int* lwork) {                    \
+@@ -340,6 +346,8 @@
+     if (const cusolverStatus_t bad = refuse(info, {{!known_uplo(uplo), -1}, {n < 0, -2},       \
+                                                    {lda < std::max(1, n), -4}}))               \
+       return uplo == CUBLAS_FILL_MODE_FULL ? CUSOLVER_STATUS_EXECUTION_FAILED : bad;            \
++    R28Try r28; /* (round 37 part G, patch 0201: as cusolverDnXpotrf) */                        \
++    if (vgpu::hostgpu::r37fw::parts().solver && r28_potrf(r28, h, sizeof(T) == 8 ? CUDA_R_64F : CUDA_R_32F, uplo, n, A, lda, info)) return CUSOLVER_STATUS_SUCCESS; \
+     Mat a;                                                                                     \
+     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;        \
+     const int rc = potrf_as_card(a, n, uplo == CUBLAS_FILL_MODE_LOWER);                        \
+@@ -955,6 +963,8 @@
+     return by_ctype(ta, [&](auto t) { return c_heev<decltype(t)>(A, (int)n, (int)lda, W, jobz, uplo, info); });
+   }
+   if (ta != tw) return CUSOLVER_STATUS_NOT_SUPPORTED;
++  R28Try r28;   // (patch 0201: on the card, as cusolverDnXsyevBatched is)
++  if (vgpu::hostgpu::r37fw::parts().solver && r28_syev(r28, h, ta, tw, jobz, uplo, n, A, lda, W, info, 1)) return CUSOLVER_STATUS_SUCCESS;
+   return by_type(ta, [&](auto t) { return eig_into<decltype(t)>(A, n, lda, W, jobz, uplo, info); });
+ }
+ 
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -58,6 +58,8 @@
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "vgpu/host_gpu_r36_eventtime.hpp"   // (round 36 part U, patch 0157: VGPU_HOST_GPU_EVENTTIME)
+ #include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192: VGPU_HOST_GPU_FRAMEWORKS)
++#include "vgpu/host_gpu_r29_thin.hpp"
++#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+ #include "vgpu/cuda_attributes.hpp"
+ #include "vgpu/driver_version.hpp"
+ #include "vgpu/ptx/parser.hpp"
+@@ -121,6 +123,8 @@
+   bool timing = true;   // false for CU_EVENT_DISABLE_TIMING
+   struct timespec when {};
+   void* rt_event = nullptr;   // the runtime event standing for this one in a capture (driver_capture.inc)
++  int64_t card_ticket = 0;    // (patch 0201) recorded on the card too: the ticket of `card_dev`'s
++  vgpu::runtime::Device* card_dev = nullptr;
+ };
+ 
+ // A CUDA array: its descriptor and the device memory behind it, laid out row
+@@ -702,7 +706,9 @@
+     std::memcpy(reinterpret_cast<void*>(dst), src, n);
+     return;
+   }
+-  owner_memory(s, dst).write(dst, src, n);
++  vgpu::MemoryManager& mm = owner_memory(s, dst);
++  if (vgpu::hostgpu::r37fw::parts().copy && n && vgpu::hostgpu::r29thin::write_direct(&mm, dst, src, n)) return;   // (patch 0201: on the card, in its order)
++  mm.write(dst, src, n);
+ }
+ void dev_read(ShimState& s, void* dst, CUdeviceptr src, size_t n) {
+   if (n && managed_range(s, src, n)) {
+@@ -1784,6 +1790,11 @@
+       record_copy(s, 3, reinterpret_cast<const void*>(dst), reinterpret_cast<const void*>(src), n, t0, stream, async);
+       return CUDA_SUCCESS;
+     }
++    if (vgpu::hostgpu::r37fw::parts().copy && n && !managed_range(s, src, n) && !managed_range(s, dst, n) && &owner_memory(s, src) == &owner_memory(s, dst) &&
++        vgpu::hostgpu::r29thin::copy_direct(&owner_memory(s, dst), dst, src, n)) {   // (patch 0201)
++      record_copy(s, 3, reinterpret_cast<const void*>(dst), reinterpret_cast<const void*>(src), n, t0, stream, async);
++      return CUDA_SUCCESS;
++    }
+     // A large copy between ordinary device allocations goes chunk to chunk, with no buffer (managed memory takes dev_read / dev_write).
+     if (n > 16384 && !managed_range(s, src, n) && !managed_range(s, dst, n) &&
+         owner_memory(s, src).copy_to(owner_memory(s, dst), dst, src, n)) {
+@@ -6175,6 +6186,16 @@
+     auto it = s.events.find(reinterpret_cast<uintptr_t>(ev));
+     if (it == s.events.end()) return CUDA_ERROR_INVALID_VALUE;
+     it->second.recorded = true;
++    bool r37_spinning = false;
++    if (vgpu::hostgpu::r37fw::parts().stamp && it->second.timing && !ctx_stack().empty()) {   // (patch 0201: on the card too, behind what is queued there)
++      EventRec& e = it->second;
++      vgpu::runtime::Device& d = current(s);
++      if (e.card_ticket && e.card_dev != &d) e.card_dev->card_unstamp(e.card_ticket), e.card_ticket = 0;
++      e.card_ticket = d.card_stamp(e.card_ticket, &r37_spinning);
++      e.card_dev = &d;
++    }
++    // (XLA's delay kernel is running: it ends when the program, after this call, says so; a wait here would run into its time limit)
++    if (!(r37_spinning && it->second.card_ticket))
+     if (vgpu::hostgpu::r36et::waits(vgpu::hostgpu::r36et::on(), it->second.timing, false) && !ctx_stack().empty())   // (patch 0157: the queued launches end first)
+       vgpu::hostgpu::r36et::wait([&] { current(s).card_settle(); });
+     clock_gettime(CLOCK_MONOTONIC, &it->second.when);
+@@ -6277,6 +6298,7 @@
+     auto it = s.events.find(reinterpret_cast<uintptr_t>(ev));
+     if (it != s.events.end()) {
+       shadow = it->second.rt_event;
++      if (it->second.card_ticket) it->second.card_dev->card_unstamp(it->second.card_ticket);   // (patch 0201)
+       s.events.erase(it);
+     }
+     return CUDA_SUCCESS;
+@@ -6310,6 +6332,9 @@
+         !a->second.timing || !b->second.timing)
+       return CUDA_ERROR_INVALID_HANDLE;
+     if (lane_state[0] == 2 || lane_state[1] == 2) return kNotReady;
++    // (patch 0201: both were recorded on the same card: its driver's answer)
++    if (a->second.card_ticket && b->second.card_ticket && a->second.card_dev == b->second.card_dev && a->second.card_dev->card_elapsed(a->second.card_ticket, b->second.card_ticket, ms))
++      return CUDA_SUCCESS;
+     auto stamp = [](const EventRec& e, int state, long long when_ns) {
+       return state == 1 ? static_cast<double>(when_ns) : e.when.tv_sec * 1e9 + e.when.tv_nsec;
+     };
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -48,6 +48,7 @@
+ #include "vgpu/host_gpu_image.hpp"
+ #include "vgpu/host_gpu_ptxcard.hpp"
+ #include "vgpu/host_gpu_regcall.hpp"
++#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_rows.hpp"
+ #include "vgpu/host_gpu_r25.hpp"   // (round 25)
+@@ -783,6 +784,7 @@
+     const auto r27_w0 = std::chrono::steady_clock::now();
+     const CUresult r = api.cuCtxSynchronize();
+     r27_wait(std::chrono::duration<double>(std::chrono::steady_clock::now() - r27_w0).count());   // (round 27 part J: the wait is the queued units')
++    r37fw_waited(std::chrono::duration<double>(std::chrono::steady_clock::now() - r27_w0).count());   // (round 37 part G, patch 0201)
+     watchdog.disarm();
+     if (r26_settled(r)) return;   // (round 26: the write map of queued recorded launches; a queued kernel's assert or trap)
+     if (r) {
+@@ -804,7 +806,18 @@
+     api.cuCtxSetCurrent(ctx);
+     std::vector<uint8_t>& buf = pull_buf;
+     const auto r34co_t0 = std::chrono::steady_clock::now();   // (round 34 part U, patch 0141: the pulls' time, host_gpu_copyov)
+-    for (const auto& [first, count] : chunk_runs(idx)) {
++    std::vector<std::pair<uint64_t, uint64_t>> r37_todo = chunk_runs(idx);
++    if (r37fw::parts().zero) {   // (round 37 part G, patch 0201: what the card finds zero and the simulator holds as zero is not copied)
++      std::vector<std::pair<uint64_t, uint64_t>> left, part;
++      for (const auto& [first, count] : r37_todo) {
++        part.clear();
++        const uint64_t off = first * kChunkSize, bytes = std::min<uint64_t>(count * kChunkSize, a.size - off);
++        if (!r37fw_pull_runs(a.base, first, bytes, &part)) left.emplace_back(first, count);
++        for (const auto& [o, n] : part) left.emplace_back(first + o / kChunkSize, (n + kChunkSize - 1) / kChunkSize);
++      }
++      r37_todo.swap(left);
++    }
++    for (const auto& [first, count] : r37_todo) {
+       release_chunks(a, first, count);   // (round 25: no write fault per page of the marked chunks the pull overwrites)
+       {
+         const uint64_t off = first * kChunkSize, bytes = std::min<uint64_t>(count * kChunkSize, a.size - off);
+@@ -3279,6 +3292,24 @@
+   im.settle();
+ }
+ 
++// Round 37 part G (patch 0201, docs/fwspeed-r37.md): an event that can be timed, on the card.
++int64_t Runtime::card_stamp(int64_t ticket, bool* spinning) {
++  Impl& im = *impl_;
++  std::lock_guard<GateLock> lock(im.mu);
++  *spinning = im.r37fw_spinning;
++  return im.r37fw_stamp(ticket);
++}
++void Runtime::card_unstamp(int64_t ticket) {
++  Impl& im = *impl_;
++  std::lock_guard<GateLock> lock(im.mu);
++  im.r37fw_unstamp(ticket);
++}
++bool Runtime::card_elapsed(int64_t a, int64_t b, float* ms) {
++  Impl& im = *impl_;
++  std::lock_guard<GateLock> lock(im.mu);
++  return im.r37fw_elapsed(a, b, ms);
++}
++
+ // Patch 0193 (docs/modkey-r36.md): the program unloaded a module.
+ void Runtime::module_unloaded(const void* card_key, const void* sass_key) {
+   Impl& im = *impl_;
+@@ -3681,6 +3712,7 @@
+   r36nl::Span r36_s("try_launch", &fn.name);   // (round 36 part R6, patch 0181)
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
++  if (im.r37fw_spin(fn, cfg, args, mem)) return true;   // (round 37 part G, patch 0201: XLA's delay kernel, queued)
+   im.r34ka_seen(fn);   // (round 34 part Q, patch 0137: the module, remembered once for the exit's images ahead)
+   im.r36tf_unit(fn, cfg, args, mem);   // (round 36 part T7, patch 0183)
+   if (im.r36td_route(fn, cfg, args)) return false;   // (round 36 part M5: r27_launch, or the answer the short path already has)
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -9,6 +9,7 @@
+   std::lock_guard<GateLock> lock(im.mu);
+   im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
++  im.r37fw_libs();   // (patch 0201)
+   const bool r31forced = lib_forced(im.libs, c);   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32, a reduced-precision f32 product)
+   if (r31forced && !im.libs.force) ++im.r31same_calls;
+   const bool r33norule = r31forced || lib_norule(im.libs, c);   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_WARM, no minimum work for the class either)
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -149,7 +149,10 @@
+     void* hlt = nullptr;
+     void* hbl = nullptr;
+     std::string tried;
+-    for (const std::string& dir : lib_dirs(std::getenv("VGPU_HOST_GPU_LIBS_DIR"), std::getenv("CUDA_HOME"))) {
++    std::vector<std::string> dirs = lib_dirs(std::getenv("VGPU_HOST_GPU_LIBS_DIR"), std::getenv("CUDA_HOME"));
++    if (r37fw::parts().wheels)   // (patch 0201: last, the cuBLAS wheel beside TensorFlow or JAX)
++      if (const std::string w = r28libs2_torch_lib(); w.size() > 6 && !w.compare(w.size() - 6, 6, "/cudnn")) dirs.push_back(w.substr(0, w.size() - 5) + "cublas/lib");
++    for (const std::string& dir : dirs) {
+       for (const char* ver : {"13", "12"}) {
+         const std::string lt = dir + "/libcublasLt.so." + ver, bl = dir + "/libcublas.so." + ver;
+         if (access(lt.c_str(), R_OK) || access(bl.c_str(), R_OK)) continue;
+--- a/src/runtime/host_gpu_r28_passthru_members.inc
++++ b/src/runtime/host_gpu_r28_passthru_members.inc
+@@ -88,6 +88,7 @@
+     if (!r28passthru_sw) return;
+     const R28PtLast last = r28passthru_last;
+     r28passthru_last = {};
++    if (r37fw_spinning && sent && !r28passthru_state.on) return;   // (patch 0201: entering waits for the card, which XLA's delay kernel holds; a later launch enters)
+     const bool wanted = r28passthru_wanted();
+     const r28pt::State::Step step = r28passthru_state.note(wanted, sent);
+     if (step == r28pt::State::Step::Leave) {
+--- a/src/runtime/host_gpu_r29_thin.inc
++++ b/src/runtime/host_gpu_r29_thin.inc
+@@ -21,7 +21,7 @@
+ }  // namespace r29thin
+ namespace r36cm {   // (round 36 part V7, patch 0185, docs/gcnfno-r36.md: a fill of memory the card holds)
+ bool fill_direct(const void* mem, uint64_t dst, const uint8_t* pattern, uint64_t width, uint64_t len) {
+-  if (!parts().fill) return false;
++  if (!parts().fill && !r37fw::parts().fill) return false;   // (round 37 part G, patch 0201)
+   const int byte = one_byte(pattern, width);
+   Runtime::Impl* im = byte < 0 ? nullptr : r29thin::thin_impl();
+   return im && im->r36cm_fill(const_cast<MemoryManager*>(static_cast<const MemoryManager*>(mem)), dst, static_cast<uint8_t>(byte), len);
+--- a/src/runtime/host_gpu_r29_thin_members.inc
++++ b/src/runtime/host_gpu_r29_thin_members.inc
+@@ -15,6 +15,7 @@
+   // (round 36 part C4, patch 0166: under VGPU_HOST_GPU_CARDSTAY's part `copy` not for good, vgpu/host_gpu_r36_cardstay.hpp PulledBack)
+   std::unordered_set<uint64_t> r29thin_wrote;
+   r36cs::PulledBack r29thin_back;
++#include "host_gpu_r37_fwspeed_members.inc"   // (round 37 part G, patch 0201: VGPU_HOST_GPU_FWSPEED)
+ #include "host_gpu_r36_cardmem_members.inc"   // (round 36 part V7, patch 0185: VGPU_HOST_GPU_CARDMEM)
+   void r29thin_pulled(const Res& a, const std::vector<uint64_t>& idx) {   // (pull_chunks, mu held)
+     if (!r29thin_on || r29thin_wrote.empty()) return;
+@@ -115,7 +116,7 @@
+     InternalScope internal;
+     r26_thread_enter();
+     api.cuCtxSetCurrent(ctx);
+-    if (api.cuMemcpyHtoDAsync(dst, src, len, nullptr)) {   // (nothing of the runtime changed: the old way writes the same bytes)
++    if (api.cuMemcpyHtoDAsync(dst, r37fw_source(src, len), len, nullptr)) {   // (nothing of the runtime changed: the old way writes the same bytes)
+       ++r29thin_st.failed;
+       return false;
+     }
+@@ -167,6 +168,7 @@
+     return true;
+   }
+   void r29thin_summary() const {
++    r37fw_summary();   // (round 37 part G, patch 0201)
+     r36cm_summary();   // (round 36 part V7, patch 0185)
+     if (r36pf_printq && mode == Mode::Turbo && !r29thin_on)
+       std::fprintf(stderr, "host_gpu_printq: on=1 queued=%llu\n", static_cast<unsigned long long>(r29thin_st.print_queued));
+--- a/src/runtime/host_gpu_r36_torchfirst_members.inc
++++ b/src/runtime/host_gpu_r36_torchfirst_members.inc
+@@ -23,7 +23,10 @@
+ 
+   // From r28route2_init, after the record was looked for.
+   void r36tf_init() {
+-    if (!r36tf_on || !r28route2 || r28route2->user() || r28route2->has_record() || !r36tf::torch_loaded()) return;
++    // (round 37 part G, patch 0201: JAX, TensorFlow and CuPy too, under VGPU_HOST_GPU_FRAMEWORKS)
++    if (!r36tf_on && !r37fw::parts().first) return;
++    if (!r28route2 || r28route2->user() || r28route2->has_record()) return;
++    if (!(r36tf_on && r36tf::torch_loaded()) && !(r37fw::parts().first && r37fw::framework_loaded())) return;
+     r36tf_state = R36Tf::Ask;
+   }
+   bool r36tf_live() const { return r27 && r28route2 && !r28route2->has_record() && !dead; }   // (TORCHK drops the router; a record found late plans the run)
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -813,6 +813,20 @@
+   if (hg && hg->turbo()) hg->settle_queue();
+ }
+ 
++int64_t Device::card_stamp(int64_t ticket, bool* spinning) {   // (round 37 part G, patch 0201)
++  *spinning = false;
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return 0;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  return hg && hg->turbo() ? hg->card_stamp(ticket, spinning) : 0;
++}
++void Device::card_unstamp(int64_t ticket) {
++  if (hostgpu::Runtime* const hg = ticket ? hostgpu::Runtime::for_device(profile_, ordinal_, physical_) : nullptr) hg->card_unstamp(ticket);
++}
++bool Device::card_elapsed(int64_t a, int64_t b, float* ms) {
++  hostgpu::Runtime* const hg = a && b ? hostgpu::Runtime::for_device(profile_, ordinal_, physical_) : nullptr;
++  return hg && hg->card_elapsed(a, b, ms);
++}
++
+ void Device::card_module_unloaded(uint64_t module_id) {
+   if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+   const LoadedModule* const lm = find_module(module_id);

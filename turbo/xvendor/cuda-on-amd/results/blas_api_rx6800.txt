@@ -1,0 +1,101 @@
+create: CUBLAS_STATUS_SUCCESS
+GetVersion: CUBLAS_STATUS_SUCCESS 130300
+GetProperty: 13.3.0
+GetVersion(NULL handle): CUBLAS_STATUS_SUCCESS
+status 0: CUBLAS_STATUS_SUCCESS | success
+status 1: CUBLAS_STATUS_NOT_INITIALIZED | the library was not initialized
+status 3: CUBLAS_STATUS_ALLOC_FAILED | the resource allocation failed
+status 7: CUBLAS_STATUS_INVALID_VALUE | an unsupported value or parameter was passed to the function
+status 8: CUBLAS_STATUS_ARCH_MISMATCH | the function requires an architectural feature absent from the device
+status 11: CUBLAS_STATUS_MAPPING_ERROR | an access to GPU memory space failed
+status 13: CUBLAS_STATUS_EXECUTION_FAILED | the function failed to launch on the GPU
+status 14: CUBLAS_STATUS_INTERNAL_ERROR | an internal operation failed
+status 15: CUBLAS_STATUS_NOT_SUPPORTED | the requested functionality is not supported
+status 16: CUBLAS_STATUS_LICENSE_ERROR | the license check failed
+status 99: unrecognized status | unrecognized status
+defaults: math CUBLAS_STATUS_SUCCESS 0, pointer CUBLAS_STATUS_SUCCESS 0, atomics CUBLAS_STATUS_SUCCESS 0, stream CUBLAS_STATUS_SUCCESS null(legacy default)
+SetMathMode 99: CUBLAS_STATUS_INVALID_VALUE
+SetPointerMode 5: CUBLAS_STATUS_INVALID_VALUE
+SetAtomicsMode 7: CUBLAS_STATUS_INVALID_VALUE
+SetAtomicsMode allowed: CUBLAS_STATUS_SUCCESS
+SetWorkspace: CUBLAS_STATUS_SUCCESS
+SetWorkspace 32 KiB: CUBLAS_STATUS_SUCCESS
+  with 32 KiB workspace: sgemm CUBLAS_STATUS_SUCCESS, sdot CUBLAS_STATUS_SUCCESS, sgemv CUBLAS_STATUS_SUCCESS, batched CUBLAS_STATUS_SUCCESS
+SetStream(created): CUBLAS_STATUS_SUCCESS
+GetStream == created: 1
+SetStream(per-thread): CUBLAS_STATUS_SUCCESS
+GetStream == per-thread: 1
+SetStream(legacy): CUBLAS_STATUS_SUCCESS
+GetStream == legacy: 1
+SetStream(NULL): CUBLAS_STATUS_SUCCESS
+GetStream == NULL: 1
+sgemm on stream: CUBLAS_STATUS_SUCCESS
+stream ordering: 0 wrong of 16384 (checksum -14)
+two handles, two streams: 0 wrong
+sgemm m=-1: CUBLAS_STATUS_INVALID_VALUE
+sgemm lda<m: CUBLAS_STATUS_INVALID_VALUE
+sgemm ldc<m: CUBLAS_STATUS_INVALID_VALUE
+sgemm m=0: CUBLAS_STATUS_SUCCESS
+sgemm k=0 (C = beta*C): CUBLAS_STATUS_SUCCESS
+sgemm A=NULL: CUBLAS_STATUS_INVALID_VALUE
+sgemm C=NULL: CUBLAS_STATUS_INVALID_VALUE
+sgemm op=7: CUBLAS_STATUS_INVALID_VALUE
+sgemm op=CONJG: CUBLAS_STATUS_INVALID_VALUE
+sgemm alpha=NULL: CUBLAS_STATUS_INVALID_VALUE
+sgemm NULL handle: CUBLAS_STATUS_NOT_INITIALIZED
+sdot n=0: CUBLAS_STATUS_SUCCESS r=7
+sdot incx=0: CUBLAS_STATUS_SUCCESS r=7
+snrm2 n=0: CUBLAS_STATUS_SUCCESS r=7
+isamax n=0: CUBLAS_STATUS_SUCCESS r=7
+isamax n=-1: CUBLAS_STATUS_SUCCESS r=7
+saxpy n=-1: CUBLAS_STATUS_SUCCESS
+sscal incx=0: CUBLAS_STATUS_SUCCESS
+sgemv m=-1: CUBLAS_STATUS_SUCCESS
+sgemv lda<m: CUBLAS_STATUS_INVALID_VALUE
+batched count=-1: CUBLAS_STATUS_INVALID_VALUE
+batched count=0: CUBLAS_STATUS_SUCCESS
+beta=0, C=NaN: C[0]=16 (expect 16)
+alpha=0, A=NaN, beta=1, C=NaN: C[0]=nan
+alpha=0, A=NaN, beta=1, C=5: C[0]=5
+alpha=1, A=NaN: C[0]=nan
+isamax with NaN: 4
+snrm2 with NaN: nan
+snrm2 with Inf: inf
+snrm2 3e30,4e30 (squares overflow fp32): 4.99999992e+30
+snrm2 1000 x 1e25 (squares overflow): 3.16227738e+26
+snrm2 {1 x7, 1e30}: 1.00000002e+30
+dnrm2 3e200,4e200: 4.9999999999999995e+200
+dnrm2 3e-200,4e-200: 4.9999999999999999e-200
+snrm2 incx=2 3e30,4e30: 4.99999992e+30
+snrm2 {inf,1}: inf
+snrm2 3e-30,4e-30 (squares underflow): 5.00000002e-30
+sdot incx=-2 incy=3: 83 (expect 83)
+sdot incx=-1 incy=-1: 86 (expect 86)
+isamax incx=2: 4
+saxpy incx=-2 incy=1 checksum: 142
+Hgemm int-valued 16x16x16: CUBLAS_STATUS_SUCCESS
+  wrong elements: 0
+Sgemm_64: CUBLAS_STATUS_SUCCESS, Sgemm: CUBLAS_STATUS_SUCCESS, results equal: 1
+Sdot_64: CUBLAS_STATUS_SUCCESS 13
+Saxpy_64: CUBLAS_STATUS_SUCCESS
+Sgemv_64: CUBLAS_STATUS_SUCCESS
+SetVector incx=1 incd=2: CUBLAS_STATUS_SUCCESS
+GetVector incd=2 incy=2: CUBLAS_STATUS_SUCCESS
+  hy: 0 0 1 0 2 0 3 0 4 0
+SetMatrix 3x3 lda=4 ldb=5: CUBLAS_STATUS_SUCCESS
+GetMatrix: CUBLAS_STATUS_SUCCESS
+  hn: 1 2 3 0 5 6 7 0 9 10 11 0
+SetVectorAsync: CUBLAS_STATUS_SUCCESS
+GetVectorAsync: CUBLAS_STATUS_SUCCESS
+  hq: 0 2 4 6 8 10 12 14 16 18
+SgemmEx f32: CUBLAS_STATUS_SUCCESS
+SgemmEx f16 in/f32 out: CUBLAS_STATUS_SUCCESS
+GemmEx f32/32F: CUBLAS_STATUS_SUCCESS
+GemmEx f32/32F alg 5 tensor-op: CUBLAS_STATUS_SUCCESS
+GemmEx f64/64F: CUBLAS_STATUS_SUCCESS
+GemmEx f32 with compute 64F: CUBLAS_STATUS_NOT_SUPPORTED
+GemmEx f16/16F: CUBLAS_STATUS_SUCCESS
+GemmEx f16/32F: CUBLAS_STATUS_SUCCESS
+GemmEx f32 with compute 32I: CUBLAS_STATUS_NOT_SUPPORTED
+sdot result=NULL (host mode, LAST because the A10G state afterwards hangs isamax): CUBLAS_STATUS_MAPPING_ERROR
+destroy done

@@ -1,0 +1,111 @@
+diff --git a/include/vgpu/sass/exec.hpp b/include/vgpu/sass/exec.hpp
+index 3c1b582..9f6d45b 100644
+--- a/include/vgpu/sass/exec.hpp
++++ b/include/vgpu/sass/exec.hpp
+@@ -97,6 +97,9 @@ struct Module {
+   // launches, from its code and the functions it calls.
+   mutable std::mutex polling_mu;
+   mutable std::map<std::string, unsigned> polling;   // 0, or kPollLoad / kPollAtomic (src/sass/exec.cpp)
++  // Enterprise turbo (vgpu/sass/block_order.hpp): whether a kernel can see the order its blocks ran in (an atomic that hands back a value
++  // or is not an integer sum, minimum, maximum, and, or, xor; its SM number). Found the first time the kernel launches in turbo. Under polling_mu.
++  mutable std::map<std::string, bool> block_order;
+   // VGPU_EXACT_THREADS (docs/exact-threads.md): a kernel whose trial was stopped is run in order for `first` launches before it is
+   // tried again, and waits `second` launches after the next stop (twice as many each time, 4096 at most; a trial that commits puts
+   // it back to 1). Under polling_mu. Which launches are tried moves time only: a launch leaves the same bits tried or not.
+@@ -159,6 +162,9 @@ bool runs_on(int cubin_sm, bool arch_specific, int device_sm);
+ // Every function a kernel can reach through calls, from the call graph --
+ // externs such as vprintf and malloc included.
+ std::vector<std::string> reachable(const Module& m, const std::string& kernel);
++// Enterprise turbo (vgpu/sass/block_order.hpp): whether the kernel, or a function it calls, has an instruction that shows it the order its
++// blocks ran in. Worked out once a kernel and kept in Module::block_order. (src/sass/module.cpp)
++bool kernel_sees_block_order(const Module& m, const CubinKernel& k);
+ 
+ // The first instruction in a cubin's code that this executor cannot run
+ // (one it does not decode, or an op or form it does not implement yet),
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index cfd0c41..a10399d 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -21,6 +21,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ #include "vgpu/exec/lockstep.hpp"
+ #include "vgpu/exec/worker_pool.hpp"
+ #include "vgpu/sass/exec.hpp"
++#include "vgpu/sass/block_order.hpp"
+ #include "tier.hpp"
+ #include "jit.hpp"
+ 
+@@ -1654,6 +1655,12 @@ exec::LaunchStats Runner::run() {
+     // So does one that can launch kernels: its parameter buffers are
+     // allocations too.
+     if (m_.device_launches) threads = 1;
++    // Enterprise turbo: a kernel that can see the order of its blocks runs them in order, so that a turbo run gives the same output every
++    // time and at every thread count (vgpu/sass/block_order.hpp). Every other kernel keeps the host threads.
++    if (threads > 1 && turbo_orders_blocks() && kernel_sees_block_order(m_, k_)) {
++      threads = 1;
++      turbo_ordered_launches().fetch_add(1, std::memory_order_relaxed);
++    }
+     // No more threads than the device has SMs for their clusters, so the
+     // blocks resident at once can all have distinct SM numbers (sreg 0x43),
+     // as the PTX engine caps its own.
+diff --git a/src/sass/module.cpp b/src/sass/module.cpp
+index 3454398..eb57760 100644
+--- a/src/sass/module.cpp
++++ b/src/sass/module.cpp
+@@ -9,6 +9,7 @@
+ #include "vgpu/exec/devrt.hpp"
+ #include "ok_cache.hpp"
+ #include "vgpu/sass/exec.hpp"
++#include "vgpu/sass/block_order.hpp"
+ #include "vgpu/sass/reloc_patch.hpp"
+ 
+ namespace vgpu::sass {
+@@ -572,6 +573,34 @@ std::vector<std::string> reachable(const Module& m, const std::string& kernel) {
+   return out;
+ }
+ 
++bool kernel_sees_block_order(const Module& m, const CubinKernel& k) {
++  {
++    std::lock_guard<std::mutex> g(m.polling_mu);
++    if (const auto it = m.block_order.find(k.name); it != m.block_order.end()) return it->second;
++  }
++  const std::vector<std::string> callees = reachable(m, k.name);
++  // (a kernel that can print, by itself or in a function it calls: the lines of two blocks come out in the order the blocks ran)
++  bool sees = std::find(callees.begin(), callees.end(), "vprintf") != callees.end();
++  for (const CubinSection& s : m.cubin.sections) {
++    if (sees) break;
++    if (s.name.rfind(".text.", 0) != 0) continue;
++    if (s.name != k.text_section && std::find(callees.begin(), callees.end(), s.name.substr(6)) == callees.end()) continue;
++    for (size_t i = 0; i + 16 <= s.bytes.size() && !sees; i += 16) {
++      Word w;
++      std::memcpy(&w.lo, &s.bytes[i], 8);
++      std::memcpy(&w.hi, &s.bytes[i + 8], 8);
++      try {
++        sees = sees_block_order(decode(w, i, m.cubin.sm));
++      } catch (const Error&) {
++        // (a word the decoder refuses: the kernel cannot run it either)
++      }
++    }
++  }
++  std::lock_guard<std::mutex> g(m.polling_mu);
++  m.block_order[k.name] = sees;
++  return sees;
++}
++
+ void unload(Module& m, MemoryManager& mem) {
+   for (uint64_t va : m.allocations) {
+     try {
+diff --git a/src/sass/tier_ops.inc b/src/sass/tier_ops.inc
+index 36ba8fa..7324780 100644
+--- a/src/sass/tier_ops.inc
++++ b/src/sass/tier_ops.inc
+@@ -1054,7 +1054,9 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
+                             : ri.stride == bytes ? tier::MOp::kShapeRun
+                             : (ri.stride == 0 && !Store) ? tier::MOp::kShapeOne
+                                                          : tier::MOp::kShapeOther;
+-      __atomic_store_n(&op.shape, shape, __ATOMIC_RELAXED);
++      // (stored only when it changes: an instruction's warps keep their shape, and a store of the same value would still take the
++      // record's cache line away from the other host threads that run the kernel)
++      if (__atomic_load_n(&op.shape, __ATOMIC_RELAXED) != shape) __atomic_store_n(&op.shape, shape, __ATOMIC_RELAXED);
+     }
+   };
+   if (ex == kAll && !fast) make_rows();

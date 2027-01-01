@@ -1,0 +1,58 @@
+diff --git a/include/vgpu/host_gpu_resident.hpp b/include/vgpu/host_gpu_resident.hpp
+index 298328f..02ede05 100644
+--- a/include/vgpu/host_gpu_resident.hpp
++++ b/include/vgpu/host_gpu_resident.hpp
+@@ -22,6 +22,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "vgpu/host_gpu_r28_defaults.hpp"   // (round 31 part A, patch 0112: VGPU_HOST_GPU_MEMTRACK through r28_env)
++
+ #if defined(__linux__)
+ #include <fcntl.h>
+ #include <sys/ioctl.h>
+@@ -288,8 +290,9 @@ class WriteWatch {
+     if (ps <= 0) return why_ = "no page size", false;
+     page_ = static_cast<uint64_t>(ps);
+     // (round 28 part P, patch 0072: with lazy pulls asked for, a descriptor that also answers the kernel's own touches is tried first; it needs privilege
+-    // or vm.unprivileged_userfaultfd=1, and the write watch works the same on it)
+-    if (const char* v = std::getenv("VGPU_HOST_GPU_MEMTRACK"); v && (std::string_view(v) == "1" || std::string_view(v) == "on" || std::string_view(v) == "lazy"))
++    // or vm.unprivileged_userfaultfd=1, and the write watch works the same on it; round 31 part A, patch 0112: read through r28_env, on when not set
++    // while VGPU_HOST_GPU_ALL is on, as the runtime reads it)
++    if (const char* v = r28_env("VGPU_HOST_GPU_MEMTRACK"); v && (std::string_view(v) == "1" || std::string_view(v) == "on" || std::string_view(v) == "lazy"))
+       uffd_ = static_cast<int>(::syscall(SYS_userfaultfd, O_CLOEXEC));
+     if (uffd_ < 0) uffd_ = static_cast<int>(::syscall(SYS_userfaultfd, O_CLOEXEC | kUserModeOnly));
+     if (uffd_ < 0) return why_ = "userfaultfd is not allowed here", false;
+diff --git a/nvidia/tests/e2e/run_host_gpu_alt_stub.sh b/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
+index 9fedcea..de33dad 100755
+--- a/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
+@@ -12,6 +12,9 @@
+ #   6. (round 28 part P, patch 0072, docs/memtrack-r28.md) VGPU_HOST_GPU_MEMTRACK=1 with VGPU_HOST_GPU_ALT=0: every launch of `bump` goes to the card as in 2, and a
+ #      launch of the simulator's leaves on the card what only the card holds: far fewer bytes are read back than in 2 (only the chunks `bump2` and the program
+ #      touch), the program's small reads take their own bytes, and the output is the mode-off output; =lazy and =exact each alone, and =0, likewise.
++#   7. (round 31 part A, patch 0112, docs/allhelp-r31.md) VGPU_HOST_GPU_ALL=1 under the 0090 defaults (VGPU_HOST_GPU_DEFAULTS=1), MEMTRACK, MEMTRACK_USER and
++#      BIGCARD unset: all three on (kR29DefaultWith), the memtrack line as with VGPU_HOST_GPU_MEMTRACK=1 VGPU_HOST_GPU_MEMTRACK_USER=1, a host_gpu_bigcard line,
++#      the mode-off output; a set value wins (MEMTRACK=0, BIGCARD=0: no line); VGPU_HOST_GPU_DEFAULTS=0 or ALL unset: neither line.
+ set -uo pipefail
+ export VGPU_HOST_GPU_DEFAULTS="${VGPU_HOST_GPU_DEFAULTS:-0}"   # (round 28 fold, patch 0090: each step pins its switches against the old defaults; step 90 of run_host_gpu_stub.sh runs the new ones)
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+@@ -112,5 +115,18 @@ if grep -q '^host_gpu_memtrack: lazy=1 ' "$work/mt_lazy.err"; then
+ else
+   echo "note: no lazy pulls on this machine ($(grep -m1 'no lazy pulls' "$work/mt_lazy.err" | cut -c1-140)): step 6 checked the outputs only"
+ fi
++# 7. (round 31 part A, patch 0112) all-card brings its helpers: BIGCARD, MEMTRACK and MEMTRACK_USER on when not set while ALL is on, under the defaults only.
++mtkind() { grep -m1 -o '^host_gpu_memtrack: lazy=[01] exact=[01]' "$work/$1.err"; }
++for t in "a7_on" "a7_set VGPU_HOST_GPU_MEMTRACK=0 VGPU_HOST_GPU_BIGCARD=0" "a7_old VGPU_HOST_GPU_DEFAULTS=0" "a7_noall VGPU_HOST_GPU_ALL=0"; do
++  tag=${t%% *}; ex=(); [[ $t == *" "* ]] && read -ra ex <<< "${t#* }"
++  al=(VGPU_HOST_GPU_ALL=1); [[ $tag == a7_noall ]] && al=()
++  run $tag "80 12" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_ROUTE_DIR=off "${al[@]}" "${ex[@]}"
++  same $tag "80 12"
++done
++[[ -n "$(mtkind a7_on)" && "$(mtkind a7_on)" == "$(mtkind mt_1)" ]] || { echo "FAIL: step 7: ALL=1 under the defaults: memtrack '$(mtkind a7_on)', with MEMTRACK=1 MEMTRACK_USER=1 '$(mtkind mt_1)'"; fails=1; }
++grep -q '^host_gpu_bigcard: on=1 ' "$work/a7_on.err" || { echo "FAIL: step 7: ALL=1 under the defaults: no host_gpu_bigcard line"; fails=1; }
++for tag in a7_set a7_old a7_noall; do
++  ! grep -Eq '^host_gpu_(memtrack|bigcard):' "$work/$tag.err" || { echo "FAIL: step 7: $tag: $(grep -E '^host_gpu_(memtrack|bigcard):' "$work/$tag.err" | cut -c1-80 | tr '\n' '|')"; fails=1; }
++done
+ (( fails == 0 )) && { echo "PASS: changes of side that move much memory: $(sort "$work/big.log" | uniq -c | tr -s ' ' | tr '\n' ';')"; exit 0; }
+ exit 1

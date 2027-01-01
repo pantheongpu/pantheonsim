@@ -1,0 +1,255 @@
+diff --git a/include/vgpu/host_gpu_resident.hpp b/include/vgpu/host_gpu_resident.hpp
+index 712b7f2..fb90f50 100644
+--- a/include/vgpu/host_gpu_resident.hpp
++++ b/include/vgpu/host_gpu_resident.hpp
+@@ -114,6 +114,9 @@ class WriteWatch {
+   }
+   const char* why() const { return why_; }
+   uint64_t page() const { return page_; }
++  // Round 28 part P (patch 0072): the userfaultfd, for the lazy pulls (vgpu/host_gpu_r28_memtrack.hpp), which register chunks of the same mappings for
++  // missing pages, and a mapping takes one descriptor. -1: no watch here.
++  int descriptor() { return available() ? uffd_ : -1; }
+ 
+   // Marks [p, p + len) (whole pages): a write to any page of it from now on is remembered by the kernel. `round`: the range is part of a larger anonymous
+   // mapping aligned to `kBlock` (the heap arenas of memory_backing.cpp), so the registration is widened to whole blocks, which lets neighbouring registrations
+@@ -283,7 +286,11 @@ class WriteWatch {
+     const long ps = ::sysconf(_SC_PAGESIZE);
+     if (ps <= 0) return why_ = "no page size", false;
+     page_ = static_cast<uint64_t>(ps);
+-    uffd_ = static_cast<int>(::syscall(SYS_userfaultfd, O_CLOEXEC | kUserModeOnly));
++    // (round 28 part P, patch 0072: with lazy pulls asked for, a descriptor that also answers the kernel's own touches is tried first; it needs privilege
++    // or vm.unprivileged_userfaultfd=1, and the write watch works the same on it)
++    if (const char* v = std::getenv("VGPU_HOST_GPU_MEMTRACK"); v && (std::string_view(v) == "1" || std::string_view(v) == "on" || std::string_view(v) == "lazy"))
++      uffd_ = static_cast<int>(::syscall(SYS_userfaultfd, O_CLOEXEC));
++    if (uffd_ < 0) uffd_ = static_cast<int>(::syscall(SYS_userfaultfd, O_CLOEXEC | kUserModeOnly));
+     if (uffd_ < 0) return why_ = "userfaultfd is not allowed here", false;
+     UffdApi api{};
+     api.api = kUffdApi;
+diff --git a/include/vgpu/memory_backing.hpp b/include/vgpu/memory_backing.hpp
+index 2e0ec89..9fb7a9f 100644
+--- a/include/vgpu/memory_backing.hpp
++++ b/include/vgpu/memory_backing.hpp
+@@ -103,6 +103,12 @@ inline constexpr uint64_t kAllBytesDirty = ~uint64_t{0};
+ // Config::pool_max_bytes.
+ inline constexpr uint64_t kPoolMaxDirty = 64 * 1024;
+ void release(uint8_t* chunk, uint64_t dirty_bytes = kAllBytesDirty);
++// Turbo (patch 0072, docs/memtrack-r28.md): `hook` is called with every chunk release() is given, before its memory is cleared or dropped (one hook a
++// process; null: none). The host-GPU runtime forgets what it knows of the chunk's pages there.
++void set_release_hook(void (*hook)(uint8_t* chunk));
++// ... and a thread sets this around a fork() whose child does nothing but exec (the SASS JIT's compiler): the runtime's fork handler, which reads back
++// what only the card holds so that a child sees it, then has nothing to do for that child.
++inline thread_local bool t_fork_execs = false;
+ // Chunks kept for hand-out (cleared, not counted in ram_bytes()).
+ uint64_t pooled_chunks();
+ 
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index f880ffb..26b1245 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -178,7 +178,15 @@ int cuMemMap(u64 p, size_t size, size_t off, u64 h, u64 flags) {
+ int cuMemSetAccess(u64 p, size_t size, const void* d, size_t n) { (void)p; (void)size; (void)d; (void)n; return 0; }
+ int cuMemsetD8_v2(u64 p, unsigned char v, size_t n) { unsigned char* b = backing(p, n); if (b) memset(b, v, n); return 0; }
+ int cuMemcpyHtoD_v2(u64 d, const void* s, size_t n) { unsigned char* b = backing(d, n); note("cuMemcpyHtoD"); if (b) memcpy(b, s, n); return 0; }
+-int cuMemcpyDtoH_v2(void* d, u64 s, size_t n) { unsigned char* b = backing(s, n); if (b) memcpy(d, b, n); return 0; }
++/* STUB_DTOH_FAIL_AFTER=<n>: the card answers n reads of its memory and fails every later one (999), as a card that died holding data. */
++int cuMemcpyDtoH_v2(void* d, u64 s, size_t n) {
++  static int calls;
++  const int after = env_int("STUB_DTOH_FAIL_AFTER", -1);
++  if (after >= 0 && __sync_fetch_and_add(&calls, 1) >= after) return 999;
++  unsigned char* b = backing(s, n);
++  if (b) memcpy(d, b, n);
++  return 0;
++}
+ /* STUB_TOTAL_MIB: the card has this much memory (all of it free), for a window of the simulator's memory the card cannot hold. */
+ int cuMemGetInfo_v2(size_t* f, size_t* t) {
+   const int mib = env_int("STUB_TOTAL_MIB", 0);
+diff --git a/nvidia/tests/e2e/run_host_gpu_alt_stub.sh b/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
+index 33731b6..3e85471 100755
+--- a/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_alt_stub.sh
+@@ -9,6 +9,9 @@
+ #   3. 1 MiB live (a change of side costs next to nothing): every launch of `bump` goes to the card, with the rule on;
+ #   4. exact mode and the plain simulator are not touched (their outputs are the mode-off output; nothing reaches the card in exact mode, which has no `bump2` verdict to alter);
+ #   5. VGPU_HOST_GPU_ALT_MIB=1,1 makes the 1 MiB program trip too (the thresholds are the rule's own, not a special case).
++#   6. (round 28 part P, patch 0072, docs/memtrack-r28.md) VGPU_HOST_GPU_MEMTRACK=1 with VGPU_HOST_GPU_ALT=0: every launch of `bump` goes to the card as in 2, and a
++#      launch of the simulator's leaves on the card what only the card holds: far fewer bytes are read back than in 2 (only the chunks `bump2` and the program
++#      touch), the program's small reads take their own bytes, and the output is the mode-off output; =lazy and =exact each alone, and =0, likewise.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -64,5 +67,49 @@ run small_low "1 12" VGPU_HOST_GPU_ALT_MIB=1,1
+ same small_low "1 12"; want small_low 1 3 "thresholds of 1 MiB"
+ run exact "80 12" VGPU_HOST_GPU=exact
+ same exact "80 12"
++# 6. lazy pulls and exact reads (the summary's host_gpu_memtrack line). Lazy pulls need the write watch; with a userfaultfd that answers no touch made by
++#    the kernel (the usual unprivileged one) they are used only with VGPU_HOST_GPU_MEMTRACK_USER=1, which the forms below set but mt_plain.
++back() { sed -n 's/^host_gpu: .* MiB went to the card, \([0-9]*\)\.[0-9]* MiB came back$/\1/p' "$work/$1.err" | head -1; }
++mtline() { grep -m1 '^host_gpu_memtrack' "$work/$1.err"; }
++for v in 1 lazy exact 0; do
++  run mt_$v "80 12" VGPU_HOST_GPU_ALT=0 VGPU_HOST_GPU_MEMTRACK=$v VGPU_HOST_GPU_MEMTRACK_USER=1
++  same mt_$v "80 12"; want mt_$v 12 12 "VGPU_HOST_GPU_ALT=0 with VGPU_HOST_GPU_MEMTRACK=$v"
++done
++! grep -q '^host_gpu_memtrack:' "$work/mt_0.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=0 prints the memtrack line"; fails=1; }
++! grep -q '^host_gpu_memtrack:' "$work/big_off.err" || { echo "FAIL: the memtrack line is printed with the switch unset"; fails=1; }
++grep -q '^host_gpu_memtrack: ' "$work/mt_1.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=1: no host_gpu_memtrack line"; fails=1; }
++grep -Eq '^host_gpu_memtrack: lazy=0 exact=1 ' "$work/mt_exact.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=exact: $(mtline mt_exact)"; fails=1; }
++#    with `bump2` on the card too (no class off that it has) the program's two reads of 16 bytes at the end are of chunks only the card holds: each
++#    takes its 16 bytes, where the gate pulled a 64 KiB chunk for each
++run mt_reads "80 12" VGPU_HOST_GPU_ALT=0 VGPU_HOST_GPU_TURBO_OFF=call VGPU_HOST_GPU_MEMTRACK=exact
++same mt_reads "80 12"; want mt_reads 24 24 "every launch on the card"
++grep -Eq '^host_gpu_memtrack: lazy=0 exact=1 .* exact_reads=2 exact_bytes=32 ' "$work/mt_reads.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=exact, reads of card-only chunks: $(mtline mt_reads)"; fails=1; }
++#    without VGPU_HOST_GPU_MEMTRACK_USER: lazy only where the kernel's touches are answered too, else everything is pulled as before; never a failure
++run mt_plain "80 12" VGPU_HOST_GPU_ALT=0 VGPU_HOST_GPU_MEMTRACK=lazy
++same mt_plain "80 12"; want mt_plain 12 12 "VGPU_HOST_GPU_MEMTRACK=lazy alone"
++grep -Eq '^host_gpu_memtrack: (lazy=1 .* kernel_touches=1|lazy=0 .* kernel_touches=0) ' "$work/mt_plain.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=lazy without the user switch: $(mtline mt_plain)"; fails=1; }
++if grep -q '^host_gpu_memtrack: lazy=1 ' "$work/mt_lazy.err"; then
++  # every change of side left the 80 MiB on the card, the launches of `bump` that followed pushed next to nothing, and the run ended with chunks never read
++  grep -Eq '^host_gpu_memtrack: lazy=1 exact=0 flips=[1-9][0-9]* left_on_card_bytes=[1-9][0-9]{7,} .* filled_chunks=[1-9][0-9]* .* strays=0 .* lost=0 ' "$work/mt_lazy.err" || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=lazy: $(mtline mt_lazy)"; fails=1; }
++  b_old=$(back big_off); b_new=$(back mt_lazy)
++  [[ -n $b_old && -n $b_new ]] && (( b_new * 4 < b_old )) || { echo "FAIL: VGPU_HOST_GPU_MEMTRACK=lazy read back ${b_new:-?} MiB against ${b_old:-?} MiB without it"; fails=1; }
++  # the card stops answering reads of its memory while chunks are still on it: the program ends with the error of a failed pull, inside the time limit
++  # a card launch that itself reads lazy chunks (the test's knob: they are not handed back to the card first, so the launch pushes them, and each read
++  # of one, on the launch path under the gate's lock, waits for the service thread's read of the card): same output, and it ends
++  run mt_noside "80 12" VGPU_HOST_GPU_ALT=0 VGPU_HOST_GPU_MEMTRACK=lazy VGPU_HOST_GPU_MEMTRACK_USER=1 VGPU_HOST_GPU_MEMTRACK_TEST=noside
++  same mt_noside "80 12"; want mt_noside 12 12 "lazy chunks read by card launches"
++  f_side=$(sed -n 's/.* filled_chunks=\([0-9]*\).*/\1/p' "$work/mt_lazy.err"); f_noside=$(sed -n 's/.* filled_chunks=\([0-9]*\).*/\1/p' "$work/mt_noside.err")
++  (( ${f_noside:-0} > ${f_side:-0} )) || { echo "FAIL: lazy chunks read by card launches: $f_noside chunks answered, $f_side without the knob: $(mtline mt_noside)"; fails=1; }
++  : > "$work/mt_fail.log"
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_LOG="$work/mt_fail.log" STUB_SM="$cc" STUB_MP="$mp" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_CARD_BUMP=1 \
++      VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_TURBO_OFF=mufu VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_ALT=0 VGPU_HOST_GPU_MEMTRACK=lazy \
++      VGPU_HOST_GPU_MEMTRACK_USER=1 STUB_DTOH_FAIL_AFTER=0 timeout 120 "$work/prog" 80 12 > "$work/mt_fail.out" 2> "$work/mt_fail.err"
++  rc=$?
++  (( rc != 124 )) || { echo "FAIL: a card that stops answering reads: the program hung"; fails=1; }
++  grep -q 'cudaLaunchKernel: .*data only the card held is lost' "$work/mt_fail.err" || { echo "FAIL: a card that stops answering reads: no launch failed with the loss: $(tail -2 "$work/mt_fail.err")"; fails=1; }
++  grep -Eq '^host_gpu_memtrack: lazy=1 .* lost=[1-9]' "$work/mt_fail.err" || { echo "FAIL: a card that stops answering reads: $(mtline mt_fail)"; fails=1; }
++else
++  echo "note: no lazy pulls on this machine ($(grep -m1 'no lazy pulls' "$work/mt_lazy.err" | cut -c1-140)): step 6 checked the outputs only"
++fi
+ (( fails == 0 )) && { echo "PASS: changes of side that move much memory: $(sort "$work/big.log" | uniq -c | tr -s ' ' | tr '\n' ';')"; exit 0; }
+ exit 1
+diff --git a/src/core/memory_backing.cpp b/src/core/memory_backing.cpp
+index 4c2a93b..9d1e77e 100644
+--- a/src/core/memory_backing.cpp
++++ b/src/core/memory_backing.cpp
+@@ -509,8 +509,14 @@ void give_back(State& s, uint8_t* chunk) {
+ #endif
+ }
+ 
++namespace {
++std::atomic<void (*)(uint8_t*)> g_release_hook{nullptr};   // (patch 0072)
++}
++void set_release_hook(void (*hook)(uint8_t* chunk)) { g_release_hook.store(hook, std::memory_order_release); }
++
+ void release(uint8_t* chunk, uint64_t dirty_bytes) {
+   if (!chunk) return;
++  if (const auto hook = g_release_hook.load(std::memory_order_acquire)) hook(chunk);
+   State& s = state();
+   bool keep = false;
+   {
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 0fd0b98..256e990 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -58,6 +58,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
+ #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
++#include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -684,6 +685,7 @@ struct Runtime::Impl : CardGate {
+   // Copies chunks the card alone holds into the simulator's memory (not in a verify run, where the simulator's memory is the truth already).
+   void pull_chunks(Res& a, const std::vector<uint64_t>& idx) {
+     if (idx.empty() || verify) return;
++    r28memtrack_before_pull(a, idx);   // (round 28 part P: a chunk left on the card is not read twice)
+     settle();
+     // A sample's copy of the process never calls the driver (Round sp76: its process pulled these chunks before the fork, and the copy made
+     // them its own; one that comes here all the same ends without an answer).
+@@ -710,6 +712,8 @@ struct Runtime::Impl : CardGate {
+   void before_access(uint64_t addr, uint64_t len, bool write) override {
+     if (t_internal) return;   // the mode's own copies
+     if (r26_map_due.load(std::memory_order_acquire)) r26_settle_for_access();   // (round 26: what queued recorded launches wrote is known first)
++    if (r28memtrack_lazy) r28memtrack_check_lost();
++    if (r28memtrack_sw.exact && !write && r28memtrack_exact_read(addr, len)) return;   // (round 28 part P: a small read takes its own bytes from the card)
+     // (vgpu/host_gpu_track.hpp: the usual access changes nothing and takes only the shared lock)
+     gate_access(mu, res, addr, len, write,
+                 [&](Res& a, const std::vector<uint64_t>& idx) { InternalScope internal; r26_thread_enter(); pull_chunks(a, idx); },
+@@ -734,6 +738,7 @@ struct Runtime::Impl : CardGate {
+   // Round 15: with the write watch, every chunk the card holds a valid copy of (after the pull: equal to the simulator's) is marked and kept before the gate
+   // lets go of its range (the slot goes to 0 after the mark, with mu held: no access can slip between the two).
+   void reset_for_simulator() {
++    if (r28memtrack_reset()) return;   // (round 28 part P: what only the card holds stays there until it is touched)
+     InternalScope internal;
+     settle();   // (round 26: queued launches end, and their write map is read, before what the card alone holds is listed)
+     card_ahead = false;   // (round 17: what the card held alone comes back below)
+@@ -769,6 +774,7 @@ struct Runtime::Impl : CardGate {
+   // the sample then sends pushes nothing it would not have pushed. Returns the bytes pulled.
+   uint64_t pull_for_copy() {
+     if (!resident || !gate_mem) return 0;
++    r28memtrack_card_side();   // (round 28 part P: a chunk still on the card is the card's here, and comes back below)
+     InternalScope internal;
+     settle();   // (round 26)
+     const uint64_t before = stats.pulled_bytes;
+@@ -967,6 +973,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r27_route_members.inc"  // (round 27 part J, patch 0067, docs/route-r27.md)
+ #include "host_gpu_r28_bigcard_members.inc"  // (round 28 part M, patch 0069, docs/bigcard-r28.md)
+ #include "host_gpu_r28_launchq_members.inc"  // (round 28 part O, patch 0071, docs/launchq-r28.md)
++#include "host_gpu_r28_memtrack_members.inc"   // (round 28 part P, patch 0072, docs/memtrack-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2187,6 +2194,7 @@ void print_summary(Runtime::Impl* im) {
+   if (!im || im->start_failed) return;   // (a driver that could not be used already said "mode off")
+   // VGPU_QUIET silences the prose, not a report that was asked for: VGPU_HOST_GPU_VERIFY and VGPU_HOST_GPU_LOG each exist to be read at the end of the run.
+   if (quiet() && !im->verify && !logging()) return;
++  im->r28memtrack_account();   // (round 28 part P: what the lazy chunks read back is in the bytes that came back)
+   const Stats& s = im->stats;
+   const bool turbo = im->mode == Mode::Turbo;
+   const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+@@ -2249,6 +2257,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
+     if (turbo) im->r27_summary();   // (round 27 part J)
++    if (turbo) im->r28memtrack_summary();   // (round 28 part P)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+@@ -2517,6 +2526,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
+         r->impl_->jit_init();   // (round 27 part H)
+         r->impl_->r27_init(profile.id);   // (round 27 part J: the router, docs/route-r27.md)
++        r->impl_->r28memtrack_init();   // (round 28 part P: VGPU_HOST_GPU_MEMTRACK)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+@@ -3276,6 +3286,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   if (im.mode == Mode::Turbo && im.ptxcard_on)
+     if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.is_ptx && mit->second.pc.ok) pmc = &mit->second;
+   const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify;
++  im.r28memtrack_card_side();   // (round 28 part P: chunks nobody touched while the simulator ran are the card's again, not pushed)
+   bool ahead = false;
+   if (ptx_recording && im.ptx_streak && im.card_ahead && !forced) {
+     if (im.home_fast && im.r26_map_due.load(std::memory_order_relaxed)) {
+diff --git a/src/sass/jit.cpp b/src/sass/jit.cpp
+index aa93987..b56a562 100644
+--- a/src/sass/jit.cpp
++++ b/src/sass/jit.cpp
+@@ -30,6 +30,7 @@
+ #include "tier.hpp"
+ #include "vgpu/simd/simd.hpp"
+ #include "vgpu/sass/sass.hpp"
++#include "vgpu/memory_backing.hpp"
+ 
+ namespace vgpu::sass::jit {
+ 
+@@ -166,7 +167,9 @@ Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsi
+     r.spawn_failed = true;
+     return r;
+   }
++  vgpu::backing::t_fork_execs = true;   // (patch 0072: the child only execs the compiler)
+   const pid_t pid = ::fork();
++  vgpu::backing::t_fork_execs = false;
+   if (pid < 0) {
+     ::close(pfd[0]);
+     ::close(pfd[1]);

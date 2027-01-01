@@ -1,0 +1,32 @@
+== aop card1 vs card2 (hash, per launch and allocation)
+compared 1505 differ 599 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(1, 2), (2, 2), (2, 4), (3, 2), (3, 4), (4, 2), (4, 4), (5, 2)]
+== aop card1 vs sim
+compared 1505 differ 599 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(1, 2), (2, 2), (2, 4), (3, 2), (3, 4), (4, 2), (4, 4), (5, 2)]
+== aop sim vs sim (default threads)
+compared 1505 differ 0 only-in-a 0 only-in-b 0
+== bh card1 vs card2 (hash, per launch and allocation)
+compared 221 differ 46 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(3, 0), (4, 0), (5, 0), (5, 3), (5, 6), (6, 0), (6, 3), (6, 4)]
+== bh card1 vs sim
+compared 221 differ 46 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(3, 0), (4, 0), (5, 0), (5, 3), (5, 6), (6, 0), (6, 3), (6, 4)]
+== bh sim vs sim (default threads)
+compared 221 differ 46 only-in-a 0 only-in-b 0
+== attention card1 vs card2 (hash, per launch and allocation)
+compared 21 differ 6 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(0, 4), (1, 4), (1, 6), (2, 4), (2, 5), (2, 6)]
+== attention card1 vs sim
+compared 21 differ 6 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(0, 4), (1, 4), (1, 6), (2, 4), (2, 5), (2, 6)]
+== attention sim vs sim (default threads)
+compared 21 differ 6 only-in-a 0 only-in-b 0
+== groupnorm card1 vs card2 (hash, per launch and allocation)
+compared 60 differ 8 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(2, 8), (2, 9), (3, 8), (3, 9), (4, 8), (4, 9), (5, 8), (5, 9)]
+== groupnorm card1 vs sim
+compared 60 differ 8 only-in-a 0 only-in-b 0
+first differing (launch, alloc): [(2, 8), (2, 9), (3, 8), (3, 9), (4, 8), (4, 9), (5, 8), (5, 9)]
+== groupnorm sim vs sim (default threads)
+compared 60 differ 0 only-in-a 0 only-in-b 0

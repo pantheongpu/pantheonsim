@@ -1,0 +1,19 @@
+sizeof heuristic result 96, workspaceSize at 64, state at 72, wavesCount at 76, algo size 64
+fp32 NN col (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          4821c13c5cb564e3
+fp32 NN col ld pad, C!=D alpha 2 beta -1 (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          831edd0edc1933f2
+fp32 TN col C=D beta 1 (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          73ea7ae4193334b0
+fp32 NT col beta 0 C!=D (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          1d174508ddeb97c2
+fp32 TT col (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          2c1fabeb72fa43a0
+fp32 NN row-major (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          0c444b9d8be12613
+fp32 TN row-major ld pad C!=D (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          4abaa5f542c7efaa
+fp32 NN col bias (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          38e7999f0269b9fa
+fp32 NN row-major bias (heuristic CUBLAS_STATUS_NOT_SUPPORTED found=0 state=-) CUBLAS_STATUS_NOT_SUPPORTED    19ba1c0eb1b4fc8a
+fp32 NN col device-pointer alpha/beta (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          16f19500ebae3813
+fp64 NN col (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          dcc95df88d45ea49
+fp64 TN col C!=D alpha 2 beta -1 (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          3b5827a0c0c70f18
+fp64 NN row-major bias (heuristic CUBLAS_STATUS_NOT_SUPPORTED found=0 state=-) CUBLAS_STATUS_NOT_SUPPORTED    84ea1b8e62a5305a
+f16 NN col compute 32F (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          8d3b9ed5faf020aa
+f16 TN col C!=D compute 32F (heuristic CUBLAS_STATUS_SUCCESS found=1 state=CUBLAS_STATUS_SUCCESS) CUBLAS_STATUS_SUCCESS          8bb6b405016f4a7e
+epilogue RELU set: CUBLAS_STATUS_NOT_SUPPORTED
+batch count 2 set: CUBLAS_STATUS_NOT_SUPPORTED
+done

@@ -1,0 +1,25 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fb86092712eeab7878201e1ad3dcec3ed5109f95..acd014b78149da98dd0a0055a1d4590ec706191a 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1999,6 +1999,20 @@ if(TARGET test_turbo_fp8_batched)   # patch 0047 (docs/qwen4-fp8b.md): the Trito
+   add_test(NAME test_turbo_fp8_batched_on_scalar COMMAND test_turbo_fp8_batched)
+   set_tests_properties(test_turbo_fp8_batched_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_FP8_BATCHED_SCALAR=1")
+ endif()
++# patch 0233 (docs/cpubig-r38.md): the same two kernels as Triton builds them for sm_120, on the RTX PRO 6000's profile (VGPU_TC_EXACT=0 as
++# vgpu-enterprise sets it for turbo)
++if(TARGET test_turbo_fp8_grouped_sm120)
++  add_test(NAME test_turbo_fp8_grouped_sm120_on COMMAND test_turbo_fp8_grouped_sm120)
++  set_tests_properties(test_turbo_fp8_grouped_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0")
++  add_test(NAME test_turbo_fp8_grouped_sm120_on_scalar COMMAND test_turbo_fp8_grouped_sm120)
++  set_tests_properties(test_turbo_fp8_grouped_sm120_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0;VGPU_TURBO_FP8_GROUPED_SCALAR=1")
++endif()
++if(TARGET test_turbo_fp8_batched_sm120)
++  add_test(NAME test_turbo_fp8_batched_sm120_on COMMAND test_turbo_fp8_batched_sm120)
++  set_tests_properties(test_turbo_fp8_batched_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0")
++  add_test(NAME test_turbo_fp8_batched_sm120_on_scalar COMMAND test_turbo_fp8_batched_sm120)
++  set_tests_properties(test_turbo_fp8_batched_sm120_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0;VGPU_TURBO_FP8_BATCHED_SCALAR=1")
++endif()
+ if(TARGET test_turbo_flash)   # patch 0049 (docs/ergo-flash.md): llama.cpp's one-column flash attention as host code; simple, turbo
+   add_test(NAME test_turbo_flash_on COMMAND test_turbo_flash)
+   set_tests_properties(test_turbo_flash_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")

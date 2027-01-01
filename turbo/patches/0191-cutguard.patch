@@ -1,0 +1,81 @@
+diff --git a/src/cli/main.cpp b/src/cli/main.cpp
+index 8b6d6ea..d8e7f73 100644
+--- a/src/cli/main.cpp
++++ b/src/cli/main.cpp
+@@ -13,6 +13,7 @@
+ #include "args.hpp"
+ #include "vgpu/error.hpp"
+ #include "vgpu/registry.hpp"
++#include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: the helper of VGPU_HOST_GPU_CUTGUARD)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: the helper of VGPU_HOST_GPU_HELPER)
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: the helper of VGPU_HOST_GPU_SECONDRUN)
+ 
+@@ -359,6 +360,7 @@ int main(int argc, char** argv) {
+     if (cmd == "config") return cmd_config({args.begin() + 1, args.end()});
+     if (cmd == "shell") return cmd_shell({args.begin() + 1, args.end()});
+     if (cmd == "__turbo-secondrun" || cmd == "__turbo-secondrun-load" || cmd == "__turbo-secondrun-lib") return vgpu::hostgpu::r34sr::helper_main(args);   // (patch 0132; not in the usage text)
++    if (cmd == "__turbo-cutguard") return vgpu::hostgpu::r36cg::helper_main(args);   // (patch 0191; not in the usage text)
+     if (cmd == "__turbo-helper") return vgpu::hostgpu::r36h::helper_main(args);   // (patch 0158; not in the usage text)
+     if (cmd == "run") return cmd_run({args.begin() + 1, args.end()});
+     if (cmd == "debug") return cmd_debug({args.begin() + 1, args.end()});
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index c1a50aa..8f87e5d 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -109,6 +109,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r36_torchfirst.hpp"   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+ #include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
++#include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: VGPU_HOST_GPU_CUTGUARD)
+ #include "vgpu/host_gpu_r36_cardregs.hpp"   // (round 36 part P6, patch 0179: VGPU_HOST_GPU_CARDREGS)
+ #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+ namespace vgpu::exec {
+@@ -1624,6 +1625,7 @@ struct Runtime::Impl : CardGate {
+     bool retargeted = false;                // turbo: plain sm_90 PTX given to an older card with its target line rewritten (pick_retarget_image)
+     bool counted_retarget = false;
+     bool from_cut = false;                  // (round 36, patch 0155) the whole module, after the driver refused a cut of it
++    bool guarded = false;                   // (patch 0191) from_cut, and it was the guard that refused the cut, not this process's driver
+     bool load_failed = false;               // the driver did not load the image (said once; its kernels stay in the simulator)
+     // Round 17 (vgpu/host_gpu_ptxcard.hpp): what the rewrite of this module's PTX needs, and what the card's module was given.
+     PtxCardScan pc;
+@@ -1693,6 +1695,7 @@ struct Runtime::Impl : CardGate {
+     }
+   }
+ 
++#include "host_gpu_r36_cutguard_members.inc"   // (round 36 part Z7, patch 0191: VGPU_HOST_GPU_CUTGUARD)
+   // Round 36 part S (patch 0155, docs/cutload-r36.md): the driver refused `mc`'s image and that image is a FIRSTFWD cut: `mc` is made again from the
+   // module's whole image (in place: the launch holds references to it). False: not a cut, or the whole image cannot stand in for it.
+   bool r36_whole_after_cut(const ptx::EntryFn& fn, ModuleCard& mc) {
+@@ -2348,8 +2351,9 @@ struct Runtime::Impl : CardGate {
+       }
+       r36nl::Span r36_l("driver_load", &fn.name);   // (round 36 part R6, patch 0181)
+       const auto load_t0 = std::chrono::steady_clock::now();
+-      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999}
+-                        : r36_merc_cut(fn, mc) ? r36_merc_load(&mod, bytes)   // (round 36, patch 0163)
++      const bool z_cut = r36_merc_cut(fn, mc), z_no = z_cut && !r36cg_admits(bytes, mc.patched ? mc.image.bytes.size() : mc.use_own ? mc.own.size() : m->image.size());   // (patch 0191)
++      CUresult load_r = z_no ? CUresult{200} : mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999}
++                        : z_cut ? r36cg.again([&] { return r36_merc_load(&mod, bytes); })   // (round 36, patch 0163)
+                                                : r27_load(&mod, bytes, mc.is_ptx && mc.use_own);   // (round 27)
+       r36_l.end();
+       ks.mod_load_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+@@ -2375,10 +2379,10 @@ struct Runtime::Impl : CardGate {
+           std::fprintf(stderr, "host_gpu: the card's %s loaded in %.3f s: %zu variables at the simulator's addresses (%zu uses), %zu stores recorded, %zu kernels\n", mc.what.c_str(), load_s,
+                        mc.pc.globals.size(), card_text.relocated, card_text.recorded, mc.pc.costs.size());
+       }
+-      if (load_r && r36_whole_after_cut(fn, mc)) return function_for(fn);   // (round 36, patch 0155: once, mc.from_cut)
++      if (load_r && r36_whole_after_cut(fn, mc)) return mc.guarded = z_no, function_for(fn);   // (round 36, patch 0155: once, mc.from_cut)
+       if (!load_r && mc.from_cut) {
+         ++r30ff::stats().cut_fallback;
+-        r30ff::cuts_refused().store(true, std::memory_order_relaxed);
++        if (!mc.guarded) r30ff::cuts_refused().store(true, std::memory_order_relaxed);   // (patch 0191: r36cg_admits said no to this cut only, or stopped them itself)
+       }
+       if (const CUresult r = load_r) {
+         if (logging() || (mode == Mode::Turbo && !quiet()))
+@@ -2548,6 +2552,7 @@ void print_summary(Runtime::Impl* im) {
+       std::fprintf(stderr, "host_gpu_latethreads: on=1 driver_wanted=%d modules_held=%llu\n", r36lt_gate().begun.load() ? 1 : 0, static_cast<unsigned long long>(r36lt_gate().held.load()));
+     if (turbo) r30ff::summary();   // (round 30 part H, patch 0107)
+     if (turbo) r36cv::summary(im->want_sm);   // (round 36 part S6, patch 0182)
++    if (turbo && im->r36cg_open) im->r36cg.print(im->r36cg_name);   // (round 36 part Z7, patch 0191)
+     if (turbo) r33pa::summary();   // (round 33 part B, patch 0122)
+     if (turbo) r35hw::summary();   // (round 35 part E, patch 0149)
+     if (turbo) r36et::summary();   // (round 36 part U, patch 0157)

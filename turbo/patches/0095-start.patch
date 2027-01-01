@@ -1,0 +1,181 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 35fb771..0813031 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1831,6 +1831,13 @@ foreach(_f ${_turbo_cpu_tests})
+   get_filename_component(_n ${_f} NAME_WE)
+   vgpu_unit_test(${_n})
+ endforeach()
++if(TARGET test_turbo_start_r29)   # patch 0095 (docs/start-r29.md): VGPU_HOST_GPU_START unset (the glob's test; on by default from the round 29 fold) and =0; the fatbin walk and pick_cubin are the shim's
++  target_include_directories(test_turbo_start_r29 PRIVATE nvidia/src)
++  target_sources(test_turbo_start_r29 PRIVATE nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
++  target_link_libraries(test_turbo_start_r29 PRIVATE ${CMAKE_DL_LIBS})
++  add_test(NAME test_turbo_start_r29_off COMMAND test_turbo_start_r29)
++  set_tests_properties(test_turbo_start_r29_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_START=0")
++endif()
+ if(TARGET test_turbo_fusion_r28)   # patch 0076 (docs/fusion-r28.md): the switch off (nothing copied), and a verify run's order (the copy before the card)
+   add_test(NAME test_turbo_fusion_r28_off COMMAND test_turbo_fusion_r28)
+   set_tests_properties(test_turbo_fusion_r28_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FUSION=0")
+@@ -2163,6 +2170,7 @@ target_compile_definitions(test_unsupported_memo PRIVATE VGPU_SOURCE_DIR="${CMAK
+ # not work or not be trusted: no home, read-only or foreign directories, symlinks and FIFOs, a full disk, cut files, forked first runs, the key cap.
+ vgpu_unit_test(test_sass_ok_cache tests/unit/test_sass_ok_cache.cpp)
+ target_compile_definitions(test_sass_ok_cache PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
++set_tests_properties(test_sass_ok_cache PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_START=0")   # (round 29 fold, patch 0095: START is on by default; this test is of the old place)
+ # FFMA2/FMUL2/FADD2 (sm_100's packed fp32): the corpora's lines decode and are run, a cubin of them is supported, the forms of unknown
+ # meaning are refused, and the arithmetic the PTX and SASS engines share.
+ vgpu_unit_test(test_f32x2_sass tests/unit/test_f32x2_sass.cpp)
+diff --git a/nvidia/src/fatbin.cpp b/nvidia/src/fatbin.cpp
+index 69d5586..eb3f19b 100644
+--- a/nvidia/src/fatbin.cpp
++++ b/nvidia/src/fatbin.cpp
+@@ -17,6 +17,9 @@ namespace {
+ 
+ constexpr uint32_t kWrapperMagic = 0x466243B1;
+ constexpr uint32_t kFatbinMagic = 0xBA55ED50;
++// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): set by extract_elf_best_for while it walks, so that extract_images's cubin filter
++// keeps the one architecture it names (elf_for_cc) instead of every one of the same major no newer than it.
++thread_local bool r29_elf_exact = false;
+ constexpr uint64_t kFlagLz4 = 0x2000;
+ constexpr uint64_t kFlagZstd = 0x8000;
+ 
+@@ -361,7 +364,9 @@ std::vector<FatbinImage> extract_images(const void* data, size_t bytes, size_t*
+     }
+     // With elf_for_cc set, a cubin the device of that capability cannot run is skipped the same way (a
+     // cubin that did not decompress was dropped by the caller anyway, so no result changes).
+-    if (elf_for_cc && eh.kind == kFatbinElf && !(eh.arch / 10 == elf_for_cc / 10 && eh.arch <= elf_for_cc)) {
++    // (round 29 part E, patch 0095: extract_elf_best_for asks for one architecture exactly, r29_elf_exact)
++    if (elf_for_cc && eh.kind == kFatbinElf &&
++        !(r29_elf_exact ? eh.arch == elf_for_cc : (eh.arch / 10 == elf_for_cc / 10 && eh.arch <= elf_for_cc))) {
+       e = next;
+       continue;
+     }
+@@ -435,6 +440,54 @@ std::vector<FatbinPtx> extract_elf(const void* data, size_t bytes) {
+   return out;
+ }
+ 
++// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): the newest cubin architecture of the fatbin a device of capability `cc` could run (the same
++// major, no newer than cc), read from the entry headers alone (nothing is decompressed); 0 when there is none or the walk finds anything
++// odd (the caller then takes extract_elf_for's way). The checks are extract_images's, without its messages.
++uint32_t best_elf_arch(const void* data, uint32_t cc) {
++  if (!data || !cc) return 0;
++  const uint8_t* p = static_cast<const uint8_t*>(data);
++  uint32_t magic = 0;
++  std::memcpy(&magic, p, 4);
++  if (magic == kWrapperMagic) {
++    const uint8_t* inner = nullptr;
++    std::memcpy(&inner, p + 8, 8);
++    if (!inner) return 0;
++    p = inner;
++    std::memcpy(&magic, p, 4);
++  }
++  if (magic != kFatbinMagic) return 0;
++  ContainerHeader ch{};
++  std::memcpy(&ch, p, sizeof ch);
++  if (ch.header_size < sizeof(ContainerHeader) || ch.size > kMaxFatbinBytes) return 0;
++  const uint8_t* e = p + ch.header_size;
++  const uint8_t* const end = e + ch.size;
++  uint32_t best = 0;
++  while (e < end) {
++    if (static_cast<uint64_t>(end - e) < sizeof(EntryHeader)) break;
++    EntryHeader eh{};
++    std::memcpy(&eh, e, sizeof eh);
++    if (eh.header_size < sizeof(EntryHeader) || static_cast<uint64_t>(end - e) < eh.header_size) return 0;
++    const uint8_t* payload = e + eh.header_size;
++    if (eh.padded_payload_size > static_cast<uint64_t>(end - payload)) return 0;
++    const uint8_t* next = payload + eh.padded_payload_size;
++    if (next <= e) return 0;
++    if (eh.kind == kFatbinElf && eh.arch / 10 == cc / 10 && eh.arch <= cc && eh.arch > best) best = eh.arch;
++    e = next;
++  }
++  return best;
++}
++
++std::vector<FatbinPtx> extract_elf_best_for(const void* data, uint32_t arch) {
++  std::vector<FatbinPtx> out;
++  struct Exact {
++    Exact() { r29_elf_exact = true; }
++    ~Exact() { r29_elf_exact = false; }
++  } exact;
++  for (FatbinImage& im : extract_images(data, std::numeric_limits<size_t>::max(), nullptr, kFatbinElf, arch))
++    if (!im.stored) out.push_back({im.arch, std::move(im.data)});
++  return out;
++}
++
+ std::vector<FatbinPtx> extract_elf_for(const void* data, uint32_t cc) {
+   std::vector<FatbinPtx> out;
+   for (FatbinImage& im : extract_images(data, std::numeric_limits<size_t>::max(), nullptr, kFatbinElf, cc ? cc : 1))
+diff --git a/nvidia/src/fatbin.hpp b/nvidia/src/fatbin.hpp
+index 95aeb83..d86bf41 100644
+--- a/nvidia/src/fatbin.hpp
++++ b/nvidia/src/fatbin.hpp
+@@ -110,6 +110,11 @@ std::vector<FatbinPtx> extract_elf(const void* data);
+ // architecture no newer than cc): the others are skipped without being decompressed. What pick_cubin
+ // needs, since a fatbin of a PyTorch build holds a cubin per architecture and the pick uses one.
+ std::vector<FatbinPtx> extract_elf_for(const void* data, uint32_t cc);
++// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): the newest architecture extract_elf_for would return a cubin of, from the entry headers
++// alone (0: none, or a header it does not trust), and the cubins of exactly that architecture (the arch-specific one too, when there is one),
++// decompressing nothing else. A PyTorch fatbin holds sm_80 and sm_86 cubins of every module; an sm_86 device runs only the sm_86 one.
++uint32_t best_elf_arch(const void* data, uint32_t cc);
++std::vector<FatbinPtx> extract_elf_best_for(const void* data, uint32_t arch);
+ 
+ // The cubin a device of compute capability `cc` runs from a fatbin, as the
+ // driver picks it: SASS built for exactly this architecture, or else the
+diff --git a/nvidia/src/fatbin_sass.cpp b/nvidia/src/fatbin_sass.cpp
+index 80da9e0..9922990 100644
+--- a/nvidia/src/fatbin_sass.cpp
++++ b/nvidia/src/fatbin_sass.cpp
+@@ -1,6 +1,7 @@
+ // pick_cubin: the cubin the driver runs from a fatbin. Apart from fatbin.cpp
+ // because it asks the SASS executor what it can run, and nvJitLink and
+ // nvFatbin, which are built from fatbin.cpp, carry no simulator.
++#include <algorithm>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -9,6 +10,7 @@
+ #include "vgpu/error.hpp"
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/host_gpu_r28_parse1.hpp"   // (round 28 part AE, patch 0084: VGPU_HOST_GPU_PARSE1)
++#include "vgpu/host_gpu_r29_start.hpp"   // (round 29 part E, patch 0095: VGPU_HOST_GPU_START)
+ #include "vgpu/sass/cubin.hpp"
+ #include "vgpu/sass/exec.hpp"
+ 
+@@ -42,7 +44,16 @@ std::string pick_cubin(const void* fatbin, uint32_t cc) {
+   if (const char* v = std::getenv("VGPU_SASS"); v && v[0] == '0') return {};
+   std::vector<FatbinPtx> elfs;
+   try {
+-    elfs = extract_elf_for(fatbin, cc);
++    // (round 29 part E, patch 0095: only the architecture the pick below takes is decompressed; if that leaves nothing it can run, the old walk)
++    const uint32_t best_arch = vgpu::hostgpu::r29_start_on() ? best_elf_arch(fatbin, cc) : 0;
++    if (best_arch) elfs = extract_elf_best_for(fatbin, best_arch);
++    if (!best_arch || !std::any_of(elfs.begin(), elfs.end(), [&](const FatbinPtx& e) {
++          return e.text.size() >= 64 && e.text[0] == 0x7f &&
++                 vgpu::sass::runs_on(static_cast<int>(e.arch),
++                                     vgpu::sass::cubin_arch_specific(reinterpret_cast<const uint8_t*>(e.text.data()), e.text.size()),
++                                     static_cast<int>(cc));
++        }))
++      elfs = extract_elf_for(fatbin, cc);
+   } catch (const Error&) {
+     return {};
+   }
+diff --git a/src/sass/ok_cache.cpp b/src/sass/ok_cache.cpp
+index 5a88c54..537cdba 100644
+--- a/src/sass/ok_cache.cpp
++++ b/src/sass/ok_cache.cpp
+@@ -9,6 +9,7 @@
+ // same kind; a short tail (a torn append) is ignored and never appended to. It is on by default; `VGPU_SASS_CACHE=0` turns it off.
+ #include "vgpu/exec/launch.hpp"
+ #include "ok_cache.hpp"
++#include "vgpu/host_gpu_r29_start.hpp"   // (round 29 part E, patch 0095)
+ 
+ #include <fcntl.h>
+ #include <sys/stat.h>
+@@ -135,6 +136,8 @@ std::string cache_path() {
+   const std::string& id = build_id();
+   const std::string root = cache_root();
+   if (id.empty() || root.empty()) return {};
++  // (round 29 part E, patch 0095, VGPU_HOST_GPU_START=1: a directory of the cache's own, made 0700, vgpu/host_gpu_r29_start.hpp)
++  if (vgpu::hostgpu::r29_start_on()) return root + "/pantheonsim/sass-ok/sass-ok-v1-" + id;
+   return root + "/pantheonsim/sass-ok-v1-" + id;
+ }
+ 

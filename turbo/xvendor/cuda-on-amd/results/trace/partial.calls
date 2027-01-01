@@ -1,0 +1,11 @@
+__cudaGetKernel
+__cudaLaunchKernel
+__cudaPopCallConfiguration
+__cudaPushCallConfiguration
+__cudaRegisterFatBinary
+__cudaRegisterFatBinaryEnd
+__cudaRegisterFunction
+__cudaUnregisterFatBinary
+cudaDeviceSynchronize
+cudaGetLastError
+cudaMallocManaged

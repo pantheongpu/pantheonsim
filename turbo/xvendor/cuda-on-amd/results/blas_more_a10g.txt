@@ -1,0 +1,72 @@
+GemmEx f16,f16->f16 compute 16F              CUBLAS_STATUS_SUCCESS            10f0c60e19c7436f
+GemmEx f16,f16->f32 compute 32F              CUBLAS_STATUS_SUCCESS            45a9d3a02b44e062
+GemmEx bf16,bf16->f32 compute 32F            CUBLAS_STATUS_SUCCESS            536493f8c2d3f7d7
+SgemmEx f16,f16->f32                         CUBLAS_STATUS_SUCCESS            5e64fb2513ba131b
+GemmEx int8,int8->int32 compute 32I          CUBLAS_STATUS_SUCCESS            397c4b68ce19fa67
+CopyEx R_32F n=13 inc 2,3                    CUBLAS_STATUS_SUCCESS            14851721eee9c16a
+SwapEx R_32F n=13 inc 2,3 (y)                CUBLAS_STATUS_SUCCESS            14851721eee9c16a
+  (x)                                        CUBLAS_STATUS_SUCCESS            880388121d634513
+AsumEx R_32F n=13                            CUBLAS_STATUS_SUCCESS            24
+IamaxEx R_32F n=13                           CUBLAS_STATUS_SUCCESS            3
+IaminEx R_32F n=13                           CUBLAS_STATUS_SUCCESS            1
+CopyEx R_64F n=13 inc 2,3                    CUBLAS_STATUS_SUCCESS            2cc16eb412307e6b
+SwapEx R_64F n=13 inc 2,3 (y)                CUBLAS_STATUS_SUCCESS            2cc16eb412307e6b
+  (x)                                        CUBLAS_STATUS_SUCCESS            66f0dc6054cb7692
+AsumEx R_64F n=13                            CUBLAS_STATUS_SUCCESS            28
+IamaxEx R_64F n=13                           CUBLAS_STATUS_SUCCESS            1
+IaminEx R_64F n=13                           CUBLAS_STATUS_SUCCESS            10
+CopyEx C_32F n=13 inc 2,3                    CUBLAS_STATUS_SUCCESS            48dca727420c2243
+SwapEx C_32F n=13 inc 2,3 (y)                CUBLAS_STATUS_SUCCESS            48dca727420c2243
+  (x)                                        CUBLAS_STATUS_SUCCESS            a6e13a3ec6c69a9a
+AsumEx C_32F n=13                            CUBLAS_STATUS_NOT_SUPPORTED      -1
+IamaxEx C_32F n=13                           CUBLAS_STATUS_SUCCESS            7
+IaminEx C_32F n=13                           CUBLAS_STATUS_SUCCESS            13
+CopyEx C_64F n=13 inc 2,3                    CUBLAS_STATUS_SUCCESS            a99a102bc9056f2a
+SwapEx C_64F n=13 inc 2,3 (y)                CUBLAS_STATUS_SUCCESS            a99a102bc9056f2a
+  (x)                                        CUBLAS_STATUS_SUCCESS            67a8ba38aa244bfb
+AsumEx C_64F n=13                            CUBLAS_STATUS_NOT_SUPPORTED      -1
+IamaxEx C_64F n=13                           CUBLAS_STATUS_SUCCESS            2
+IaminEx C_64F n=13                           CUBLAS_STATUS_SUCCESS            1
+SgemmGroupedBatched 3 groups                 CUBLAS_STATUS_SUCCESS            f4a58a952cd08fe5
+DgemmGroupedBatched 3 groups                 CUBLAS_STATUS_SUCCESS            d1048366ad370a8d
+Stpttr L                                     CUBLAS_STATUS_SUCCESS            2532b1465eb14bba
+Strttp L                                     CUBLAS_STATUS_SUCCESS            9bcddca20107b6ca
+Dtpttr L                                     CUBLAS_STATUS_SUCCESS            d881c72f8c24990b
+Dtrttp L                                     CUBLAS_STATUS_SUCCESS            2430e8b5a581bb7a
+Ctpttr L                                     CUBLAS_STATUS_SUCCESS            5e17276bc7daab43
+Ctrttp L                                     CUBLAS_STATUS_SUCCESS            31cfc118c3f6113a
+Ztpttr L                                     CUBLAS_STATUS_SUCCESS            1f999d7f1e55b8a3
+Ztrttp L                                     CUBLAS_STATUS_SUCCESS            1142b98951c8e01a
+Stpttr U                                     CUBLAS_STATUS_SUCCESS            3be68d8c09ae2d5f
+Strttp U                                     CUBLAS_STATUS_SUCCESS            93676a754f8dc66a
+Dtpttr U                                     CUBLAS_STATUS_SUCCESS            2529f826faed7d5b
+Dtrttp U                                     CUBLAS_STATUS_SUCCESS            e75237322e511cda
+Ctpttr U                                     CUBLAS_STATUS_SUCCESS            609e2ba30330763a
+Ctrttp U                                     CUBLAS_STATUS_SUCCESS            84bec16a7c45d79a
+Ztpttr U                                     CUBLAS_STATUS_SUCCESS            9fc766765976ce1a
+Ztrttp U                                     CUBLAS_STATUS_SUCCESS            87f4bb289112d5e3
+Cgemm3m N,N                                  CUBLAS_STATUS_SUCCESS            c60c77b4ce9d91a3
+Zgemm3m C,N                                  CUBLAS_STATUS_SUCCESS            05bf518ddde5ff31
+Cgemm3mStridedBatched 2 batches              CUBLAS_STATUS_SUCCESS            3139ab3afddd91b3
+Scnrm2 {3e30+4e30i} (squares overflow): CUBLAS_STATUS_SUCCESS 5e+30
+Scnrm2 {3e-30+4e-30i} (squares underflow): CUBLAS_STATUS_SUCCESS 5e-30
+Dznrm2 {3e200+4e200i}: CUBLAS_STATUS_SUCCESS 5e+200
+Snrm2 device pointer mode {3e30,4e30}: CUBLAS_STATUS_SUCCESS 5e+30
+Dnrm2 device pointer mode {3e200,4e200}: CUBLAS_STATUS_SUCCESS 5e+200
+Isamax NaN case 0: CUBLAS_STATUS_SUCCESS 4
+Idamax NaN case 0: CUBLAS_STATUS_SUCCESS 4
+Isamax NaN case 1: CUBLAS_STATUS_SUCCESS 3
+Idamax NaN case 1: CUBLAS_STATUS_SUCCESS 3
+Isamax NaN case 2: CUBLAS_STATUS_SUCCESS 2
+Idamax NaN case 2: CUBLAS_STATUS_SUCCESS 2
+Isamax NaN case 3: CUBLAS_STATUS_SUCCESS 1
+Idamax NaN case 3: CUBLAS_STATUS_SUCCESS 1
+Isamax NaN case 4: CUBLAS_STATUS_SUCCESS 3
+Idamax NaN case 4: CUBLAS_STATUS_SUCCESS 3
+Isamax NaN case 5: CUBLAS_STATUS_SUCCESS 3
+Idamax NaN case 5: CUBLAS_STATUS_SUCCESS 3
+Isamax NaN incx=2: CUBLAS_STATUS_SUCCESS 3
+Sgemv m=-1: CUBLAS_STATUS_SUCCESS, n=-1: CUBLAS_STATUS_SUCCESS, m=0: CUBLAS_STATUS_SUCCESS
+Dgemv m=-1: CUBLAS_STATUS_SUCCESS, n=-1: CUBLAS_STATUS_SUCCESS
+Cgemv m=-1: CUBLAS_STATUS_SUCCESS, Zgemv n=-1: CUBLAS_STATUS_SUCCESS
+done

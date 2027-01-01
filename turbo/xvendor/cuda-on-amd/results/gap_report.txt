@@ -1,0 +1,74 @@
+table rows: 1299   functions: 871   constants: 428
+functions by implementation: {'direct': 72, 'stub': 768, 'custom': 31}
+implemented functions exercised by at least one test: 100 of 103
+implemented but never exercised: cuCtxSynchronize_v2, cuGetExportTable, __cudaLaunchKernel_ptsz
+
+api:area                     total  done  stub  stub, HIP has it  no HIP name
+drv:CHECKPOINT                   6     0     6                 0            6
+drv:COREDUMP                     9     1     8                 0            8
+drv:CTX                         23     4    19                10            9
+drv:CTX_DEPRECATED               4     0     4                 2            2
+drv:DEVICE                      15     5    10                 5            5
+drv:DEVICE_DEPRECATED            2     0     2                 1            1
+drv:DRIVER_ENTRY_POINT           1     1     0                 0            0
+drv:ERROR                        2     2     0                 0            0
+drv:EVENT                        7     6     1                 1            0
+drv:EXEC                        15     1    14                 8            6
+drv:EXEC_DEPRECATED             11     0    11                 1           10
+drv:EXTRES_INTEROP               8     0     8                 8            0
+drv:GRAPH                       89     0    89                82            7
+drv:GRAPHICS                     7     0     7                 5            2
+drv:GREEN_CONTEXTS              15     0    15                 0           15
+drv:INITIALIZE                   1     1     0                 0            0
+drv:LIBRARY                     18     0    18                 8           10
+drv:LOGS                         8     0     8                 3            5
+drv:MALLOC_ASYNC                17     0    17                11            6
+drv:MEM                        105    13    92                73           19
+drv:MEMOP                       15     0    15                10            5
+drv:MODULE                      15     4    11                 9            2
+drv:MODULE_DEPRECATED            2     0     2                 1            1
+drv:MULTICAST                    8     0     8                 0            8
+drv:OCCUPANCY                    7     0     7                 4            3
+drv:PEER_ACCESS                  5     0     5                 4            1
+drv:PRIMARY_CTX                  5     1     4                 4            0
+drv:STREAM                      34     5    29                21            8
+drv:SURFOBJECT                   3     0     3                 0            3
+drv:SURFREF_DEPRECATED           2     0     2                 0            2
+drv:TENSOR_MEMORY                4     0     4                 0            4
+drv:TEXOBJECT                    5     0     5                 5            0
+drv:TEXREF_DEPRECATED           27     0    27                24            3
+drv:UNIFIED                     12     0    12                 8            4
+drv:VA                          14     0    14                14            0
+drv:VERSION                      1     1     0                 0            0
+reg:REGISTRATION                13     9     4                 0            4
+rt:DEVICE                       18     3    15                12            3
+rt:DEVICE_DEPRECATED             2     0     2                 2            0
+rt:DRIVER                        2     0     2                 1            1
+rt:DRIVER_ENTRY_POINT            2     0     2                 1            1
+rt:ERROR                        21    11    10                 6            4
+rt:EVENT                         8     7     1                 1            0
+rt:EXECUTION                    11     1    10                 7            3
+rt:EXECUTION_CONTEXT            16     0    16                 0           16
+rt:EXECUTION_DEPRECATED          1     0     1                 1            0
+rt:EXTRES_INTEROP                8     0     8                 8            0
+rt:GRAPH                        95     0    95                87            8
+rt:INTEROP                       7     0     7                 5            2
+rt:LIBRARY                      10     0    10                 6            4
+rt:LOGS                          5     0     5                 0            5
+rt:MEMORY                       63    16    47                37           10
+rt:MEMORY_DEPRECATED             5     0     5                 2            3
+rt:MEMORY_POOLS                 17     0    17                14            3
+rt:OCCUPANCY                     5     0     5                 3            2
+rt:PEER                          3     1     2                 2            0
+rt:STREAM                       24     8    16                15            1
+rt:SURFACE_OBJECT                3     0     3                 2            1
+rt:TEXTURE_OBJECT                7     0     7                 6            1
+rt:UNIFIED                       1     0     1                 1            0
+rt:VERSION                       2     2     0                 0            0
+TOTAL                          871   103   768               541          227
+
+constants whose value differs between CUDA and HIP: 2
+   err   cudaErrorInvalidTexture                           18 hipErrorInvalidTexture                           912
+   err   cudaErrorInvalidChannelDescriptor                 20 hipErrorInvalidChannelDescriptor                 911
+device attributes: 138 CUDA, 62 with a HIP counterpart by name, 61 with a different number
+error codes: 154 rows, 74 CUDA codes without a HIP name

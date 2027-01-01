@@ -1,0 +1,80 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -6293,6 +6293,14 @@
+ if(EXISTS "${_vgpu_profile}")
+   file(STRINGS "${_vgpu_profile}" _vgpu_profile_rows)
+   list(REMOVE_AT _vgpu_profile_rows 0)
++  # (patch 0210) The turbo layer's tests have their rows in a file of their own (scripts/ci/turbo-test-profile.py writes it).
++  set(_vgpu_profile_turbo "${CMAKE_SOURCE_DIR}/tests/ci/test-profile-turbo.tsv")
++  if(EXISTS "${_vgpu_profile_turbo}")
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vgpu_profile_turbo}")
++    file(STRINGS "${_vgpu_profile_turbo}" _vgpu_profile_turbo_rows)
++    list(REMOVE_AT _vgpu_profile_turbo_rows 0)
++    list(APPEND _vgpu_profile_rows ${_vgpu_profile_turbo_rows})
++  endif()
+   foreach(_row IN LISTS _vgpu_profile_rows)
+     # The fields are tab separated and none of them holds a ; or a bracket (tests/ci/ci_profile.py writes them so), so the row is a list; empty fields stay.
+     string(REPLACE "\t" ";" _f "${_row}")
+--- a/tests/ci/ci_profile.py
++++ b/tests/ci/ci_profile.py
+@@ -27,9 +27,14 @@
+ import re
+ import statistics
+ import sys
++import zlib
+ 
+ ROOT = pathlib.Path(__file__).resolve().parents[2]
+ TSV = ROOT / "tests/ci/test-profile.tsv"
++# (patch 0210) The rows of the turbo layer's tests: read with TSV's as one profile, written back to their own file.
++TURBO_TSV = ROOT / "tests/ci/test-profile-turbo.tsv"
++# A row whose note starts so is of a test that not every machine or compiler registers: check-ctest does not ask for the test.
++OPTIONAL = "registered only"
+ # The first columns are the ones CMakeLists.txt reads (labels, lock, memory); the order is part of the contract (see "The CI profile" there).
+ COLUMNS = ["test", "asan_pr", "tsan_pr", "asan_full", "tsan_full", "asan_pr_shard", "asan_full_shard", "pure", "threads", "lock", "mem_mib",
+            "kind", "normal_s", "asan_s", "tsan_s", "ml_s", "amdco_s", "jobs", "skipped_in", "peak_mib", "evidence", "note"]
+@@ -229,10 +234,16 @@
+             f = l.split("\t")
+             f += [""] * (len(head) - len(f))
+             rows[f[0]] = dict(zip(head, f))
++    if pathlib.Path(path) == TSV:
++        rows.update(read_tsv(TURBO_TSV))
+     return rows
+ 
+ 
+ def write_tsv(rows, path=TSV):
++    if pathlib.Path(path) == TSV and TURBO_TSV.exists():
++        turbo = read_tsv(TURBO_TSV)
++        write_tsv({t: r for t, r in rows.items() if t in turbo}, TURBO_TSV)
++        rows = {t: r for t, r in rows.items() if t not in turbo}
+     out = ["\t".join(COLUMNS)]
+     for name in sorted(rows):
+         r = rows[name]
+@@ -341,10 +352,17 @@
+     return shard, load
+ 
+ 
++def turbo_shard(name):
++    """The ASan shard of a turbo test: by its name alone, so a new test moves no other row (two branches that each add one merge)."""
++    return zlib.crc32(name.encode()) % ASAN_SHARDS + 1
++
++
+ def assign_shards(rows):
++    turbo = read_tsv(TURBO_TSV)
+     for col, sel in (("asan_pr_shard", "asan_pr"), ("asan_full_shard", "asan_full")):
+-        names = [t for t, r in rows.items() if r[sel] == "yes"]
++        names = [t for t, r in rows.items() if r[sel] == "yes" and t not in turbo]
+         shard, _ = balance(rows, names, ASAN_SHARDS)
++        shard.update({t: turbo_shard(t) for t, r in rows.items() if r[sel] == "yes" and t in turbo})
+         for t, r in rows.items():
+             r[col] = str(shard[t]) if t in shard else ""
+ 
+@@ -448,7 +466,8 @@
+         print("check_ci_profile: no row in tests/ci/test-profile.tsv for the ctest test %s (add one: tests/ci/ci_profile.py seed, or copy a similar row)" % n)
+         bad = True
+     if not args.subset:
+-        for n in sorted(have - want):
++        rows = read_tsv()
++        for n in sorted(n for n in have - want if not rows[n]["note"].startswith(OPTIONAL)):
+             print("check_ci_profile: the profile lists %s, which ctest does not know (removed or renamed: delete the row)" % n)
+             bad = True
+     print("check_ci_profile: %d ctest tests, %d rows%s" % (len(want), len(have), "" if not bad else " -- FAIL"))

@@ -1,0 +1,111 @@
+diff --git a/nvidia/tests/e2e/host_gpu_trap.cu b/nvidia/tests/e2e/host_gpu_trap.cu
+index 89abb90..64095b7 100644
+--- a/nvidia/tests/e2e/host_gpu_trap.cu
++++ b/nvidia/tests/e2e/host_gpu_trap.cu
+@@ -1,6 +1,8 @@
+ // Turbo mode and a kernel that can assert or trap (docs/perf-design/12-host-gpu-turbo.md section 20). One mode a process:
+ //   assertok / assertfire   a kernel with assert(), whose condition holds / fails on thread 3
+ //   trapok / trapfire       a kernel with __trap() that is / is not reached by thread 3
++//   assert2ok / assert2fire two asserts one after the other in one block (round 28 part AC, patch 0085): nvcc keeps the slot's index register from before
++//                           the first call and loads the second call's target from it after the first returns (vgpu/host_gpu_r28_callabs.hpp)
+ //   plain                   a kernel with neither, in a module that holds a __device__ variable only the HOST names (cudaMemcpyToSymbol): no instruction does
+ // Built as SASS (the card path with a cubin) and as PTX only (the card compiles it). With -DREFERENCE_VAR the kernel of `plain` reads the variable; with -DNO_ASSERT
+ // the module has no assert (nvcc's PTX for one has a call the text scan cannot place, and message strings the kernel reads: a PTX module with an assert stays in the simulator).
+@@ -19,6 +21,16 @@ __global__ void k_assert(int* p, int fire) {
+   assert(!(fire && threadIdx.x == 3));
+   p[threadIdx.x + 32] = 2;
+ }
++__global__ void k_assert2(int* p, int fire) {
++  p[threadIdx.x] = 1;
++  if (fire == 7 && threadIdx.x == 3) {
++    p[threadIdx.x + 64] = 9;
++    assert(false && "first");
++    p[threadIdx.x + 96] = 8;
++    assert(false && "second");
++  }
++  p[threadIdx.x + 32] = 2;
++}
+ #endif
+ __global__ void k_trap(int* p, int fire) {
+   p[threadIdx.x] = 1;
+@@ -44,6 +56,8 @@ int main(int argc, char** argv) {
+ #ifndef NO_ASSERT
+   if (!strcmp(mode, "assertok")) k_assert<<<1, 32>>>(d, 0);
+   else if (!strcmp(mode, "assertfire")) k_assert<<<1, 32>>>(d, 1);
++  else if (!strcmp(mode, "assert2ok")) k_assert2<<<1, 32>>>(d, 0);
++  else if (!strcmp(mode, "assert2fire")) k_assert2<<<1, 32>>>(d, 7);
+   else
+ #endif
+   if (!strcmp(mode, "trapok")) k_trap<<<1, 32>>>(d, 0);
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 150e305..9414b42 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1141,6 +1141,30 @@ if [[ "$cc" == 86 ]]; then
+   ! grep -q '^cuModuleLoadData$' "$work/tp_as.log" || { echo "FAIL: PTX of a kernel that asserts (its message strings are variables the kernel reads) was given to the card: $(calls tp_as)"; fails=1; }
+   diff -q "$work/off_trap_assertok.out" "$work/tp_as.out" > /dev/null || { echo "FAIL: the PTX assert changes the output"; fails=1; }
+ fi
++# 59b. (round 28 part AC, patch 0085, vgpu/host_gpu_r28_callabs.hpp) two asserts one after the other (host_gpu_trap.cu assert2ok/assert2fire): nvcc loads the second
++# __assertfail call's target with an index register set before the first call. Refused (class never, CALL.ABS.NOINC) without VGPU_HOST_GPU_CALLABS; with it the kernel
++# reaches the card on its own sm_86 image and prints the mode-off lines, a card that fails it with 710 gives the simulator's lines, TURBO_OFF=assert still keeps it out.
++if [[ "$cc" == 86 ]]; then
++  for m in assert2ok assert2fire; do
++    env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/trap" "$m" > "$work/off_trap_$m.out" 2> "$work/off_trap_$m.err" || { echo "FAIL: the $m run of host_gpu_trap with the mode off failed"; exit 1; }
++  done
++  grep -q 'sync=0 copy=0 later_call=0' "$work/off_trap_assert2ok.out" && grep -q 'sync=710 copy=710 later_call=710' "$work/off_trap_assert2fire.out" \
++    || { echo "FAIL: the plain simulator does not print the codes step 59b is written against: $(cat "$work"/off_trap_assert2*.out | tr '\n' ' ')"; fails=1; }
++  PROG=trap run ca_off assert2ok VGPU_HOST_GPU=turbo STUB_CARD_OK=1 VGPU_HOST_GPU_LOG=1 || { echo "FAIL: the turbo run of assert2ok failed"; tail -5 "$work/ca_off.err"; fails=1; }
++  ! grep -q '^cuLaunchKernel$' "$work/ca_off.log" && grep -q 'host_gpu_refused: kernel=_Z9k_assert2Pii class=never insn=CALL.ABS.NOINC' "$work/ca_off.err" \
++    || { echo "FAIL: without VGPU_HOST_GPU_CALLABS the second assert call was not refused: $(calls ca_off); $(grep -m3 host_gpu_refused "$work/ca_off.err")"; fails=1; }
++  diff -q "$work/off_trap_assert2ok.out" "$work/ca_off.out" > /dev/null || { echo "FAIL: turbo mode changes the output of assert2ok"; fails=1; }
++  PROG=trap run ca_on assert2ok VGPU_HOST_GPU=turbo STUB_CARD_OK=1 VGPU_HOST_GPU_CALLABS=1 || { echo "FAIL: the CALLABS run of assert2ok failed"; tail -5 "$work/ca_on.err"; fails=1; }
++  grep -q '^cuLaunchKernel$' "$work/ca_on.log" && grep -q 'host_gpu_callabs: on=1 admitted_calls=1 kernels=1' "$work/ca_on.err" \
++    || { echo "FAIL: with VGPU_HOST_GPU_CALLABS=1 the two-assert kernel did not reach the card: $(calls ca_on); $(grep -m3 'host_gpu_callabs\|host_gpu_refused' "$work/ca_on.err")"; fails=1; }
++  diff -q "$work/off_trap_assert2ok.out" "$work/ca_on.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_CALLABS=1 changes the output of assert2ok"; fails=1; }
++  PROG=trap run ca_fire assert2fire VGPU_HOST_GPU=turbo STUB_CARD_OK=1 STUB_LAUNCH_FAIL=710 VGPU_HOST_GPU_CALLABS=1 || { echo "FAIL: the CALLABS run of assert2fire failed: $(tail -3 "$work/ca_fire.err")"; fails=1; }
++  grep -q '^cuLaunchKernel$' "$work/ca_fire.log" && grep -q 'VirtualGPU error \[device-assert\]' "$work/ca_fire.err" \
++    || { echo "FAIL: assert2fire on a card that fails with 710 was not sent or not told as the simulator tells it: $(calls ca_fire); $(grep -m3 'host_gpu\|VirtualGPU' "$work/ca_fire.err")"; fails=1; }
++  diff -q "$work/off_trap_assert2fire.out" "$work/ca_fire.out" > /dev/null || { echo "FAIL: a card that fails assert2fire with 710 changes the program's lines"; fails=1; }
++  PROG=trap run ca_aoff assert2ok VGPU_HOST_GPU=turbo STUB_CARD_OK=1 VGPU_HOST_GPU_CALLABS=1 VGPU_HOST_GPU_TURBO_OFF=assert || { echo "FAIL: the CALLABS run with assert off failed"; fails=1; }
++  ! grep -q '^cuLaunchKernel$' "$work/ca_aoff.log" || { echo "FAIL: VGPU_HOST_GPU_TURBO_OFF=assert did not keep the two-assert kernel in the simulator under CALLABS: $(calls ca_aoff)"; fails=1; }
++fi
+ # 58. (#660, #662) what a kernel kept in the simulator costs the mode: 50 kernels of one launch each and a looping kernel stay in the simulator and say so. These pin the size rules, which
+ # turbo mode asks with VGPU_HOST_GPU_FIT=0 (the default FIT=1 would send every one of them to the card).
+ for arg in kernels repeat; do
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 7b833ae..ee52bad 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -64,6 +64,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r27_vars.hpp"    // (round 27 part H, patch 0065)
+ #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
+ #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
++#include "vgpu/host_gpu_r28_callabs.hpp"   // (round 28 part AC, patch 0085)
+ #include "vgpu/host_gpu_r28_passthru_graph.hpp"   // (round 28 part U, patch 0077: pass-through, copy nodes in card graphs)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+@@ -984,6 +985,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r27_vars_members.inc"  // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
+ #include "host_gpu_r27_route_members.inc"  // (round 27 part J, patch 0067, docs/route-r27.md)
+ #include "host_gpu_r28_bigcard_members.inc"  // (round 28 part M, patch 0069, docs/bigcard-r28.md)
++#include "host_gpu_r28_callabs_members.inc"  // (round 28 part AC, patch 0085, docs/qwen4call-r28.md)
+ #include "host_gpu_r28_launchq_members.inc"  // (round 28 part O, patch 0071, docs/launchq-r28.md)
+ #include "host_gpu_r28_memtrack_members.inc"   // (round 28 part P, patch 0072, docs/memtrack-r28.md)
+ #include "host_gpu_r28_libs2_members.inc"  // (round 28 part Q, patch 0073, docs/libs2-r28.md)
+@@ -1842,6 +1844,8 @@ struct Runtime::Impl : CardGate {
+                 if (seen.insert(callee).second) todo.push_back(callee);
+               } else if (trap_ok && !label && !rel && register_call_to_admitted_extern(m, sec, i, sw, &v.trap)) {
+                 // (a call through a register whose target is a slot of bank 4 that names __assertfail, or vprintf with printf admitted: section 20)
++              } else if (trap_ok && !label && !rel && r28callabs_note(m, sec, i, sw, &v.trap, mcard.same_as_sim && !mcard.is_ptx && !mcard.use_own, fn.name)) {
++                // (round 28 part AC, patch 0085: such a call right after another bounded one, on the simulator's own image)
+               } else {
+                 c = InsnClass::Never;
+               }
+@@ -2283,6 +2287,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
+     if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
++    if (turbo) im->r28callabs_summary();   // (round 28 part AC)
+     if (turbo) im->r27_summary();   // (round 27 part J)
+     if (turbo) im->r28memtrack_summary();   // (round 28 part P)
+     if (turbo && im->r28cold_on) im->r28cold_summary();   // (round 28 part S)

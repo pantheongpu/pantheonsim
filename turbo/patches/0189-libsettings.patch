@@ -1,0 +1,694 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index d9fbb30..9776080 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -4854,6 +4854,20 @@ set_tests_properties(e2e_host_gpu_graph_stub PROPERTIES
+   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+   SKIP_REGULAR_EXPRESSION "^SKIP:"
+   TIMEOUT 600)
++add_test(NAME e2e_host_gpu_r36_setenv_card
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_setenv_card.sh)
++set_tests_properties(e2e_host_gpu_r36_setenv_card PROPERTIES
++  DEPENDS vgpucudart
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 3600)
++add_test(NAME e2e_host_gpu_r36_train_card
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_train_card.sh)
++set_tests_properties(e2e_host_gpu_r36_train_card PROPERTIES
++  DEPENDS vgpucudart
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 7200)
+ add_test(NAME e2e_host_gpu_graph
+          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph.sh)
+ set_tests_properties(e2e_host_gpu_graph PROPERTIES
+diff --git a/include/vgpu/host_gpu_env.hpp b/include/vgpu/host_gpu_env.hpp
+index acfe117..8232eef 100644
+--- a/include/vgpu/host_gpu_env.hpp
++++ b/include/vgpu/host_gpu_env.hpp
+@@ -53,6 +53,7 @@ class EnvSlot {
+     return true;
+   }
+   bool planted() const { return text_ != nullptr; }
++  const char* entry() const { return text_; }   // the environment's own string for it (round 36, patch 0189: the driver's copy of the environment holds this one, not a copy)
+   // Any thread. The variable gets its real name (show) or its idle name (hide): one byte, nothing else. A program that has set the real name itself in the
+   // meantime has replaced or shadowed this entry; show() then leaves the program's value alone (true only when this call made the name real).
+   bool show() {
+diff --git a/include/vgpu/host_gpu_r26_libs.hpp b/include/vgpu/host_gpu_r26_libs.hpp
+index 9555082..3e9a1d2 100644
+--- a/include/vgpu/host_gpu_r26_libs.hpp
++++ b/include/vgpu/host_gpu_r26_libs.hpp
+@@ -25,6 +25,7 @@
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_r30_libsame.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME)
+ #include "vgpu/host_gpu_r31_sametf32.hpp"   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32)
++#include "vgpu/host_gpu_r36_libsettings.hpp"   // (round 36, patch 0189)
+ #include "vgpu/host_gpu_r33_tf32warm.hpp"   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_WARM)
+ 
+ namespace vgpu::hostgpu {
+@@ -107,12 +108,14 @@ struct LibLt {
+   uint8_t alpha[16] = {}, beta[16] = {};
+   uint64_t alpha_dev = 0, beta_dev = 0;
+   uint64_t a = 0, b = 0, c = 0, d = 0;
++  r36ls::Choice choice;   // (round 36, patch 0189)
+ };
+ 
+ struct LibCall {
+   enum Kind : int32_t { kGemm = 1, kLt = 2, kTrsm = 3 };   // (kTrsm: round 29 part B, patch 0092, host_gpu_r29_prefill4.hpp)
+   int32_t kind = 0;
+   int32_t math_mode = 0;   // the cuBLAS handle's (kGemm)
++  int64_t ws = -1;         // the size the program gave the handle's cublasSetWorkspace, -1: never (round 36, patch 0189)
+   std::vector<LibGemm> gemms;   // kGemm: one hand-over for all (a grouped call is one entry per group)
+   LibLt lt;
+   std::vector<LibRegion> regions;
+diff --git a/include/vgpu/host_gpu_r36_helper.hpp b/include/vgpu/host_gpu_r36_helper.hpp
+index 667976f..cd32138 100644
+--- a/include/vgpu/host_gpu_r36_helper.hpp
++++ b/include/vgpu/host_gpu_r36_helper.hpp
+@@ -76,7 +76,7 @@ inline double now_s() { return std::chrono::duration<double>(std::chrono::steady
+ 
+ constexpr int kAsserted = 710, kTrapped = 719;   // CUDA_ERROR_ASSERT, CUDA_ERROR_LAUNCH_FAILED
+ constexpr int kGone = 999;          // (CUDA_ERROR_UNKNOWN) the helper died and the program could not go on by itself, or a clean launch was lost
+-constexpr uint32_t kProtocol = 2;   // (2: patch 0170's library calls)
++constexpr uint32_t kProtocol = 3;   // (2: patch 0170's library calls; 3: patch 0189's settings in them)
+ constexpr size_t kGranule = 2ull << 20;
+ constexpr size_t kPayload = 1ull << 20;                             // arguments, names
+ constexpr size_t kStaging = 48ull << 20, kScratch = 4ull << 20, kHalf = kScratch / 2;     // the runtime's pinned 16 MiB blocks; the synchronous copies and the images
+diff --git a/include/vgpu/host_gpu_r36_helperlibs.hpp b/include/vgpu/host_gpu_r36_helperlibs.hpp
+index 88dd8c6..18cf4f2 100644
+--- a/include/vgpu/host_gpu_r36_helperlibs.hpp
++++ b/include/vgpu/host_gpu_r36_helperlibs.hpp
+@@ -137,7 +137,7 @@ void call_io(S& s, C& c, size_t n_gemms) {
+     if constexpr (std::is_same_v<S, Out>) s.put(v);
+     else s.get(v);
+   };
+-  f(c.math_mode);
++  f(c.math_mode), f(c.ws);
+   for (size_t i = 0; i < n_gemms && i < c.gemms.size(); ++i) {
+     auto& g = c.gemms[i];
+     f(g.ta), f(g.tb), f(g.m), f(g.n), f(g.k), f(g.atype), f(g.btype), f(g.ctype), f(g.compute), f(g.algo), f(g.alpha), f(g.beta);
+@@ -151,10 +151,28 @@ void lt_io(S& s, L& t) {
+     if constexpr (std::is_same_v<S, Out>) s.put(v);
+     else s.get(v);
+   };
++  f(t.choice.how), f(t.choice.ws);   // (round 36, patch 0189)
+   f(t.compute), f(t.scale), f(t.device_scalars), f(t.alpha_dev), f(t.beta_dev), f(t.a), f(t.b), f(t.c), f(t.d);
+   s.bytes(t.alpha, sizeof t.alpha), s.bytes(t.beta, sizeof t.beta);
+   for (auto* l : {&t.la, &t.lb, &t.lc, &t.ld}) layout_io(s, *l);
+ }
++// (round 36, patch 0189) A list of attributes.
++inline void attrs_io(Out& o, const r36ls::Attrs& a) {
++  o.put<uint64_t>(a.size());
++  for (const auto& [attr, bytes] : a) {
++    o.put(attr);
++    o.put<uint64_t>(bytes.size());
++    o.bytes(bytes.data(), bytes.size());
++  }
++}
++inline void attrs_io(In& in, r36ls::Attrs& a) {
++  a.resize(in.count(12));
++  for (auto& [attr, bytes] : a) {
++    in.get(attr);
++    bytes.resize(in.count(1));
++    in.bytes(bytes.data(), bytes.size());
++  }
++}
+ template <class S, class T>
+ void trsm_io(S& s, T& t) {
+   const auto f = [&](auto& v) {
+@@ -216,13 +234,9 @@ inline bool encode(const LibCall& c, std::vector<uint8_t>* out) {
+     call_io(o, c, c.gemms.size());
+   } else if (c.kind == LibCall::kLt) {
+     lt_io(o, c.lt);
+-    o.put<uint64_t>(c.lt.attrs.size());
+-    for (const auto& [attr, bytes] : c.lt.attrs) {
+-      o.put(attr);
+-      o.put<uint64_t>(bytes.size());
+-      o.bytes(bytes.data(), bytes.size());
+-    }
++    attrs_io(o, c.lt.attrs), attrs_io(o, c.lt.choice.prefs);
+   } else if (c.kind == LibCall::kTrsm && c.r29) {
++    o.put(c.ws);   // (round 36, patch 0189)
+     trsm_io(o, *static_cast<const r29p4::R29Trsm*>(c.r29));
+   } else {
+     return false;
+@@ -241,13 +255,9 @@ inline bool decode(const uint8_t* p, size_t n, Call* out) {
+       if (g.pb.size() != g.pa.size() || g.pc.size() != g.pa.size()) return false;
+   } else if (c.kind == LibCall::kLt) {
+     lt_io(in, c.lt);
+-    c.lt.attrs.resize(in.count(12));
+-    for (auto& [attr, bytes] : c.lt.attrs) {
+-      in.get(attr);
+-      bytes.resize(in.count(1));
+-      in.bytes(bytes.data(), bytes.size());
+-    }
++    attrs_io(in, c.lt.attrs), attrs_io(in, c.lt.choice.prefs);
+   } else if (c.kind == LibCall::kTrsm) {
++    in.get(c.ws);
+     trsm_io(in, out->trsm);
+     if (out->trsm.pb.size() != out->trsm.pa.size()) return false;
+     c.r29 = &out->trsm;
+@@ -408,7 +418,7 @@ class Blas {
+     if (!load || !load(&f_, dir, ver) || f_.create(&h_) || !h_ || f_.lt_create(&lt_) || !lt_) return 1;
+     if (card_.alloc(&ws_, ws)) return 2;
+     ws_bytes_ = ws;
+-    if (f_.set_ws(h_, vp(ws_), ws) || f_.set_pointer(h_, 0)) return 1;   // (CUBLAS_POINTER_MODE_HOST)
++    handles_.adopt(h_);   // (round 36, patch 0189)
+     return ready_ = true, 0;
+   }
+   bool ready() const { return ready_; }
+@@ -418,17 +428,16 @@ class Blas {
+   int run(const LibCall& c) {
+     if (!ready_) return kNotSupported;
+     if (c.kind == LibCall::kGemm) {
+-      if (c.math_mode != math_) {
+-        math_ = -1;
+-        if (const int r = f_.set_math(h_, c.math_mode)) return r;
+-        math_ = c.math_mode;
+-      }
++      if (const int r = handles_.get(f_, c.ws, c.math_mode, ws_, ws_bytes_, &h_)) return r;   // (round 36, patch 0189)
+       for (const LibGemm& g : c.gemms)
+         if (const int r = gemm(g)) return r;
+       return 0;
+     }
+     if (c.kind == LibCall::kLt) return matmul(c.lt);
+-    if (c.kind == LibCall::kTrsm && c.r29) return trsm(*static_cast<const r29p4::R29Trsm*>(c.r29));
++    if (c.kind == LibCall::kTrsm && c.r29) {
++      if (const int r = handles_.get(f_, c.ws, -1, ws_, ws_bytes_, &h_)) return r;
++      return trsm(*static_cast<const r29p4::R29Trsm*>(c.r29));
++    }
+     return kNotSupported;
+   }
+ 
+@@ -498,16 +507,20 @@ class Blas {
+         if (const int r = f_.layout_set(m.lay[i], 6, &l.stride, 8)) return r;
+       }
+     }
+-    if (const int r = f_.pref_create(&m.pref)) return r;
+-    const uint64_t ws = ws_bytes_;
+-    if (const int r = f_.pref_set(m.pref, 1, &ws, 8)) return r;   // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+     LtHeuristic h[1] = {};
+-    int got = 0;
+-    if (const int r = f_.heuristic(lt_, m.desc, m.lay[0], m.lay[1], m.lay[2], m.lay[3], m.pref, 1, h, &got)) return r;
+-    if (got < 1) return kNotSupported;
++    size_t ws = ws_bytes_;
++    if (t.choice.how == 2) {   // (round 36, patch 0189, as lib_run)
++      ws = std::min(ws, static_cast<size_t>(t.choice.ws));
++    } else {
++      if (const int r = f_.pref_create(&m.pref)) return r;
++      if (const int r = r36ls::set_prefs(t.choice, ws_bytes_, [&](int attr, const void* p, size_t n) { return f_.pref_set(m.pref, attr, p, n); })) return r;
++      int got = 0;
++      if (const int r = f_.heuristic(lt_, m.desc, m.lay[0], m.lay[1], m.lay[2], m.lay[3], m.pref, 1, h, &got)) return r;
++      if (got < 1) return kNotSupported;
++    }
+     const void* al = t.device_scalars ? vp(t.alpha_dev) : static_cast<const void*>(t.alpha);
+     const void* be = t.device_scalars ? vp(t.beta_dev) : static_cast<const void*>(t.beta);
+-    return f_.matmul(lt_, m.desc, al, vp(t.a), m.lay[0], vp(t.b), m.lay[1], be, vp(t.c), m.lay[2], vp(t.d), m.lay[3], h[0].algo, vp(ws_), ws_bytes_, nullptr);
++    return f_.matmul(lt_, m.desc, al, vp(t.a), m.lay[0], vp(t.b), m.lay[1], be, vp(t.c), m.lay[2], vp(t.d), m.lay[3], t.choice.how == 2 ? nullptr : h[0].algo, ws ? vp(ws_) : nullptr, ws, nullptr);
+   }
+   int trsm(const r29p4::R29Trsm& t) {
+     const float af = static_cast<float>(t.alpha);
+@@ -532,7 +545,7 @@ class Blas {
+   int ver_ = 0;
+   bool tried_ = false, ready_ = false;
+   void *h_ = nullptr, *lt_ = nullptr;
+-  int math_ = -1;
++  r36ls::BlasHandles handles_;   // (round 36, patch 0189; h_ is the one the call at hand uses)
+   u64 ws_ = 0, ptrs_ = 0, old_ptrs_ = 0;
+   size_t ws_bytes_ = 0, ptrs_bytes_ = 0;
+ };
+diff --git a/include/vgpu/host_gpu_r36_libs2more.hpp b/include/vgpu/host_gpu_r36_libs2more.hpp
+index efb1e6a..40b68c4 100644
+--- a/include/vgpu/host_gpu_r36_libs2more.hpp
++++ b/include/vgpu/host_gpu_r36_libs2more.hpp
+@@ -110,6 +110,7 @@ inline FlatArg fi(int64_t v) { return {kInt, v, 0}; }
+ inline FlatArg ft(int64_t tensor) { return {kTensor, tensor, 0}; }
+ inline FlatArg fk(FlatKind k) { return {k, 0, 0}; }
+ struct Flat {
++  int64_t blas_ws = -1;   // kL2Blas: the program's handle's workspace (round 36, patch 0189, LibCall::ws)
+   std::string name, size_name;           // size_name "": no workspace
+   std::vector<FlatArg> args, size_args;  // after the handle
+   int64_t elem = 1;                      // bytes of a unit of an int size
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index 4682e5d..a94b434 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -89,6 +89,7 @@ struct Handle {
+   cudaStream_t stream = nullptr;
+   cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
+   cublasMath_t math_mode = CUBLAS_DEFAULT_MATH;
++  int64_t workspace = -1;   // the size cublasSetWorkspace gave, -1: never called (round 36, patch 0189: the card's library picks its algorithm by it)
+   // Settings the host-computed routines have no use for, kept so that what
+   // a program sets it reads back (see "handle settings" below).
+   cublasAtomicsMode_t atomics = CUBLAS_ATOMICS_NOT_ALLOWED;
+@@ -1846,8 +1847,10 @@ VGPU_EXPORT cublasStatus_t cublasDtrsmBatched(cublasHandle_t h, cublasSideMode_t
+ // A workspace is a scratch buffer the library would use for its own tiling.
+ // Nothing here needs one, so accepting it is honest: the caller's buffer simply
+ // goes unused, and refusing would stop a program that is doing nothing wrong.
+-VGPU_EXPORT cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t h, void*, size_t) {
+-  return valid(h) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_NOT_INITIALIZED;
++VGPU_EXPORT cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t h, void*, size_t size) {
++  if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
++  reinterpret_cast<Handle*>(h)->workspace = static_cast<int64_t>(size);
++  return CUBLAS_STATUS_SUCCESS;
+ }
+ 
+ /* ---- level 2 and level 1 ---- */
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+index 8b3968c..c6439e0 100644
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -120,6 +120,7 @@ bool r26_offer(R26Try& t, cublasHandle_t h, std::vector<vgpu::hostgpu::LibGemm>&
+   LibCall c;
+   c.kind = LibCall::kGemm;
+   c.math_mode = r26_math(h);
++  c.ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   c.gemms = std::move(gemms);
+   bool batched = c.gemms.size() > 1;
+   for (const LibGemm& g : c.gemms) {
+diff --git a/nvidia/src/cublas_r29_prefill4.inc b/nvidia/src/cublas_r29_prefill4.inc
+index adf77e2..7b7f9a5 100644
+--- a/nvidia/src/cublas_r29_prefill4.inc
++++ b/nvidia/src/cublas_r29_prefill4.inc
+@@ -36,6 +36,7 @@ bool r29p4_trsm(R26Try& t, cublasHandle_t h, cublasSideMode_t side, cublasFillMo
+   if (!r29p4::takes(x)) return false;
+   LibCall c;
+   c.kind = LibCall::kTrsm;
++  c.ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   c.r29 = &x;
+   r29p4::regions(x, c.regions);
+   c.work = r29p4::work(x);
+diff --git a/nvidia/src/cublas_r36_flat.inc b/nvidia/src/cublas_r36_flat.inc
+index 38cdbc1..e4fa6bc 100644
+--- a/nvidia/src/cublas_r36_flat.inc
++++ b/nvidia/src/cublas_r36_flat.inc
+@@ -38,6 +38,7 @@ bool r36_gemm(R28Try& t, cublasHandle_t h, cublasOperation_t ta, cublasOperation
+   T al, be;
+   if (!r36_scalar(h, alpha, &al) || !r36_scalar(h, beta, &be)) return false;
+   R36Flat f(kL2Blas, R36_BLAS("gemm_v2"), static_cast<double>(m) * n * k * R36Num<T>::comps * R36Num<T>::comps);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.mat(A, ra, ca, lda, true, false), b = f.mat(B, rb, cb, ldb, true, false), c = f.mat(C, m, n, ldc, !r36_is_zero(be), true);
+   return f.go(t, {fi(ta), fi(tb), fi(m), fi(n), fi(k), fi(r36_host(&al)), a, fi(lda), b, fi(ldb), fi(r36_host(&be)), c, fi(ldc)});
+ }
+@@ -52,6 +53,7 @@ bool r36_gemm_strided(R28Try& t, cublasHandle_t h, cublasOperation_t ta, cublasO
+   T al, be;
+   if (!r36_scalar(h, alpha, &al) || !r36_scalar(h, beta, &be)) return false;
+   R36Flat f(kL2Blas, R36_BLAS("gemmStridedBatched"), static_cast<double>(m) * n * k * batch * R36Num<T>::comps * R36Num<T>::comps);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto span = [&](long long s, int ld, int rows, int cols) { return s * (batch - 1) + static_cast<int64_t>(ld) * (cols - 1) + rows; };
+   const bool gaps = ldc != m || (batch > 1 && sC != static_cast<long long>(ldc) * n);
+   const auto a = f.mem(A, span(sA, lda, ra, ca), true, false), b = f.mem(B, span(sB, ldb, rb, cb), true, false), c = f.mem(C, span(sC, ldc, m, n), gaps || !r36_is_zero(be), true);
+@@ -65,6 +67,7 @@ bool r36_gemv(R28Try& t, cublasHandle_t h, cublasOperation_t tr, int m, int n, c
+   if (!r36_scalar(h, alpha, &al) || !r36_scalar(h, beta, &be)) return false;
+   const int64_t nx = tr == CUBLAS_OP_N ? n : m, ny = tr == CUBLAS_OP_N ? m : n;
+   R36Flat f(kL2Blas, R36_BLAS("gemv_v2"), static_cast<double>(m) * n * R36Num<T>::comps * R36Num<T>::comps);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.mat(A, m, n, lda, true, false), vx = f.mem(x, (nx - 1) * incx + 1, true, false), vy = f.mem(y, (ny - 1) * incy + 1, incy > 1 || !r36_is_zero(be), true);
+   return f.go(t, {fi(tr), fi(m), fi(n), fi(r36_host(&al)), a, fi(lda), vx, fi(incx), fi(r36_host(&be)), vy, fi(incy)});
+ }
+@@ -75,6 +78,7 @@ bool r36_dot(R28Try& t, cublasHandle_t h, const char* name, int n, const T* x, i
+   if (reinterpret_cast<Handle*>(h)->pointer_mode != CUBLAS_POINTER_MODE_DEVICE) return false;
+   r36_wait(h);
+   R36Flat f(kL2Blas, R36_BLAS(name), static_cast<double>(n) * R36Num<T>::comps);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   f.c.flat.device_results = true;
+   const auto vx = f.mem(x, (static_cast<int64_t>(n) - 1) * incx + 1, true, false), vy = f.mem(y, (static_cast<int64_t>(n) - 1) * incy + 1, true, false), r = f.mem(result, 1, false, true);
+   return f.go(t, {fi(n), vx, fi(incx), vy, fi(incy), r});
+@@ -84,6 +88,7 @@ bool r36_getrf_batched(R28Try& t, cublasHandle_t h, int n, T* const A[], int lda
+   if (!R36Flat::wanted(kL2Blas) || !valid(h) || n < 1 || batch < 1 || lda < n || !A || !infos) return false;
+   r36_wait(h);
+   R36Flat f(kL2Blas, R36_BLAS("getrfBatched"), static_cast<double>(n) * n * n * batch);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.list<T>(A, r36_list<T>(A, batch), n, n, lda, true, true), p = pivots ? f.mem(pivots, static_cast<int64_t>(n) * batch, false, true) : fi(0),
+              in = f.mem(infos, batch, false, true);
+   return f.go(t, {fi(n), a, fi(lda), p, in, fi(batch)});
+@@ -94,6 +99,7 @@ bool r36_getrs_batched(R28Try& t, cublasHandle_t h, cublasOperation_t tr, int n,
+   if (!R36Flat::wanted(kL2Blas) || !valid(h) || n < 1 || nrhs < 1 || batch < 1 || lda < n || ldb < n || !A || !B || !info) return false;
+   r36_wait(h);
+   R36Flat f(kL2Blas, R36_BLAS("getrsBatched"), static_cast<double>(n) * n * nrhs * batch);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.list<T>(A, r36_list<T>(A, batch), n, n, lda, true, false), p = pivots ? f.mem(pivots, static_cast<int64_t>(n) * batch, true, false) : fi(0),
+              b = f.list<T>(B, r36_list<T>(B, batch), n, nrhs, ldb, true, true);
+   int got = 0;
+@@ -106,6 +112,7 @@ bool r36_getri_batched(R28Try& t, cublasHandle_t h, int n, const T* const A[], i
+   if (!R36Flat::wanted(kL2Blas) || !valid(h) || n < 1 || batch < 1 || lda < n || ldc < n || !A || !C || !infos) return false;
+   r36_wait(h);
+   R36Flat f(kL2Blas, R36_BLAS("getriBatched"), 2.0 * n * n * n * batch);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.list<T>(A, r36_list<T>(A, batch), n, n, lda, true, false), p = pivots ? f.mem(pivots, static_cast<int64_t>(n) * batch, true, false) : fi(0),
+              c = f.list<T>(C, r36_list<T>(C, batch), n, n, ldc, false, true), in = f.mem(infos, batch, false, true);
+   return f.go(t, {fi(n), a, fi(lda), p, c, fi(ldc), in, fi(batch)});
+@@ -116,6 +123,7 @@ bool r36_geqrf_batched(R28Try& t, cublasHandle_t h, int m, int n, T* const A[],
+   r36_wait(h);
+   const int k = std::min(m, n);
+   R36Flat f(kL2Blas, R36_BLAS("geqrfBatched"), static_cast<double>(m) * n * k * batch);
++  f.c.flat.blas_ws = reinterpret_cast<Handle*>(h)->workspace;   // (round 36, patch 0189)
+   const auto a = f.list<T>(A, r36_list<T>(A, batch), m, n, lda, true, true), ta = f.list<T>(Tau, r36_list<T>(Tau, batch), k, 1, k, false, true);
+   int got = 0;
+   if (!f.go(t, {fi(m), fi(n), a, fi(lda), ta, fi(r36_host(&got)), fi(batch)})) return false;
+diff --git a/nvidia/src/cublaslt_api.cpp b/nvidia/src/cublaslt_api.cpp
+index a477a8a..1ee8b7b 100644
+--- a/nvidia/src/cublaslt_api.cpp
++++ b/nvidia/src/cublaslt_api.cpp
+@@ -134,7 +134,9 @@ struct MatrixLayout {
+   int32_t order = CUBLASLT_ORDER_COL;
+ };
+ 
+-struct Preference { size_t workspace = 0; };
++struct Preference {
++  std::map<int32_t, std::vector<uint8_t>> set;   // the attributes as set (round 36, patch 0189: for the card's own heuristic)
++};
+ 
+ std::mutex g_mu;
+ std::set<void*> g_live;
+@@ -555,9 +557,15 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPrefere
+   delete reinterpret_cast<Preference*>(p);
+   return CUBLAS_STATUS_SUCCESS;
+ }
+-VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t,
+-                                                                cublasLtMatmulPreferenceAttributes_t,
+-                                                                const void*, size_t) {
++VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t p,
++                                                                cublasLtMatmulPreferenceAttributes_t attr,
++                                                                const void* buf, size_t size) {
++  if (known(p) && buf && size && size <= 64) {   // (round 36, patch 0189)
++    const auto* b = static_cast<const uint8_t*>(buf);
++    int32_t a;
++    std::memcpy(&a, &attr, sizeof a);
++    reinterpret_cast<Preference*>(p)->set[a].assign(b, b + size);
++  }
+   return CUBLAS_STATUS_SUCCESS;
+ }
+ 
+@@ -1417,7 +1425,7 @@ void with_loaders(const Elems& ea, const Scales* sa_or_null, const Elems& eb, F&
+ 
+ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const MatrixLayout& lb, const MatrixLayout& lc,
+                           const MatrixLayout& ld, const void* alpha, const void* A, const void* B, const void* beta,
+-                          const void* C, void* D, cudaStream_t stream) {
++                          const void* C, void* D, cudaStream_t stream, const vgpu::hostgpu::r36ls::Choice& choice) {
+   // The copies this routine makes to reach its operands on the host are not
+   // the program's (see cublasLtMatmul); a recorded launch runs this too.
+   vgpu::profiling::Silence silent;
+@@ -1430,7 +1438,7 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
+   // The inputs are complete once the stream has reached this call.
+   cudaStreamSynchronize(stream);
+   R26LtTry r26;   // (round 26)
+-  if (r26_lt(r26, md, la, lb, lc, ld, alpha, A, B, beta, C, D)) return CUBLAS_STATUS_SUCCESS;
++  if (r26_lt(r26, md, la, lb, lc, ld, alpha, A, B, beta, C, D, choice)) return CUBLAS_STATUS_SUCCESS;
+ 
+   // alpha and beta: scalars on the host or device, or per-row vectors on the device.
+   const bool alpha_vec = pm >= CUBLASLT_POINTER_MODE_DEVICE_VECTOR;
+@@ -1809,8 +1817,8 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
+                                           cublasLtMatrixLayout_t Adesc, const void* B,
+                                           cublasLtMatrixLayout_t Bdesc, const void* beta,
+                                           const void* C, cublasLtMatrixLayout_t Cdesc, void* D,
+-                                          cublasLtMatrixLayout_t Ddesc, const cublasLtMatmulAlgo_t*,
+-                                          void*, size_t, cudaStream_t stream) {
++                                          cublasLtMatrixLayout_t Ddesc, const cublasLtMatmulAlgo_t* algo,
++                                          void*, size_t workspace, cudaStream_t stream) {
+   // The copies this routine makes to reach its operands on the host are not
+   // the program's: on a card the product is a kernel and whatever it moves is
+   // inside it. (No kernel record is made for it either.)
+@@ -1836,6 +1844,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
+                    (int)verdict, (int)la.type, (int)lb.type, (int)lc.type, (int)ld.type, (int)md.epilogue);
+     return verdict;
+   }
++  const vgpu::hostgpu::r36ls::Choice choice = r36ls_choice(algo, workspace);   // (round 36, patch 0189)
+   // Inside a captured region the call is recorded, not run: it executes at each
+   // launch of the graph, over what the graph's kernels have produced by then
+   // (cudaStreamSynchronize and the host copies in matmul_run are not allowed on
+@@ -1860,11 +1869,11 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
+     auto ha = hold(alpha), hb = hold(beta);
+     const void *dalpha = alpha, *dbeta = beta;
+     if (vgpu_record_host_op_if_capturing(stream, [=] {
+-          matmul_run(*md2, *la2, *lb2, *lc2, *ld2, ha ? ha->data() : dalpha, A, B, hb ? hb->data() : dbeta, C, D, stream);
++          matmul_run(*md2, *la2, *lb2, *lc2, *ld2, ha ? ha->data() : dalpha, A, B, hb ? hb->data() : dbeta, C, D, stream, choice);
+         }))
+       return CUBLAS_STATUS_SUCCESS;
+   }
+-  return matmul_run(md, la, lb, lc, ld, alpha, A, B, beta, C, D, stream);
++  return matmul_run(md, la, lb, lc, ld, alpha, A, B, beta, C, D, stream, choice);
+ }
+ 
+ // One algorithm is offered: there is nothing to tune when the math runs on the
+@@ -1873,7 +1882,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
+ // answer, as on the card.
+ VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
+     cublasLtHandle_t, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
+-    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t, int requested,
++    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t pref, int requested,
+     cublasLtMatmulHeuristicResult_t* results, int* returned) {
+   if (!results || !returned || requested < 1) return CUBLAS_STATUS_INVALID_VALUE;
+   *returned = 0;
+@@ -1889,6 +1898,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
+   results[0].state = CUBLAS_STATUS_SUCCESS;
+   results[0].workspaceSize = 0;
+   results[0].wavesCount = 1.0f;
++  if (known(pref)) r36ls_mark(&results[0].algo, reinterpret_cast<Preference*>(pref)->set);   // (round 36, patch 0189)
+   *returned = 1;
+   return CUBLAS_STATUS_SUCCESS;
+ }
+diff --git a/nvidia/src/cublaslt_r26_libs.inc b/nvidia/src/cublaslt_r26_libs.inc
+index 6720b9b..7ffda67 100644
+--- a/nvidia/src/cublaslt_r26_libs.inc
++++ b/nvidia/src/cublaslt_r26_libs.inc
+@@ -22,6 +22,25 @@ bool r26_lt_wanted() {
+   return w;
+ }
+ 
++// (Round 36, patch 0189, vgpu/host_gpu_r36_libsettings.hpp.) The preference a program asked the heuristic with, marked in the algorithm it got, and read back when it
++// gives that algorithm to cublasLtMatmul. Only in turbo with the card's libraries on: elsewhere an algorithm stays all zeros.
++vgpu::hostgpu::r36ls::Choices& r36ls_choices() {
++  static auto* c = new vgpu::hostgpu::r36ls::Choices;   // (never destroyed: a captured call may run at exit)
++  return *c;
++}
++template <class Set>
++void r36ls_mark(cublasLtMatmulAlgo_t* algo, const Set& set) {
++  static_assert(sizeof *algo == vgpu::hostgpu::r36ls::kAlgoBytes);
++  if (r26_lt_wanted()) r36ls_choices().mark(algo, vgpu::hostgpu::r36ls::Attrs(set.begin(), set.end()));
++}
++vgpu::hostgpu::r36ls::Choice r36ls_choice(const cublasLtMatmulAlgo_t* algo, size_t workspace) {
++  vgpu::hostgpu::r36ls::Choice c;
++  if (!r26_lt_wanted()) return c;
++  c.ws = static_cast<int64_t>(workspace);
++  c.how = !algo ? 2 : r36ls_choices().read(algo, &c.prefs) ? 1 : 0;
++  return c;
++}
++
+ struct R26LtTry {
+   int code = -1, dev = 0, path = 0;
+   long long rows = 1;
+@@ -83,7 +102,7 @@ bool r26_layout_regions(const void* p, const MatrixLayout& L, bool read, bool wr
+ }
+ 
+ bool r26_lt(R26LtTry& t, const MatmulDesc& md, const MatrixLayout& la, const MatrixLayout& lb, const MatrixLayout& lc, const MatrixLayout& ld, const void* alpha,
+-            const void* A, const void* B, const void* beta, const void* C, void* D) {
++            const void* A, const void* B, const void* beta, const void* C, void* D, const vgpu::hostgpu::r36ls::Choice& choice) {
+   using namespace vgpu::hostgpu;
+   if (!r26_lt_wanted() || t_r26_lt_depth > 0 || !alpha || !A || !B || !D) return false;
+   if (md.emulation || md.d_out_scale || md.aux || md.aux_amax || md.aux_scale) return false;
+@@ -103,6 +122,7 @@ bool r26_lt(R26LtTry& t, const MatmulDesc& md, const MatrixLayout& la, const Mat
+   c.kind = LibCall::kLt;
+   LibLt& L = c.lt;
+   L.compute = md.compute;
++  L.choice = choice;   // (round 36, patch 0189)
+   L.scale = md.scale;
+   for (const auto& [attr, bytes] : md.raw) L.attrs.emplace_back(attr, bytes);
+   const auto lay = [](const MatrixLayout& x) {
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 1462cc5..c96b55b 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -408,6 +408,15 @@ int g_queue_users = 0;
+ bool g_queue_set = false;
+ EnvSlot g_queue_slot;   // cUDA_DEVICE_MAX_CONNECTIONS=1 <-> CUDA_DEVICE_MAX_CONNECTIONS=1
+ EnvSlot g_cache_slot;   // cUDA_CACHE_PATH=<history>/cuda-cache -> CUDA_CACHE_PATH=... (shown by hist_init when the directory could be made; never hidden again)
++// (Round 36, patch 0189.) The environment of the driver's own C library (r26_ns_with_keys): copied before the driver's start thread is made, by the thread that asks for the
++// start. The entries turbo flips for the driver are the program's own strings, so that show() and hide() reach it; every other string is a copy.
++std::atomic<char**> g_r36ls_env{nullptr};
++char** r36ls_take_env() {
++  char** e = g_r36ls_env.load(std::memory_order_acquire);
++  if (e) return e;
++  char** n = r36ls::LiveEnv::copy(&environ, {g_queue_slot.entry(), g_cache_slot.entry()});
++  return g_r36ls_env.compare_exchange_strong(e, n) ? n : e;   // (the loser's copy is small and stays)
++}
+ void driver_queue_count_begin() {
+   std::lock_guard<std::mutex> g(g_queue_mu);
+   if (g_queue_users++ != 0) return;
+@@ -1342,6 +1351,7 @@ struct Runtime::Impl : CardGate {
+     const bool exact_gate = mode != Mode::Turbo;   // (turbo mode takes the card as it is: each module is given the image the card runs, vgpu/host_gpu_source.hpp)
+     const int nice_by = start_nice;
+     if (mode == Mode::Turbo) r36lt_begin();   // (round 36 part H4, patch 0171)
++    if (!exact_gate) r36ls_take_env();   // (round 36, patch 0189: on the program's thread, which is inside a call and so is not in setenv)
+     std::thread([sh, self, lib, sm, mp_want, base, exact_gate, nice_by] {
+       // Round 23 (docs/card-rows.md): the driver's start is 0.65 s of a CPU on the RTX PRO 6000 rig (most of it in the kernel driver's register reads),
+       // taken from the simulator's workers while they run the program; at a lower priority it uses the CPUs they leave idle. VGPU_HOST_GPU_START_NICE.
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 24aca5e..1e2cc26 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -45,10 +45,9 @@
+   LibSwitches libs = lib_switches([](const char* n) -> const char* { return std::getenv(n); });
+   bool libs_tried = false, libs_ok = false;
+   std::string libs_why, libs_dir;
+-  void* lib_blas = nullptr;
++  r36ls::BlasHandles lib_blas;   // (round 36, patch 0189: a handle with the program's workspace size, one with none; and the math mode last set on each)
+   void* lib_lt = nullptr;
+   void* libs_blas_file = nullptr;   // (round 36 part J5: libcublas, for the routines called by name)
+-  int lib_math = -1;   // the math mode last set on lib_blas
+   CUdeviceptr lib_ws = 0, lib_ptrs = 0;
+   size_t lib_ws_bytes = 0, lib_ptrs_bytes = 0;
+   RateBook lib_rates;
+@@ -184,7 +183,9 @@
+     if (!all || !api.cuMemAlloc) return done(false, "a library or driver function is missing");
+     libs_blas_file = hbl;
+     api.cuCtxSetCurrent(ctx);
+-    if (lf.create(&lib_blas) || !lib_blas) return done(false, "cublasCreate failed");
++    void* blas = nullptr;
++    if (lf.create(&blas) || !blas) return done(false, "cublasCreate failed");
++    lib_blas.adopt(blas);
+     if (lf.lt_create(&lib_lt) || !lib_lt) return done(false, "cublasLtCreate failed");
+     {
+       std::lock_guard<std::mutex> g(g_r26_ns_mu);
+@@ -194,8 +195,6 @@
+     const char* wm = std::getenv("VGPU_HOST_GPU_LIBS_WS_MIB");
+     lib_ws_bytes = static_cast<size_t>((wm && *wm ? std::max(1.0, std::strtod(wm, nullptr)) : 32.0) * 1048576.0);
+     if (api.cuMemAlloc(&lib_ws, lib_ws_bytes)) return done(false, "no card memory for the workspace");
+-    lf.set_ws(lib_blas, reinterpret_cast<void*>(lib_ws), lib_ws_bytes);
+-    lf.set_pointer(lib_blas, 0);   // CUBLAS_POINTER_MODE_HOST: the shims pass the values
+     if (logging()) std::fprintf(stderr, "host_gpu: the card's cuBLAS and cuBLASLt from %s\n", libs_dir.c_str());
+     if (slot == 0) r36hl_note(libs_dir, lib_ws_bytes, va_base, kDeviceVaStride);   // (round 36, patch 0170)
+     return done(true, "");
+@@ -255,10 +254,8 @@
+     }
+     if (c.kind == LibCall::kTrsm) return r29p4_run(c);   // (round 29 part B, patch 0092)
+     if (c.kind == LibCall::kGemm) {
+-      if (c.math_mode != lib_math) {
+-        if (int r = lf.set_math(lib_blas, c.math_mode)) return r;
+-        lib_math = c.math_mode;
+-      }
++      void* blas = nullptr;   // (round 36, patch 0189)
++      if (int r = lib_blas.get(lf, c.ws, c.math_mode, lib_ws, lib_ws_bytes, &blas)) return r;
+       for (const LibGemm& g : c.gemms) {
+         uint8_t al[8], be[8];
+         const int sk = lib_scalar_kind(g.compute);
+@@ -275,14 +272,14 @@
+           all.insert(all.end(), g.pb.begin(), g.pb.end());
+           all.insert(all.end(), g.pc.begin(), g.pc.end());
+           if (api.cuMemcpyHtoD(lib_ptrs, all.data(), all.size() * 8)) return 2;
+-          r = lf.gemm_batched(lib_blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, reinterpret_cast<const void* const*>(lib_ptrs), g.atype,
++          r = lf.gemm_batched(blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, reinterpret_cast<const void* const*>(lib_ptrs), g.atype,
+                               static_cast<int>(g.lda), reinterpret_cast<const void* const*>(lib_ptrs + n * 8), g.btype, static_cast<int>(g.ldb), be,
+                               reinterpret_cast<void* const*>(lib_ptrs + 2 * n * 8), g.ctype, static_cast<int>(g.ldc), static_cast<int>(n), g.compute, g.algo);
+         } else if (g.batch > 1) {
+-          r = lf.gemm_strided(lib_blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, vp(g.a), g.atype, static_cast<int>(g.lda), g.sa, vp(g.b),
++          r = lf.gemm_strided(blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, vp(g.a), g.atype, static_cast<int>(g.lda), g.sa, vp(g.b),
+                               g.btype, static_cast<int>(g.ldb), g.sb, be, vp(g.c), g.ctype, static_cast<int>(g.ldc), g.sc, g.batch, g.compute, g.algo);
+         } else {
+-          r = lf.gemm(lib_blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, vp(g.a), g.atype, static_cast<int>(g.lda), vp(g.b), g.btype,
++          r = lf.gemm(blas, g.ta, g.tb, static_cast<int>(g.m), static_cast<int>(g.n), static_cast<int>(g.k), al, vp(g.a), g.atype, static_cast<int>(g.lda), vp(g.b), g.btype,
+                       static_cast<int>(g.ldb), be, vp(g.c), g.ctype, static_cast<int>(g.ldc), g.compute, g.algo);
+         }
+         if (r) return r;
+@@ -318,17 +315,21 @@
+         if (int r = lf.layout_set(lay[i], 6, &L.stride, 8)) return r;
+       }
+     }
+-    if (int r = lf.pref_create(&pref)) return r;
+-    const uint64_t ws = lib_ws_bytes;
+-    if (int r = lf.pref_set(pref, 1, &ws, 8)) return r;   // CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES
+     LtHeuristic h[1] = {};
+-    int got = 0;
+-    if (int r = lf.heuristic(lib_lt, desc, lay[0], lay[1], lay[2], lay[3], pref, 1, h, &got)) return r;
+-    if (got < 1) return 15;   // (CUBLAS_STATUS_NOT_SUPPORTED)
++    size_t ws = lib_ws_bytes;
++    if (t.choice.how == 2) {   // (round 36, patch 0189: no algorithm given, the library picks one for the workspace it is given)
++      ws = std::min(ws, static_cast<size_t>(t.choice.ws));
++    } else {
++      if (int r = lf.pref_create(&pref)) return r;
++      if (int r = r36ls::set_prefs(t.choice, lib_ws_bytes, [&](int attr, const void* p, size_t n) { return lf.pref_set(pref, attr, p, n); })) return r;   // (the program's preference)
++      int got = 0;
++      if (int r = lf.heuristic(lib_lt, desc, lay[0], lay[1], lay[2], lay[3], pref, 1, h, &got)) return r;
++      if (got < 1) return 15;   // (CUBLAS_STATUS_NOT_SUPPORTED)
++    }
+     const void* al = t.device_scalars ? reinterpret_cast<const void*>(t.alpha_dev) : static_cast<const void*>(t.alpha);
+     const void* be = t.device_scalars ? reinterpret_cast<const void*>(t.beta_dev) : static_cast<const void*>(t.beta);
+     return lf.matmul(lib_lt, desc, al, reinterpret_cast<const void*>(t.a), lay[0], reinterpret_cast<const void*>(t.b), lay[1], be, reinterpret_cast<const void*>(t.c), lay[2],
+-                     reinterpret_cast<void*>(t.d), lay[3], h[0].algo, reinterpret_cast<void*>(lib_ws), lib_ws_bytes, nullptr);
++                     reinterpret_cast<void*>(t.d), lay[3], t.choice.how == 2 ? nullptr : h[0].algo, ws ? reinterpret_cast<void*>(lib_ws) : nullptr, ws, nullptr);
+   }
+ 
+   // Warms run one at a time on one thread of their own (lib_warm_loop), in the order their shapes came; lib_warm_start queues one. At exit the warms stop
+diff --git a/src/runtime/host_gpu_r26_libs_ns.inc b/src/runtime/host_gpu_r26_libs_ns.inc
+index 61a8596..b47874f 100644
+--- a/src/runtime/host_gpu_r26_libs_ns.inc
++++ b/src/runtime/host_gpu_r26_libs_ns.inc
+@@ -78,6 +78,7 @@ __attribute__((constructor)) void r26_reserve_keys() {
+ }
+ 
+ // The namespace's C library, first in a new namespace, its keys set apart; the namespace (LM_ID_NEWLM's) or -1 on failure with the reason.
++char** r36ls_take_env();   // (host_gpu.cpp)
+ Lmid_t r26_ns_with_keys(std::string& why) {
+   if (!g_r26_keys.m[0]) {
+     why = "the program had no free thread keys under 32 at load";
+@@ -97,6 +98,9 @@ Lmid_t r26_ns_with_keys(std::string& why) {
+     why = "the namespace's C library has no pthread_key_create";
+     return -1;
+   }
++  // (Round 36, patch 0189, docs/addmm-r36.md.) The namespace's C library starts with the address of the program's array of variables. The program's next setenv of a new name
++  // may free that array: the driver's getenv then read freed memory and the process crashed. The namespace gets a copy that nothing frees or changes.
++  if (char*** env = reinterpret_cast<char***>(dlsym(lc, "environ"))) *env = r36ls_take_env();
+   r28_ns_clear_thread();   // (round 28: the loading thread, before the namespace's libraries make keys)
+   ns_keys_confine([](unsigned* k) { return g_r26_ns_key_create(k, nullptr); }, [](unsigned k) { g_r26_ns_key_delete(k); }, g_r26_keys);
+   return ns;
+diff --git a/src/runtime/host_gpu_r29_prefill4_members.inc b/src/runtime/host_gpu_r29_prefill4_members.inc
+index 7db49cf..722e85f 100644
+--- a/src/runtime/host_gpu_r29_prefill4_members.inc
++++ b/src/runtime/host_gpu_r29_prefill4_members.inc
+@@ -24,6 +24,8 @@
+     const int m = static_cast<int>(t->m), n = static_cast<int>(t->n), lda = static_cast<int>(t->lda), ldb = static_cast<int>(t->ldb);
+     const float af = static_cast<float>(t->alpha);
+     const double ad = t->alpha;
++    void* blas = nullptr;   // (round 36, patch 0189)
++    if (const int st = lib_blas.get(lf, c.ws, -1, lib_ws, lib_ws_bytes, &blas)) return st;
+     int r;
+     if (t->pointers()) {
+       if (f32 ? !r29p4_f.sb : !r29p4_f.db) return 15;
+@@ -35,17 +37,17 @@
+       all.insert(all.end(), t->pb.begin(), t->pb.end());
+       if (api.cuMemcpyHtoD(lib_ptrs, all.data(), all.size() * 8)) return 2;
+       if (f32)
+-        r = r29p4_f.sb(lib_blas, t->side, t->uplo, t->trans, t->diag, m, n, &af, reinterpret_cast<const float* const*>(lib_ptrs), lda,
++        r = r29p4_f.sb(blas, t->side, t->uplo, t->trans, t->diag, m, n, &af, reinterpret_cast<const float* const*>(lib_ptrs), lda,
+                        reinterpret_cast<float* const*>(lib_ptrs + e * 8), ldb, static_cast<int>(e));
+       else
+-        r = r29p4_f.db(lib_blas, t->side, t->uplo, t->trans, t->diag, m, n, &ad, reinterpret_cast<const double* const*>(lib_ptrs), lda,
++        r = r29p4_f.db(blas, t->side, t->uplo, t->trans, t->diag, m, n, &ad, reinterpret_cast<const double* const*>(lib_ptrs), lda,
+                        reinterpret_cast<double* const*>(lib_ptrs + e * 8), ldb, static_cast<int>(e));
+     } else {
+       if (f32 ? !r29p4_f.s : !r29p4_f.d) return 15;
+       if (f32)
+-        r = r29p4_f.s(lib_blas, t->side, t->uplo, t->trans, t->diag, m, n, &af, reinterpret_cast<const float*>(t->a), lda, reinterpret_cast<float*>(t->b), ldb);
++        r = r29p4_f.s(blas, t->side, t->uplo, t->trans, t->diag, m, n, &af, reinterpret_cast<const float*>(t->a), lda, reinterpret_cast<float*>(t->b), ldb);
+       else
+-        r = r29p4_f.d(lib_blas, t->side, t->uplo, t->trans, t->diag, m, n, &ad, reinterpret_cast<const double*>(t->a), lda, reinterpret_cast<double*>(t->b), ldb);
++        r = r29p4_f.d(blas, t->side, t->uplo, t->trans, t->diag, m, n, &ad, reinterpret_cast<const double*>(t->a), lda, reinterpret_cast<double*>(t->b), ldb);
+     }
+     if (r) {
+       ++r29p4_s.refused;
+diff --git a/src/runtime/host_gpu_r36_libs2more_members.inc b/src/runtime/host_gpu_r36_libs2more_members.inc
+index 0d919d0..0ce71ec 100644
+--- a/src/runtime/host_gpu_r36_libs2more_members.inc
++++ b/src/runtime/host_gpu_r36_libs2more_members.inc
+@@ -260,7 +260,9 @@
+   };
+   int r36lm_run_flat(const Lib2Call& c) {
+     using namespace r36lm;
+-    void* const h = c.family == kL2Blas ? lib_blas : c.family == kL2Sparse ? r28libs2_sparse.h : r28libs2_solver.h;
++    void* blas = nullptr;   // (round 36, patch 0189)
++    if (c.family == kL2Blas && lib_blas.get(lf, c.flat.blas_ws, -1, lib_ws, lib_ws_bytes, &blas)) return 9;
++    void* const h = c.family == kL2Blas ? blas : c.family == kL2Sparse ? r28libs2_sparse.h : r28libs2_solver.h;
+     void* const fn = r36lm_fn(c.family, c.flat.name);
+     if (!h || !fn) return 9;
+     int count = 0, host_out = 0;

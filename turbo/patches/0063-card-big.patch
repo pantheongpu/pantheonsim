@@ -1,0 +1,91 @@
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index 34e85ef..5da4965 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -62,6 +62,7 @@ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, do
+ extern "C" int vgpu_turbo_card_gemm_v1(int device, int ta, int tb, int bf16, int m, int n, int k, const void* a, long long lda, const void* b, long long ldb, void* c, long long ldc,
+                                        float alpha, float beta);
+ #include "host_trsm.hpp"
++#include "cublas_card_verify.inc"   // (round 26, part big: VGPU_HOST_GPU_GEMM_VERIFY)
+ 
+ // Operands are read from and written to the same virtual device memory the
+ // kernels see, through the runtime shim's own copy path (declared by the CUDA
+@@ -480,7 +481,16 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
+       static_cast<double>(m) * n * k >= 1048576.0) {
+     int dev = 0;
+     cudaGetDevice(&dev);
+-    if (vgpu_turbo_card_gemm_v1(dev, ta ? 1 : 0, tb ? 1 : 0, Atype == CUDA_R_16BF ? 1 : 0, m, n, k, A, lda, B, ldb, C, ldc, alpha, beta) == 1) return true;
++    if (vgpu_turbo_card_gemm_v1(dev, ta ? 1 : 0, tb ? 1 : 0, Atype == CUDA_R_16BF ? 1 : 0, m, n, k, A, lda, B, ldb, C, ldc, alpha, beta) == 1) {
++      if (r26v::on())   // (round 26: the host path again, compared with the card's result)
++        r26v::check(m, n, ldc, Atype == CUDA_R_16BF, beta, C, [&] {
++          t_host_timing = true;
++          const bool d = gemm_mixed(transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc);
++          t_host_timing = false;
++          return d;
++        });
++      return true;
++    }
+     t_host_timing = true;
+     const auto t0 = std::chrono::steady_clock::now();
+     const bool done = gemm_mixed(transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 33c56c4..bcf55ea 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -51,6 +51,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_all.hpp"   // (round 26 part C)
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
++#include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -944,6 +945,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r26_all_members.inc"   // (round 26 part C, docs/card-all-r26.md)
+ #include "host_gpu_r26_libs_members.inc"   // (round 26 part D, docs/card-libs-r26.md)
+ #include "host_gpu_r26_graph_members.inc" // (round 26, docs/card-graph-r26.md)
++#include "host_gpu_r26_big_members.inc"   // (round 26, docs/card-big-r26.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2204,6 +2206,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r25_summary();   // (round 25)
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
+     if (turbo) im->libs_summary();   // (round 26 part D)
++    if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+                    im->start_ready ? 1 : 0, im->ks.start_wait_s, im->ks.start_thread_s, im->ks.gemm_load_s, im->ks.mod_load_s, ull(im->ks.verdicts), im->ks.verdict_s,
+@@ -2812,6 +2815,12 @@ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   }
+   // The card's memory behind the operands (as a launch backs it: the window up to the highest address, or range by range under reservations).
+   const uint64_t base = mem.va_base();
++  if (im.spread_take(lay, base)) {   // (round 26, docs/card-big-r26.md: the window does not fit the card, the product goes to the card that holds its matrix)
++    Res* const oa[3] = {ops[0].a, ops[1].a, ops[2].a};
++    Keep* const ok[3] = {ops[0].k, ops[1].k, ops[2].k};
++    const uint64_t of[3] = {ops[0].first, ops[1].first, ops[2].first}, ol[3] = {ops[0].last, ops[1].last, ops[2].last};
++    return im.spread_gemm(mem, g, ex, oa, ok, of, ol, rpath, rwork, push_again, push_first);
++  }
+   const bool sparse_window = im.vmm && mem.reserved_ranges() != 0;
+   if (!sparse_window && lay.hi > base && im.limits.memory_total && lay.hi - base > im.limits.memory_total) return refuse("the live memory does not fit the card");
+   bool backed = true;
+@@ -3387,6 +3396,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+     return false;
+   };
++  if (turbo && im.spread_active()) return fit_refuse(FitRefusal::Memory);   // (round 26: the window is spread over several cards, docs/card-big-r26.md)
+   if (turbo && !sparse_window && hi > base && im.limits.memory_total && hi - base > im.limits.memory_total) return fit_refuse(FitRefusal::Memory);
+   if (sparse_window && im.limits.memory_total && total > im.limits.memory_total) return fit_refuse(FitRefusal::Memory);
+   bool backed = true;
+diff --git a/src/runtime/host_gpu_cardops.inc b/src/runtime/host_gpu_cardops.inc
+index 07574d5..dffc1c1 100644
+--- a/src/runtime/host_gpu_cardops.inc
++++ b/src/runtime/host_gpu_cardops.inc
+@@ -149,6 +149,7 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+       }
+   }
+   const uint64_t base = mem.va_base();
++  if (im.spread_active()) return refuse("the window is spread over several cards (round 26)");
+   const bool sparse_window = im.vmm && mem.reserved_ranges() != 0;
+   if (!sparse_window && lay.hi > base && im.limits.memory_total && lay.hi - base > im.limits.memory_total) return refuse("the live memory does not fit the card");
+   bool backed = true;

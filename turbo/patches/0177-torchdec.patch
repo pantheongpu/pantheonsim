@@ -1,0 +1,266 @@
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index b8fe4e2..06524ae 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -76,6 +76,9 @@ class Runtime {
+   // Round 23 (docs/card-rows.md): try_launch would keep this launch at once, as the early policy kept it before (nothing is counted). runtime.cpp then
+   // leaves the launch's checks to the simulator, which makes them anyway.
+   bool keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args);
++  // Round 36 part M5 (patch 0177, docs/torchdec-r36.md): a prepared launch by the short path; false: call try_launch as before.
++  bool try_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
++                  const exec::SymbolTable* syms);
+   bool try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                   MemoryManager& mem, const exec::SymbolTable* syms = nullptr);
+   // Round 15 (docs/ergo-card.md): a half or bfloat16 product of the cuBLAS shim (vgpu/host_gpu_resident.hpp GemmCall) on the card, when turbo's policy is on,
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index a41fdb8..0f4cec3 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -181,6 +181,9 @@ class Device {
+   void launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+               const std::vector<std::vector<uint8_t>>& args,
+               const exec::SymbolTable* syms = nullptr);
++  // Round 36 part M5 (patch 0177, VGPU_HOST_GPU_LAUNCHREP): a launch prepared before (the same kernel, plain), sent by host-GPU pass-through. False:
++  // nothing was done, call launch().
++  bool launch_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms);
+   // The checks launch() makes on the configuration before anything runs (grid, block, cluster, shared memory,
+   // registers), throwing Err::LaunchConfig and the like exactly as launch() would. A caller that runs the
+   // launch later (the runtime's asynchronous launches) calls this first, so those refusals stay the launch's own.
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 332f32e..caa9078 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -67,6 +67,7 @@
+ #include "device_limits.hpp"
+ #include "kept_args.hpp"
+ #include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
++#include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF, VGPU_HOST_GPU_LAUNCHCOST)
+ #include "error_names.hpp"
+ #include "texture_formats.hpp"
+@@ -2111,6 +2112,63 @@ static uint64_t r34lc_module_on_current(State& s, KernelInfo& ki) {
+ }
+ static vgpu::hostgpu::r34lc::Exit r34lc_exit{&quiet};   // (patch 0140's exit lines)
+ 
++// Round 36 part M5 (patch 0177, vgpu/host_gpu_r36_torchdec.hpp, VGPU_HOST_GPU_LAUNCHREP): the launch sites prepared before (API lock held).
++using R36tdNote = vgpu::hostgpu::r36td::Note<KernelInfo, vgpu::ptx::EntryFn, vgpu::exec::SymbolTable>;
++static vgpu::hostgpu::r36td::Notes<R36tdNote>& r36td_notes() {
++  static auto* n = new vgpu::hostgpu::r36td::Notes<R36tdNote>;   // (never destroyed: a launch may come from a static destructor)
++  return *n;
++}
++static bool r36td_capturing();   // (any stream capture going on; with the captures, below)
++static bool r36td_plain(const char* api, cudaStream_t stream, bool behind, bool cooperative, const std::array<uint32_t, 3>& cluster, size_t shared,
++                        const vgpu::exec::LaunchEnv& env) {
++  vgpu::hostgpu::r36td::Plain p;
++  p.default_stream = (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread) && std::strcmp(api, "cudaLaunchKernel") == 0;
++  p.in_api = t_api_depth != 1;
++  p.behind = behind;
++  p.cooperative = cooperative;
++  p.cluster = cluster[0] || cluster[1] || cluster[2];
++  p.profiling = vgpu::profiling::enabled() || vgpu::profiling::hooked();
++  p.capturing = r36td_capturing();
++  p.faults = vgpu::faults::enabled() || env.fail_alloc || env.fail_launch || env.fail_memcpy;
++  p.env = env.trace || env.race || env.race_continue || env.max_steps || env.strict || env.sass_trace;
++  p.dynamic_shared = shared;
++  return vgpu::hostgpu::r36td::plain(p);
++}
++static vgpu::hostgpu::r36td::Site r36td_site(State& s, const void* func, const KernelInfo& ki) {
++  return {func, ki.mod, t_current_device, vgpu::hostgpu::r34lc::g_module_gen.load(std::memory_order_acquire), current(s).unload_epoch()};
++}
++// True: the launch was sent. False: nothing was done.
++static bool r36td_send(State& s, const void* func, const dim3& grid, const dim3& block, void** args, const vgpu::exec::LaunchEnv& env) {
++  R36tdNote* const n = r36td_notes().find(func);
++  if (!n || !n->info->alts.empty() || !(n->site == r36td_site(s, func, *n->info)) || !n->fill(args)) return false;
++  vgpu::exec::LaunchConfig cfg;
++  cfg.grid = {grid.x, grid.y, grid.z};
++  cfg.block = {block.x, block.y, block.z};
++  cfg.devrt = &runtime_devrt_services();
++  cfg.env = &env;
++  vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kArgs);
++  return current(s).launch_repeat(*n->fn, cfg, n->args, n->syms);
++}
++// After an ordinary launch of a plain kernel: what the next one needs.
++static void r36td_keep(State& s, const void* func, KernelInfo& ki, const vgpu::ptx::EntryFn& fn, const vgpu::exec::SymbolTable* syms) {
++  const auto kc = s.kernel_calls.find(&fn);
++  if (kc == s.kernel_calls.end() || kc->second.heap || kc->second.printf || kc->second.graph_launch || !ki.alts.empty()) return;
++  if (fn.req_cluster != std::array<uint32_t, 3>{0, 0, 0}) return;
++  if (fn.name.size() >= 18 && fn.name[2] == '1' && fn.name[3] == '3') return;   // (r28fold_fusion_guarded's names: ggml's fused kernels keep the ordinary path)
++  for (const auto& pd : fn.params)
++    if (pd.local_mem) return;
++  R36tdNote& n = r36td_notes().slot(func);
++  const vgpu::hostgpu::r36td::Site now = r36td_site(s, func, ki);
++  if (n.site == now && n.fn == &fn) return;
++  n.site = now;
++  n.info = &ki;
++  n.fn = &fn;
++  n.syms = syms;
++  n.args.resize(fn.params.size());
++  for (size_t i = 0; i < fn.params.size(); ++i) n.args[i].assign(fn.params[i].size, 0);
++  vgpu::hostgpu::r36td::g_counts.kept.fetch_add(1, std::memory_order_relaxed);
++}
++
+ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gridDim,
+                                       dim3 blockDim, void** args, size_t sharedMem,
+                                       cudaStream_t stream, bool cooperative,
+@@ -2131,6 +2189,9 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
+   vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimEntry);
+   const auto body = [&](State& s) -> cudaError_t {
+     vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLock);
++    // (round 36 part M5, patch 0177, VGPU_HOST_GPU_LAUNCHREP: a launch site prepared before goes to pass-through from here)
++    const bool r36td_ok = vgpu::hostgpu::r36td::launchrep_on() && vgpu::hostgpu::r34lc::cut_on() && r36td_plain(api, stream, behind, cooperative, cluster, sharedMem, env);
++    if (r36td_ok && r36td_send(s, func, gridDim, blockDim, args, env)) return cudaSuccess;
+     auto it = find_kernel(s, func);
+     if (it == s.kernels.end()) {
+       if (!quiet()) {
+@@ -2343,6 +2404,7 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
+     vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimCfg);
+     dev.launch(*fn, cfg, kargs, dev.symbols(mid));
+     vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kAfterTry);
++    if (r36td_ok) r36td_keep(s, func, ki, *fn, dev.symbols(mid));
+     if (profiling) {
+       vgpu::profiling::Event ev;
+       ev.kind = vgpu::profiling::EventKind::Kernel;
+@@ -9185,6 +9247,7 @@ bool vgpu_record_fill_if_capturing(const cudaMemsetParams& p, cudaStream_t strea
+ }
+ 
+ bool capture_active(cudaStream_t stream) { return capture_target(stream) != nullptr; }
++static bool r36td_capturing() { return g_captures_active.load(std::memory_order_acquire); }   // (round 36 part M5, patch 0177)
+ 
+ bool capture_invalidated(cudaStream_t stream) {
+   if (!g_captures_active.load(std::memory_order_acquire)) return false;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 9be430d..03667bb 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -103,6 +103,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r35_graphpred.hpp"   // (round 35 part D, patch 0148: VGPU_HOST_GPU_GRAPHPRED)
+ #include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161: ROUTE_EXITCOST, HOSTMEMO, GRAPHWHOLE)
+ #include "vgpu/host_gpu_r36_torchfirst.hpp"   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
++#include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
+ #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+ namespace vgpu::exec {
+@@ -1083,6 +1084,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r33_allback1_members.inc"  // (round 33 part E, patch 0124, docs/allback1-r33.md)
+ #include "host_gpu_r34_kahead_members.inc"  // (round 34 part Q, patch 0137, docs/kcache-r34.md)
+ #include "host_gpu_r34_copyov_members.inc"  // (round 34 part U, patch 0141, docs/copyoverlap-r34.md)
++#include "host_gpu_r36_torchdec_members.inc"  // (round 36 part M5, patch 0177, docs/torchdec-r36.md)
+ #include "host_gpu_r35_settle_members.inc"  // (round 35 part B, patch 0146, docs/qwen4b-r35.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+@@ -2501,6 +2503,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28memtrack_summary();   // (round 28 part P)
+     if (turbo && im->r28cold_on) im->r28cold_summary();   // (round 28 part S)
+     if (turbo) im->r28passthru_summary();   // (round 28 part U)
++    if (turbo) im->r36td_summary();   // (round 36 part M5)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
+     if (turbo) im->r28settle_summary();   // (round 28 part W)
+@@ -3484,6 +3487,30 @@ bool Runtime::keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+   return keep;
+ }
+ 
++// Round 36 part M5 (patch 0177, VGPU_HOST_GPU_LAUNCHREP): try_launch's first steps for a launch the shim has prepared before. True: pass-through sent it.
++// False: the ordinary path has the launch; what the router answered, if it was asked, is kept for it.
++bool Runtime::try_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
++                         const exec::SymbolTable* syms) {
++  Impl& im = *impl_;
++  if (im.mode != Mode::Turbo || im.r26_keep_in_sim()) return false;
++  std::lock_guard<GateLock> g(im.mu);
++  r34lc::stamp(r34lc::kGateLock);
++  if (!im.r28passthru_state.on || im.r32allback_host) return false;   // (the router has not been asked)
++  Impl::R28LaunchqEntry r28launchq_entry(im);
++  Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);
++  const bool cpu_side = im.r27_launch(fn, cfg, args);
++  r34lc::stamp(r34lc::kRoute);
++  if (!cpu_side && !im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) {
++    r36td::g_counts.sent.fetch_add(1, std::memory_order_relaxed);
++    r34lc::stamp(r34lc::kPtPost);
++    r34lc::where(r34lc::kWherePt);
++    return true;
++  }
++  im.r36td_answer.put(cpu_side);
++  r36td::g_counts.left.fetch_add(1, std::memory_order_relaxed);
++  return false;
++}
++
+ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                          MemoryManager& mem, const exec::SymbolTable* syms) {
+   Impl& im = *impl_;
+@@ -3493,7 +3520,8 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
+   im.r34ka_seen(fn);   // (round 34 part Q, patch 0137: the module, remembered once for the exit's images ahead)
+-  if (im.r27_launch(fn, cfg, args)) return false;   // (round 27 part J: the router's policy for this unit; true: the CPU side)
++  if (im.r36td_route(fn, cfg, args)) return false;   // (round 36 part M5: r27_launch, or the answer the short path already has)
++  // (round 27 part J: the router's policy for this unit; true: the CPU side)
+   if (im.r32allback_cpu_launch()) return false;   // (round 32 part C: VGPU_HOST_GPU_ALLBACK=cpu, all-card backed off to the CPU side)
+   r34lc::stamp(r34lc::kRoute);
+   // (round 28 part U: a known kernel of a program whose launches all go to the card; the fold: not a launch 0076 gives a copy of its input)
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+index 2fdbe35..67392e4 100644
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -174,6 +174,7 @@
+   // The policy of the unit now running, through the rules' own switches.
+   // `p` is the unit's route; the products and card operations between units follow the window's base policy (r27::Router::base).
+   void r27_apply(r27::Policy p) {
++    r36td_policy();   // (round 36 part M5, patch 0177, VGPU_HOST_GPU_HELPKEEP)
+     const bool card = p == r27::kCard && !r32allback_done;   // (round 32 part C: all-card has backed off for good)
+     if (card != all_on) steady_epoch = ~0ull;   // (0060's steady path starts again from a mark made under this policy)
+     all_on = card;
+diff --git a/src/runtime/host_gpu_r28_memtrack_members.inc b/src/runtime/host_gpu_r28_memtrack_members.inc
+index 13ca80d..c5e10e3 100644
+--- a/src/runtime/host_gpu_r28_memtrack_members.inc
++++ b/src/runtime/host_gpu_r28_memtrack_members.inc
+@@ -29,6 +29,7 @@
+     r28memtrack_sw = r28mt::parse_switch(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_MEMTRACK"));
+     const char* u = vgpu::hostgpu::r28_env("VGPU_HOST_GPU_MEMTRACK_USER");
+     r28memtrack_user_ok = u && std::string_view(u) == "1";
++    r36td_init_helpers();   // (round 36 part M5, patch 0177, VGPU_HOST_GPU_HELPKEEP: the card policy may be in force before this)
+     const char* t = std::getenv("VGPU_HOST_GPU_MEMTRACK_TEST");
+     r28memtrack_test_noside = t && std::string_view(t) == "noside";
+   }
+@@ -42,8 +43,10 @@
+     if (r34kr_helped || !r34krent::card_helpers_on()) return;
+     r34kr_helped = true;
+     if (!std::getenv("VGPU_HOST_GPU_BIGCARD")) r28bigcard_on = true;
+-    if (!std::getenv("VGPU_HOST_GPU_MEMTRACK")) r28memtrack_sw.lazy = r28memtrack_sw.exact = true;
+-    if (!std::getenv("VGPU_HOST_GPU_MEMTRACK_USER")) r28memtrack_user_ok = true;
++    if (!r36td_follow) {   // (round 36 part M5, patch 0177, VGPU_HOST_GPU_HELPKEEP: else r36td_policy turns these two on and off with the policy)
++      if (!std::getenv("VGPU_HOST_GPU_MEMTRACK")) r28memtrack_sw.lazy = r28memtrack_sw.exact = true;
++      if (!std::getenv("VGPU_HOST_GPU_MEMTRACK_USER")) r28memtrack_user_ok = true;
++    }
+     if (logging() || !quiet())
+       std::fprintf(stderr, "host_gpu_cardhelp: the router's card policy turned on bigcard=%d memtrack=%d memtrack_user=%d\n", r28bigcard_on ? 1 : 0,
+                    r28memtrack_sw.lazy ? 1 : 0, r28memtrack_user_ok ? 1 : 0);
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index b0c3221..b56063a 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -1805,6 +1805,25 @@ bool Device::sample_in_copy(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+   return got == sizeof msg;
+ }
+ 
++bool Device::launch_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms) {
++  if (!textures_.empty() || (hostgpu_capture().dir && *hostgpu_capture().dir)) return false;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  if (!hg || r28fusion::skip_card()) return false;
++  if (fault_) {   // (as launch(): a lost or hung device answers every launch)
++    fault_->check_lost(fn.name);
++    fault_->maybe_hang(fn.name, telemetry_, static_cast<uint32_t>(physical_));
++  }
++  hostgpu::r34lc::stamp(hostgpu::r34lc::kDevice);
++  try {
++    if (!hg->try_repeat(fn, cfg, args, mem_, syms)) return false;
++  } catch (const Error& e) {   // (as launch())
++    if (fault_) try { fault_->report_kernel_fault(e); } catch (const std::exception&) {}
++    throw;
++  }
++  if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
++  return true;
++}
++
+ void Device::check_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg) const {
+   // Round 34 part T (patch 0140, VGPU_HOST_GPU_LAUNCHCOST=1): a configuration this thread has seen pass for this function on this device, with no module
+   // unloaded since, passes again (validate_launch reads only these fields, the function's own and the profile's). A refusal is never kept.

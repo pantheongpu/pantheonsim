@@ -1,0 +1,49 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9d0d69b..f0c8656 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1832,6 +1832,16 @@ if(TARGET test_turbo_ptx_dec)   # patch 0039 (docs/ergo-llamadec.md): more decod
+   add_test(NAME test_turbo_ptx_dec_on_scalar COMMAND test_turbo_ptx_dec)
+   set_tests_properties(test_turbo_ptx_dec_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
+ endif()
++if(TARGET test_turbo_ptx_prefill)   # patch 0040 (docs/ergo-ptxpre.md): llama.cpp's prefill kernels as host code; simple, turbo (AVX-512 where there), turbo scalar
++  add_test(NAME test_turbo_ptx_prefill_on COMMAND test_turbo_ptx_prefill)
++  set_tests_properties(test_turbo_ptx_prefill_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++  add_test(NAME test_turbo_ptx_prefill_on_scalar COMMAND test_turbo_ptx_prefill)
++  set_tests_properties(test_turbo_ptx_prefill_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
++endif()
++if(TARGET test_turbo_ptx_elem)   # patch 0040: the element-wise prefill kernels as host code; simple, turbo
++  add_test(NAME test_turbo_ptx_elem_on COMMAND test_turbo_ptx_elem)
++  set_tests_properties(test_turbo_ptx_elem_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++endif()
+ file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
+ if(NOT VGPU_TURBO_CC_AVX512BF16)
+   list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
+diff --git a/src/exec/interpreter.cpp b/src/exec/interpreter.cpp
+index 9a35661..8b6b778 100644
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -17774,6 +17774,7 @@ uint64_t effective_max_steps(uint64_t configured, const char* e) {
+ 
+ // Turbo (patch 0031, docs/ergo-ptxjit.md): the PTX kernels that run whole as host code.
+ #include "vgpu/exec/ptx_host_kernels.inc"
++#include "vgpu/exec/ptx_host_kernels_prefill.inc"   // (turbo patch 0040, docs/ergo-ptxpre.md: llama.cpp's prefill kernels)
+ 
+ // Round 18 (patch 0036, docs/card-rule.md): whether patch 0031 would run this kernel as host code (asked by the host-GPU mode's order switch,
+ // VGPU_HOST_GPU_PTXK_ORDER). The name, CPU turbo on and the fingerprint: what try_launch asks before it looks at the launch itself.
+@@ -17878,6 +17879,7 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
+     LaunchStats host_stats;
+     const bool plain = !eff.cooperative && !ordered && eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1;
+     if (ptxk::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;
++    if (ptxkp::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;   // (patch 0040)
+   }
+ 
+   // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls global
+@@ -18070,6 +18072,7 @@ LaunchStats launch(const EntryFn& fn, const LaunchConfig& in_cfg,
+   dl.mem = &mem;
+   LaunchStats stats = launch_grid(fn, *c, args, mem, profile, symbols, progress, &dl);
+   ptxk::verify_pending(mem);   // (turbo patch 0031, VGPU_TURBO_PTX_KERNELS=check only: the host code's result against the interpreter's)
++  ptxkp::verify_pending(mem);   // (turbo patch 0040, the same for the prefill kernels)
+   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
+     ChildRunner runner{*c, mem, profile, progress, &stats};
+     devrt::complete_children(dl, mem, runner);

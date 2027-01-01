@@ -1,0 +1,1670 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index b8e3c28260129eb542b908dd4fc7d43250601466..fc7c65eec818d3ded42f92d4aaaf58b39e5a24da 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -943,14 +943,16 @@ jobs:
+         #                        image's nvcc makes none for the test's kernels and the test says
+         #                        so and skips (the cuobjdump count in run_rdc_clones.sh). It runs
+         #                        on a toolchain whose link clones them.
++        #   e2e_host_gpu         it runs kernels on a real NVIDIA card (VGPU_HOST_GPU=exact) and skips
++        #                        where there is none, as on this runner.
+         #   e2e_npp_stream_context  it checks nppGetStreamContext and the other stream-context
+         #                        functions of the CUDA 12 NPP build; CUDA 13 removed them, and this
+         #                        image has CUDA 13.0, so it skips by design (the CUDA 12 legs run it).
+-        # The last three above, and these three, are the image's or the branch's to fix; drop
++        # The last four above, and these three, are the image's or the branch's to fix; drop
+         # them here when they are.
+         if: inputs.ml_tests == ''
+         env:
+-          RUNNER_SKIPS_OK: '^(e2e_sass_jit_full|bench_amd_counters(_blocks)?|e2e_nvprof|amd_rocprofiler_abi|amd_rocprofv3|e2e_jit_frameworks|e2e_nvshmem_device|e2e_nvshmem_bootstrap|e2e_cupti_compat12|amd_opencl|e2e_fft_lto_callbacks|e2e_packed_int_forms|e2e_runtime_132|e2e_rdc_clones|e2e_npp_stream_context|amd_rocprofiler_pcsampling|amd_rvs)$'
++          RUNNER_SKIPS_OK: '^(e2e_sass_jit_full|bench_amd_counters(_blocks)?|e2e_nvprof|amd_rocprofiler_abi|amd_rocprofv3|e2e_jit_frameworks|e2e_nvshmem_device|e2e_nvshmem_bootstrap|e2e_cupti_compat12|amd_opencl|e2e_fft_lto_callbacks|e2e_packed_int_forms|e2e_runtime_132|e2e_rdc_clones|e2e_host_gpu|e2e_npp_stream_context|amd_rocprofiler_pcsampling|amd_rvs)$'
+         run: |
+           set -o pipefail
+           # The heaviest tests that need nothing from this runner's image (the SASS tier and JIT legs, the AMD executor's same-bits digests: pure
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a7b75a951d13ecd00abc953e1b35c49ebe5b8655..28a31aa996c3098709c2b95fe4b449cb719402d5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -313,6 +313,7 @@ add_library(vgpu STATIC
+   src/runtime/memo.cpp
+   src/runtime/host_stats.cpp
+   src/runtime/leak_check.cpp
++  src/runtime/host_gpu.cpp
+   src/runtime/shared_runtime.cpp
+   src/runtime/visible_devices.cpp
+   nvidia/src/device_attributes.cpp
+@@ -1479,6 +1480,25 @@ endfunction()
+ 
+ vgpu_unit_test(test_yamlish)
+ vgpu_unit_test(test_check_compare)
++vgpu_unit_test(test_host_gpu_logic)
++# The turbo refusal census (tools/turbo-census, docs/perf-design/data/turbo-census/README.md): which image turbo gives the card and why a kernel stays in the simulator, over built
++# binaries, CPU only. The unit test holds its walk to turbo's own classifier on hand-made modules.
++vgpu_unit_test(test_turbo_census)
++target_include_directories(test_turbo_census PRIVATE tools/turbo-census)
++add_executable(turbo_census tools/turbo-census/turbo_census.cpp nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
++target_link_libraries(turbo_census PRIVATE vgpu ${CMAKE_DL_LIBS})
++target_include_directories(turbo_census PRIVATE tools/turbo-census nvidia/src)
++vgpu_unit_test(test_host_gpu_ref)
++# The square root idiom of host-GPU exact mode (include/vgpu/host_gpu_idiom.hpp), on real nvcc SASS (tests/unit/host_gpu_idiom_sass.inc): no card.
++vgpu_unit_test(test_host_gpu_idiom)
++# Turbo host-GPU mode's compare by tolerance (include/vgpu/host_gpu_tol.hpp): header-only, no card.
++vgpu_unit_test(test_host_gpu_tol)
++# Turbo host-GPU mode on a machine with several cards (include/vgpu/host_gpu_cards.hpp): which card a simulated device uses, no card needed.
++vgpu_unit_test(test_host_gpu_cards)
++vgpu_unit_test(test_card_gate)
++vgpu_unit_test(test_host_gpu_track)
++# Turbo host-GPU mode's program history (include/vgpu/host_gpu_history.hpp): header-only, no card.
++vgpu_unit_test(test_host_gpu_history)
+ target_include_directories(test_check_compare PRIVATE src/cli)
+ vgpu_unit_test(test_profile)
+ # What every shim call does around its body: ApiCall's reports, depth and argument hand-over, the inline flags.
+@@ -4655,6 +4675,43 @@ vgpu_shard_tests(e2e_sass_tier ENV_VAR VGPU_SASS_TIER_SHARD LIST_ENV VGPU_SASS_T
+ # the script's whole list.)
+ set_property(TEST e2e_sass_tier_shards_partition APPEND PROPERTY ENVIRONMENT "VGPU_TIER_ARCHS=" "VGPU_TIER_PROGRAMS=")
+ 
++# Host-GPU mode (include/vgpu/host_gpu.hpp, docs/perf-design/09-host-gpu-spike.md): VGPU_HOST_GPU=exact runs eligible launches on the machine's
++# real GPU. Skips (as on every hosted runner) when the machine has no card of a model the simulator knows.
++add_test(NAME e2e_host_gpu
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu.sh)
++set_tests_properties(e2e_host_gpu PROPERTIES
++  DEPENDS vgpucudart
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 900)
++
++# The same mode's start-up on any machine, with a stand-in driver (nvidia/tests/e2e/host_gpu_stub_driver.c): lazy, off the launch path, failing cleanly.
++add_test(NAME e2e_host_gpu_stub
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_stub.sh)
++set_tests_properties(e2e_host_gpu_stub PROPERTIES
++  DEPENDS vgpucudart
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 600)
++
++# Turbo mode on a machine with several cards (docs/perf-design/12-host-gpu-turbo.md section 17), with the stand-in driver told to show several: any machine.
++add_test(NAME e2e_host_gpu_multi_stub
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_multi_stub.sh)
++set_tests_properties(e2e_host_gpu_multi_stub PROPERTIES
++  DEPENDS vgpucudart
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 600)
++
++# The host-GPU benchmark harness (tools/bench/hostgpu/run.py, docs/perf-design/12-host-gpu-turbo.md): its self-test parses canned summary lines, classes
++# canned outputs, builds the table and kills a child that hangs. No card, no simulator, no nvcc.
++find_package(Python3 COMPONENTS Interpreter QUIET)
++if(Python3_Interpreter_FOUND)
++  add_test(NAME hostgpu_bench_selftest
++           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/bench/hostgpu/run.py --dry-run)
++  set_tests_properties(hostgpu_bench_selftest PROPERTIES TIMEOUT 120)
++endif()
++
+ # Tier 2 (src/sass/jit.hpp, VGPU_JIT=1) against the tier, on the same programs: results and every counter, with the JIT forced on at once, one
+ # and four host threads, a warm cache, the faults of sass_tier_steps, and every way the JIT can fail (the output must not change).
+ # Seven shards (VGPU_JIT_SHARD, run_sass_jit.sh): sass_tier's variants, jit_loops' (loops and branches in generated code), sass_tier_steps' faults and region caps, its two step-limit
+diff --git a/include/vgpu/exec/launch.hpp b/include/vgpu/exec/launch.hpp
+index 696bd6879c8957a483e61138f5d1a732713c3ba6..095830f3e1f33c6a5665496a9228b9bfc0d6c0f3 100644
+--- a/include/vgpu/exec/launch.hpp
++++ b/include/vgpu/exec/launch.hpp
+@@ -11,6 +11,7 @@
+ #include <mutex>
+ #include <unordered_map>
+ 
++#include "vgpu/exec/block_progress.hpp"
+ #include "vgpu/exec/scheduler.hpp"
+ #include "vgpu/exec/texture.hpp"
+ #include "vgpu/memory.hpp"
+@@ -60,6 +61,64 @@ struct DeviceGraphLauncher {
+ 
+ struct LaunchEnv;   // vgpu/exec/launch_env.hpp
+ 
++// A few blocks of a launch, run alone and timed (docs/perf-design/12-host-gpu-turbo.md, "The first blocks of a launch, timed"). The run is not
++// a launch: the other blocks are never run. It is made in a copy of the process that is thrown away (the host-GPU mode's sample), and only
++// the SASS engine's plain block loop makes it: a cooperative or clustered launch, and one whose blocks take turns (lockstep), runs no block at all.
++// True in the forked copy of the process that runs a LaunchPart, and only there (set after the fork, before anything runs). A copy is thrown
++// away and may be ended at any instant, so it leaves nothing on disk: it queues no compile for the code cache and adds no key to the cache of
++// modules. (Both caches write a whole file and rename it, or append one 16-byte key; this is so that not even a temporary file is left.)
++inline std::atomic<bool> g_sample_copy{false};
++
++struct LaunchPart {
++  // In:
++  uint64_t limit = 0;               // how many blocks are run at most
++  uint64_t stride = 1;              // the blocks run are 0, stride, 2 x stride, ...: spread over the grid, whose blocks need not be alike
++  double budget_s = 0;              // above 0: no further block is taken once the timed runs have lasted this long, or the whole run five times it
++  // Bounded blocks (Round sp75; docs/perf-design/12-host-gpu-turbo.md section 12): above 0, a run of a block is stopped once it has lasted
++  // part_block_limit() seconds, and the sample ends there. A block stopped in its first run is run again from its start for as many rounds as
++  // the first run made, and that second run is the timed one, as for a whole block: `timed_s` then holds the time of a part of the block,
++  // which is less than the block takes, `next` counts the block, and `unfinished` is set. With `need_s` above 0 the limit is what one block
++  // must last for the whole launch to last need_s on the launch's host threads (and a little over), at least block_limit_s; when that is more
++  // than block_cap_s no stopped block could show it, and no block is run at all.
++  double block_limit_s = 0;
++  double block_cap_s = 0;
++  double need_s = 0;
++  // Out, written by the run before it returns:
++  uint64_t next = 0;                // how many blocks were run and timed, on the calling thread
++  double timed_s = 0;               // the sum of their timed runs: each block is run twice and its second run is the timed one (the first pays
++                                    // what a launch pays once: decode, set-up, memory the launch is the first to write)
++  uint64_t total = 0;               // the blocks of the grid
++  unsigned threads = 0;             // the host threads the whole launch would run on
++  double first_block_s = -1;        // when the first run of the first block ended, in seconds from the run's start
++  double run_s = 0;                 // when the last block ended, on the same clock
++  bool unfinished = false;          // bounded blocks: the last block counted was stopped at the limit (its time is a lower bound of the block's)
++  double block_limit_used_s = 0;    // bounded blocks: the limit the run used (part_block_limit)
++  // Progress inside a block (Round sp61; vgpu/exec/block_progress.hpp): not null, the blocks are not run whole. Each block taken is run until its
++  // warps stand in one of the probe's loops (or have ended, or BlockProbe::enter_s has passed) and is read there; in the first, the warp with the most
++  // turns left then runs alone for BlockProbe::measure_s. `next` counts the blocks read, `timed_s` the time they took (the budget applies to it), and
++  // `first_block_s` and `run_s` are kept as above.
++  const BlockProbe* probe = nullptr;
++  static constexpr unsigned kReadings = 32;
++  BlockReading readings[kReadings];   // the blocks read, in order (the first `next`, kReadings at most)
++  TurnMeasure measure;
++  uint64_t warps_followed = 0;        // warps read in a followed loop
++  uint64_t warps_unfollowed = 0;      // warps read neither in one nor ended (they add no turns)
++};
++
++// The limit of a bounded block (LaunchPart::block_limit_s), for a grid of `units` blocks that the launch would run on `threads` host threads.
++// 0: bounded blocks are off, or no stopped block could show that the launch lasts need_s (the cap is under what a block must last).
++// kPartBlockSlack: a block stopped at the limit gives an estimate of limit x units / threads, which must be over need_s, not at it, and the
++// second (timed) run of the same rounds is shorter than the first (0.88 to 0.96 of it on the tensor-core GEMMs, Round sp75: with a slack of 1.25
++// the estimate was within 9 % of the bar).
++inline constexpr double kPartBlockSlack = 1.4;
++inline double part_block_limit(const LaunchPart& p, uint64_t units, unsigned threads) {
++  if (!(p.block_limit_s > 0)) return 0;
++  if (!(p.need_s > 0)) return p.block_limit_s;
++  const double want = kPartBlockSlack * p.need_s * static_cast<double>(threads ? threads : 1) / static_cast<double>(units ? units : 1);
++  if (want > p.block_cap_s) return 0;
++  return want > p.block_limit_s ? want : p.block_limit_s;
++}
++
+ struct LaunchConfig {
+   std::array<uint32_t, 3> grid{1, 1, 1};
+   std::array<uint32_t, 3> block{1, 1, 1};
+@@ -148,6 +207,9 @@ struct LaunchConfig {
+   // The environment variables a launch reads, found in one pass by the caller (vgpu/exec/launch_env.hpp) and good for this launch
+   // alone; null: the launch reads them itself.
+   const LaunchEnv* env = nullptr;
++  // The first blocks of the grid only (host-GPU mode's sample of a launch, vgpu/host_gpu.hpp "The first blocks of a launch, timed"); null for every
++  // other launch. The SASS engine's plain block loop is the only one that honours it.
++  LaunchPart* part = nullptr;
+ };
+ 
+ // Invoked periodically during a launch so long-running kernels can still
+diff --git a/include/vgpu/memory.hpp b/include/vgpu/memory.hpp
+index 2494eded77b9951dc91f9f143e4dfda601055530..a0bec0dc0776c61873e2bbd8818cef5562e221cf 100644
+--- a/include/vgpu/memory.hpp
++++ b/include/vgpu/memory.hpp
+@@ -86,11 +86,22 @@ inline constexpr uint64_t kDeviceVaEnd = kDeviceVaBase + kDeviceVaWindows * kDev
+ // Whether an address is in some device's window. "At or above the base" alone
+ // claimed every higher address -- the stack included -- for the devices.
+ inline constexpr bool is_device_va(uint64_t addr) { return addr >= kDeviceVaBase && addr < kDeviceVaEnd; }
+-// Instrumentation: when a hook is set, every allocation ('A' base size), free ('F' base size) and
++// Spike instrumentation (docs/perf-design/09-host-gpu-spike.md, step A): when a hook is set, every allocation ('A' base size), free ('F' base size) and
+ // host-side copy into ('W'), out of ('R') or fill ('Z') of device memory ('W'/'R'/'Z' addr len) is reported. Null: one relaxed load per such call.
+ using MemTraceHook = void (*)(char op, uint64_t a, uint64_t b);
+ void set_mem_trace(MemTraceHook hook);
+ 
++// Host-GPU mode with a card copy that outlives a launch (vgpu/host_gpu_rt.hpp, docs/perf-design/09-host-gpu-spike.md section 4): an allocation
++// whose card copy is valid is kept out of the threads' lookup memories, so every access to it takes resolve(), which asks the gate first. The gate
++// brings back what the access needs (a read: the chunks only the card holds) and records what it makes stale (a write). Null gate: nothing here runs.
++class CardGate {
++ public:
++  virtual ~CardGate() = default;
++  // An access of [addr, addr + len) is about to look an allocation up (any access path that is not a thread's remembered allocation).
++  virtual void before_access(uint64_t addr, uint64_t len, bool write) = 0;
++  // The allocation at `base` is about to be freed; UINT64_MAX: all of them.
++  virtual void before_free(uint64_t base) = 0;
++};
+ inline constexpr uint64_t kAllocAlign = 256;  // matches CUDA's documented minimum alignment
+ inline constexpr uint64_t kChunkSize = 64 * 1024;
+ // How many freed allocations stay individually diagnosable. Bounded so that
+@@ -613,6 +624,16 @@ class MemoryManager {
+   void unmap_host(uint64_t addr);
+   // True when `addr` falls in a mapped host buffer rather than device VA.
+   bool is_host_mapped(uint64_t addr) const;
++  // The host buffers mapped now (the card path registers them with the real driver), and how many mappings were ever removed (a buffer freed and
++  // mapped again at the same address is new memory).
++  struct HostSpan {
++    uint64_t base;
++    uint64_t len;
++    uint8_t* host;
++    bool read_only;
++  };
++  std::vector<HostSpan> host_spans() const;
++  uint64_t host_unmaps() const;
+   // Where [addr, addr + len) is in host memory, when one mapped host buffer
+   // holds all of it; null otherwise. An atomic on host memory the host also
+   // updates has to be made with the CPU's own atomics, there.
+@@ -628,8 +649,21 @@ class MemoryManager {
+   uint64_t used() const { return used_; }
+   uint64_t capacity() const { return capacity_; }
+   size_t live_allocations() const { return live_.size(); }
+-  // Every live allocation's (base, size), in address order (what the result cache hashes and a memory dump walks).
++  // --- card residency (CardGate above) ---
++  void set_card_gate(CardGate* g) { card_gate_.store(g, std::memory_order_release); }
++  // The count of chunks of the allocation at `base` whose card copy is valid, or null if there is no such allocation. Zero keeps the allocation
++  // in the threads' lookup memories; above zero it is out of them. The pointer lives until the allocation is freed (before_free comes first).
++  std::atomic<uint32_t>* card_slot(uint64_t base) const;
++  // How many allocations have a valid card copy: the one load the access paths make before they ask the gate.
++  std::atomic<int32_t>& card_resident_count() { return card_resident_; }
++  // Voids what threads remember of these allocations (call after their slots went above zero).
++  void card_void_lookups(const std::vector<uint64_t>& bases);
++  // Every live allocation's (base, size), in address order: what a host-GPU launch has to make resident.
+   std::vector<std::pair<uint64_t, uint64_t>> live_ranges() const;
++  // Why some of this device's memory is not in the allocation table that live_ranges() lists (so a card holding a copy of that table would lack it):
++  // VMM mappings (cuMemMap), memory exported or imported for another process (IPC), blocks of the device heap (kernel malloc). nullptr when every
++  // device byte is in a live allocation. Host-mapped memory (pinned, managed, registered) is outside the device windows and is the caller's check.
++  const char* card_blocker() const;
+ 
+   // ---- support for launch-level result caching (vgpu/memo.hpp, src/runtime/memo.cpp) ----
+   // The sink hears of every host-side change (write, fill, copy, allocation, free) and of whatever its history cannot
+@@ -708,7 +742,7 @@ class MemoryManager {
+     SpecStats stats;
+   };
+   // Whether the device's memory can be shadowed at all: nothing mapped twice or outside the chunk tables (virtual-memory
+-  // reservations and handles, shared-file memory), no fault armed, no result cache or trace listening.
++  // reservations and handles, shared-file memory), no fault armed, no card behind it, no result cache or trace listening.
+   bool spec_possible() const;
+   // The launching thread, before the blocks: starts a trial for `workers` host threads. Nothing else may use the device until spec_end.
+   // `plan` (null: every page may be noted as a whole) says what is noted by word from the start.
+@@ -743,6 +777,8 @@ class MemoryManager {
+   // The bytes of ordinary allocations in [addr, addr + len), for the undo log: appends (address, bytes) pieces to the calling worker's log.
+   void spec_keep(uint64_t addr, uint64_t len) const;
+   size_t memo_host_map_count() const;
++  MovableAtomic<CardGate*> card_gate_{nullptr};
++  MovableAtomic<int32_t> card_resident_{0};
+   bool any_stuck() const {
+     return access_fault_ && access_fault_->stuck_pending &&
+            __atomic_load_n(access_fault_->stuck_pending, __ATOMIC_RELAXED);
+@@ -760,11 +796,13 @@ class MemoryManager {
+     std::unique_ptr<std::atomic<uint8_t*>[]> chunks;
+     uint8_t* external = nullptr;
+     size_t external_len = 0;
++    std::atomic<uint32_t> card_valid{0};   // chunks whose card copy is valid (host-GPU mode)
+ 
+     Allocation() = default;
+     Allocation(Allocation&& o) noexcept
+         : size(o.size), chunk_count(o.chunk_count), chunk_capacity(o.chunk_capacity), chunks(std::move(o.chunks)),
+           external(o.external), external_len(o.external_len) {
++      card_valid.store(o.card_valid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+       o.size = 0;
+       o.chunk_count = 0;
+       o.chunk_capacity = 0;
+@@ -779,6 +817,7 @@ class MemoryManager {
+         chunks = std::move(o.chunks);
+         external = o.external;
+         external_len = o.external_len;
++        card_valid.store(o.card_valid.load(std::memory_order_relaxed), std::memory_order_relaxed);
+         o.size = 0;
+         o.chunk_count = 0;
+         o.chunk_capacity = 0;
+@@ -808,6 +847,7 @@ class MemoryManager {
+     // A fresh allocation of `bytes`: every chunk untouched.
+     void set_up(uint64_t bytes) {
+       size = bytes;
++      card_valid.store(0, std::memory_order_relaxed);
+       chunk_count = static_cast<size_t>((bytes + kChunkSize - 1) / kChunkSize);
+       if (!chunks || chunk_capacity < chunk_count) {
+         chunks = std::make_unique<std::atomic<uint8_t*>[]>(chunk_count);
+@@ -894,7 +934,9 @@ class MemoryManager {
+   // takes resolve(), so every diagnostic is the one resolve() makes.
+   // The ordinary allocation holding [addr, addr + len), from the memory of
+   // recent lookups or the table; null if there is none or the memory is off.
+-  const Allocation* find_ordinary(uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint = nullptr) const;
++  // `card_ok` (the scalar path while a card gate is in play): an allocation with a valid card copy is answered too (from the table, never remembered), and the caller
++  // asks the gate for it; without it such an allocation is a miss, which takes resolve().
++  const Allocation* find_ordinary(uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint = nullptr, bool card_ok = false) const;
+   uint8_t* hot_location(uint64_t addr, uint32_t size) const;
+   // True when no address in [base, base + size) can be in a host mapping, by the one range test that covers them all: the span is
+   // wholly in the device windows and no host buffer has ever been mapped inside one. (False says nothing: ask each address.)
+@@ -908,7 +950,7 @@ class MemoryManager {
+     uint64_t base;
+   };
+   // `memory` is the calling thread's lookup memory (found by the caller, which has just looked in it).
+-  Found find_ordinary_miss(uint64_t addr, uint64_t len, void* memory) const;
++  Found find_ordinary_miss(uint64_t addr, uint64_t len, void* memory, bool card_ok = false) const;
+   bool batch_ok(const uint64_t* addrs, size_t count, uint32_t size, bool store, const Allocation** alloc,
+                 uint64_t* base, uint8_t* hint = nullptr) const;
+   // The part of batch_ok that is about armed faults, for a load or for a store, and the part that is about the addresses.
+@@ -1049,6 +1091,7 @@ class MemoryManager {
+     // value no HostMaps has had before (process-wide counter), so an entry cached for a destroyed manager whose
+     // HostMaps lived at the same address can never be taken for a current one.
+     std::atomic<uint64_t> gen;
++    std::atomic<uint64_t> unmaps{0};
+     HostMaps();
+     // The range alone is not enough: a PIE program's heap (0x55...) and the
+     // mmap area (0x7f...) sit either side of the device windows, so a pinned
+diff --git a/include/vgpu/ptx/ast.hpp b/include/vgpu/ptx/ast.hpp
+index 79fb1f5a6862d914dea1efaf1ff3e0c8713a1462..c107938ebae5702696c29ee209994fa64b226f25 100644
+--- a/include/vgpu/ptx/ast.hpp
++++ b/include/vgpu/ptx/ast.hpp
+@@ -21,6 +21,9 @@
+ namespace vgpu::sass {
+ struct Module;
+ }
++namespace vgpu::hostgpu {
++struct CardSource;   // (vgpu/host_gpu_source.hpp)
++}
+ 
+ namespace vgpu::ptx {
+ 
+@@ -1613,6 +1616,9 @@ struct EntryFn {
+   // A kernel loaded from a cubin rather than PTX: its SASS, which the launch
+   // runs instead of `body` (empty then). See nvidia/docs/sass.md.
+   std::shared_ptr<const sass::Module> sass;
++  // The images of the kernel's module that the host GPU could run (VGPU_HOST_GPU=turbo only; null otherwise, and for a module built without an image).
++  // The card is given one of these for the card's own architecture, whatever the simulated profile's is (vgpu/host_gpu_source.hpp).
++  std::shared_ptr<const hostgpu::CardSource> card;
+   // What the kernel's loops poll global memory with (vgpu/exec/lockstep.hpp): -1 not yet
+   // looked at, else 0 (nothing), 1 (loads), 2 (atomics) or 3 (both). Memoized here, as the register analysis is, and copyable so that the
+   // function still is.
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index 6d6eb0fc9033ce3ffa867faabec7e18c91571e26..936e1b68395ba5c101b7cf673d64b00e9184745b 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -27,6 +27,10 @@
+ #include "vgpu/ptx/ast.hpp"
+ #include "vgpu/telemetry.hpp"
+ 
++namespace vgpu::hostgpu {
++class Runtime;       // (vgpu/host_gpu_rt.hpp)
++struct CardSource;   // (vgpu/host_gpu_source.hpp)
++}
+ namespace vgpu::memo {
+ class DeviceMemo;
+ struct Config;
+@@ -109,6 +113,9 @@ class Device {
+   // Loads a cubin (the SASS a fatbin carries for this architecture). Its
+   // kernels are looked up and launched like a PTX module's.
+   uint64_t load_cubin(const uint8_t* image, size_t size);
++  // Records the images of a module's fatbin that the host GPU could run (turbo mode, vgpu/host_gpu_source.hpp): every kernel of the module, parsed now
++  // or when first looked up, carries it as ptx::EntryFn::card. The module the simulator runs is unchanged.
++  void set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source);
+   void unload_module(uint64_t module_id);
+ 
+   // Looks up a kernel. The returned pointer lives as long as the module.
+@@ -182,6 +189,10 @@ class Device {
+   // accesses, and a hang to its next launch. It also logs the Xid a kernel's
+   // own fault raises.
+   void install_fault_hook();
++  // Host-GPU mode's sample (runtime.cpp): the launch's first blocks in a forked copy of the process. False: the copy did not answer.
++  bool sample_in_copy(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
++                      const exec::SymbolTable* syms, uint64_t limit, uint64_t stride, double budget_s, double timeout_s, const exec::BlockProbe* probe,
++                      exec::LaunchPart* part, double* wall_s, double* fork_s, hostgpu::Runtime* driver_up = nullptr);
+   void run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+                   const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms, exec::LaunchStats* stats_out = nullptr);
+   struct LoadedModule;
+@@ -209,6 +220,7 @@ class Device {
+     std::vector<std::pair<uint64_t, const ptx::EntryFn*>> kernels;
+     std::shared_ptr<LazyModule> lazy;
+     std::shared_ptr<sass::Module> sass;   // a cubin's: its code, banks and variables
++    std::shared_ptr<const hostgpu::CardSource> card;   // turbo mode: the images the host GPU could run (set_card_source)
+     // A cubin's kernels by name, to the first entry of that name (ptx::Module::find_entry's answer).
+     // A cubin can carry thousands, and looking one up by name was a search of all of them.
+     std::unordered_map<std::string, size_t> entry_index;
+diff --git a/include/vgpu/sass/exec.hpp b/include/vgpu/sass/exec.hpp
+index 3a6daa6a731d7d99b396f6233cb79cca9ae07030..3c1b5822dc9bd316e28df1616ae57b2fb6e0018b 100644
+--- a/include/vgpu/sass/exec.hpp
++++ b/include/vgpu/sass/exec.hpp
+@@ -75,6 +75,9 @@ struct Code {
+ 
+ struct Module {
+   Cubin cubin;
++  // The cubin as it was loaded, kept only when host-GPU mode is on (VGPU_HOST_GPU, vgpu/host_gpu_rt.hpp): the real driver loads
++  // it for a launch on the card. `cubin` is patched with this device's addresses as it loads.
++  std::vector<uint8_t> image;
+   int sm = 0;
+   std::vector<Code> code;                     // one per .text section
+   std::map<std::string, size_t> code_index;   // section name -> code
+@@ -137,6 +140,10 @@ struct Module {
+ // executor cannot run.
+ std::shared_ptr<Module> load(const uint8_t* image, size_t size, MemoryManager& mem, const DeviceProfile& profile);
+ void unload(Module& m, MemoryManager& mem);
++// A module for analysis only: the cubin parsed and its code placed and relocated as load() does, but for no device (nothing is checked against a
++// profile, no device memory is taken, no bytes of a bank or variable are written, and the addresses of the variables are made up). What the host-GPU
++// mode reads the code of an image it will give the card from (src/runtime/host_gpu.cpp). Throws vgpu::Error on a malformed image.
++std::shared_ptr<Module> analyze(const uint8_t* image, size_t size);
+ // Moves variable `name` to `va` (a __managed__ one onto managed memory): every
+ // relocation against it, in a constant bank, a variable's initialiser or the
+ // code, is applied again with the new address. Done before the module's first
+diff --git a/include/vgpu/sass/reloc_patch.hpp b/include/vgpu/sass/reloc_patch.hpp
+index 5829d21496062c5f8dde43c6c0be0029695786c5..61906223caa440f2738febccdb5b9917b4e10597 100644
+--- a/include/vgpu/sass/reloc_patch.hpp
++++ b/include/vgpu/sass/reloc_patch.hpp
+@@ -1,4 +1,5 @@
+-// Writing a resolved address into the instruction a code relocation names (used by the module loader, src/sass/module.cpp).
++// Writing a resolved address into the instruction a code relocation names (shared by the module loader, src/sass/module.cpp, and the
++// host-GPU mode's card image, vgpu/host_gpu_image.hpp).
+ #pragma once
+ 
+ #include <cstdint>
+diff --git a/nvidia/src/driver_api.cpp b/nvidia/src/driver_api.cpp
+index 39a5abc5ac4d78e01b0ac14cec72be1855f5bace..eff05e968dc9e6834d7a0e85c8994364913f4ee5 100644
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -876,6 +876,9 @@ uint64_t library_module_on(ShimState& s, uintptr_t lib_handle, int dev) {
+                      ? s.rt->device(dev).load_cubin(reinterpret_cast<const uint8_t*>(lib.cubin.data()), lib.cubin.size())
+                      : s.rt->device(dev).load_module(lib.ptx);
+   lib.per_device_module[dev] = mid;
++  // (turbo mode: the library's image is the one the simulator was given; its fatbin's other images are not kept)
++  if (auto src = !lib.cubin.empty() ? vgpu::cuda::card_source_from_cubin(lib.cubin.data(), lib.cubin.size()) : vgpu::cuda::card_source_from_ptx(lib.ptx))
++    s.rt->device(dev).set_card_source(mid, src);
+   bind_managed_globals(s, dev, mid);
+   return mid;
+ }
+@@ -1940,11 +1943,13 @@ static CUresult cuModuleLoadData_impl(CUmodule* module, const void* image) {
+     int dev = current_device(s);
+     uint64_t mid = 0;
+     std::vector<uint8_t> loaded_cubin;   // the module's code, when it is a cubin (for a profiler)
++    std::shared_ptr<const vgpu::hostgpu::CardSource> card_src;   // turbo mode: the images the host GPU could run (null otherwise)
+     const vgpu::DeviceProfile& prof = s.rt->device(dev).profile();
+     const uint32_t cc = static_cast<uint32_t>(prof.cc_major * 10 + prof.cc_minor);
+     if (magic == 0x466243B1u || magic == 0xBA55ED50u) {
+       // A fatbin (wrapper or container): its SASS for this GPU if it has
+       // some, as the real driver runs; else its PTX.
++      card_src = vgpu::cuda::card_source_from_fatbin(image);
+       const std::string cubin = vgpu::cuda::pick_cubin(image, cc);
+       if (!cubin.empty()) {
+         mid = s.rt->device(dev).load_cubin(reinterpret_cast<const uint8_t*>(cubin.data()), cubin.size());
+@@ -1983,6 +1988,7 @@ static CUresult cuModuleLoadData_impl(CUmodule* module, const void* image) {
+       // An sm_XYa cubin runs on XY alone, a plain one on its major from XY up.
+       if (!vgpu::sass::runs_on(sm, vgpu::sass::cubin_arch_specific(b, size), static_cast<int>(cc)))
+         return CUDA_ERROR_NO_BINARY_FOR_GPU;
++      card_src = vgpu::cuda::card_source_from_cubin(b, size);
+       const std::string aside = ptx_for_unsupported_cubin(b, size);
+       try {
+         mid = !aside.empty() ? s.rt->device(dev).load_module(aside.c_str()) : s.rt->device(dev).load_cubin(b, size);
+@@ -1994,7 +2000,9 @@ static CUresult cuModuleLoadData_impl(CUmodule* module, const void* image) {
+     } else {
+       check_ptx_image(text, static_cast<size_t>(-1));
+       mid = s.rt->device(dev).load_module(text);
++      card_src = vgpu::cuda::card_source_from_ptx(text);
+     }
++    if (card_src) s.rt->device(dev).set_card_source(mid, card_src);
+     bind_managed_globals(s, dev, mid);
+     uintptr_t h = make_handle(s, kTagModule);
+     s.modules[h] = {dev, mid};
+diff --git a/nvidia/src/fatbin.hpp b/nvidia/src/fatbin.hpp
+index f93d9bc589fe91431005e89a2c1c7d4ebfaba904..b566aad03e2a0e7e91a64a00361a0cfa4ef359b4 100644
+--- a/nvidia/src/fatbin.hpp
++++ b/nvidia/src/fatbin.hpp
+@@ -10,19 +10,14 @@
+ // flags bit 0x2000 = LZ4-compressed payload, bit 0x8000 = zstd-compressed.
+ #pragma once
+ 
+-#include <algorithm>
+-#include <cctype>
+-#include <cmath>
+ #include <cstdint>
+-#include <map>
+ #include <memory>
+-#include <optional>
+-#include <set>
+ #include <string>
+ #include <cstddef>
+ #include <utility>
+ #include <vector>
+ 
++#include "vgpu/host_gpu_source.hpp"
+ 
+ namespace vgpu::cuda {
+ 
+@@ -127,6 +122,14 @@ std::vector<FatbinPtx> extract_elf_for(const void* data, uint32_t cc);
+ // executor, which nvJitLink and nvFatbin, built from this file, do not carry.
+ std::string pick_cubin(const void* fatbin, uint32_t cc);
+ 
++// Host-GPU turbo mode (src/runtime/host_gpu.cpp): every image of a fatbin the card could be given, linked cubins and PTX, for the card to choose from
++// once it knows its own architecture (vgpu/host_gpu_source.hpp pick_card_image). Null when VGPU_HOST_GPU is not turbo (the exact mode and the
++// plain simulator pay nothing), when the fatbin cannot be read, and when it holds nothing. In fatbin_sass.cpp, with pick_cubin.
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_fatbin(const void* fatbin);
++// The same for a cubin or PTX text loaded on its own (cuModuleLoadData of a bare image, a library).
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_cubin(const void* cubin, size_t bytes);
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_ptx(const std::string& ptx);
++
+ // Every entry of one fatbin container, not only the PTX: what nvJitLink and
+ // nvFatbin need to tell a SASS-only or LTO-IR-only input from one they can
+ // use. `consumed`, when given, receives the container's size in bytes, so a
+diff --git a/nvidia/src/fatbin_sass.cpp b/nvidia/src/fatbin_sass.cpp
+index f4db39deb7146cf898bfbb300a3c8711ef438284..f19b687c106569f45ef051c0d5dc655253172fea 100644
+--- a/nvidia/src/fatbin_sass.cpp
++++ b/nvidia/src/fatbin_sass.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "fatbin.hpp"
+ #include "vgpu/error.hpp"
++#include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/sass/cubin.hpp"
+ #include "vgpu/sass/exec.hpp"
+ 
+@@ -73,4 +74,71 @@ std::string pick_cubin(const void* fatbin, uint32_t cc) {
+   return best->text;
+ }
+ 
++// ---- host-GPU turbo mode ----
++
++namespace {
++bool turbo_selected() { return vgpu::hostgpu::turbo_selected(); }
++
++void add_cubin(vgpu::hostgpu::CardSource& src, const char* data, size_t n, uint32_t arch_hint) {
++  if (n < 64 || static_cast<unsigned char>(data[0]) != 0x7f) return;
++  uint16_t type;
++  std::memcpy(&type, data + 16, 2);
++  if (type != 2 /* ET_EXEC: a linked image; the driver cannot load a relocatable one */) return;
++  vgpu::hostgpu::CardCandidate c;
++  c.kind = vgpu::hostgpu::CardCandidate::Cubin;
++  const uint32_t arch = arch_hint ? arch_hint : cubin_arch(data, n);
++  if (!arch) return;
++  c.arch = static_cast<int>(arch);
++  c.suffix = vgpu::sass::cubin_arch_specific(reinterpret_cast<const uint8_t*>(data), n) ? 'a' : 0;
++  c.bytes.assign(data, n);
++  src.candidates.push_back(std::move(c));
++}
++
++void add_ptx(vgpu::hostgpu::CardSource& src, const std::string& text, uint32_t header_arch) {
++  vgpu::hostgpu::CardCandidate c;
++  c.kind = vgpu::hostgpu::CardCandidate::Ptx;
++  int arch = 0;
++  char suffix = 0;
++  if (!vgpu::hostgpu::ptx_target_of(text, &arch, &suffix)) arch = static_cast<int>(header_arch);
++  if (!arch) return;
++  c.arch = arch;
++  c.suffix = suffix;
++  c.bytes = text;
++  src.candidates.push_back(std::move(c));
++}
++
++std::shared_ptr<const vgpu::hostgpu::CardSource> finish(std::shared_ptr<vgpu::hostgpu::CardSource> s) {
++  if (s->candidates.empty()) return nullptr;
++  return s;
++}
++}  // namespace
++
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_fatbin(const void* fatbin) {
++  if (!turbo_selected() || !fatbin) return nullptr;
++  auto s = std::make_shared<vgpu::hostgpu::CardSource>();
++  try {
++    for (const FatbinPtx& e : extract_elf(fatbin)) add_cubin(*s, e.text.data(), e.text.size(), e.arch);
++  } catch (const Error&) {
++  }
++  try {
++    for (const FatbinPtx& p : extract_ptx(fatbin)) add_ptx(*s, p.text, p.arch);
++  } catch (const Error&) {
++  }
++  return finish(std::move(s));
++}
++
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_cubin(const void* cubin, size_t bytes) {
++  if (!turbo_selected() || !cubin) return nullptr;
++  auto s = std::make_shared<vgpu::hostgpu::CardSource>();
++  add_cubin(*s, static_cast<const char*>(cubin), bytes, 0);
++  return finish(std::move(s));
++}
++
++std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_ptx(const std::string& ptx) {
++  if (!turbo_selected() || ptx.empty()) return nullptr;
++  auto s = std::make_shared<vgpu::hostgpu::CardSource>();
++  add_ptx(*s, ptx, 0);
++  return finish(std::move(s));
++}
++
+ }  // namespace vgpu::cuda
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 303371531e8c8f1ded443b015a5579cc8878dbd6..8954be69df2f00111e42004f2d6132e025795034 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -55,6 +55,7 @@
+ #include <vector>
+ 
+ #include "platform.hpp"
++#include "vgpu/host_gpu_rt.hpp"
+ #include "enum_value.hpp"
+ #include "func_attrs.hpp"
+ #include "device_limits.hpp"
+@@ -174,6 +175,8 @@ struct RegisteredModule {
+   std::string ptx;                // the PTX, while it is being loaded
+   std::string cubin;              // the SASS this device runs, when the fatbin has it
+   std::string unusable;           // when it has nothing this device runs: what it holds instead
++  std::shared_ptr<const vgpu::hostgpu::CardSource> card;   // turbo mode: every image of the fatbin the host GPU could run (null otherwise)
++  bool card_looked = false;
+   std::unordered_map<int, uint64_t> module_per_device;  // device -> runtime module id
+   std::unordered_map<int, uint32_t> prof_id;            // device -> the id a profiler knows it by
+ };
+@@ -991,8 +994,13 @@ uint64_t module_on_current(State& s, RegisteredModule& m) {
+   auto it = m.module_per_device.find(dev);
+   if (it != m.module_per_device.end()) return it->second;
+   if (!registered_ptx(s, m)) throw vgpu::Error::make(vgpu::Err::UnsupportedPtx, "no SASS or PTX in this fatbin");
++  if (!m.card_looked) {
++    m.card_looked = true;
++    m.card = vgpu::cuda::card_source_from_fatbin(m.fatbin);
++  }
+   if (!m.cubin.empty()) {
+     const uint64_t mid = s.rt->device(dev).load_cubin(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size());
++    if (m.card) s.rt->device(dev).set_card_source(mid, m.card);
+     m.module_per_device[dev] = mid;
+     bind_managed_vars(s, m, dev, mid);
+     announce_module_loaded(s, m, dev, mid);
+@@ -1000,6 +1008,7 @@ uint64_t module_on_current(State& s, RegisteredModule& m) {
+   }
+   if (m.ptx.empty()) m.ptx = extract_registered_ptx(s, m.fatbin);
+   uint64_t mid = s.rt->device(dev).load_module(m.ptx);
++  if (m.card) s.rt->device(dev).set_card_source(mid, m.card);
+   m.module_per_device[dev] = mid;
+   std::string().swap(m.ptx);
+   bind_managed_vars(s, m, dev, mid);
+@@ -1357,6 +1366,8 @@ VGPU_EXPORT void** __cudaRegisterFatBinary(void* fatCubin) {
+   State& s = st();
+   std::lock_guard<std::recursive_mutex> lock(s.mu);
+   try {
++    // (before ensure_init: the simulated device, and with it the driver's start, may be created there; the program's identity for the history is the fatbins registered by then)
++    vgpu::hostgpu::note_program_image(fatCubin);
+     ensure_init(s);
+     auto rm = std::make_unique<RegisteredModule>();
+     rm->fatbin = fatCubin;
+diff --git a/src/cli/check.cpp b/src/cli/check.cpp
+index f9b14d1a04af5b833d0cea1896203e06bf2dd06c..8874e5e502d7e23cd865231bedc730425fbd534d 100644
+--- a/src/cli/check.cpp
++++ b/src/cli/check.cpp
+@@ -2,7 +2,7 @@
+ //
+ // The simulator's claim is that it computes what the card computes. This is the command that tests the claim on one program: the same
+ // binary, once with NVIDIA's own libraries (the card) and once with the simulator's libraries in front, with the simulated profile
+-// equal to the card. It changes nothing in the simulator; it only runs it.
++// equal to the card. It changes nothing in the simulator; it only runs it. See docs/perf-design/08-host-gpu-opt-in-scope.md (Phase 0).
+ //
+ // A comparison is only worth reading if the card agrees with itself, so the program is run on the card twice and lines that differ
+ // between those two runs are set aside before the simulator is compared against either. What a comparison drops (timing lines) and
+diff --git a/src/cli/config.cpp b/src/cli/config.cpp
+index 36bc635461fe3c8447cef257f6b96da3650896e5..e3d4363ba6418bdbc67d4b24a604c9ab3fe812b6 100644
+--- a/src/cli/config.cpp
++++ b/src/cli/config.cpp
+@@ -147,6 +147,11 @@ std::vector<Key> build_keys() {
+                       "Silence every simulator message on stderr, errors included."));
+   t.push_back(boolean("trace", "VGPU_TRACE", "1", "", "false", "false",
+                       "Log every runtime and driver entry point."));
++  // Host GPU (experimental, opt-in; docs/perf-design/08-host-gpu-opt-in-scope.md)
++  t.push_back(enumerated("host_gpu", "VGPU_HOST_GPU", {{"off", "off"}, {"exact", "exact"}, {"turbo", "turbo"}}, "off", "off",
++                         "Run launches on this machine's real NVIDIA GPU, which must be the simulated model; everything else stays simulated. exact: only kernels whose results are defined bit for bit. turbo: also kernels whose result is the card's and close to the simulator's, not its bits (approximate functions, half and tensor arithmetic, atomics). Refused, with a message, when counters, trace, race, strict, faults or another check that needs the simulator is on."));
++  t.push_back(boolean("host_gpu_log", "VGPU_HOST_GPU_LOG", "1", "", "false", "false",
++                      "Print each host_gpu decision (offloaded, kept in the simulator and why) with its numbers."));
+   return t;
+ }
+ 
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index af5f20a1a6a285331a4987fc954975df5f19f007..32c7ae5db2bf06a4063ab0db1143cba10801671b 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -202,6 +202,9 @@ void MemoryManager::remember_freed(uint64_t ptr, uint64_t size) {
+ void MemoryManager::free(uint64_t ptr) {
+   if (spec_) [[unlikely]] spec_refuse("a free during the launch");
+   if (memo_sink_) memo_sink_->on_free(ptr);
++  // The gate is told of every free, not only while some allocation holds a card copy: it tracks allocations that have none (a launch the size rule
++  // refused still registers them), and an entry that outlives its allocation points into a freed record and reads freed memory.
++  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) gate->before_free(ptr);
+   // Quiet: a free says which allocation it takes (note_free) and leaves every other answer a thread
+   // remembered as it was.
+   ExclusiveGuard table_guard(table_lock_.get(), /*quiet=*/true);
+@@ -375,6 +378,10 @@ uint64_t MemoryManager::mapped_run(uint64_t addr, uint64_t len) const {
+ const MemoryManager::Allocation& MemoryManager::resolve(uint64_t addr, uint64_t len, const char* op,
+                                                         uint64_t* base_out, bool writing, bool page_slack,
+                                                         const MemoryManager* accessor) const {
++  if (card_resident_.load(std::memory_order_relaxed) > 0)
++    if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
++      // A kernel-style scalar store asks for "device memory write" without the writing flag (which would also change the read-only checks).
++      gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
+   SharedGuard table_guard(table_lock_.get());
+   auto up = live_.upper_bound(addr);
+   if (up != live_.begin()) {
+@@ -461,6 +468,8 @@ struct LookupMemory {
+     const void* allocation = nullptr;
+   };
+   Entry way[kWays];
++  Entry card;            // the allocation with a valid card copy this thread's scalar accesses found last (resolve_scalar, while a card gate is in play):
++                         // kept apart from the ways, whose hits never look at the card copy
+   unsigned last = 0;     // the way that answered last: the next lookup tries it first
+   unsigned prev = 0;     // the way that answered before it: the miss path tries it second (a kernel that reads one allocation and
+                          // writes another alternates between two)
+@@ -537,7 +546,7 @@ bool MemoryManager::lookup_cache_default() {
+ }
+ 
+ // The table lookup behind a miss in the memory of recent lookups.
+-[[gnu::noinline]] MemoryManager::Found MemoryManager::find_ordinary_miss(uint64_t addr, uint64_t len, void* memory) const {
++[[gnu::noinline]] MemoryManager::Found MemoryManager::find_ordinary_miss(uint64_t addr, uint64_t len, void* memory, bool card_ok) const {
+   BigReaderLock* lock = table_lock_.get();
+   LookupMemory& mem = *static_cast<LookupMemory*>(memory);
+   const uint64_t epoch = lock->epoch();
+@@ -566,6 +575,10 @@ bool MemoryManager::lookup_cache_default() {
+   const Allocation& a = prev->second;
+   const uint64_t off = addr - prev->first;
+   if (!(off < a.size && len <= a.size - off)) return {nullptr, 0};
++  if (a.card_valid.load(std::memory_order_relaxed) != 0) {   // a card copy: every access asks the gate
++    if (card_ok) return {&a, prev->first};   // (the scalar path asks it itself, and never remembers this answer)
++    return {nullptr, 0};   // everything else takes resolve(), which asks it
++  }
+   if (&mem == &g_ended_lookups) return {&a, prev->first};
+   // The epoch read under the shared lock cannot move while it is held.
+   uint32_t v = mem.victim;
+@@ -582,7 +595,7 @@ bool MemoryManager::lookup_cache_default() {
+ }
+ 
+ [[gnu::always_inline]] inline const MemoryManager::Allocation* MemoryManager::find_ordinary(
+-    uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint) const {
++    uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint, bool card_ok) const {
+   BigReaderLock* lock = table_lock_.get();
+   if (!lock || !lookup_cache_) return nullptr;
+   LookupMemory& mem = lookups();
+@@ -597,7 +610,7 @@ bool MemoryManager::lookup_cache_default() {
+     if (base_out) *base_out = e.base;
+     return static_cast<const Allocation*>(e.allocation);
+   }
+-  const Found f = find_ordinary_miss(addr, len, &mem);
++  const Found f = find_ordinary_miss(addr, len, &mem, card_ok);
+   if (f.a) {
+     if (base_out) *base_out = f.base;
+     if (hint) __atomic_store_n(hint, static_cast<uint8_t>(mem.last), __ATOMIC_RELAXED);
+@@ -625,6 +638,45 @@ bool MemoryManager::lookup_cache_default() {
+ const MemoryManager::Allocation& MemoryManager::resolve_scalar(uint64_t addr, uint64_t len, const char* op,
+                                                                uint64_t* base_out, bool writing,
+                                                                bool page_slack) const {
++  if (card_resident_.load(std::memory_order_relaxed) > 0) {
++    // A card gate is in play (host-GPU mode). resolve() asks the gate and then looks the allocation up, and the lookup above has already found a card-valid
++    // allocation's record under the table lock for nothing (it is never remembered, so every access repeated it): ask the gate here, for the allocation
++    // that lookup found, and return it as resolve() would (an access wholly inside it; anything else is resolve()'s, diagnostics and all).
++    // The thread remembers the card-valid allocation it found last (the way the lookup memory does for the others, under the table lock's epoch), so an access to
++    // it takes neither the table lock nor the map; the gate is asked on every access, as before.
++    BigReaderLock* lock = table_lock_.get();
++    LookupMemory* mem = lock && lookup_cache_ ? &lookups() : nullptr;
++    const uint64_t epoch = mem ? lock->epoch() : 0;   // (read before the lookup: a table that changes after it voids the entry made below)
++    if (mem && epoch != 0 && mem->card.epoch == epoch) {
++      const uint64_t off = addr - mem->card.base;
++      if (off < mem->card.size && len <= mem->card.size - off) {
++        const Allocation* a = static_cast<const Allocation*>(mem->card.allocation);
++        if (a->card_valid.load(std::memory_order_relaxed) != 0)
++          if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
++            gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
++        if (base_out) *base_out = mem->card.base;
++        return *a;
++      }
++    }
++    uint64_t base = 0;
++    if (const Allocation* a = find_ordinary(addr, len, &base, nullptr, /*card_ok=*/true)) {
++      if (a->card_valid.load(std::memory_order_relaxed) != 0) {
++        if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
++          gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
++        if (mem && mem != &g_ended_lookups) {
++          mem->card.epoch = epoch;
++          mem->card.base = base;
++          mem->card.size = a->size;
++          mem->card.allocation = a;
++        }
++      }
++      if (base_out) *base_out = base;
++      return *a;
++    }
++    const Allocation& a = resolve(addr, len, op, base_out, writing, page_slack);
++    note_peer_access(addr, len, writing);   // a miss only, as below: a peer's allocation is never one of this device's own
++    return a;
++  }
+   if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
+   const Allocation& a = resolve(addr, len, op, base_out, writing, page_slack);
+   note_peer_access(addr, len, writing);   // a miss only: the thread's memory holds this device's own allocations, never a peer's
+@@ -662,10 +714,11 @@ bool MemoryManager::take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t w
+ // one) comes here once per lane, so it asks the thread's memory of recent lookups first, as a scalar access does (resolve_scalar), and
+ // takes the shared table lock only on a miss: the answer is the allocation resolve() finds (a hit is an allocation of live_ that holds
+ // the whole access, with nothing a table lookup adds: page slack is not asked here), and an access that is not one is resolve()'s, errors
+-// and all.
++// and all. Not while a card gate is in play (card_resident_): resolve() asks the gate before it looks.
+ const MemoryManager::Allocation& MemoryManager::resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
+                                                              bool writing) const {
+-  if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
++  if (card_resident_.load(std::memory_order_relaxed) <= 0)
++    if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
+   const Allocation& a = resolve(addr, len, op, base_out, writing);
+   // A kernel's 16-byte vector access comes here per lane; a longer one is a host copy (or a bulk instruction), which is not counted.
+   if (len <= 16) note_peer_access(addr, len, writing);
+@@ -1266,6 +1319,7 @@ void MemoryManager::unmap_host(uint64_t addr) {
+       if (retired.size() >= kRetiredHostMaps) retired.erase(retired.begin());
+       retired.push_back(HostMap{v[i].base, v[i].len, nullptr});
+       v.erase(v.begin() + static_cast<long>(i));
++      host_maps_->unmaps.fetch_add(1, std::memory_order_relaxed);
+       host_maps_->gen.store(fresh_generation(), std::memory_order_release);
+       break;
+     }
+@@ -1273,6 +1327,7 @@ void MemoryManager::unmap_host(uint64_t addr) {
+ 
+ void MemoryManager::free_all() {
+   if (memo_sink_) memo_sink_->on_poison("free_all");
++  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) gate->before_free(UINT64_MAX);
+   // The heap's blocks go in the sweep below with every other allocation; its
+   // record of them, and the budget they held, go here.
+   std::lock_guard<std::mutex> heap_guard(heap_->mu);
+@@ -1696,6 +1751,12 @@ bool MemoryManager::access_at(uint64_t va, bool* readable, bool* writable) const
+ 
+ uint64_t MemoryManager::share(uint64_t ptr, const std::string& path) {
+   if (memo_sink_) memo_sink_->on_poison("share");
++  // The exported file is the allocation from here on: whatever only the card holds comes back first.
++  // (the allocation leaves live_ below, for a file: the gate drops what it tracks of it as well)
++  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) {
++    if (card_resident_.load(std::memory_order_relaxed) > 0) gate->before_access(ptr, UINT64_MAX / 2, false);
++    gate->before_free(ptr);
++  }
+   ExclusiveGuard table_guard(table_lock_.get());
+   if (const auto it = shared_.find(ptr); it != shared_.end()) return it->second.size;
+   const auto live = live_.find(ptr);
+@@ -1801,6 +1862,15 @@ uint8_t* MemoryManager::host_address(uint64_t addr, uint64_t len) const {
+   return h.host + (addr - h.base);
+ }
+ 
++std::vector<MemoryManager::HostSpan> MemoryManager::host_spans() const {
++  std::vector<HostSpan> out;
++  std::lock_guard<std::mutex> lock(host_maps_->mu);
++  for (const HostMap& m : host_maps_->maps) out.push_back(HostSpan{m.base, m.len, m.host, m.read_only});
++  return out;
++}
++
++uint64_t MemoryManager::host_unmaps() const { return host_maps_->unmaps.load(std::memory_order_relaxed); }
++
+ bool MemoryManager::is_host_mapped(uint64_t addr) const {
+   // Nothing mapped near it: no lock, as before any buffer was mapped at all.
+   if (!host_maps_->may_contain(addr)) return false;
+@@ -1909,6 +1979,7 @@ const MemoryManager::Allocation* MemoryManager::run_allocation(uint64_t addr, ui
+   auto prev = std::prev(up);
+   *base = prev->first;
+   if (addr - *base >= prev->second.size || len > prev->second.size - (addr - *base)) return nullptr;
++  if (prev->second.card_valid.load(std::memory_order_relaxed) != 0) return nullptr;
+   return &prev->second;
+ }
+ 
+@@ -2053,6 +2124,17 @@ void MemoryManager::read_chunks(const Allocation& a, uint64_t off, uint8_t* d, u
+   }
+ }
+ 
++std::atomic<uint32_t>* MemoryManager::card_slot(uint64_t base) const {
++  SharedGuard table_guard(table_lock_.get());
++  const auto it = live_.find(base);
++  return it == live_.end() ? nullptr : const_cast<std::atomic<uint32_t>*>(&it->second.card_valid);
++}
++
++void MemoryManager::card_void_lookups(const std::vector<uint64_t>& bases) {
++  ExclusiveGuard table_guard(table_lock_.get(), /*quiet=*/true);
++  for (uint64_t b : bases) table_lock_->note_free(b);
++}
++
+ std::vector<std::pair<uint64_t, uint64_t>> MemoryManager::live_ranges() const {
+   SharedGuard table_guard(table_lock_.get());
+   std::vector<std::pair<uint64_t, uint64_t>> out;
+@@ -2061,6 +2143,17 @@ std::vector<std::pair<uint64_t, uint64_t>> MemoryManager::live_ranges() const {
+   return out;
+ }
+ 
++const char* MemoryManager::card_blocker() const {
++  {
++    SharedGuard table_guard(table_lock_.get());
++    if (!maps_.empty()) return "virtual memory mappings (cuMemMap) hold device memory the card copy would lack";
++    if (!shared_.empty()) return "memory shared with another process (IPC) is outside the card copy";
++  }
++  if (heap_used() != 0) return "the device heap (kernel malloc) holds device memory the card copy would lack";
++  if (peer_linked()) return "peer access links this device's memory with another device's, which the card copy would lack";
++  return nullptr;
++}
++
+ void MemoryManager::set_peer(MemoryManager& peer, bool enabled) {
+   if (&peer == this) return;
+   const uint64_t w = (peer.va_base_ - kDeviceVaBase) / kDeviceVaStride;
+diff --git a/src/core/memory_spec.cpp b/src/core/memory_spec.cpp
+index ba17bae190e60ff46ec0120a9fb90fe9e89e86cc..5decdee4464d57903ae32178ab170454fd0acc92 100644
+--- a/src/core/memory_spec.cpp
++++ b/src/core/memory_spec.cpp
+@@ -385,6 +385,7 @@ bool MemoryManager::spec_possible() const {
+   // The result cache hears of every host-side change; a trial's undo is one. It is let be only where the cache refuses every launch
+   // anyway (memo_untrackable: the virtual-memory pools of llama.cpp and PyTorch), so nothing it records can come from a trial.
+   if (memo_sink_ && !memo_untrackable()) return false;
++  if (card_gate_.load(std::memory_order_relaxed) || card_resident_.load(std::memory_order_relaxed) > 0) return false;
+   SharedGuard table_guard(table_lock_.get());
+   for (const auto& [base, a] : live_)
+     if (a.external) return false;   // bytes that live in a file another process may map
+diff --git a/src/runtime/memo.cpp b/src/runtime/memo.cpp
+index 145a16b744bf8d081108f84cc2000c482a2b1e4b..71ff7efd268d0b9d3fb11d45b463e6335a1c4ee9 100644
+--- a/src/runtime/memo.cpp
++++ b/src/runtime/memo.cpp
+@@ -537,7 +537,7 @@ Hash128 DeviceMemo::env_hash() {
+   if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
+   static const char* const ignore[] = {"VGPU_MEMO",      "VGPU_COUNTERS", "VGPU_KERNEL_DIGEST", "VGPU_QUIET",    "VGPU_THREADS",
+                                        "VGPU_TELEMETRY", "VGPU_SESSION",  "VGPU_STATE_DIR",     "VGPU_SASS_LOG", "VGPU_SASS_CACHE",
+-                                       "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_REGISTERS_DIR"};
++                                       "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_HOST_GPU_LOG", "VGPU_REGISTERS_DIR"};
+   std::vector<std::string> vars;
+   for (char** e = environ; e && *e; ++e) {
+     if (std::strncmp(*e, "VGPU_", 5) != 0) continue;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 0796dcf79bf1b4c4fab4f6558992a7bc47611607..625ccca4251133260021ae5dadd3a0e77294de23 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -26,6 +26,7 @@
+ 
+ #include "vgpu/ptx/parser.hpp"
+ #include "vgpu/sass/exec.hpp"
++#include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/exec/launch_env.hpp"
+ #include "vgpu/host_stats.hpp"
+ #include "vgpu/memory_backing.hpp"
+@@ -238,6 +239,44 @@ void digest_launch(const MemoryManager& mem, const std::string& name, const std:
+ }
+ 
+ 
++// VGPU_HOSTGPU_CAPTURE=<dir> (host-gpu spike, M2): for the first VGPU_HOSTGPU_CAPTURE_MAX launches of each kernel (default 2),
++// write what a replay on a real card needs into <dir>/<seq>.*: the launch (kernel name, grid, block, shared bytes, argument
++// bytes) in .meta, the whole device memory before the launch in .pre (records of base, size, bytes) and after it in .post. The
++// card replay tool (docs/perf-design/data/round13/m2_replay.cu) loads the program's own cubin, pushes .pre to the same
++// virtual addresses, runs the kernel and compares the result with .post. Throwaway instrumentation, never on by default.
++struct HostGpuCapture {
++  const char* dir = std::getenv("VGPU_HOSTGPU_CAPTURE");
++  uint64_t per_kernel = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_MAX"); return e ? std::strtoull(e, nullptr, 10) : 2ull; }();
++  uint64_t max_bytes = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_MAXBYTES"); return e ? std::strtoull(e, nullptr, 10) : (768ull << 20); }();
++  std::mutex mu;
++  std::map<std::string, uint64_t> seen;
++  uint64_t seq = 0;
++};
++HostGpuCapture& hostgpu_capture() { static HostGpuCapture c; return c; }
++
++bool dump_memory(const MemoryManager& mem, const char* path, uint64_t max_bytes) {
++  const auto ranges = mem.live_ranges();
++  uint64_t total = 0;
++  for (const auto& r : ranges) total += r.second;
++  if (total > max_bytes) return false;
++  FILE* f = std::fopen(path, "wb");
++  if (!f) return false;
++  std::vector<uint8_t> buf;
++  for (const auto& [base, size] : ranges) {
++    const uint64_t hdr[2] = {base, size};
++    std::fwrite(hdr, 8, 2, f);
++    for (uint64_t at = 0; at < size;) {
++      const uint64_t n = std::min<uint64_t>(size - at, uint64_t{1} << 24);
++      buf.resize(n);
++      mem.read(base + at, buf.data(), n);
++      std::fwrite(buf.data(), 1, n, f);
++      at += n;
++    }
++  }
++  std::fclose(f);
++  return true;
++}
++
+ }  // namespace
+ 
+ struct Device::LazyModule {
+@@ -560,6 +599,20 @@ uint64_t Device::module_const_bytes(uint64_t module_id, const std::string& kerne
+   return 0;
+ }
+ 
++void Device::set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source) {
++  LoadedModule* found = find_module(module_id);
++  if (!found) return;
++  LoadedModule& lm = *found;
++  lm.card = source;
++  if (lm.mod)
++    for (ptx::EntryFn& e : lm.mod->entries) e.card = source;
++  if (lm.lazy) {   // (the kernels parsed so far; the others take it when they are parsed, in lazy_function)
++    std::lock_guard<std::recursive_mutex> lock(lm.lazy->mu);
++    for (auto& [name, part] : lm.lazy->parsed)
++      for (ptx::EntryFn& e : part->entries) e.card = source;
++  }
++}
++
+ const ptx::EntryFn* Device::get_function(uint64_t module_id, const std::string& name) const {
+   if (LoadedModule* found = find_module(module_id)) {
+     LoadedModule& lm = *found;
+@@ -628,6 +681,7 @@ const ptx::EntryFn* Device::lazy_function(LoadedModule& lm, const std::string& n
+   for (size_t i = 0; i < lz.func_order.size(); ++i)
+     if (auto it = by_name.find(lz.func_order[i]); it != by_name.end()) fn.module_funcs[i] = it->second;
+   fn.module_entry_names = lz.entry_order;
++  fn.card = lm.card;
+   for (auto& [va, k] : lm.kernels)
+     if (!k && va == lm.symbols.at(name)) k = &fn;
+   forget_kernel_table();
+@@ -1136,7 +1190,8 @@ Device::Device(DeviceProfile profile, int ordinal, telemetry::Publisher* telemet
+   install_fault_hook();
+   if (const char* fh = std::getenv("VGPU_MEMO_FINAL_HASH"); fh && *fh) memo::final_hash_register(&mem_);
+   // VGPU_MEMO=1: launch-level result caching (vgpu/runtime/memo.hpp). Not with a real GPU in the loop.
+-  if (const memo::Config mc = memo::Config::from_env(); mc.enabled) enable_memo(mc);
++  if (const memo::Config mc = memo::Config::from_env(); mc.enabled && !std::getenv("VGPU_HOST_GPU") && !std::getenv("VGPU_HOSTGPU_CAPTURE")) enable_memo(mc);
++  if (profile_.vendor == "nvidia" && std::getenv("VGPU_HOST_GPU")) hostgpu::Runtime::prestart(profile_, ordinal_, physical_);   // (turbo with FIT=1: the card's driver starts while the program sets up)
+ }
+ 
+ Device::~Device() {
+@@ -1202,10 +1257,62 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     fault_->maybe_hang(fn.name, telemetry_, static_cast<uint32_t>(physical_));
+   }
+   try {
++    HostGpuCapture& cap = hostgpu_capture();
++    uint64_t cap_seq = ~0ull;
++    if (cap.dir && *cap.dir) {
++      std::lock_guard<std::mutex> g(cap.mu);
++      if (cap.seen[fn.name]++ < cap.per_kernel) {
++        cap_seq = cap.seq++;
++        char p[600];
++        std::snprintf(p, sizeof p, "%s/%06llu.pre", cap.dir, static_cast<unsigned long long>(cap_seq));
++        if (!dump_memory(mem_, p, cap.max_bytes)) cap_seq = ~0ull;
++        else {
++          std::snprintf(p, sizeof p, "%s/%06llu.meta", cap.dir, static_cast<unsigned long long>(cap_seq));
++          if (FILE* m = std::fopen(p, "w")) {
++            std::fprintf(m, "kernel %s\ngrid %u %u %u\nblock %u %u %u\nshared %u\nnargs %zu\n", fn.name.c_str(), cfg.grid[0], cfg.grid[1],
++                         cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, args.size());
++            for (const auto& a : args) {
++              std::fprintf(m, "arg %zu ", a.size());
++              for (uint8_t b : a) std::fprintf(m, "%02x", b);
++              std::fprintf(m, "\n");
++            }
++            std::fclose(m);
++          }
++        }
++      }
++    }
++    const auto cap_t0 = std::chrono::steady_clock::now();
++    // VGPU_HOST_GPU=exact: the launch may run on the machine's real GPU (vgpu/host_gpu_rt.hpp); null when the mode is off.
++    hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++    // Turbo mode's fit check knows the CARD's limits, not the simulated profile's: a launch the simulated profile refuses (more shared memory, threads, registers or grid than
++    // it allows, a cluster it lacks) is refused as the plain simulator refuses it, with the same error, before the card is asked. (Exact mode's card is the profile.)
++    // (a grid or block with a zero dimension is the mode's own to refuse, with its own log line, and the simulator then gives its error)
++    if (hg && hg->turbo() && !hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data())) check_launch(fn, cfg);
++    if (hg && hg->try_launch(fn, cfg, args, mem_)) {
++      if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
++      return;
++    }
++    // Host-GPU mode: the first blocks of a launch nothing is known of are timed in a forked copy of the process, and what they say may send the
++    // launch to the card (vgpu/host_gpu.hpp "The first blocks of a launch, timed"). Nothing of the sample exists in this process afterwards.
++    if (hostgpu::Runtime::SamplePlan plan; hg && hg->sample_plan(fn, &plan)) {
++      hostgpu::Runtime::SampleRun run;
++      run.driver_started_at_fork = hg->driver_start_begun();
++      run.part.block_limit_s = plan.block_limit_s;   // (bounded blocks, Round sp75: the copy's LaunchPart takes these three from here)
++      run.part.block_cap_s = plan.block_cap_s;
++      run.part.need_s = plan.need_s;
++      run.answered = sample_in_copy(fn, cfg, args, syms, plan.limit, plan.stride, plan.budget_s, plan.timeout_s, plan.probe, &run.part, &run.wall_s, &run.fork_s,
++                                    run.driver_started_at_fork ? hg : nullptr);
++      if (hg->sample_decide(fn, cfg, args, mem_, run)) {
++        if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
++        digest_launch(mem_, fn.name, args);
++        return;
++      }
++    }
++    if (hg) hg->before_simulated(mem_);
+     // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
+     memo::Ticket mt;
+     exec::LaunchStats mstats;
+-    if (memo_) {
++    if (memo_ && !hg && !(cap.dir && *cap.dir)) {
+       memo::KernelRef kr;
+       const exec::LaunchEnv* env = cfg.env;
+       exec::LaunchEnv own_env;
+@@ -1245,7 +1352,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         return;
+       }
+     }
+-    const auto sim_t0 = std::chrono::steady_clock::now();
++    const auto sim_t0 = std::chrono::steady_clock::now();   // after the card path: a verify run does both, and the simulator's time is this alone
+     if (mt.active) {
+       exec::LaunchStats rstats;
+       try {
+@@ -1260,6 +1367,18 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     } else {
+       run_kernel(fn, cfg, args, syms);
+     }
++    if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - sim_t0).count(), &mem_, &args);
++    if (cap_seq != ~0ull) {
++      char p[600];
++      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - cap_t0).count();
++      std::snprintf(p, sizeof p, "%s/%06llu.time", cap.dir, static_cast<unsigned long long>(cap_seq));
++      if (FILE* t = std::fopen(p, "w")) { std::fprintf(t, "%.9f\n", secs); std::fclose(t); }
++      std::snprintf(p, sizeof p, "%s/%06llu.post", cap.dir, static_cast<unsigned long long>(cap_seq));
++      dump_memory(mem_, p, cap.max_bytes);
++      // VGPU_HOSTGPU_CAPTURE_STOP=<n>: the capture is the point; end the program once n launches are on disk.
++      static const uint64_t stop = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_STOP"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
++      if (stop && cap_seq + 1 >= stop) std::_Exit(0);
++    }
+     digest_launch(mem_, fn.name, args);
+   } catch (const Error& e) {
+     if (fault_) {
+@@ -1273,6 +1392,151 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+   }
+ }
+ 
++// Runs the launch's first blocks in a forked copy of the process and returns what the copy measured. The copy has this thread alone (fork), runs the
++// blocks on it, writes the part's times to a pipe and ends with _exit: no handler, destructor or buffered output of the program runs in it, and what
++// it wrote to memory was its own (copy-on-write). A copy that does not answer within `timeout_s` (a lock another thread held when the process was
++// forked, a first block that is longer than that) is ended, and the caller has no estimate.
++namespace {
++std::mutex g_copies_mu;
++std::vector<pid_t> g_copies;   // sampled copies that answered and had not ended when last asked
++
++// Reaps the sampled copies that have ended; with `wait`, waits for the others too (they have answered and are on their way out). Returns how
++// many were still running when it was called.
++size_t reap_sample_copies(bool wait) {
++  std::lock_guard<std::mutex> g(g_copies_mu);
++  size_t running = 0;
++  for (size_t i = 0; i < g_copies.size();) {
++    pid_t r = waitpid(g_copies[i], nullptr, WNOHANG);
++    if (r == 0) {
++      ++running;
++      if (wait) {
++        while ((r = waitpid(g_copies[i], nullptr, 0)) < 0 && errno == EINTR) {}
++      }
++    }
++    if (r != 0) g_copies.erase(g_copies.begin() + static_cast<std::ptrdiff_t>(i));
++    else ++i;
++  }
++  return running;
++}
++}  // namespace
++
++bool Device::sample_in_copy(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
++                            const exec::SymbolTable* syms, uint64_t limit, uint64_t stride, double budget_s, double timeout_s, const exec::BlockProbe* probe,
++                            exec::LaunchPart* out, double* wall_s, double* fork_s, hostgpu::Runtime* driver_up) {
++  *wall_s = *fork_s = 0;
++  // Copies that answered are not waited for (a process takes a millisecond to be torn down): they are reaped at the next sample, and the mode's
++  // exit handler waits for the ones still there (reap_sample_copies), so the process leaves no child behind.
++  reap_sample_copies(false);
++  struct Message {
++    uint64_t next, total;
++    uint32_t threads;
++    double first_block_s, run_s, timed_s;
++    // progress inside the blocks (Round sp61): what LaunchPart::probe's run read
++    exec::BlockReading readings[exec::LaunchPart::kReadings];
++    exec::TurnMeasure measure;
++    uint64_t warps_followed, warps_unfollowed;
++    // bounded blocks (Round sp75): the last block counted was stopped at the limit, and the limit used
++    uint32_t unfinished;
++    double block_limit_used_s;
++  } msg{};
++  const auto t0 = std::chrono::steady_clock::now();
++  const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
++  int fds[2];
++  if (pipe2(fds, O_CLOEXEC) != 0) return false;
++  std::fflush(nullptr);   // (nothing buffered is in the copy to be written twice, whatever it does)
++  const pid_t pid = fork();
++  if (pid < 0) {
++    close(fds[0]);
++    close(fds[1]);
++    return false;
++  }
++  if (pid == 0) {
++    exec::g_sample_copy.store(true, std::memory_order_relaxed);
++    // The driver is up in the process this is a copy of (Round sp76): the copy takes every chunk as its own before it runs a block, and ends
++    // here, with no answer, if it cannot (vgpu/host_gpu_rt.hpp sample_copy_begin). It never calls the driver.
++    if (driver_up && !driver_up->sample_copy_begin()) _exit(5);
++    int status = 3;
++    try {
++      exec::LaunchPart part;
++      part.limit = limit;
++      part.stride = stride;
++      part.budget_s = budget_s;
++      part.probe = probe;
++      part.block_limit_s = out->block_limit_s;   // In fields the caller set on `out` (bounded blocks, Round sp75)
++      part.block_cap_s = out->block_cap_s;
++      part.need_s = out->need_s;
++      exec::LaunchConfig part_cfg = cfg;
++      part_cfg.part = &part;
++      run_kernel(fn, part_cfg, args, syms);
++      msg.next = part.next;
++      msg.total = part.total;
++      msg.threads = part.threads;
++      msg.first_block_s = part.first_block_s;
++      msg.run_s = part.run_s;
++      msg.timed_s = part.timed_s;
++      std::copy(std::begin(part.readings), std::end(part.readings), std::begin(msg.readings));
++      msg.measure = part.measure;
++      msg.warps_followed = part.warps_followed;
++      msg.warps_unfollowed = part.warps_unfollowed;
++      msg.unfinished = part.unfinished ? 1 : 0;
++      msg.block_limit_used_s = part.block_limit_used_s;
++      status = write(fds[1], &msg, sizeof msg) == static_cast<ssize_t>(sizeof msg) ? 0 : 4;
++    } catch (const std::exception& e) {
++      // (a launch that faults says so when the simulator runs it for the program; here only under VGPU_HOST_GPU_LOG=2)
++      if (const char* v = std::getenv("VGPU_HOST_GPU_LOG"); v && v[0] == '2') {
++        const std::string text = std::string("host_gpu: the sampled blocks of ") + fn.name + " threw: " + e.what() + "\n";
++        if (write(2, text.data(), text.size()) < 0) status = 3;
++      }
++    } catch (...) {
++    }
++    _exit(status);
++  }
++  *fork_s = since();
++  close(fds[1]);
++  size_t got = 0;
++  for (;;) {
++    const double left = timeout_s - since();
++    if (left <= 0) break;
++    pollfd p{fds[0], POLLIN, 0};
++    const int r = poll(&p, 1, std::max(1, static_cast<int>(left * 1000)));
++    if (r < 0 && errno == EINTR) continue;
++    if (r <= 0) break;
++    const ssize_t n = read(fds[0], reinterpret_cast<char*>(&msg) + got, sizeof msg - got);
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) break;   // (the copy ended without a whole answer)
++    got += static_cast<size_t>(n);
++    if (got == sizeof msg) break;
++  }
++  close(fds[0]);
++  if (got != sizeof msg) {
++    kill(pid, SIGKILL);
++    int st = 0;
++    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
++    // (what became of it, for the log: 3 is a launch that threw in the copy, 9 a copy that was ended for not answering, 5 a copy of a process
++    // with the driver up that found a chunk only the card held)
++    out->next = WIFEXITED(st) ? static_cast<uint64_t>(WEXITSTATUS(st)) : WIFSIGNALED(st) ? static_cast<uint64_t>(WTERMSIG(st)) : 0;
++  } else if (waitpid(pid, nullptr, WNOHANG) == 0) {
++    std::lock_guard<std::mutex> g(g_copies_mu);
++    g_copies.push_back(pid);
++  }
++  if (got == sizeof msg) {
++    out->next = msg.next;
++    out->total = msg.total;
++    out->threads = msg.threads;
++    out->first_block_s = msg.first_block_s;
++    out->run_s = msg.run_s;
++    out->timed_s = msg.timed_s;
++    std::copy(std::begin(msg.readings), std::end(msg.readings), std::begin(out->readings));
++    out->measure = msg.measure;
++    out->warps_followed = msg.warps_followed;
++    out->warps_unfollowed = msg.warps_unfollowed;
++    out->unfinished = msg.unfinished != 0;
++    out->block_limit_used_s = msg.block_limit_used_s;
++  }
++  *wall_s = since();
++  return got == sizeof msg;
++}
++
+ void Device::check_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg) const {
+   // Both engines apply the kernel's __cluster_dims__ when the launch names no cluster, then validate.
+   exec::LaunchConfig c = in_cfg;
+@@ -1372,3 +1636,4 @@ Device& Runtime::device(int ordinal) {
+ 
+ }  // namespace vgpu::runtime
+ 
++size_t vgpu::hostgpu::sample_copies_reap(bool wait) { return vgpu::runtime::reap_sample_copies(wait); }
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index 4b5fe46e6f97659d8cbec7e8fa50f08d8bf8ad74..b58ff3d3dea7b15e53b18150d5c18034dc97a0b1 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -443,7 +443,7 @@ uint64_t sass_max_steps(uint64_t configured) {
+ // ---- kernels whose blocks wait on one another (vgpu/exec/lockstep.hpp) ----------------------------
+ //
+ // A kernel polls global memory when it has a loop with an atomic that returns its old value, or a
+-// strong load (a volatile or relaxed one, CTA scope aside), whose address and operands are the same
++// strong load (a volatile or turbo one, CTA scope aside), whose address and operands are the same
+ // on every turn of the loop, and no store to global memory anywhere in the loop: `while (atomicCAS(lock,
+ // 0, 1)) {}`, `while (*(volatile int*)flag != n) {}`. A compare-and-swap retry loop is not one: the value
+ // it swaps in comes from the old value, which changes. The test is cheap and errs towards "no": a
+@@ -847,6 +847,15 @@ class Runner {
+   void init_block(Block& blk, uint64_t linear);
+   bool step_warp(Block& blk, Warp& w);
+   void restore_uniforms(Warp& w, Mask group);
++  // Progress inside a block (exec::LaunchPart::probe, Round sp61): the block run until its warps stand in a followed loop, read there, and in the first
++  // block (`measure`) one warp run alone to time a turn of its loop. The block is left where it stands: the run is a copy's, thrown away.
++  void probe_block(Block& blk, exec::LaunchPart& part, bool measure);
++  // A block of a sample with bounded blocks (exec::LaunchPart::block_limit_s, Round sp75): true when the block was stopped at the limit (the
++  // sample ends there).
++  bool bounded_part_block(Block& blk, uint64_t unit, unsigned t, exec::LaunchPart& part, std::chrono::steady_clock::time_point part_t0);
++  double part_block_limit_s_ = 0;
++  int probe_loop_at(const exec::BlockProbe& p, uint64_t pc) const;
++  bool probe_value(const Warp& w, const exec::ProbeOperand& o, unsigned lane, uint32_t* v) const;
+   // A warp's turn: up to `limit` calls of step_warp, ending early when it cannot run or yields. With the tier, a call may do the work
+   // of several (the chain, tier_ops.inc): `budget` tells it how many calls the turn has left, `extra` how many it took over.
+   template <bool Tier>
+@@ -1693,6 +1702,17 @@ exec::LaunchStats Runner::run() {
+   const uint64_t units = clustered_ ? blocks / csize_ : blocks;
+   units_ = cfg_.cooperative ? 0 : units;   // a cooperative launch has every block running already
+   std::atomic<uint64_t>& next = next_unit_;
++  // The first blocks only (exec::LaunchPart, host-GPU mode's sample): the one-thread loop below stops at the part's limit or budget.
++  exec::LaunchPart* const part = cfg_.part;
++  const auto part_t0 = std::chrono::steady_clock::now();
++  if (part) {
++    part->total = units;
++    part->next = 0;
++    if (cfg_.cooperative || clustered_) {   // not run in parts: no block is run
++      stats_.blocks = blocks;
++      return stats_;
++    }
++  }
+   std::exception_ptr failure;
+   std::mutex fail_mu;
+   // A launch on one host thread has no one to wait for: nothing else sets `failure`, adds to the launch's counts or takes
+@@ -1702,7 +1722,13 @@ exec::LaunchStats Runner::run() {
+     PooledBlock held;
+     Block& blk = *held.block;
+     for (;;) {
++      if (part) {
++        const uint64_t taken = next.load(std::memory_order_relaxed);
++        if (taken >= part->limit) return;
++        if (part->budget_s > 0 && taken >= 1 && (part->timed_s >= part->budget_s || part->run_s >= 5 * part->budget_s)) return;
++      }
+       uint64_t i = next.fetch_add(1);
++      if (part) i *= std::max<uint64_t>(part->stride, 1);
+       if (i >= units) return;
+       if (!solo) {
+         std::lock_guard<std::mutex> g(fail_mu);
+@@ -1713,11 +1739,33 @@ exec::LaunchStats Runner::run() {
+           run_cluster(i, t);
+           continue;
+         }
++        if (part && part->probe) {   // progress inside the block, not the whole block (solo: a part runs on one thread)
++          init_block(blk, i);
++          blk.worker = t;
++          probe_block(blk, *part, part->next == 0);
++          continue;
++        }
++        if (part && part_block_limit_s_ > 0) {   // bounded blocks (exec::LaunchPart::block_limit_s, Round sp75): only in a sample's copy
++          if (bounded_part_block(blk, i, t, *part, part_t0)) return;
++          continue;
++        }
+         init_block(blk, i);
+         blk.worker = t;
+         run_block(blk);
+         if (solo) {
+           stats_.add(blk.st);
++          if (part) {
++            // The block again, timed: its first run paid what the launch pays once.
++            const auto again = std::chrono::steady_clock::now();
++            if (part->first_block_s < 0) part->first_block_s = std::chrono::duration<double>(again - part_t0).count();
++            init_block(blk, i);
++            blk.worker = t;
++            run_block(blk);
++            const auto end = std::chrono::steady_clock::now();
++            part->timed_s += std::chrono::duration<double>(end - again).count();
++            part->run_s = std::chrono::duration<double>(end - part_t0).count();
++            ++part->next;
++          }
+         } else {
+           std::lock_guard<std::mutex> g(stats_mu_);
+           stats_.add(blk.st);
+@@ -1761,6 +1809,13 @@ exec::LaunchStats Runner::run() {
+       if (const uint32_t sms = profile_.limits.multiprocessors) exact = std::min<unsigned>(exact, sms);
+     }
+   }
++  if (part) {   // a part runs on the calling thread alone
++    part->threads = threads;
++    part_block_limit_s_ = exec::part_block_limit(*part, units, threads);
++    part->block_limit_used_s = part_block_limit_s_;
++    if (part->block_limit_s > 0 && part->need_s > 0 && !(part_block_limit_s_ > 0)) part->limit = 0;   // (no stopped block could show the launch is long: none is run)
++    threads = 1;
++  }
+   // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls
+   // global memory runs the blocks the device holds at once together, taking turns.
+   bool lockstep = false, loads_only = false;
+@@ -1807,6 +1862,8 @@ exec::LaunchStats Runner::run() {
+       }
+     }
+     for (Block& blk : all) stats_.add(blk.st);
++  } else if (lockstep && part) {
++    // Blocks that take turns are not run in parts: no block is run.
+   } else if (lockstep) {
+     const exec::LockstepShape shape = exec::lockstep_shape(units, capacity, threads, /*ranges=*/false, /*small_grid_spreads=*/loads_only);
+     exec::lockstep_note(k_.name.c_str(), units, shape);
+@@ -2511,6 +2568,187 @@ bool Runner::step_warp(Block& blk, Warp& w) {
+   }
+ }
+ 
++// ---- progress inside a block (vgpu/exec/block_progress.hpp; host-GPU mode's sample, Round sp61) ------------------------------------------
++
++int Runner::probe_loop_at(const exec::BlockProbe& p, uint64_t pc) const {
++  for (unsigned i = 0; i < p.count && i < exec::kProbeLoops; ++i)
++    if (pc >= p.loops[i].lo && pc <= p.loops[i].hi) return static_cast<int>(i);
++  return -1;
++}
++
++// What a compare's operand holds for a lane at a pause; false for a register past the warp's file.
++bool Runner::probe_value(const Warp& w, const exec::ProbeOperand& o, unsigned lane, uint32_t* v) const {
++  switch (o.kind) {
++    case exec::ProbeOperand::Reg:
++      if (o.reg == kRZ) {
++        *v = 0;
++        return true;
++      }
++      if (o.reg >= w.nregs) return false;
++      *v = w.r[o.reg * 32 + lane];
++      return true;
++    case exec::ProbeOperand::UReg:
++      if (o.reg >= (m_.sm >= 100 ? 255u : 63u)) {
++        *v = 0;
++        return true;
++      }
++      *v = w.ur[o.reg];
++      return true;
++    case exec::ProbeOperand::Imm:
++      *v = static_cast<uint32_t>(o.imm);
++      return true;
++    case exec::ProbeOperand::CBank:
++      *v = cbank32(o.reg, static_cast<uint64_t>(o.imm));
++      return true;
++    default:
++      return false;
++  }
++}
++
++// A whole block as the part loop of run() runs it (twice, the second run timed), but its first run is stopped once it has lasted the limit.
++// The clock is read between rounds of short turns (kBoundedSlice steps a warp: a round of 4096, run_block's, can last longer than the limit
++// itself in a block of many warps). A block that ended in its first run is then run again whole and timed, exactly as an unbounded sample
++// times it. One that was stopped is run again from its start for as many rounds, and that run is the timed one: what the block did before it
++// was stopped, without what a launch pays once (decode, set-up, the copy's page faults), which is less than the block takes.
++bool Runner::bounded_part_block(Block& blk, uint64_t unit, unsigned t, exec::LaunchPart& part, std::chrono::steady_clock::time_point part_t0) {
++  constexpr int kBoundedSlice = 64;
++  const auto since = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
++  init_block(blk, unit);
++  blk.worker = t;
++  uint64_t rounds = 0;
++  bool ended = true;
++  const auto first = std::chrono::steady_clock::now();
++  while (block_round(blk, kBoundedSlice)) {
++    ++rounds;
++    if (since(first) >= part_block_limit_s_) {
++      ended = false;
++      break;
++    }
++  }
++  stats_.add(blk.st);
++  const auto again = std::chrono::steady_clock::now();
++  if (part.first_block_s < 0) part.first_block_s = std::chrono::duration<double>(again - part_t0).count();
++  init_block(blk, unit);
++  blk.worker = t;
++  if (ended) {
++    run_block(blk);
++  } else {
++    for (uint64_t made = 0; made < rounds && block_round(blk, kBoundedSlice); ++made) {
++    }
++  }
++  const auto end = std::chrono::steady_clock::now();
++  part.timed_s += std::chrono::duration<double>(end - again).count();
++  part.run_s = std::chrono::duration<double>(end - part_t0).count();
++  ++part.next;
++  part.unfinished = !ended;
++  return !ended;
++}
++
++void Runner::probe_block(Block& blk, exec::LaunchPart& part, bool measure) {
++  const exec::BlockProbe& p = *part.probe;
++  const auto t0 = std::chrono::steady_clock::now();
++  const auto since = [&](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
++  const auto live = [](const Warp& w) { return (w.alive & ~w.exited) != 0; };
++  const auto in_loop = [&](const Warp& w) {
++    for (Mask m = w.alive & ~w.exited; m; m &= m - 1)
++      if (probe_loop_at(p, w.pc[std::countr_zero(m)]) >= 0) return true;
++    return false;
++  };
++  // The turns a warp has left: the most of any lane standing in a followed loop.
++  const auto turns_left = [&](const Warp& w) {
++    double most = 0;
++    for (Mask m = w.alive & ~w.exited; m; m &= m - 1) {
++      const unsigned l = static_cast<unsigned>(std::countr_zero(m));
++      const int li = probe_loop_at(p, w.pc[l]);
++      if (li < 0) continue;
++      const exec::ProbeLoop& lp = p.loops[li];
++      uint32_t x = 0, b = 0;
++      if (!probe_value(w, lp.iv, l, &x) || !probe_value(w, lp.bound, l, &b)) continue;
++      most = std::max(most, exec::lane_turns_left(x, b, lp));
++    }
++    return most;
++  };
++  // 1. Every warp to the loop: rounds of short turns, so that they go together.
++  for (;;) {
++    if (!block_round(blk, 256)) break;   // (the block ended)
++    bool all = true;
++    for (const Warp& w : blk.warps)
++      if (live(w) && !in_loop(w)) {
++        all = false;
++        break;
++      }
++    if (all || since(t0) >= p.enter_s) break;
++  }
++  // 2. Read.
++  exec::BlockReading r;
++  Warp* most = nullptr;
++  double most_turns = -1;
++  for (Warp& w : blk.warps) {
++    r.steps += static_cast<double>(w.steps);
++    if (!live(w)) continue;
++    if (!in_loop(w)) {
++      ++part.warps_unfollowed;
++      continue;
++    }
++    ++part.warps_followed;
++    const double t = turns_left(w);
++    r.turns += t;
++    if (t > most_turns) {
++      most_turns = t;
++      most = &w;
++    }
++  }
++  // 3. The first block: its warp with the most turns left runs alone, and the turns its induction register moves time one turn.
++  if (measure && most) {
++    Warp& w = *most;
++    uint32_t before[32] = {};
++    int loop_of[32];
++    for (unsigned l = 0; l < 32; ++l) {
++      loop_of[l] = -1;
++      if (!(((w.alive & ~w.exited) >> l) & 1)) continue;
++      const int li = probe_loop_at(p, w.pc[l]);
++      if (li >= 0 && probe_value(w, p.loops[li].iv, l, &before[l])) loop_of[l] = li;
++    }
++    const uint64_t steps0 = w.steps;
++    const auto t1 = std::chrono::steady_clock::now();
++    bool left = false;
++    while (since(t1) < p.measure_s) {
++      bool progress = false;
++      if (tier_) turn<true>(blk, w, 4096, progress);
++      else turn<false>(blk, w, 4096, progress);
++      w.yield = false;
++      if (!live(w) || !in_loop(w)) {
++        left = true;
++        break;
++      }
++      if (!progress) break;   // (it waits for warps that are not running: what it ran is the measure)
++    }
++    exec::TurnMeasure& m = part.measure;
++    m.seconds = since(t1);
++    m.steps = w.steps - steps0;
++    m.left = left;
++    if (left) {
++      m.turns = most_turns;
++    } else {
++      double turns = 0;
++      for (unsigned l = 0; l < 32; ++l) {
++        uint32_t after = 0;
++        if (loop_of[l] < 0 || !(((w.alive & ~w.exited) >> l) & 1) || probe_loop_at(p, w.pc[l]) != loop_of[l] ||
++            !probe_value(w, p.loops[loop_of[l]].iv, l, &after))
++          continue;
++        turns = std::max(turns, exec::turns_between(before[l], after, p.loops[loop_of[l]]));
++      }
++      m.turns = turns;
++    }
++  }
++  if (part.next < exec::LaunchPart::kReadings) part.readings[part.next] = r;
++  const double took = since(t0);
++  if (part.first_block_s < 0) part.first_block_s = took;
++  part.timed_s += took;
++  part.run_s = part.timed_s;
++  ++part.next;
++}
++
+ // Whether an instruction leaves every lane's pc to its caller (see step_warp).
+ bool compute_straight(const Instr& ins) {
+   switch (ins.op) {
+diff --git a/src/sass/jit.cpp b/src/sass/jit.cpp
+index 3221c2a65fa75a7ce204d89e89965df0bcc9cef3..aa93987e7c5e35463cc242932cf34e2e2fa0d28c 100644
+--- a/src/sass/jit.cpp
++++ b/src/sass/jit.cpp
+@@ -1944,6 +1944,7 @@ struct Manager {
+   }
+ 
+   void submit(Job job, std::shared_ptr<Unit> u) {
++    if (exec::g_sample_copy.load(std::memory_order_relaxed)) return;   // (a sample's copy of the process compiles nothing and writes no cache)
+     const double at = stats_on() ? ms_since(g_loaded) : 0.0;
+     if (sync) {
+       run(job, u, at);
+diff --git a/src/sass/module.cpp b/src/sass/module.cpp
+index cc2a7e9ef3f0997ba80ef4777c47ce83f5d4a640..3dd1fc807231c711bada4ac62528f718666ce513 100644
+--- a/src/sass/module.cpp
++++ b/src/sass/module.cpp
+@@ -168,11 +168,13 @@ bool is_bank(const std::string& name, unsigned* bank) {
+ // Writes `value` into the instruction a code relocation names (vgpu/sass/reloc_patch.hpp).
+ static void patch_code(CubinSection& s, const CubinReloc& r, uint64_t value) { patch_code_word(&s.bytes[r.offset], r.type, value); }
+ 
+-// The loader behind load(). A null `mem` places and relocates the code without a device (no device memory is taken, nothing is checked against a
+-// profile); nothing calls it that way now.
++// `mem` null: an analysis-only load (analyze()): the code is placed, decoded when asked for and its relocations that name code or a function the
++// simulator provides are applied, but nothing is checked against a device and no device memory is taken (the variables and banks get addresses
++// that exist nowhere, and their bytes are not written).
+ static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, MemoryManager* mem, const DeviceProfile* profile) {
+   auto m = std::make_shared<Module>();
+   m->cubin = parse_cubin(image, size);
++  if (const char* hg = std::getenv("VGPU_HOST_GPU"); mem && hg && *hg) m->image.assign(image, image + size);
+   const Cubin& c = m->cubin;
+   m->sm = c.sm;
+   if (profile) {
+@@ -359,6 +361,7 @@ static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, Memo
+ 
+ std::shared_ptr<Module> load(const uint8_t* image, size_t size, MemoryManager& mem, const DeviceProfile& profile) { return load_impl(image, size, &mem, &profile); }
+ 
++std::shared_ptr<Module> analyze(const uint8_t* image, size_t size) { return load_impl(image, size, nullptr, nullptr); }
+ 
+ void rebind(Module& m, MemoryManager& mem, const std::string& name, uint64_t va) {
+   const auto it = m.symbol_va.find(name);
+diff --git a/src/sass/ok_cache.cpp b/src/sass/ok_cache.cpp
+index 0467f9252242cb51b1dfe23a766c279c1ccdc048..5a88c5406f0de3e75a2d8fbe379c50f65fb86d99 100644
+--- a/src/sass/ok_cache.cpp
++++ b/src/sass/ok_cache.cpp
+@@ -228,6 +228,7 @@ bool known(const Key& k) {
+ }
+ 
+ void remember(const Key& k) {
++  if (exec::g_sample_copy.load(std::memory_order_relaxed)) return;   // (a sample's copy of the process writes no cache)
+   const std::string path = cache_path();
+   if (path.empty()) return;
+   State& s = state();
+diff --git a/tests/unit/test_hostmap_cache.cpp b/tests/unit/test_hostmap_cache.cpp
+index db9200997dbcb6771358e4e92eb2153977b24045..0828608fc2f052552be74f53027424ad42019a3d 100644
+--- a/tests/unit/test_hostmap_cache.cpp
++++ b/tests/unit/test_hostmap_cache.cpp
+@@ -367,4 +367,25 @@ VTEST(the_ordinary_batch_declines_every_warp_the_host_batch_takes) {
+   }
+ }
+ 
++// The host-GPU mode registers the mapped buffers with the real driver (src/runtime/host_gpu.cpp pin_host_maps): it lists them, and it re-registers when a
++// buffer was unmapped, since one freed and mapped again at the same address is other memory.
++VTEST(the_mapped_buffers_are_listed_and_unmaps_are_counted) {
++  MemoryManager mem{1 << 20};
++  Buf a(4096, 1), b(8192, 2);
++  VCHECK(mem.host_spans().empty());
++  VCHECK_EQ(mem.host_unmaps(), uint64_t{0});
++  mem.map_host(a.addr(), a.p, a.n);
++  mem.map_host(b.addr(), b.p, b.n, /*read_only=*/true);
++  const auto spans = mem.host_spans();
++  VCHECK_EQ(spans.size(), size_t{2});
++  VCHECK(spans[0].base == a.addr() && spans[0].len == a.n && spans[0].host == a.p && !spans[0].read_only);
++  VCHECK(spans[1].base == b.addr() && spans[1].len == b.n && spans[1].read_only);
++  VCHECK_EQ(mem.host_unmaps(), uint64_t{0});   // mapping is not unmapping
++  mem.unmap_host(a.addr());
++  VCHECK_EQ(mem.host_unmaps(), uint64_t{1});
++  VCHECK_EQ(mem.host_spans().size(), size_t{1});
++  mem.unmap_host(a.addr());   // not mapped any more: nothing was removed
++  VCHECK_EQ(mem.host_unmaps(), uint64_t{1});
++}
++
+ VTEST_MAIN

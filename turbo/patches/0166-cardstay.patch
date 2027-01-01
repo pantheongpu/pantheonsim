@@ -1,0 +1,149 @@
+diff --git a/include/vgpu/host_gpu_r29_thin.hpp b/include/vgpu/host_gpu_r29_thin.hpp
+--- a/include/vgpu/host_gpu_r29_thin.hpp
++++ b/include/vgpu/host_gpu_r29_thin.hpp
+@@ -17,6 +17,7 @@
+ #include <unordered_set>   // (the runtime's members: chunks written and pulled back)
+ 
+ #include "vgpu/host_gpu.hpp"   // Where
++#include "vgpu/host_gpu_r36_cardstay.hpp"   // (round 36 part C4, patch 0166: a pulled chunk's bar)
+ #include "vgpu/host_gpu_r28_defaults.hpp"   // (round 29 fold: on when not set while VGPU_HOST_GPU_ALL is on)
+ 
+ namespace vgpu::hostgpu::r29thin {
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -3,6 +3,7 @@
+ // routine returns at once; otherwise the host path runs as before and, when it ends, R26Try tells the runtime what it took (the measured rule) or has it
+ // compare the two results (VGPU_HOST_GPU_LIBS_VERIFY=1).
+ #include "vgpu/host_gpu_r26_libs.hpp"
++#include "vgpu/host_gpu_r36_cardstay.hpp"   // (round 36 part C4, patch 0166)
+ extern "C" int vgpu_turbo_lib_call_v1(int device, const void* call);
+ extern "C" void vgpu_turbo_lib_done_v1(int device, int code, int path, long long rows, double work, double seconds);
+ 
+@@ -140,7 +141,7 @@
+   if (!r26_wanted() || t_r26_depth > 0 || !valid(h) || m <= 0 || n <= 0 || k <= 0 || batch <= 0) return false;
+   if (ta == CUBLAS_OP_C || tb == CUBLAS_OP_C || !r26_types(at, bt, ct, cp) || r26_capturing(h)) return false;
+   if (m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || lda > INT32_MAX || ldb > INT32_MAX || ldc > INT32_MAX) return false;
+-  if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * batch < r26_min_work() && !r31_same_tf32(at, bt, cp, h)) return false;   // (round 31 part C, patch 0114: not a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
++  if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * batch < r26_min_work() && !vgpu::hostgpu::r36cs::gemm_on() && !r31_same_tf32(at, bt, cp, h)) return false;   // (round 31 part C, patch 0114: not a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
+   vgpu::hostgpu::LibGemm g;
+   if (!r26_scalars(h, cp, alpha, beta, &g.alpha, &g.beta)) return false;
+   g.ta = ta;
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -178,6 +178,7 @@
+     if (card != all_on) steady_epoch = ~0ull;   // (0060's steady path starts again from a mark made under this policy)
+     all_on = card;
+     if (card) r34kr_card_helpers();   // (round 34 part N, patch 0135: the card policy brings ALL's helpers, VGPU_HOST_GPU_CARDHELP)
++    r36cs_card(card);   // (round 36 part C4, patch 0166: and THIN, VGPU_HOST_GPU_CARDSTAY)
+     r27_cpu_now = p == r27::kCpu;
+     r27_cpu_work = r27->base() == r27::kCpu;
+     ++(p == r27::kCpu ? r27_cpu_units : p == r27::kCard ? r27_card_units : r27_default_units);
+diff --git a/src/runtime/host_gpu_r28_torchk_members.inc b/src/runtime/host_gpu_r28_torchk_members.inc
+--- a/src/runtime/host_gpu_r28_torchk_members.inc
++++ b/src/runtime/host_gpu_r28_torchk_members.inc
+@@ -38,6 +38,7 @@
+     }
+     r27_cpu_now = r27_cpu_work = false;
+     all_on = !r32allback_done;   // (round 32 part C: not after all-card backed off)
++    r36cs_card(all_on);   // (round 36 part C4, patch 0166: this is a card policy too, and the router that would have said so is gone)
+     steady_epoch = ~0ull;   // (0060's steady path starts from a mark made under this admission)
+     if (logging()) std::fprintf(stderr, "host_gpu_torchk: a library call ran on the card: the program's launches are admitted card-first from here on (after %llu launches)\n",
+                                 static_cast<unsigned long long>(r28torchk_ks.engaged_at));
+diff --git a/src/runtime/host_gpu_r29_thin.inc b/src/runtime/host_gpu_r29_thin.inc
+--- a/src/runtime/host_gpu_r29_thin.inc
++++ b/src/runtime/host_gpu_r29_thin.inc
+@@ -9,12 +9,12 @@
+ }
+ }  // namespace
+ bool write_direct(const void* mem, uint64_t dst, const void* src, uint64_t len) {
+-  if (!env_on()) return false;
++  if (!env_on() && !r36cs::copy_on()) return false;   // (patch 0166: the runtime's own r29thin_on decides then)
+   Runtime::Impl* im = thin_impl();
+   return im && im->r29thin_write(const_cast<MemoryManager*>(static_cast<const MemoryManager*>(mem)), dst, src, len);
+ }
+ bool copy_direct(const void* mem, uint64_t dst, uint64_t src, uint64_t len) {
+-  if (!env_on()) return false;
++  if (!env_on() && !r36cs::copy_on()) return false;
+   Runtime::Impl* im = thin_impl();
+   return im && im->r29thin_copy(const_cast<MemoryManager*>(static_cast<const MemoryManager*>(mem)), dst, src, len);
+ }
+diff --git a/src/runtime/host_gpu_r29_thin_members.inc b/src/runtime/host_gpu_r29_thin_members.inc
+--- a/src/runtime/host_gpu_r29_thin_members.inc
++++ b/src/runtime/host_gpu_r29_thin_members.inc
+@@ -4,30 +4,49 @@
+   // AA's r28pf_read). The copy is queued on the card's default stream, where every launch, graph and library call of this runtime is queued, so it runs
+   // after them and before anything queued later; nothing waits for the card here (no settle), and `inflight` is set, so the next access that needs the
+   // card's bytes waits for it as for a queued launch.
+-  bool r29thin_on = false;
++  std::atomic<bool> r29thin_on{false};   // (atomic: round 36 part C4, the router's card policy may turn it on while another thread copies)
+   struct R29ThinStats {
+     uint64_t writes = 0, write_bytes = 0, copies = 0, copy_bytes = 0, both_to_card = 0, failed = 0, print_queued = 0;   // (mu held)
+-    uint64_t left_pulled = 0, pulled_back = 0;   // (mu held) writes refused for a chunk the simulator read back; chunks this path wrote that a pull read
++    uint64_t left_pulled = 0, pulled_back = 0, let_go = 0;   // (mu held) writes refused for a chunk the simulator read back; chunks this path wrote that a pull read
+     std::atomic<uint64_t> left_state{0}, left_off{0};   // (counted with mu not held, or shared)
+   } r29thin_st;
+   // Chunks (by address) this path wrote on the card, and those of them a pull then brought back for the simulator (a launch it ran, a read of the
+   // program's): a write to those goes the old way from then on, so the simulator's next read finds its own bytes instead of pulling them again.
+-  std::unordered_set<uint64_t> r29thin_wrote, r29thin_back;
++  // (round 36 part C4, patch 0166: under VGPU_HOST_GPU_CARDSTAY's part `copy` not for good, vgpu/host_gpu_r36_cardstay.hpp PulledBack)
++  std::unordered_set<uint64_t> r29thin_wrote;
++  r36cs::PulledBack r29thin_back;
+   void r29thin_pulled(const Res& a, const std::vector<uint64_t>& idx) {   // (pull_chunks, mu held)
+     if (!r29thin_on || r29thin_wrote.empty()) return;
+     for (uint64_t c : idx)
+-      if (r29thin_wrote.count(a.base + c * kChunkSize) && r29thin_back.insert(a.base + c * kChunkSize).second) ++r29thin_st.pulled_back;
++      if (r29thin_wrote.count(a.base + c * kChunkSize) && r29thin_back.pulled(a.base + c * kChunkSize)) ++r29thin_st.pulled_back;
+   }
+-  bool r29thin_pulled_before(const Res& a, const ChunkSpan& sp) const {
++  bool r29thin_pulled_before(const Res& a, const ChunkSpan& sp) {
+     if (r29thin_back.empty()) return false;
+-    for (uint64_t c = sp.first; c <= sp.last; ++c)
+-      if (r29thin_back.count(a.base + c * kChunkSize)) return true;
+-    return false;
++    bool barred = false;
++    for (uint64_t c = sp.first; c <= sp.last && !barred; ++c) barred = r29thin_back.barred(a.base + c * kChunkSize);
++    if (barred)
++      for (uint64_t c = sp.first; c <= sp.last; ++c) r29thin_st.let_go += r29thin_back.refused(a.base + c * kChunkSize, r36cs::copy_on()) ? 1 : 0;
++    return barred;
+   }
+   void r29thin_note_wrote(const Res& a, const ChunkSpan& sp) {
+-    for (uint64_t c = sp.first; c <= sp.last; ++c) r29thin_wrote.insert(a.base + c * kChunkSize);
++    for (uint64_t c = sp.first; c <= sp.last; ++c) r29thin_wrote.insert(a.base + c * kChunkSize), r29thin_back.wrote(a.base + c * kChunkSize);
++  }
++  void r29thin_init() {
++    if (mode == Mode::Turbo && r29thin::env_on()) r29thin_on = true;   // (else as it is: the router, made before this, may have chosen the card already)
++  }
++  // Round 36 part C4 (patch 0166, VGPU_HOST_GPU_CARDSTAY's part `copy`): the router's card policy brings this switch, as VGPU_HOST_GPU_ALL=1 does, and
++  // takes it away when it leaves (a program back in the simulator would find its copies' chunks on the card and pull each one).
++  bool r36cs_thin = false, r36cs_said = false;   // (mu held, or before the runtime has a second thread) on by this, said once
++  void r36cs_card(bool card) {
++    if (!card) {
++      if (r36cs_thin) r36cs_thin = false, r29thin_on = false;
++      return;
++    }
++    if (r29thin_on || mode != Mode::Turbo || !r36cs::copy_on() || std::getenv("VGPU_HOST_GPU_THIN")) return;
++    r29thin_on = r36cs_thin = true;
++    if (!r36cs_said && (logging() || !quiet())) std::fprintf(stderr, "host_gpu_cardstay: the card policy turned on thin=1\n");
++    r36cs_said = true;
+   }
+-  void r29thin_init() { r29thin_on = mode == Mode::Turbo && r29thin::env_on(); }
+   // A launch or a card graph whose kernels can print (ggml's reach vprintf on a path for GPUs they were not built for) is queued and not waited for: the
+   // driver prints the card's lines at the next synchronisation (settle: the program's synchronize, an access of the simulator's, the process's end), which
+   // is where CUDA prints them. Without the switch each such launch and replay was waited for at once, and the card idled while the host worked.
+@@ -144,10 +163,12 @@
+   void r29thin_summary() const {
+     if (r36pf_printq && mode == Mode::Turbo && !r29thin_on)
+       std::fprintf(stderr, "host_gpu_printq: on=1 queued=%llu\n", static_cast<unsigned long long>(r29thin_st.print_queued));
+-    if (!r29thin_on) return;
++    if (!r29thin_on && !r36cs_said && !r29thin_st.writes) return;   // (r36cs_said: on for a while under the card policy)
+     const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+     const R29ThinStats& s = r29thin_st;
+-    std::fprintf(stderr, "host_gpu_thin: on=1 writes=%llu write_mib=%.2f copies=%llu copy_mib=%.2f both_to_card=%llu left_state=%llu left_off=%llu failed=%llu print_queued=%llu left_pulled=%llu pulled_back=%llu\n", ull(s.writes),
++    std::fprintf(stderr, "host_gpu_thin: on=1 writes=%llu write_mib=%.2f copies=%llu copy_mib=%.2f both_to_card=%llu left_state=%llu left_off=%llu failed=%llu print_queued=%llu left_pulled=%llu pulled_back=%llu", ull(s.writes),
+                  static_cast<double>(s.write_bytes) / (1 << 20), ull(s.copies), static_cast<double>(s.copy_bytes) / (1 << 20), ull(s.both_to_card), ull(s.left_state.load()),
+                  ull(s.left_off.load()), ull(s.failed), ull(s.print_queued), ull(s.left_pulled), ull(s.pulled_back));
++    if (r36cs::copy_on()) std::fprintf(stderr, " let_go=%llu", ull(s.let_go));
++    std::fprintf(stderr, "\n");
+   }

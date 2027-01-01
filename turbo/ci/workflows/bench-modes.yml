@@ -1,0 +1,87 @@
+name: bench-modes
+# "Turbo is faster" as a measured, repeatable number: fixed-work programs timed in simple mode and in turbo mode (no card: CPU turbo), one table
+# per set (simple s, turbo s, speed-up) in the job summary and as an artifact. Two sets: the 19 kernels in a loop, and whole programs (this
+# repository's own and HeCBench programs fetched at a pinned commit). scripts/bench-modes.sh says what runs and how; docs/testing-and-ci.md, "Speed".
+#
+# Not on pull requests: it takes a runner for one to two hours and a timing on a shared runner is not a gate for a change. Weekly and by hand.
+# The runners are shared (other jobs, and on server1/server2 production services), so every run carries its own noise figure (a simple-against-simple
+# control) and the numbers of two runs are only loosely comparable. Quiet-host numbers: docs/turbo-cpu-results.md.
+on:
+  workflow_dispatch:
+    inputs:
+      set:
+        description: kernels (19 kernels in a loop), programs (whole CUDA programs), hip (whole ROCm programs on a simulated MI300X), or all
+        type: choice
+        options: [all, kernels, programs, hip]
+        default: all
+      pairs:
+        description: Timed pairs per program (simple and turbo alternate; the median is reported)
+        default: '5'
+      control-pairs:
+        description: Pairs of the control pass (simple against simple, the noise figure); 0 skips it
+        default: '3'
+      hecbench-arch:
+        description: nvcc -arch of the HeCBench programs (sm_90 is the simulated H100's; sm_86 runs from PTX there)
+        default: sm_90
+      workloads:
+        description: Programs to run, space separated, or all (bench_turbo --list; scripts/bench-programs/programs.txt and hip.txt)
+        default: all
+  schedule:
+    - cron: '17 2 * * 3'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-modes-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    name: simple against turbo, fixed work
+    runs-on: [self-hosted, pantheongpu]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain image
+        id: image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "ref=$(scripts/toolchain-image.sh cuda13.0)" >> "$GITHUB_OUTPUT"
+      - name: Build the engine with the turbo layer and every shim
+        run: |
+          scripts/ci-build-engine.sh "${{ steps.image.outputs.ref }}" engine-build.tar.gz 3
+          mkdir -p build && tar -C build -xzf engine-build.tar.gz && rm -f engine-build.tar.gz
+      # One simulator thread, so the cap is only there to keep a runaway from the shared host. The container runs as the runner's uid.
+      # The whole-program set fetches HeCBench (one shallow, sparse fetch from github.com) and builds the listed programs in the container.
+      - name: Time every program, simple and turbo
+        env:
+          SET: ${{ inputs.set || 'all' }}
+          PAIRS: ${{ inputs.pairs || '5' }}
+          CONTROL_PAIRS: ${{ inputs.control-pairs || '3' }}
+          WORKLOADS: ${{ inputs.workloads || 'all' }}
+          HECBENCH_ARCH: ${{ inputs.hecbench-arch || 'sm_90' }}
+        run: |
+          set +e
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp/home --cpus=2 --memory=8g --memory-swap=8g \
+            -e SET -e PAIRS -e CONTROL_PAIRS -e WORKLOADS -e HECBENCH_ARCH -e GITHUB_SHA -v "$PWD:/w" -w /w "${{ steps.image.outputs.ref }}" \
+            bash -c 'mkdir -p /tmp/home && scripts/bench-modes.sh build/engine-build bench-report'
+          rc=$?
+          # The runner this ran on and its load at the end (the table has the load at the start of each pass).
+          echo "Runner: $RUNNER_NAME ($(nproc) CPUs). Load at the end: $(cut -d' ' -f1-3 /proc/loadavg)." >> bench-report/bench-modes.md
+          cat bench-report/bench-modes.md >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Keep the table and every run
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-modes
+          path: bench-report
+          retention-days: 30   # the table is also in the job summary; the organisation's artifact storage is small (2 of 3 failed runs were its quota)
+      # Shared runner: no build tree and no report left behind.
+      - if: always()
+        run: rm -rf build bench-report engine-build.tar.gz

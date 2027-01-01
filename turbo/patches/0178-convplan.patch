@@ -1,0 +1,329 @@
+diff --git a/include/vgpu/host_gpu_r28_libs2.hpp b/include/vgpu/host_gpu_r28_libs2.hpp
+index 436f28a..8a57ec1 100644
+--- a/include/vgpu/host_gpu_r28_libs2.hpp
++++ b/include/vgpu/host_gpu_r28_libs2.hpp
+@@ -122,6 +122,7 @@ struct Lib2Call {
+   bool must = false;       // round 36 part J5: an operand is in the card library's own layout (a recurrent network's reserve): no rule or router keeps the call on the host
+   r36lm::Flat flat;        // kL2Flat: the routine and its arguments
+   uint64_t plan_key = 0;   // round 36 part R (CONVHOT): lib2_plan_key of the call when the shim kept it with its plan; 0: computed by the runtime
++  int64_t card_cfg = 0;    // round 36 part N6 (CONVPLAN): the card's engine configuration the program's plan was made from (0: none, the older call)
+ };
+ 
+ // The region of a tensor: its whole span, one run (a strided tensor's gaps belong to it too: the library reads or keeps them as the card's copy has them,
+diff --git a/include/vgpu/host_gpu_r35_libs2plan.hpp b/include/vgpu/host_gpu_r35_libs2plan.hpp
+index ca9fc0b..3100bb3 100644
+--- a/include/vgpu/host_gpu_r35_libs2plan.hpp
++++ b/include/vgpu/host_gpu_r35_libs2plan.hpp
+@@ -19,6 +19,7 @@
+ #include "vgpu/host_gpu_r28_defaults.hpp"
+ #include "vgpu/host_gpu_r36_convhot.hpp"   // (round 36 part R, patch 0153)
+ #include "vgpu/host_gpu_r36_train.hpp"     // (round 36 part D4, patch 0167)
++#include "vgpu/host_gpu_r36_convplan.hpp"  // (round 36 part N6, patch 0178)
+ 
+ namespace vgpu::hostgpu::r35lp {
+ 
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index b8fe4e2..7421728 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -93,6 +93,9 @@ class Runtime {
+   void lib_done(MemoryManager& mem, int code, int path, int64_t rows, double work, double seconds);
+   // Round 28 part Q (patch 0073, docs/libs2-r28.md): the same for a cuDNN / cuFFT / cuSOLVER / cuSPARSE call (vgpu/host_gpu_r28_libs2.hpp Lib2Call).
+   int lib2_call(MemoryManager& mem, const Lib2Call& c);
++  // Round 36 part N6 (patch 0178, vgpu/host_gpu_r36_convplan.hpp): the card's engine configurations for a program's heuristics query (`q`), or, without one, the
++  // plan of configuration `plan` (0 there, over 0 cuDNN's status, -1 none).
++  int lib2_engines(MemoryManager& mem, r36cp::Query* q, int64_t plan);
+   void lib2_done(MemoryManager& mem, int code, int family, int64_t rows, double work, double seconds);
+   // Round 26 (docs/card-home-r26.md): the program waits for the device: launches queued on the card end, and their write map is read (settle). Throws as
+   // settle does when one failed.
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index a41fdb8..b5cdbad 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -33,6 +33,7 @@ struct CardSource;   // (vgpu/host_gpu_source.hpp)
+ struct CardOp;       // (vgpu/host_gpu_cardops.hpp, round 17)
+ struct LibCall;      // (vgpu/host_gpu_r26_libs.hpp, round 26 part D)
+ struct Lib2Call;     // (vgpu/host_gpu_r28_libs2.hpp, round 28 part Q)
++namespace r36cp { struct Query; }   // (round 36 part N6, patch 0178)
+ }
+ namespace vgpu::memo {
+ class DeviceMemo;
+@@ -120,6 +121,7 @@ class Device {
+   void lib_done(int code, int path, int64_t rows, double work, double seconds);
+   // Round 28 part Q (enterprise turbo, docs/libs2-r28.md): the same for a cuDNN / cuFFT / cuSOLVER / cuSPARSE call.
+   int lib2_call(const hostgpu::Lib2Call& c);
++  int lib2_engines(hostgpu::r36cp::Query* q, int64_t plan);   // (round 36 part N6, patch 0178)
+   void lib2_done(int code, int family, int64_t rows, double work, double seconds);
+   // Round 26 (enterprise turbo, docs/card-home-r26.md): the program waits for the device (a synchronize of the context, a stream or an event): launches
+   // turbo queued on the host GPU end first, and a failure of one is thrown here (vgpu::Error). Nothing when there is none.
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index 3c08833..d9f444f 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -111,6 +111,10 @@ struct Attr {
+ };
+ 
+ struct R36Conv;   // round 36 part R (patch 0153, cudnn_r28_libs2.inc)
++struct R36Card {   // round 36 part N6 (patch 0178, cudnn_r36_convplan.inc): the card's engine configuration a program was given
++  int64_t id = 0;       // the runtime's name for it, the device + 1 in the bits from 48 on
++  bool tf32 = false;    // its engine notes TENSOR_CORE
++};
+ struct Desc {
+   cudnnBackendDescriptorType_t type;
+   bool finalized = false;
+@@ -120,6 +124,7 @@ struct Desc {
+   std::vector<std::unique_ptr<Desc>> owned;
+   std::shared_ptr<const R36Conv> r36_conv;   // (a plan's kept convolution, VGPU_HOST_GPU_CONVHOT; under g_mu; not copied with the descriptor)
+   bool r36_tried = false;
++  std::shared_ptr<const R36Card> r36_card;   // (an engine or a configuration that stands for one of the card's, VGPU_HOST_GPU_CONVPLAN; copied with the descriptor)
+ 
+   const Attr* get(cudnnBackendAttributeName_t n) const {
+     auto it = attrs.find(n);
+@@ -167,6 +172,7 @@ void assign(Desc* dst, const Desc* src) {
+   dst->finalized = src->finalized;
+   dst->attrs.clear();
+   dst->r36_conv.reset(), dst->r36_tried = false;
++  dst->r36_card = src->r36_card;
+   std::vector<std::unique_ptr<Desc>> keep;
+   keep.swap(dst->owned);  // src may be one of dst's own children
+   for (const auto& [name, a] : src->attrs) {
+@@ -430,6 +436,7 @@ struct Op {
+   vc::Accum acc = vc::Accum::Exact;
+   // Convolutions: the plan's engine reads FP32 inputs as TF32 (engine global index 1, numerical note TF32).
+   bool tf32 = false;
++  int64_t r36_cfg = 0;   // (round 36 part N6, patch 0178: R36Card's id when the plan was made from one of the card's configurations)
+   // Pointwise: the mode and its parameters; in = {x}, {x, b}, {x, b, t} or,
+   // for a backward mode, {dy, x}.
+   cudnnPointwiseMode_t pw = CUDNN_POINTWISE_ADD;
+@@ -3797,6 +3804,8 @@ Desc* make_engine(Desc* owner, const Desc* graph, int64_t index = 0) {
+   return raw;
+ }
+ 
++#include "cudnn_r36_convplan.inc"   // turbo with a host GPU, patch 0178 (round 36 part N6)
++
+ // Copies a descriptor into one the caller made, as GetAttribute does for an
+ // attribute that is a descriptor.
+ void copy_into(Desc* dst, const Desc* src) { assign(dst, src); }
+@@ -3837,6 +3846,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendInitialize(cudnnBackendDescriptor_t desc)
+   d->finalized = false;
+   d->attrs.clear();
+   d->r36_conv.reset(), d->r36_tried = false;
++  d->r36_card.reset();
+   return CUDNN_STATUS_SUCCESS;
+ }
+ 
+@@ -3916,6 +3926,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendFinalize(cudnnBackendDescriptor_t desc) {
+       if (!eng || !eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
+       if (const std::string gap = plan_gap(eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)); !gap.empty())
+         return refuse("cudnnBackendFinalize(execution plan)", "no plan can be built for this graph: " + gap);
++      if (const int r = r36_plan(eng)) return static_cast<cudnnStatus_t>(r);   // (round 36 part N6, patch 0178)
+       break;
+     }
+     case CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR:
+@@ -4075,6 +4086,20 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
+         vgpu_cudnn::set_last_error("Warning: No viable engine configs among (0) heuristics result(s). \nWarning: " + gap);
+         return give_none();
+       }
++      // (round 36 part N6, patch 0178: VGPU_HOST_GPU_CONVPLAN) The card's own configurations, when the card is to compute the convolution.
++      if (vgpu::hostgpu::r36cp::Query q; r36_query(d, graph, requested, values != nullptr, &q)) {
++        if (count) *count = q.given;
++        for (size_t i = 0; i < q.engines.size() && values; ++i) {
++          Desc* cfg = nullptr;
++          std::memcpy(&cfg, static_cast<char*>(values) + i * sizeof(void*), sizeof(void*));
++          if (!live(cfg)) return CUDNN_STATUS_BAD_PARAM;
++          cfg->type = CUDNN_BACKEND_ENGINECFG_DESCRIPTOR;
++          cfg->attrs.clear();
++          cfg->owned.clear();
++          r36_fill(cfg, graph, q.engines[i]);
++        }
++        return CUDNN_STATUS_SUCCESS;
++      }
+       // The TF32 engine first (as the card's heuristics rank it), then the plain one; one configuration where the graph has no TF32 convolution.
+       std::vector<int64_t> indices;
+       if (graph_has_tf32_conv(graph)) indices.push_back(kTf32Engine);
+@@ -4089,6 +4114,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
+         cfg->type = CUDNN_BACKEND_ENGINECFG_DESCRIPTOR;
+         cfg->attrs.clear();
+         cfg->owned.clear();
++        cfg->r36_card.reset();
+         Desc* engine = make_engine(cfg, graph, indices[static_cast<size_t>(i)]);
+         cfg->set(CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine);
+         cfg->finalized = true;
+@@ -4128,7 +4154,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
+     // Engine 0 has no knobs, numerical notes or behaviour notes to report,
+     // and a plan computes no intermediates.
+     case CUDNN_ATTR_ENGINE_NUMERICAL_NOTE:
+-      if (d->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine) {
++      if (!d->r36_card && d->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine) {
+         // The TF32 engine says so (as the A10G's do: note 0, TENSOR_CORE), and PyTorch's allow_tf32 = False filters on it.
+         if (count) *count = 1;
+         if (requested >= 1 && values) {
+@@ -4150,6 +4176,11 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
+     case CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: {
+       // A plan's serialized form: enough to name it (engine 0), not to
+       // rebuild it -- deserializing plans is not supported.
++      if (const std::string j = r36_plan_json(d); !j.empty()) {   // (round 36 part N6, patch 0178: the card's plan)
++        if (count) *count = static_cast<int64_t>(j.size());
++        if (values && requested > 0) std::memcpy(values, j.data(), std::min<size_t>(static_cast<size_t>(requested), j.size()));
++        return CUDNN_STATUS_SUCCESS;
++      }
+       static const char kJson[] = "{\"engine\":0,\"library\":\"VirtualGPU\"}";
+       if (count) *count = sizeof kJson;
+       if (values && requested > 0) {
+@@ -4201,7 +4232,12 @@ cudnnStatus_t prepare_plan(const Desc* p, const Desc* v, std::vector<Op>* order,
+   if (!graph) return CUDNN_STATUS_BAD_PARAM;
+   std::string why;
+   if (!schedule(graph, order, &why)) return refuse("cudnnBackendExecute", why);
+-  if (eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine && vc::conv_tf32_available())
++  if (eng->r36_card)   // (round 36 part N6, patch 0178)
++    for (Op& o : *order) {
++      o.r36_cfg = eng->r36_card->id;
++      o.tf32 = eng->r36_card->tf32 && o.in.size() >= 2 && o.in[0].l.type == CUDNN_DATA_FLOAT && o.in[1].l.type == CUDNN_DATA_FLOAT;
++    }
++  else if (eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine && vc::conv_tf32_available())
+     for (Op& o : *order)
+       if (o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter) o.tf32 = vc::conv_tf32_eligible(o.geom);
+   if (const std::string gap = engine_gap(graph); !gap.empty()) return refuse("cudnnBackendExecute", "no engine for this graph: " + gap);
+@@ -4294,7 +4330,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackend
+   if (r36_make) {
+     const Desc* cfg = p->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
+     const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
+-    auto made = Runner::r36_conv_make(order, ptrs, eng && eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine);
++    auto made = Runner::r36_conv_make(order, ptrs, eng && r36_engine_tf32(eng));
+     std::lock_guard<std::mutex> l(g_mu);
+     auto* mine = reinterpret_cast<Desc*>(plan);
+     if (!mine->r36_tried) mine->r36_conv = std::move(made), mine->r36_tried = true;
+diff --git a/nvidia/src/cudnn_r28_libs2.inc b/nvidia/src/cudnn_r28_libs2.inc
+index 7180656..b2e8ecd 100644
+--- a/nvidia/src/cudnn_r28_libs2.inc
++++ b/nvidia/src/cudnn_r28_libs2.inc
+@@ -59,6 +59,7 @@ static bool r28_conv_call(const Runner& rn, const Op& op, vgpu::hostgpu::Lib2Cal
+   for (int k = 0; k < nsp; ++k) c.i.push_back(G.dil[3 - nsp + k]);
+   c.i.push_back(fmt);
+   c.d = {op.alpha, op.beta};
++  c.card_cfg = op.r36_cfg;   // (round 36 part N6, patch 0178)
+   lib2_regions(c, 0x3u | (op.beta != 0.0 ? 0x4u : 0u), 0x4u);
+   c.work = static_cast<double>(G.N) * static_cast<double>(G.K) * static_cast<double>(G.out[0] * G.out[1] * G.out[2]) * static_cast<double>(G.Cg) *
+            static_cast<double>(G.flt[0] * G.flt[1] * G.flt[2]);
+diff --git a/nvidia/src/r28_libs2_try.inc b/nvidia/src/r28_libs2_try.inc
+index 753c726..b377518 100644
+--- a/nvidia/src/r28_libs2_try.inc
++++ b/nvidia/src/r28_libs2_try.inc
+@@ -8,6 +8,7 @@
+ #include "vgpu/host_gpu_r28_libs2.hpp"
+ #include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X, patch 0080)
+ extern "C" int vgpu_turbo_lib2_call_v1(int device, const void* call);
++extern "C" int vgpu_turbo_lib2_engines_v1(int device, void* query, long long plan);   // (round 36 part N6, patch 0178)
+ extern "C" void vgpu_turbo_lib2_done_v1(int device, int code, int family, long long rows, double work, double seconds);
+ 
+ namespace {
+@@ -58,6 +59,7 @@ struct R28Try {
+     ++t_r28_depth;
+     entered = true;
+     cudaGetDevice(&dev);
++    if (c.card_cfg) c.card_cfg = (c.card_cfg >> 48) == dev + 1 ? c.card_cfg & ((1ll << 48) - 1) : 0;   // (round 36 part N6: a configuration belongs to one device)
+     const uint32_t bit = dev >= 0 && dev < 32 ? 1u << dev : 0u;
+     if (g_r28_never[c.family].load(std::memory_order_relaxed) & bit) return false;
+     code = vgpu_turbo_lib2_call_v1(dev, &c);
+diff --git a/nvidia/src/runtime_r28_libs2.inc b/nvidia/src/runtime_r28_libs2.inc
+index f9fabb6..ec823fa 100644
+--- a/nvidia/src/runtime_r28_libs2.inc
++++ b/nvidia/src/runtime_r28_libs2.inc
+@@ -17,6 +17,21 @@ extern "C" __attribute__((visibility("default"))) int vgpu_turbo_lib2_call_v1(in
+     return -1;
+   }
+ }
++// Round 36 part N6 (patch 0178, vgpu/host_gpu_r36_convplan.hpp): the card's engine configurations for a heuristics query (`query` is a vgpu::hostgpu::r36cp::Query:
++// 1 filled, 0 the simulator's engines), or, with no query, the plan of configuration `plan` (0 there, over 0 cuDNN's status, -1 none).
++extern "C" __attribute__((visibility("default"))) int vgpu_turbo_lib2_engines_v1(int device, void* query, long long plan) {
++  auto* q = static_cast<vgpu::hostgpu::r36cp::Query*>(query);
++  const int none = q ? 0 : -1;
++  if (!vgpu::hostgpu::r36cp::process_on()) return none;
++  State& s = st();
++  std::lock_guard<std::recursive_mutex> lock(s.mu);
++  try {
++    ensure_init(s);
++    return s.rt->device(device).lib2_engines(q, plan);
++  } catch (const std::exception&) {
++    return none;
++  }
++}
+ extern "C" __attribute__((visibility("default"))) void vgpu_turbo_lib2_done_v1(int device, int code, int family, long long rows, double work, double seconds) {
+   static const bool wanted = [] {
+     const char* v = std::getenv("VGPU_HOST_GPU");
+diff --git a/src/runtime/host_gpu_r28_libs2.inc b/src/runtime/host_gpu_r28_libs2.inc
+index 87a06e8..20d705c 100644
+--- a/src/runtime/host_gpu_r28_libs2.inc
++++ b/src/runtime/host_gpu_r28_libs2.inc
+@@ -15,6 +15,17 @@ int Runtime::lib2_call(MemoryManager& mem, const Lib2Call& c) {
+   return im.r28torchk_lib(im.r28settle_exit(mem, c.regions, im.r28libs2_call(mem, c)));   // (round 28 part X: the first call on the card starts the card-first admission)
+ }
+ 
++// Round 36 part N6 (patch 0178): under the conditions of lib2_call for a convolution.
++int Runtime::lib2_engines(MemoryManager& mem, r36cp::Query* q, int64_t plan) {
++  Impl& im = *impl_;
++  const int none = q ? static_cast<int>(r36cp::kSimulators) : -1;
++  if (!r36cp::process_on() || !im.r28libs2_usable(kL2Conv) || !im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return none;
++  std::lock_guard<GateLock> lock(im.mu);
++  if (!q || q->json_of) return im.r36cp_enter_plan(plan, q);
++  if (im.r27_cpu() || im.r27_libs_step_aside(mem) || (q->work < im.r28libs2_sw.min_work && !im.r28torchk_small(mem))) return none;
++  return im.r36cp_enter(mem, *q);
++}
++
+ void Runtime::lib2_done(MemoryManager& mem, int code, int family, int64_t rows, double work, double seconds) {
+   Impl& im = *impl_;
+   std::lock_guard<GateLock> lock(im.mu);
+diff --git a/src/runtime/host_gpu_r28_libs2_members.inc b/src/runtime/host_gpu_r28_libs2_members.inc
+index 5dacaf9..98eb767 100644
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -204,7 +204,7 @@
+           if (by_name[k]) q = dlsym(by_name[k], "cudnnBatchNormalizationBackward");
+         d.bn_backward = reinterpret_cast<decltype(d.bn_backward)>(q);
+       }
+-      if (r35lp::process_on()) {   // (round 35 part C: the backend API for kept plans; missing functions leave the switch without effect)
++      if (r35lp::process_on() || r36cp::process_on()) {   // (round 36 part N6 needs the same functions; round 35 part C: the backend API for kept plans; missing functions leave the switch without effect)
+         R35LpFns& b = r35lp_fn;
+         const auto opt = [&](const char* n, auto& fn) {
+           void* q = dlsym(last, n);
+@@ -281,6 +281,7 @@
+ 
+ #include "host_gpu_r35_libs2plan_members.inc"
+ #include "host_gpu_r36_libs2more_members.inc"
++#include "host_gpu_r36_convplan_members.inc"   // (round 36 part N6, patch 0178)
+   int r28libs2_run_conv(const Lib2Call& c, R28Libs2Plan& p, bool fresh) {
+     R28Libs2Dnn& d = r28libs2_dnn;
+     if (c.t.size() != 3 || c.i.size() < 4 || c.d.size() < 2) return 9;
+@@ -457,6 +458,7 @@
+       return r36lm_run_spgemm(c);
+     }
+     if (c.family == kL2Sparse) return r28libs2_run_sparse(c, fresh_out);
++    if (c.card_cfg && r36cp_run(c, fresh_out)) return 0;   // (round 36 part N6, patch 0178: the configuration the program chose; else the older call)
+     const uint64_t key = ((c.plan_key ? c.plan_key : lib2_plan_key(c)) & 0x0fffffffffffffffull) | static_cast<uint64_t>(c.family) << 60;
+     auto it = r28libs2_plans.find(key);
+     const bool fresh = it == r28libs2_plans.end();
+@@ -687,6 +689,7 @@
+     if (!r28libs2_sw.on) return;
+     r35lp_summary();
+     r36lm_summary();   // (round 36 part J5)
++    r36cp_summary();
+     const auto ull = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+     for (int f = 0; f < kL2Families; ++f) {
+       const R28Libs2Ks& k = r28libs2_ks[f];
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index e9f50cc..b7520e8 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -756,6 +756,12 @@ int Device::lib2_call(const hostgpu::Lib2Call& c) {   // (round 28 part Q)
+   return hg && hg->turbo() ? hg->lib2_call(mem_, c) : -2;
+ }
+ 
++int Device::lib2_engines(hostgpu::r36cp::Query* q, int64_t plan) {   // (round 36 part N6, patch 0178)
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return q ? 0 : -1;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  return hg && hg->turbo() ? hg->lib2_engines(mem_, q, plan) : q ? 0 : -1;
++}
++
+ void Device::lib2_done(int code, int family, int64_t rows, double work, double seconds) {
+   if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+   hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);

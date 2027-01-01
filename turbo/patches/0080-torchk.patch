@@ -1,0 +1,143 @@
+diff --git a/nvidia/src/r28_libs2_try.inc b/nvidia/src/r28_libs2_try.inc
+index 04e232b..31e43d0 100644
+--- a/nvidia/src/r28_libs2_try.inc
++++ b/nvidia/src/r28_libs2_try.inc
+@@ -6,6 +6,7 @@
+ #include <chrono>
+ 
+ #include "vgpu/host_gpu_r28_libs2.hpp"
++#include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X, patch 0080)
+ extern "C" int vgpu_turbo_lib2_call_v1(int device, const void* call);
+ extern "C" void vgpu_turbo_lib2_done_v1(int device, int code, int family, long long rows, double work, double seconds);
+ 
+@@ -27,6 +28,16 @@ double r28_min_work() {
+   return w;
+ }
+ 
++// Round 28 part X (patch 0080, docs/torchk-r28.md): with VGPU_HOST_GPU_TORCHK=1 a call under min_work is offered too; the runtime takes it only while
++// the card holds the program's memory card-first (Runtime::lib2_call), and answers -1 otherwise, as this file did by itself.
++bool r28_torchk_offers_small() {
++  static const bool on = [] {
++    const vgpu::hostgpu::R28TorchkSwitches s = vgpu::hostgpu::r28torchk_switches([](const char* n) -> const char* { return std::getenv(n); });
++    return s.on && s.small;
++  }();
++  return on;
++}
++
+ struct R28Try {
+   int code = -1, dev = 0, family = 0;
+   long long rows = 1;
+@@ -43,7 +54,7 @@ struct R28Try {
+   }
+   // True when the card did the call (the results are in the simulator's memory).
+   bool offer(vgpu::hostgpu::Lib2Call& c) {
+-    if (t_r28_depth > 0 || c.regions.empty() || c.work < r28_min_work()) return false;
++    if (t_r28_depth > 0 || c.regions.empty() || (c.work < r28_min_work() && !r28_torchk_offers_small())) return false;
+     ++t_r28_depth;
+     entered = true;
+     cudaGetDevice(&dev);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index caadde6..86f4693 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -53,6 +53,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r28_libs2.hpp"   // (round 28 part Q)
+ #include "vgpu/host_gpu_r28_settle.hpp"   // (round 28 part W)
++#include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+@@ -988,6 +989,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_passthru_members.inc"  // (round 28 part U, patch 0077, docs/passthru-r28.md)
+ #include "host_gpu_r28_fold_members.inc"  // (round 28 fold, docs/fold-r28.md: where 0076 and 0077 meet)
+ #include "host_gpu_r28_settle_members.inc"  // (round 28 part W, patch 0079, docs/settle-r28.md)
++#include "host_gpu_r28_torchk_members.inc"  // (round 28 part X, patch 0080, docs/torchk-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2280,6 +2282,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
+     if (turbo) im->r28settle_summary();   // (round 28 part W)
++    if (turbo) im->r28torchk_summary();   // (round 28 part X)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index 31763e6..a422df1 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -9,7 +9,7 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   std::lock_guard<GateLock> lock(im.mu);
+   im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+-  if (c.work < im.libs.min_work) {   // (not timed: the rule never sees these)
++  if (c.work < im.libs.min_work && !im.r28torchk_small(mem)) {   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
+     ++im.lks.small;
+     return -1;
+   }
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index c4828f2..e0e5d1d 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -487,10 +487,12 @@
+       }
+     }
+     // (round 28 part V, VGPU_HOST_GPU_ROUTE2: a cell's route is fixed after a fixed number of calls, and comes from the route table in later runs; -1: the rule)
+-    const int r28_fix = libs.force || libs.verify ? -1 : r28route2_lib_pick(c);
+-    const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !libs.force && !libs.verify &&
++    // (round 28 part X, VGPU_HOST_GPU_TORCHK: when it skips the rule the card takes the call, and ROUTE2 neither fixes nor notes it: as libs.force)
++    const bool r28_norule = libs.force || libs.verify || r28torchk_no_rule(mem);
++    const int r28_fix = r28_norule ? -1 : r28route2_lib_pick(c);
++    const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !r28_norule &&
+                                            lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card);
+-    if (r28_fix < 0 && !libs.force && !libs.verify && (start_ready || start_failed)) r28route2_lib_note(c, r28_host);   // (a call while the driver starts is not the rule's: it counts for nothing)
++    if (r28_fix < 0 && !r28_norule && (start_ready || start_failed)) r28route2_lib_note(c, r28_host);   // (a call while the driver starts is not the rule's: it counts for nothing)
+     if (r28_host) {
+       ++lks.cost[kind];
+       if (logging())
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+index 8fdf942..90d5d30 100644
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -227,6 +227,7 @@
+   // libraries. They go to 0060's held product (gemm_card_held) instead, and the cuBLASLt calls to the host, which pulls only what they read.
+   bool r27_libs_step_aside(MemoryManager& mem) {
+     if (!r27::held_product_first(all_on, dead, mem.card_resident_count().load(std::memory_order_relaxed))) return false;
++    if (r28torchk_stay()) return false;   // (round 28 part X, patch 0080: the call stays on the card's library, settled by its operands)
+     ++r27_held_libs;
+     return true;
+   }
+diff --git a/src/runtime/host_gpu_r28_libs2.inc b/src/runtime/host_gpu_r28_libs2.inc
+index cd303aa..68e2c4c 100644
+--- a/src/runtime/host_gpu_r28_libs2.inc
++++ b/src/runtime/host_gpu_r28_libs2.inc
+@@ -7,12 +7,12 @@ int Runtime::lib2_call(MemoryManager& mem, const Lib2Call& c) {
+   if (c.family < 0 || c.family >= kL2Families || !im.r28libs2_usable(c.family) || !im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return -2;
+   std::lock_guard<GateLock> lock(im.mu);
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (the router, as for 0061's calls: the CPU side's unit; card-first with the memory on the card)
+-  if (c.work < im.r28libs2_sw.min_work) {   // (not timed: the rule never sees these)
++  if (c.work < im.r28libs2_sw.min_work && !im.r28torchk_small(mem)) {   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
+     ++im.r28libs2_small;
+     return -1;
+   }
+   im.r28settle_begin();   // (round 28 part W, patch 0079)
+-  return im.r28settle_exit(mem, c.regions, im.r28libs2_call(mem, c));
++  return im.r28torchk_lib(im.r28settle_exit(mem, c.regions, im.r28libs2_call(mem, c)));   // (round 28 part X: the first call on the card starts the card-first admission)
+ }
+ 
+ void Runtime::lib2_done(MemoryManager& mem, int code, int family, int64_t rows, double work, double seconds) {
+diff --git a/src/runtime/host_gpu_r28_libs2_members.inc b/src/runtime/host_gpu_r28_libs2_members.inc
+index 3a720f6..9acb62e 100644
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -440,7 +440,7 @@
+       }
+     }
+     const RatePath path = static_cast<RatePath>(fam);
+-    if (!r28libs2_sw.force && !r28libs2_sw.verify && lib_choose(r28libs2_rates, path, c.rows, c.work, push_again, push_first, r28libs2_sw.ceiling[fam]) != RatePick::Card) {
++    if (!r28libs2_sw.force && !r28libs2_sw.verify && !r28torchk_no_rule(mem) && lib_choose(r28libs2_rates, path, c.rows, c.work, push_again, push_first, r28libs2_sw.ceiling[fam]) != RatePick::Card) {
+       ++ks2.cost;
+       if (logging())
+         std::fprintf(stderr, "host_gpu: %s call (op %d, %.3g work) stays on the host by the measured rule: %.2f MiB to push again, %.2f MiB for the first time\n",

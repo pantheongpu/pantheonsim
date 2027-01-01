@@ -1,0 +1,25 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -94,6 +94,7 @@
+ #include "vgpu/host_gpu_r33_warmlock.hpp"   // (round 33 part F, patch 0125: VGPU_HOST_GPU_WARMLOCK)
+ #include "vgpu/host_gpu_r34_safewarm.hpp"   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM)
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
++#include "vgpu/host_gpu_r35_secondrun.hpp"   // (round 35 part F, patch 0150: SECONDRUN only on a card that finalizes, sm_100+)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF)
+ #include "vgpu/host_gpu_r34_copyov.hpp"   // (round 34 part U, patch 0141: VGPU_HOST_GPU_PULLPIPE, VGPU_HOST_GPU_PUSHFILL)
+ #include "vgpu/host_gpu_r34_graphbound.hpp"   // (round 34 part V, patch 0142: VGPU_HOST_GPU_GRAPHBOUND)
+@@ -1232,6 +1233,13 @@
+   r34sr::LibNotes r34sr_libs;   // (round 34 part K: the card cuBLAS's product shapes)
+   bool r34sr_ready() {
+     if (r34sr_state == 0) {
++      // (round 35 part F, patch 0150, vgpu/host_gpu_r35_secondrun.hpp: below sm_100 the driver finalizes nothing, so nothing is noted and no
++      // helper starts; the card not read yet: ask again later; VGPU_HOST_GPU_SECONDRUN=all: any card)
++      if (mode == Mode::Turbo && r34sr::on() && !r35sr::any_card()) {
++        const r35sr::Card c = r35sr::card_finalizes(host_known, host_sm);
++        if (c == r35sr::Card::kWait) return false;
++        if (c == r35sr::Card::kNo) return r34sr_state = -1, false;
++      }
+       r34sr_state = -1;
+       const std::string h = history_dir(), cache = h + "/cuda-cache";
+       const char* cp = std::getenv("CUDA_CACHE_PATH");

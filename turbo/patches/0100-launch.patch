@@ -1,0 +1,104 @@
+diff --git a/include/vgpu/host_gpu_resident.hpp b/include/vgpu/host_gpu_resident.hpp
+index fb90f50..298328f 100644
+--- a/include/vgpu/host_gpu_resident.hpp
++++ b/include/vgpu/host_gpu_resident.hpp
+@@ -13,6 +13,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdint>
+ #include <cstdlib>
+ #include <cstring>
+@@ -373,6 +374,13 @@ struct Keep {
+ };
+ using KeepMap = std::map<uint64_t, Keep>;
+ 
++// How many keep_mark calls have kept a chunk, in the process (round 30 part A, patch 0100: a walk over the keep entries that found none kept need not be
++// made again until this changes; only keep_mark raises Keep::kept).
++inline std::atomic<uint64_t>& keep_marks_made() {
++  static std::atomic<uint64_t> n{0};
++  return n;
++}
++
+ inline bool chunk_has_memory(const uint8_t* p) { return p && !(reinterpret_cast<uintptr_t>(p) & 1); }
+ 
+ // Marks chunks [first, last] of a range whose host pointers are `now[0 .. last - first]` as kept, after the card has been given their bytes (or holds them from
+@@ -409,6 +417,7 @@ inline uint64_t keep_mark(WriteWatch& w, Keep& k, uint64_t first, uint64_t last,
+     }
+     c = e + 1;
+   }
++  if (done) keep_marks_made().fetch_add(1, std::memory_order_relaxed);
+   return done;
+ }
+ 
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index bfc9a52..a9afd1a 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -60,6 +60,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
+ #include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
++#include "vgpu/host_gpu_r30_launch.hpp"   // (round 30 part A, patch 0100)
+ #include "host_gpu_r29_ergo2_ptx.inc"   // (round 29 part D: kR29Ergo2Ptx, tools/card-ergo2/regen.sh)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+@@ -929,7 +930,8 @@ struct Runtime::Impl : CardGate {
+   // guards it from here; the others are the simulator's and are pushed. The slots go up BEFORE the pages are read, so that an access that starts after this
+   // point meets the gate (which waits for mu) instead of writing a chunk that was just found unwritten.
+   void settle_keeps_for_launch() {
+-    if (keeps.empty()) return;
++    if (keeps.empty() || r30launch_skip_walk()) return;   // (round 30 part A, VGPU_HOST_GPU_LAUNCH: no entry kept and nothing marked since the last walk)
++    const uint64_t r30_at = keep_marks_made().load(std::memory_order_relaxed);
+     std::vector<uint64_t> raised;
+     for (auto& [base, k] : keeps) {
+       if (!k.kept) continue;
+@@ -958,6 +960,7 @@ struct Runtime::Impl : CardGate {
+       k.kept = 0;
+       update_slot(a);
+     }
++    r30launch_walked(r30_at);
+   }
+   Res* entry_of(uint64_t addr, uint64_t len) {
+     auto it = res.upper_bound(addr);
+@@ -1011,6 +1014,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r29_verify_members.inc"  // (round 29 part B, patch 0092, docs/qwen4prefill-r29.md)
+ #include "host_gpu_r29_prefill4_members.inc"  // (round 29 part B, patch 0092)
+ #include "host_gpu_r29_ergo2_members.inc"  // (round 29 part D, patch 0094, docs/ergo2-r29.md)
++#include "host_gpu_r30_launch_members.inc"  // (round 30 part A, patch 0100, docs/launch-r30.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -1224,6 +1228,7 @@ struct Runtime::Impl : CardGate {
+       do {
+         if (!self->api.load(lib.c_str())) { why = "cannot load the real driver " + lib; break; }
+         r28launchq_wrap_api(self->api);   // (round 28 part O: VGPU_HOST_GPU_LAUNCHQ_PROF)
++        r30launch_wrap_api(self->api);   // (round 30 part A: VGPU_HOST_GPU_LAUNCH, cuCtxSetCurrent only when the thread's context changes)
+         const CUresult init_r = self->api.cuInit(0);
+         queue_scope.end();   // (the driver has read its queue count at cuInit: section 27)
+         if (init_r) { why = "cuInit failed"; break; }
+@@ -2351,6 +2356,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28fusion_summary();   // (round 28 part T, patch 0076)
+     if (turbo) im->home_summary();  // (patch 0064)
+     if (turbo) im->r28launchq_summary();  // (round 28 part O)
++    if (turbo) im->r30launch_summary();  // (round 30 part A)
+     if (logging())
+       std::fprintf(stderr, "host_gpu_overhead: kept_launches=%llu decide_s=%.6f scan_s=%.6f after_s=%.6f kernels=%zu\n", ull(im->log_kept), im->log_decide_s, im->log_scan_s, im->log_note_s,
+                    im->eligible.size());
+diff --git a/src/runtime/host_gpu_r28_launchq_members.inc b/src/runtime/host_gpu_r28_launchq_members.inc
+index a6f69aa..e132037 100644
+--- a/src/runtime/host_gpu_r28_launchq_members.inc
++++ b/src/runtime/host_gpu_r28_launchq_members.inc
+@@ -220,8 +220,9 @@
+   // The steady state's mark (steady_mark) when every chunk of every allocation is known to be the card's: no pass.
+   void r28launchq_steady() {
+     if (!all_on || verify || !resident) return;
+-    for (const auto& [b, k] : keeps)
+-      if (k.kept) return;
++    if (!r30launch_keeps_clean())   // (round 30 part A: none kept and nothing marked since the last walk: the pass below would find none)
++      for (const auto& [b, k] : keeps)
++        if (k.kept) return;
+     steady_keeps = keeps.size();
+     steady_card_only = r28launchq_total;
+     steady_epoch = Residency::epoch();

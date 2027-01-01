@@ -1,0 +1,73 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8ee0892..f8d395e 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1853,6 +1853,12 @@ if(TARGET test_turbo_core)   # the infrastructure test: simple mode, turbo mode,
+   add_test(NAME test_turbo_core_on_avx2 COMMAND test_turbo_core)
+   set_tests_properties(test_turbo_core_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
+ endif()
++if(TARGET test_turbo_amd)   # the AMD tier's hook (docs/turbo-amd.md): the test's own registration is simple mode; turbo, and turbo lowered to AVX2
++  add_test(NAME test_turbo_amd_on COMMAND test_turbo_amd)
++  set_tests_properties(test_turbo_amd_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++  add_test(NAME test_turbo_amd_on_avx2 COMMAND test_turbo_amd)
++  set_tests_properties(test_turbo_amd_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
++endif()
+ file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
+ if(NOT VGPU_TURBO_CC_AVX512BF16)
+   list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
+diff --git a/amd/src/gcn_tier.cpp b/amd/src/gcn_tier.cpp
+index eaf358f..08fbf2e 100644
+--- a/amd/src/gcn_tier.cpp
++++ b/amd/src/gcn_tier.cpp
+@@ -30,6 +30,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 1536\n.popsection")
+ #include "packed_math.hpp"
+ #include "vgpu/amd_gcn.hpp"
+ #include "vgpu/simd/simd.hpp"
++#include "vgpu/simd/turbo_amd.hpp"
+ 
+ #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+ #include <immintrin.h>
+@@ -2974,6 +2975,16 @@ void tier_classify(Inst& in) {
+         if (in.arch == gcn::Target::Gfx1030) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : e.k == FLOG ? FLOG_G10 : e.k == FSIN_R ? FSIN_T_G10 : e.k == FCOS_R ? FCOS_T_G10 : kernel;   // (an RX 6800's bits: rdna2_trans.hpp)
+         if (gfx950_card) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : e.k == FLOG ? FLOG_G10 : e.k == FSIN_R ? FSIN_T_G10 : FCOS_T_G10;
+         f.kern = reinterpret_cast<AnyFn>(T.f32[kernel]);
++        // Enterprise turbo (--mode turbo; vgpu/simd/turbo_amd.hpp, docs/turbo-amd.md): the four functions libm computes a lane at a time run on the
++        // host's vector unit. Null in simple mode, and then nothing here changes. The handler and its NaN rule stay as they are: the turbo kernel hands
++        // every lane whose result is a zero, an infinity or a NaN to the kernel above. Not the sine and cosine of gfx1030: its exact zeros at half and
++        // odd quarter turns are the card's (public pull request 721) and the turbo kernel was never measured against them. Nor those of gfx950, for the
++        // same reason: since public pull request 844 its functions are the card's (an MI350X's bits, the kernels chosen above).
++        if (e.k == FEXP || e.k == FLOG || ((e.k == FSIN_R || e.k == FCOS_R) && in.arch != gcn::Target::Gfx1030 && in.arch != gcn::Target::Gfx950)) {
++          const simd::turbo::AmdFn fn = e.k == FEXP ? simd::turbo::AmdFn::Exp : e.k == FLOG ? simd::turbo::AmdFn::Log
++                                        : e.k == FSIN_R ? simd::turbo::AmdFn::Sin : simd::turbo::AmdFn::Cos;
++          if (const simd::turbo::AmdK3 tk = simd::turbo::amd_f32_kernel(fn, T.f32[kernel])) f.kern = reinterpret_cast<AnyFn>(tk);
++        }
+         f.run = e.k == FLDEXP ? TIER_RUN(h_ldexp) : TIER_RUN(h_f32);
+       } else {
+         f.kern = reinterpret_cast<AnyFn>(T.ints[e.k]);
+diff --git a/src/simd/lanes_turbo_amd.cpp b/src/simd/lanes_turbo_amd.cpp
+index 91f2c90..59459bb 100644
+--- a/src/simd/lanes_turbo_amd.cpp
++++ b/src/simd/lanes_turbo_amd.cpp
+@@ -44,9 +44,10 @@ namespace {
+ 
+ using MufuFn = void (*)(unsigned, uint32_t*, const uint32_t*);
+ // A tier kernel has no argument to carry its exact twin in, so each (function, exact kernel) pair gets a kernel of its own. One process has
+-// one build of the tier's kernels and one device architecture in the usual case: two exact kernels a function (the sine and cosine have a
+-// second form for the architectures that take the fraction of a turn first) is every pair there is; a third would simply stay exact.
+-constexpr unsigned kSlots = 2;
++// one build of the tier's kernels and one device architecture in the usual case. Two exact kernels a function is every pair the tier has (exp and
++// log: gfx942's, and the card-measured ones gfx1030 and, since public pull request 844, gfx950 share); the third is the unit test's own exact
++// kernel, which found no slot once the test decoded both kinds (round 37 part H). A fourth would simply stay exact.
++constexpr unsigned kSlots = 3;
+ std::atomic<AmdK3> g_exact[kAmdFns][kSlots];
+ std::atomic<MufuFn> g_mufu{nullptr};
+ 
+@@ -55,7 +56,7 @@ void bound(uint32_t* r, const uint32_t* a, const uint32_t*, const uint32_t*, uns
+   amd_f32(static_cast<AmdFn>(Fn), g_mufu.load(std::memory_order_relaxed), g_exact[Fn][Slot].load(std::memory_order_relaxed), r, a, n);
+ }
+ constexpr AmdK3 kBound[kAmdFns][kSlots] = {
+-    {bound<0, 0>, bound<0, 1>}, {bound<1, 0>, bound<1, 1>}, {bound<2, 0>, bound<2, 1>}, {bound<3, 0>, bound<3, 1>}};
++    {bound<0, 0>, bound<0, 1>, bound<0, 2>}, {bound<1, 0>, bound<1, 1>, bound<1, 2>}, {bound<2, 0>, bound<2, 1>, bound<2, 2>}, {bound<3, 0>, bound<3, 1>, bound<3, 2>}};
+ 
+ }  // namespace
+ 

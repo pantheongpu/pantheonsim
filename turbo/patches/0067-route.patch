@@ -1,0 +1,225 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index bb19a2c..1a3aed7 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -104,6 +104,7 @@
+ #  64. ... and takes it out of the environment again once the driver has read it (docs section 27), so a child of the program does not inherit it; a user's value, an empty one too, is kept.
+ # Every kernel the card can run (round 26 part C, patch 0060):
+ #  65. with the wrapper's size policy, a small launch reaches the card path with VGPU_HOST_GPU_ALL=1; without it (the default) the policy keeps it and it counts as too small.
++#  67. the router (round 27 part J): VGPU_HOST_GPU_ROUTE=card / cpu / the default / VGPU_HOST_GPU_ALL set; the output unchanged.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -127,6 +128,7 @@ cc_bin="$(command -v cc || command -v gcc)"
+ [[ -z "$(shim_sanitizer "$shim")" ]] || { echo "SKIP: the sanitizer runtimes refuse a RTLD_DEEPBIND dlopen"; exit 0; }
+ nvcc_host_compiler_fix
+ work="$(mktemp -d "${TMPDIR:-/tmp}/vgpu-host-gpu-stub.XXXXXX")"
++export VGPU_HOST_GPU_ROUTE_DIR=off   # (round 27 part J: no route table under $HOME; step 67 gives its own)
+ trap 'rm -rf "$work"' EXIT
+ "$nvcc_bin" -std=c++17 -arch="sm_$cc" -cudart shared -w -Wno-deprecated-gpu-targets $(shim_sanitizer_nvcc_flags "$shim") "$root/nvidia/tests/e2e/host_gpu_lazy.cu" "$root/nvidia/tests/e2e/host_gpu_lazy_heap.cu" -o "$work/prog" || { echo "FAIL: does not compile"; exit 1; }
+ "$nvcc_bin" -std=c++17 -arch="sm_$cc" -cudart shared -w -Wno-deprecated-gpu-targets $(shim_sanitizer_nvcc_flags "$shim") "$root/nvidia/tests/e2e/host_gpu_vars.cu" -o "$work/vars" || { echo "FAIL: host_gpu_vars.cu does not compile"; exit 1; }
+@@ -1136,5 +1138,31 @@ run all_off small VGPU_HOST_GPU=turbo "${pol[@]}" || { echo "FAIL: the turbo sma
+ grep -Eq '^host_gpu: 0 launches ran on the card, [0-9]+ in the simulator \([0-9]+ kernels not admitted by turbo mode, [1-9][0-9]* too small,' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: the policy's keep is not counted as too small: $(grep -m1 'launches ran' "$work/all_off.err")"; fails=1; }
+ grep -q '^host_gpu_split: all=0 card=0 ' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: $(grep -m1 '^host_gpu_split' "$work/all_off.err")"; fails=1; }
+ diff -q "$work/off_small.out" "$work/all_off.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ALL=0 changes the output of small"; fails=1; }
++# 67. (round 27 part J, patch 0067, docs/route-r27.md) the router: VGPU_HOST_GPU_ROUTE=card sends `small` past the policy as VGPU_HOST_GPU_ALL=1 does,
++#     =cpu keeps every unit off the card (no module load), the default prints its host_gpu_route line, VGPU_HOST_GPU_ALL set turns it off; the output is the
++#     mode-off output every way.
++run route_card small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE=card || { echo "FAIL: the turbo small run with VGPU_HOST_GPU_ROUTE=card failed"; tail -5 "$work/route_card.err"; fails=1; }
++grep -q '^cuModuleLoadData$' "$work/route_card.log" || { echo "FAIL: VGPU_HOST_GPU_ROUTE=card did not send a small launch to the card: $(calls route_card)"; fails=1; }
++grep -Eq '^host_gpu_route: on=1 policy=card .* card_units=[1-9]' "$work/route_card.err" || { echo "FAIL: VGPU_HOST_GPU_ROUTE=card: $(grep -m1 '^host_gpu_route' "$work/route_card.err")"; fails=1; }
++diff -q "$work/off_small.out" "$work/route_card.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ROUTE=card changes the output of small"; fails=1; }
++run route_cpu small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE=cpu VGPU_HOST_GPU_MIN_THREADS=1 VGPU_HOST_GPU_MIN_WORK=1 || { echo "FAIL: the turbo small run with VGPU_HOST_GPU_ROUTE=cpu failed"; tail -5 "$work/route_cpu.err"; fails=1; }
++! grep -q '^cuModuleLoadData$' "$work/route_cpu.log" || { echo "FAIL: VGPU_HOST_GPU_ROUTE=cpu loaded a module on the card: $(calls route_cpu)"; fails=1; }
++grep -Eq '^host_gpu_route: on=1 policy=cpu .* card_units=0 cpu_units=[1-9]' "$work/route_cpu.err" || { echo "FAIL: VGPU_HOST_GPU_ROUTE=cpu: $(grep -m1 '^host_gpu_route' "$work/route_cpu.err")"; fails=1; }
++diff -q "$work/off_small.out" "$work/route_cpu.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ROUTE=cpu changes the output of small"; fails=1; }
++grep -q '^host_gpu_route: on=1 policy=default ' "$work/all_off.err" || { echo "FAIL: the router's line is missing by default: $(grep -m1 '^host_gpu_route' "$work/all_off.err")"; fails=1; }
++! grep -q '^host_gpu_route:' "$work/all_on.err" || { echo "FAIL: VGPU_HOST_GPU_ALL set did not turn the router off"; fails=1; }
++#     The route table (VGPU_HOST_GPU_ROUTE_DIR): a first run leaves a versioned record, a second run of the same program reads it, a corrupt file is
++#     ignored; the output is the mode-off output every time.
++rt=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE_DIR="$work/rt")
++for i in 1 2; do run route_t$i small "${rt[@]}" || { echo "FAIL: route table run $i failed"; tail -5 "$work/route_t$i.err"; fails=1; }; done
++grep -q '^host_gpu_route_table: on=1 learned=0 ' "$work/route_t1.err" || { echo "FAIL: route table, first run: $(grep -m1 '^host_gpu_route_table' "$work/route_t1.err")"; fails=1; }
++grep -q '^host_gpu_route_table: on=1 learned=1 ' "$work/route_t2.err" || { echo "FAIL: route table, second run: $(grep -m1 '^host_gpu_route_table' "$work/route_t2.err")"; fails=1; }
++[[ $(head -1 "$work"/rt/*.route 2>/dev/null) == "pantheonsim-route 2" ]] || { echo "FAIL: route table file: $(ls "$work/rt" 2>&1)"; fails=1; }
++for f in "$work"/rt/*.route; do printf 'pantheonsim-route 2
++not a record
++' > "$f"; done
++run route_t3 small "${rt[@]}" || { echo "FAIL: route table run 3 failed"; fails=1; }
++grep -q '^host_gpu_route_table: on=1 learned=0 ' "$work/route_t3.err" || { echo "FAIL: route table, a corrupt file was not ignored: $(grep -m1 '^host_gpu_route_table' "$work/route_t3.err")"; fails=1; }
++for i in 1 2 3; do diff -q "$work/off_small.out" "$work/route_t$i.out" > /dev/null || { echo "FAIL: route table run $i changes the output of small"; fails=1; }; done
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 3e22b74..5d7c653 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -55,6 +55,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_home.hpp"    // (round 26, patch 0064)
+ #include "vgpu/host_gpu_r27_jit.hpp"     // (round 27 part H, patch 0065)
+ #include "vgpu/host_gpu_r27_vars.hpp"    // (round 27 part H, patch 0065)
++#include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -665,7 +666,9 @@ struct Runtime::Impl : CardGate {
+     if (!inflight) return;
+     inflight = false;
+     api.cuCtxSetCurrent(ctx);
++    const auto r27_w0 = std::chrono::steady_clock::now();
+     const CUresult r = api.cuCtxSynchronize();
++    r27_wait(std::chrono::duration<double>(std::chrono::steady_clock::now() - r27_w0).count());   // (round 27 part J: the wait is the queued units')
+     watchdog.disarm();
+     if (r26_settled(r)) return;   // (round 26: the write map of queued recorded launches; a queued kernel's assert or trap)
+     if (r) {
+@@ -958,6 +961,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r26_home_members.inc"  // (round 26, patch 0064, docs/card-home-r26.md)
+ #include "host_gpu_r27_jit_members.inc"   // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
+ #include "host_gpu_r27_vars_members.inc"  // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
++#include "host_gpu_r27_route_members.inc"  // (round 27 part J, patch 0067, docs/route-r27.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2232,6 +2236,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r25_summary();   // (round 25)
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
+     if (turbo) im->jit_summary();   // (round 27 part H)
++    if (turbo) im->r27_summary();   // (round 27 part J)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+@@ -2498,6 +2503,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->share_keep = sw("VGPU_HOST_GPU_SHARE_KEEP", true);   // (round 25)
+         r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
+         r->impl_->jit_init();   // (round 27 part H)
++        r->impl_->r27_init(profile.id);   // (round 27 part J: the router, docs/route-r27.md)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+@@ -2744,7 +2750,8 @@ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& c
+ bool Runtime::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   Impl& im = *impl_;
+   if (!im.gemm_on || im.dead || im.gemm_broken) return false;
+-  if (im.libs_take_gemm()) return false;   // (round 26: the card's cuBLAS takes the shim's products, vgpu_turbo_lib_call_v1)
++  if (im.r27_cpu()) return false;   // (round 27 part J: the CPU side's unit)
++  if (im.libs_take_gemm() && !im.r27_libs_step_aside(mem)) return false;   // (round 26: the card's cuBLAS takes the shim's products, vgpu_turbo_lib_call_v1; round 27: not while the card holds the memory card-first)
+   if (static_cast<double>(g.m) * g.n * g.k < static_cast<double>(im.gemm_costs.min_work) && !im.all_held(mem)) {   // (before the lock: a decode step makes hundreds of small products; round 26: not while the card holds the memory)
+     ++im.ks.gemm_small;
+     return false;
+@@ -3053,7 +3060,11 @@ void Runtime::Impl::check_wmap(const std::string& kernel) {
+ 
+ bool Runtime::keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) {
+   std::lock_guard<GateLock> g(impl_->mu);
+-  return impl_->fast_would_keep(fn, cfg, args) != nullptr;
++  // (round 27 part J: under the router's card or mix window the launch may go to the card, so its checks are made; else such a launch goes to the
++  // card only under today's rules)
++  const bool keep = !impl_->r27_may_card() && impl_->fast_would_keep(fn, cfg, args) != nullptr;
++  impl_->r27_kao = keep;
++  return keep;
+ }
+ 
+ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+@@ -3061,6 +3072,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   Impl& im = *impl_;
+   if (im.r26_keep_in_sim()) return false;   // (round 26: a graph verify's replay runs in the simulator)
+   std::lock_guard<GateLock> g(im.mu);   // one offloaded launch at a time: the card path shares the reserved window
++  if (im.r27_launch(fn, cfg, args)) return false;   // (round 27 part J: the router's policy for this unit; true: the CPU side)
+   im.launch_syms = syms;
+   im.fp4_note_work = 0;
+   im.fast_last = nullptr;
+@@ -3090,6 +3102,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   const auto decide_t0 = std::chrono::steady_clock::now();
+   const bool sent = im.launch(fn, cfg, args, mem, nullptr);
+   if (!sent && im.early_kept_now) im.fast_note(fn, args);
++  if (sent) im.r27_sent();   // (round 27 part J)
+   if (sent) im.fp4_native(fn);   // (round 18: the card ran the program's own image of an MXFP4 kernel; 0034's table form need not learn it)
+   if (!sent && logging()) {
+     im.log_decide_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - decide_t0).count();
+diff --git a/src/runtime/host_gpu_cardops.inc b/src/runtime/host_gpu_cardops.inc
+index dffc1c1..94289b8 100644
+--- a/src/runtime/host_gpu_cardops.inc
++++ b/src/runtime/host_gpu_cardops.inc
+@@ -326,7 +326,7 @@ bool Runtime::Impl::card_op(MemoryManager& mem, const CardOp& op) {
+ 
+ bool Runtime::card_op(MemoryManager& mem, const CardOp& op) {
+   Impl& im = *impl_;
+-  if (!im.ops_usable()) return false;
++  if (!im.ops_usable() || im.r27_cpu()) return false;   // (round 27 part J: the CPU side's unit)
+   if (op.kind == CardOp::kSums && im.libs_take_lt()) return false;   // (round 26: the card's cuBLASLt takes the whole matmul, vgpu_turbo_lib_call_v1)
+   std::lock_guard<GateLock> lock(im.mu);
+   return im.card_op(mem, op);
+diff --git a/src/runtime/host_gpu_r26_all_members.inc b/src/runtime/host_gpu_r26_all_members.inc
+index 2b05323..1960300 100644
+--- a/src/runtime/host_gpu_r26_all_members.inc
++++ b/src/runtime/host_gpu_r26_all_members.inc
+@@ -149,10 +149,10 @@
+   // (the push loop, the byte counts, the marks after the launch) were half of the decode loop's CPU time (perf, docs/card-all-r26.md section 3). With
+   // nothing changed since the last launch's mark (steady_mark), steady_now says so and the passes are skipped; their results are the cached ones.
+   uint64_t steady_epoch = ~0ull, steady_syncs = ~0ull, steady_card_only = 0, steady_hits = 0;
+-  size_t steady_n = ~size_t{0};
++  size_t steady_n = ~size_t{0}, steady_keeps = 0;   // (round 27 part J: steady_keeps, the keep entries the mark found holding nothing)
+   const bool steady_on = r26_all_switch(std::getenv("VGPU_HOST_GPU_STEADY"), true);   // (=0: every launch makes the passes over the allocations)
+   bool steady_now(uint64_t* card_only) {
+-    if (!steady_on || !all_on || verify || !resident || !keeps.empty() || Residency::epoch() != steady_epoch || layout.syncs != steady_syncs || res.size() != steady_n) return false;
++    if (!steady_on || !all_on || verify || !resident || keeps.size() != steady_keeps || Residency::epoch() != steady_epoch || layout.syncs != steady_syncs || res.size() != steady_n) return false;
+     if (card_only) *card_only = steady_card_only;
+     return true;
+   }
+@@ -164,6 +164,11 @@
+       if (a.r.count(Where::Host)) return;   // (not steady: something is the simulator's alone)
+       card_only += card_only_len(a);
+     }
++    // (round 27 part J: keep entries left by a stretch on the simulator that hold nothing any more, k.kept == 0 after settle_keeps_for_launch, are no
++    // reason to make the passes; the router's card policy after a simulator window is then as fast as VGPU_HOST_GPU_ALL from the start.)
++    for (const auto& [b, k] : keeps)
++      if (k.kept) return;
++    steady_keeps = keeps.size();
+     steady_card_only = card_only;
+     steady_epoch = Residency::epoch();
+     steady_syncs = layout.syncs;
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index 9bff254..ce655c2 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -229,6 +229,7 @@ bool replay_on_card(const void* exec, const NodeView* nodes, size_t n) {
+   Runtime::Impl* im = graph_impl();
+   if (!im || !im->start_ready) return false;
+   std::lock_guard<GateLock> g(im->mu);
++  if (!im->r27_graph_begin(exec)) return false;   // (round 27 part J: the replay is a unit of the router's; the CPU side runs it node by node)
+   Runtime::Impl::R26Plan* p = im->r26_plans.find(exec);
+   if (!p) return false;
+   if (!keys_match(p->keys, nodes, n)) {
+@@ -268,7 +269,9 @@ bool replay_on_card(const void* exec, const NodeView* nodes, size_t n) {
+     l.force_sim = !im->r26_verify_card;
+     return false;
+   }
+-  return im->r26_replay(*p);
++  const bool ran = im->r26_replay(*p);
++  if (ran) im->r27_graph_card();   // (round 27 part J)
++  return ran;
+ }
+ 
+ void learn_begin(const void* exec) {
+@@ -288,6 +291,10 @@ void learn_end(const void* exec, const NodeView* nodes, size_t n, bool plain) {
+   l.on = false;
+   l.force_sim = false;
+   Runtime::Impl* im = graph_impl();
++  if (im) {
++    std::lock_guard<GateLock> g(im->mu);
++    im->r27_graph_end();   // (round 27 part J: the node-by-node replay's unit ends with the next unit)
++  }
+   if (l.verify) {
+     l.verify = false;
+     if (im) {
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index 05d4d92..18ac2dd 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -7,6 +7,7 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   if (!im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return -2;
+   if ((c.kind == LibCall::kGemm && !im.libs.gemm) || (c.kind == LibCall::kLt && !im.libs.lt)) return -2;
+   std::lock_guard<GateLock> lock(im.mu);
++  if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+   if (c.work < im.libs.min_work) {   // (not timed: the rule never sees these)
+     ++im.lks.small;
+     return -1;

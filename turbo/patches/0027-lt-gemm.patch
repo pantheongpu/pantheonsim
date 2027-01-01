@@ -1,0 +1,264 @@
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index 2102c9b..4f03efe 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -55,6 +55,7 @@
+ #include "vgpu/simd/turbo_gemv.hpp"
+ #include "vgpu/simd/turbo_gemv_mt.hpp"
+ #include "vgpu/runtime/turbo_view.hpp"
++#include "vgpu/simd/turbo_gemm16.hpp"
+ #include "host_trsm.hpp"
+ 
+ // Operands are read from and written to the same virtual device memory the
+@@ -540,6 +541,70 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
+       }
+     }
+   }
++  // CPU turbo (patch 0027, docs/ergo-lt.md): every other product of half or bfloat16 operands (a batch of n token columns, beta != 0 as
++  // PyTorch's one-row addmm makes it, an operator stored with its columns contiguous, a padded C) streams the operator in pieces that stay
++  // in cache and runs the dot or axpy kernels of turbo_gemm16.hpp, on up to VGPU_THREADS threads when the product is large. This replaces
++  // the tensor-core sum model and the strict chain below; last-bit differences are allowed in turbo (docs/modes.md). A failed copy or a
++  // host without AVX2, FMA and F16C takes the path below.
++  // Which products take it is measured (docs/ergo-lt.md, "Where the path stops"): the path below converts the whole operator first and then
++  // multiplies fast, on every host thread, so it wins once a token batch is wide and the operator fits in cache. The dot kernels (rows
++  // contiguous) take up to 8 columns always, up to 32 when a row has 256 elements or more, any number over an operator of 2^22 elements;
++  // the axpy kernels (columns contiguous) take 1 or 2 columns always, up to 8 when a column has 256 elements or more, up to 64 over an
++  // operator of 2^22 elements.
++  const bool lt_big = static_cast<uint64_t>(m > 0 ? m : 0) * static_cast<uint64_t>(k > 0 ? k : 0) >= (1u << 22);
++  const bool lt_take = ta ? (n <= 8 || (k >= 256 && (n <= 32 || lt_big))) : (n <= 2 || (m >= 256 && (n <= 8 || (lt_big && n <= 64))));
++  if ((Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && m > 0 && n > 0 && k > 0 && lt_take && vgpu::simd::turbo::cpu_turbo_enabled() &&
++      vgpu::turbo_gemm16::available(vgpu::simd::turbo::detect())) {
++    vgpu::profiling::Silence silent;
++    namespace tg = vgpu::turbo_gemm16;
++    const tg::Fmt fmt = Atype == CUDA_R_16F ? tg::Fmt::F16 : tg::Fmt::Bf16;
++    const size_t sk = static_cast<size_t>(k), sm = static_cast<size_t>(m), sn = static_cast<size_t>(n);
++    // op(B) as n contiguous columns of k elements.
++    std::vector<uint16_t> bn(sn * sk);
++    bool ok = true;
++    if (!tb && ldb == k) {
++      ok = cudaMemcpy(bn.data(), B, bn.size() * 2, kD2H) == cudaSuccess;
++    } else {
++      const auto rawBt = fetch<uint16_t>(B, tb ? extent(ldb, k, n) : extent(ldb, n, k));
++      for (size_t j = 0; j < sn; ++j)
++        for (size_t p = 0; p < sk; ++p) bn[j * sk + p] = rawBt[tb ? j + p * static_cast<size_t>(ldb) : p + j * static_cast<size_t>(ldb)];
++    }
++    std::vector<float> acc(sm * sn);
++    const uint16_t* const a16 = static_cast<const uint16_t*>(A);
++    // Rows (op(A) = A^T) or columns (op(A) = A) of the operator: `lines` of `len` elements, `lda` apart.
++    const auto copy = [&](uint16_t* dst, int64_t first, int64_t lines, size_t len) {
++      if (static_cast<size_t>(lda) == len)
++        return cudaMemcpy(dst, a16 + static_cast<size_t>(first) * len, static_cast<size_t>(lines) * len * 2, kD2H) == cudaSuccess;
++      for (int64_t r = 0; r < lines; ++r)
++        if (cudaMemcpy(dst + static_cast<size_t>(r) * len, a16 + static_cast<size_t>(first + r) * static_cast<size_t>(lda), len * 2, kD2H) != cudaSuccess) return false;
++      return true;
++    };
++    const unsigned threads = n >= 4 ? vgpu::hostpar::plan(static_cast<uint64_t>(sm) * sk * sn, std::numeric_limits<int64_t>::max(), 1u << 25) : 1u;
++    const auto pfor = [](unsigned nt, int64_t items, const auto& fn) { vgpu::hostpar::parallel_for(nt, items, fn); };
++    if (ok)
++      ok = ta ? tg::gemm_tn(fmt, m, n, k, bn.data(), [&](uint16_t* d, int64_t r0, int64_t nr) { return copy(d, r0, nr, sk); }, acc.data(), m,
++                            vgpu::simd::turbo::detect(), threads, pfor)
++              : tg::gemm_nn(fmt, m, n, k, bn.data(), [&](uint16_t* d, int64_t p0, int64_t np) { return copy(d, p0, np, sm); }, acc.data(), m,
++                            vgpu::simd::turbo::detect(), threads, pfor);
++    if (ok) {
++      const size_t cbytes = type_bytes(Ctype);
++      std::vector<uint8_t> cb(sm * cbytes);
++      for (size_t j = 0; j < sn && ok; ++j) {
++        uint8_t* const cdev = static_cast<uint8_t*>(C) + j * static_cast<size_t>(ldc) * cbytes;
++        // beta == 0 means C is write-only (the rule of the path below); otherwise the column is read first.
++        if (beta != 0.0f) ok = cudaMemcpy(cb.data(), cdev, cb.size(), kD2H) == cudaSuccess;
++        const float* const a = acc.data() + j * sm;
++        if (beta == 0.0f)
++          for (size_t i = 0; i < sm; ++i) c_put(cb.data(), i, Ctype, alpha * a[i]);
++        else
++          for (size_t i = 0; i < sm; ++i) c_put(cb.data(), i, Ctype, alpha * a[i] + beta * c_get(cb.data(), i, Ctype));
++        // A failure after the first column leaves C part written; the exact path below then rewrites all of it (it reads C only when
++        // beta != 0, and a device copy that failed here fails there too).
++        ok = ok && cudaMemcpy(cdev, cb.data(), cb.size(), kH2D) == cudaSuccess;
++      }
++      if (ok) return true;
++    }
++  }
+   const auto rawA = fetch<uint8_t>(A, (ta ? extent(lda, m, k) : extent(lda, k, m)) * type_bytes(Atype));
+   const auto rawB = fetch<uint8_t>(B, (tb ? extent(ldb, k, n) : extent(ldb, n, k)) * type_bytes(Btype));
+   const size_t cbytes = type_bytes(Ctype), cn = extent(ldc, n, m);
+diff --git a/nvidia/src/cublaslt_api.cpp b/nvidia/src/cublaslt_api.cpp
+index 32c36c5..b65ce04 100644
+--- a/nvidia/src/cublaslt_api.cpp
++++ b/nvidia/src/cublaslt_api.cpp
+@@ -35,6 +35,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <functional>
++#include <limits>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -51,6 +52,8 @@
+ #include "vgpu/profiling.hpp"
+ #include "enum_value.hpp"
+ #include "vgpu/runtime/capture.hpp"
++#include "vgpu/simd/turbo.hpp"
++#include "vgpu/simd/turbo_gemm16.hpp"
+ 
+ namespace {
+ 
+@@ -890,6 +893,45 @@ Scales load_scales(const void* p, int mode, size_t outer, size_t inner, int batc
+   return s;
+ }
+ 
++// ---- CPU turbo (patch 0027, docs/ergo-lt.md): what the block-scaled fast path of matmul_run reads ----
++// The byte of the 16- or 32-element block `b` of outer index `o` in a tiled scale tensor (the offset Scales::at computes).
++inline uint8_t tiled_code(const Scales& s, size_t o, size_t b) {
++  const size_t dim = (s.inner_blocks + 3) / 4 * 4;
++  return s.bytes[((b / 4) * 4 + (o / 128) * dim) * 128 + (o % 32) * 16 + (o % 128 / 32) * 4 + b % 4];
++}
++// Every element value and every scale as a float, filled once by the functions the exact path decodes with (so a table entry is that
++// path's value, rounded to float: exact for all of them but a UE8M0 scale beyond the float range, which lt_turbo_scales_ok keeps out).
++struct LtTurboTables {
++  float fp4[16], e4m3[256], e5m2[256], ue4m3[256], ue8m0[256];
++  LtTurboTables() {
++    for (int i = 0; i < 16; ++i) fp4[i] = (float)from_fp4((uint8_t)i);
++    for (int i = 0; i < 256; ++i) {
++      e4m3[i] = (float)from_bits_fp8((uint8_t)i, true);
++      e5m2[i] = (float)from_bits_fp8((uint8_t)i, false);
++      ue4m3[i] = (float)from_ue4m3((uint8_t)i);
++      ue8m0[i] = (float)from_ue8m0((uint8_t)i);
++    }
++  }
++};
++const LtTurboTables& lt_turbo_tables() {
++  static const LtTurboTables t;
++  return t;
++}
++// Whether value * scale is exact in float for every block of a tiled tensor: always for UE4M3 (E2M1 times E4M3 is six bits inside the
++// float range); for UE8M0 when every code read is a power of two within 2^-32 .. 2^32 (an E5M2 value times it is then a normal float
++// or an exact zero, infinity or NaN). The bytes of the padding are zero or the caller's and are not read by the product; they are
++// checked with the rest, so a tensor with odd padding only loses the fast path.
++bool lt_turbo_scales_ok(const Scales& s) {
++  if (s.mode == kScaleVec16UE4M3) return true;
++  if (s.mode != kScaleVec32UE8M0) return false;
++  for (size_t o = 0; o < s.outer; ++o)
++    for (size_t b = 0; b < s.inner_blocks; ++b) {
++      const uint8_t c = tiled_code(s, o, b);
++      if (c < 127 - 32 || c > 127 + 32) return false;
++    }
++  return true;
++}
++
+ // D's block quantization (documentation's "1D Block Quantization"): each
+ // run of `block` elements down a column of D shares a scale computed from
+ // its absolute maximum, written to the D_OUT scale tensor in the tiled
+@@ -1441,7 +1483,24 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
+                           ? load_scales(md.d_scale, md.d_scale_mode == kScalePerBatch ? kScalePerBatch : kScaleScalar, 1, 1, bi).values[0]
+                           : 1.0;
+     Elems ea, eb, ec, ed;
+-    ea.load(base(A, la), span(la), la.type);
++    // CPU turbo (patch 0027, docs/ergo-lt.md). Kind 1 and 2: half or bfloat16 operands with no scale (PyTorch's addmm and linear with a
++    // bias, any epilogue but the two that sum an operand); the operator is then streamed from device memory by the kernels of
++    // turbo_gemm16.hpp and never copied whole (1: its rows are contiguous along K; 2: its columns are). Kind 3: block-scaled FP4 or FP8
++    // operands (NVFP4, MXFP8) with both operands contiguous along K, dequantised a block at a time. The sums replace those of the strict
++    // chain; the epilogue below is the same code for all paths. Last-bit differences are allowed in turbo (docs/modes.md).
++    const bool lt_gta = ta != (la.order == CUBLASLT_ORDER_ROW), lt_gtb = tb != (lb.order == CUBLASLT_ORDER_ROW);
++    int lt_kind = 0;
++    if (m > 0 && n > 0 && k > 0 && f32_epilogue && !ep.bgrada && !ep.bgradb && vgpu::simd::turbo::cpu_turbo_enabled() &&
++        vgpu::turbo_gemm16::available(vgpu::simd::turbo::detect())) {
++      const bool unit_a = (sa.mode == kScaleScalar || sa.mode == kScalePerBatch) && (sa.values.empty() || sa.values[0] == 1.0);
++      const bool unit_b = (sb.mode == kScaleScalar || sb.mode == kScalePerBatch) && (sb.values.empty() || sb.values[0] == 1.0);
++      if (la.type == lb.type && (la.type == CUDA_R_16F || la.type == CUDA_R_16BF) && unit_a && unit_b)
++        lt_kind = lt_gta ? 1 : (m >= 64 || n <= 8) ? 2 : 0;   // short columns with a wide batch: the exact path is faster (measured)
++      else if (block_mode(sa.mode) && sa.mode == sb.mode && lt_gta && !lt_gtb && narrow(la.type) && narrow(lb.type) &&
++               is_fp4(la.type) == is_fp4(lb.type) && lt_turbo_scales_ok(sa) && lt_turbo_scales_ok(sb))
++        lt_kind = 3;
++    }
++    if (lt_kind != 1 && lt_kind != 2) ea.load(base(A, la), span(la), la.type);
+     eb.load(base(B, lb), span(lb), lb.type);
+     // FAST_TF32, FAST_16F and FAST_16BF: a tensor-core kernel converts the FP32 inputs first (see gemm_input_rounding.hpp;
+     // the handle's math mode is not read here, as on the card).
+@@ -1507,12 +1566,86 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
+     // n or k, so what is held beside the device matrices' own bytes is a few MiB at any size.
+     const bool unit_sb = (sb.mode == kScaleScalar || sb.mode == kScalePerBatch) && (sb.values.empty() || sb.values[0] == 1.0);
+     const bool unit_sa = (sa.mode == kScaleScalar || sa.mode == kScalePerBatch) && (sa.values.empty() || sa.values[0] == 1.0);
+-    const bool fast = unit_sb && m > 0 && n > 0 && k > 0;
++    const bool fast = (unit_sb || lt_kind == 3) && m > 0 && n > 0 && k > 0;
+     // A stored matrix's element (r, c) is at r + c*ld, or at r*ld + c in a row-major layout, which reads as the
+     // transposed operand of the column-major form host_gemm.hpp takes.
+     const bool gta = ta != (la.order == CUBLASLT_ORDER_ROW), gtb = tb != (lb.order == CUBLASLT_ORDER_ROW);
+     // Fills strip with the sums of columns [j0, j0 + w) of op(A) * op(B), column-major with leading dimension m.
++    // The turbo sums of columns [j0, j0 + w) into strip; false (nothing usable written) when a device copy fails.
++    auto lt_turbo_sums = [&](int64_t j0, int64_t w) {
++      namespace tg = vgpu::turbo_gemm16;
++      const auto& caps = vgpu::simd::turbo::detect();
++      const size_t sk = (size_t)k, sm = (size_t)m, sw = (size_t)w;
++      const unsigned threads =
++          w >= 4 ? vgpu::hostpar::plan((uint64_t)sm * sk * sw, std::numeric_limits<int64_t>::max(), 1u << 25) : 1u;
++      const auto pfor = [](unsigned nt, int64_t items, const auto& fn) { vgpu::hostpar::parallel_for(nt, items, fn); };
++      if (lt_kind == 3) {
++        const LtTurboTables& T = lt_turbo_tables();
++        const bool fp4 = is_fp4(la.type);
++        const float* const stab = sa.mode == kScaleVec16UE4M3 ? T.ue4m3 : T.ue8m0;
++        const float* const atab = fp4 ? T.fp4 : la.type == CUDA_R_8F_E4M3 ? T.e4m3 : T.e5m2;
++        const float* const btab = fp4 ? T.fp4 : lb.type == CUDA_R_8F_E4M3 ? T.e4m3 : T.e5m2;
++        // A UE4M3 code keeps its low seven bits (from_ue4m3); the table is indexed by the byte and holds the same value for both.
++        auto row = [&](const Elems& e, const Scales& s, const float* tab, size_t first, size_t outer, float* dst) {
++          const auto scale = [&](int64_t b) { return stab[tiled_code(s, outer, (size_t)b)]; };
++          if (fp4) tg::dequant_fp4(e.raw.data(), first, k, s.block, tab, scale, dst, caps);
++          else tg::dequant_fp8(e.raw.data() + first, k, s.block, tab, scale, dst);
++        };
++        std::vector<float> bf(sw * sk);
++        for (size_t j = 0; j < sw; ++j) row(eb, sb, btab, ((size_t)j0 + j) * (size_t)lb.ld, (size_t)j0 + j, bf.data() + j * sk);
++        return tg::gemm_tn_f32d(m, w, k, bf.data(),
++                                [&](float* dst, int64_t r0, int64_t nr) {
++                                  for (int64_t r = 0; r < nr; ++r) row(ea, sa, atab, (size_t)(r0 + r) * (size_t)la.ld, (size_t)(r0 + r), dst + (size_t)r * sk);
++                                },
++                                strip.data(), m, caps, threads, pfor);
++      }
++      const tg::Fmt fmt = la.type == CUDA_R_16F ? tg::Fmt::F16 : tg::Fmt::Bf16;
++      // op(B)'s columns j0 .. j0 + w - 1 as contiguous runs of k elements: in place when B is stored that way.
++      const uint16_t* bcols = nullptr;
++      std::vector<uint16_t> bn;
++      if (!lt_gtb && (int64_t)lb.ld == k) {
++        bcols = reinterpret_cast<const uint16_t*>(eb.raw.data()) + (size_t)j0 * sk;
++      } else {
++        bn.resize(sw * sk);
++        const uint16_t* const b16 = reinterpret_cast<const uint16_t*>(eb.raw.data());
++        for (size_t j = 0; j < sw; ++j)
++          for (size_t p = 0; p < sk; ++p)
++            bn[j * sk + p] = b16[lt_gtb ? ((size_t)j0 + j) + p * (size_t)lb.ld : p + ((size_t)j0 + j) * (size_t)lb.ld];
++        bcols = bn.data();
++      }
++      const uint16_t* const a16 = reinterpret_cast<const uint16_t*>(base(A, la));
++      const auto copy = [&](uint16_t* dst, int64_t first, int64_t lines, size_t len) {
++        if ((size_t)la.ld == len)
++          return cudaMemcpy(dst, a16 + (size_t)first * len, (size_t)lines * len * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
++        for (int64_t r = 0; r < lines; ++r)
++          if (cudaMemcpy(dst + (size_t)r * len, a16 + (size_t)(first + r) * (size_t)la.ld, len * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
++        return true;
++      };
++      std::vector<float> facc(sm * sw);
++      const bool ok = lt_kind == 1
++                          ? tg::gemm_tn(fmt, m, w, k, bcols, [&](uint16_t* d, int64_t r0, int64_t nr) { return copy(d, r0, nr, sk); }, facc.data(), m, caps, threads, pfor)
++                          : tg::gemm_nn(fmt, m, w, k, bcols, [&](uint16_t* d, int64_t p0, int64_t np) { return copy(d, p0, np, sm); }, facc.data(), m, caps, threads, pfor);
++      if (!ok) return false;
++      for (size_t i = 0; i < facc.size(); ++i) strip[i] = (double)facc[i];
++      return true;
++    };
+     auto strip_sums = [&](int64_t j0, int64_t w) {
++      if (lt_kind) {
++        if (lt_turbo_sums(j0, w)) return;
++        // The exact path from here on: it needs the whole operator (kinds 1 and 2 did not load it), and for a block-scaled B its own loop.
++        if (ea.raw.empty()) ea.load(base(A, la), span(la), la.type);
++        if (lt_kind == 3) {
++          for (int64_t jj = 0; jj < w; ++jj)
++            for (int64_t i = 0; i < m; ++i) {
++              double acc = 0.0;
++              for (int64_t p = 0; p < k; ++p)
++                acc += ea.get(ta ? at(la, p, i) : at(la, i, p)) * sa.at((size_t)i, (size_t)p) *
++                       eb.get(tb ? at(lb, j0 + jj, p) : at(lb, p, j0 + jj)) * sb.at((size_t)(j0 + jj), (size_t)p);
++              strip[(size_t)(i + jj * m)] = acc;
++            }
++          return;
++        }
++      }
+       double* const out = strip.data();
+       const int64_t boff = gtb ? j0 : j0 * (int64_t)lb.ld;
+       with_loaders(ea, unit_sa ? nullptr : &sa, eb, [&](const auto& LA, const auto& LB) {

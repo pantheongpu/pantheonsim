@@ -1,0 +1,149 @@
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index affbefd..8081f47 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -63,6 +63,8 @@
+ #include "host_gemm.hpp"
+ #include "host_parallel.hpp"
+ #include "vgpu/exec/tc_fp8.hpp"
++#include "vgpu/simd/turbo.hpp"
++#include "vgpu/simd/turbo_sdpa.hpp"
+ #include "vgpu/runtime/capture.hpp"
+ #include "vgpu/telemetry.hpp"
+ 
+@@ -2858,6 +2860,26 @@ bool swa_enabled() {
+   return on;
+ }
+ 
++// Enterprise patch 0026 (docs/ergo-gattn.md): whether the single-precision attention path (Runner::try_gattn) is on. Only with CPU turbo
++// (`vgpu-enterprise --mode turbo`; VGPU_TURBO_CPU=0 turns it off with the rest of CPU turbo); VGPU_TURBO_GATTN=0 is a debugging opt-out, which
++// scripts/ergo-swa/same_bits.sh uses to hold patch 0022 to the exact path's bits.
++bool gattn_enabled() {
++  static const bool on = [] {
++    const char* o = std::getenv("VGPU_TURBO_GATTN");
++    return vgpu::simd::turbo::cpu_turbo_enabled() && !(o && std::strcmp(o, "0") == 0);
++  }();
++  return on;
++}
++// The smallest operation the path takes, in scores (batch x query heads x query rows x keys kept). Under it the exact path (or patch 0022's windowed
++// form of it) costs a few milliseconds and keeps the exact bits: an Ergo local layer's decode step (64 heads x 512 keys) stays there.
++int64_t gattn_min_scores() {
++  static const int64_t n = [] {
++    const char* o = std::getenv("VGPU_TURBO_GATTN_MIN");
++    return o && *o ? static_cast<int64_t>(std::atoll(o)) : int64_t{1} << 16;
++  }();
++  return n;
++}
++
+ // The keys an attention operation's masks keep: keys [c0, c1) are the only ones any query row keeps, and row i keeps keys lo[i] to hi[i] (lo > hi: none).
+ struct SdpaWindow {
+   int64_t c0 = 0, c1 = 0;
+@@ -2995,8 +3017,10 @@ struct Runner {
+   // it would only be masked to minus infinity, which the softmax turns into a probability of exactly 0, and a zero term adds no bit to either sum
+   // (docs/turbo-cpu.md, "same bits"). Anything else (a bias, padding, a sink, dropout, paged or ragged keys, a mask that is not -inf) returns false
+   // and the operation runs as before. Each row's range is computed in closed form and checked against the mask's own predicate at its edges.
+-  bool plan_sdpa_window(const Op& op, SdpaWindow* w) {
+-    if (!swa_enabled() || op.kind != Kind::SdpaFwd || !op.sub || op.sub->empty() || op.dropout != 0.0) return false;
++  // (Patch 0026: with `rows_ok`, the row ranges are also computed when the windowed path is off or the band is the whole context; *rows_ok says that
++  // w->lo, w->hi, w->c0 and w->c1 are the masks' own. The return value is still whether patch 0022's windowed path applies.)
++  bool plan_sdpa_window(const Op& op, SdpaWindow* w, bool* rows_ok = nullptr) {
++    if (!(swa_enabled() || rows_ok) || op.kind != Kind::SdpaFwd || !op.sub || op.sub->empty() || op.dropout != 0.0) return false;
+     for (int r : {kSeqQ, kSeqKV, kCuQ, kCuKV, kPageK, kPageV, kSink, kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
+       if (op.role[r] >= 0) return false;
+     if (op.role[kQ] < 0 || op.role[kK] < 0 || op.role[kV] < 0) return false;
+@@ -3079,7 +3103,86 @@ struct Runner {
+         w->c0 = std::min(w->c0, w->lo[static_cast<size_t>(i)]);
+         w->c1 = std::max(w->c1, w->hi[static_cast<size_t>(i)] + 1);
+       }
+-    return w->c1 > w->c0 && w->c1 - w->c0 < Skv;
++    if (rows_ok) *rows_ok = true;
++    return swa_enabled() && w->c1 > w->c0 && w->c1 - w->c0 < Skv;
++  }
++
++  // Turbo (enterprise patch 0026, docs/ergo-gattn.md): a forward attention operation over half or bfloat16 Q, K and V, large enough to matter, runs
++  // in vgpu::turbo_sdpa (single-precision 16-lane products over blocks of 256 keys, K and V streamed off the device and never held as doubles, the
++  // host's threads). Taken when the operation is plain attention (no padding or sequence lengths, pages, sink, dropout, FP8, ragged or strided K/V)
++  // and its score subgraph is absent or nothing but minus-infinity band masks (plan_sdpa_window's row ranges: causal, sliding window). Returns
++  // false with nothing written when it does not apply, a copy fails or an operand is not finite: run_op then goes on as before. Results can
++  // differ from the exact path in the last bit of an output element; they do not depend on the thread count or the instruction set.
++  bool try_gattn(const Op& op, cudnnStatus_t* status) {
++    namespace ts = vgpu::turbo_sdpa;
++    if (op.kind != Kind::SdpaFwd || !gattn_enabled() || op.dropout != 0.0) return false;
++    for (int r : {kSeqQ, kSeqKV, kCuQ, kCuKV, kPageK, kPageV, kSink, kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
++      if (op.role[r] >= 0) return false;
++    if (op.role[kRngDump] > 0 || op.role[kAmaxS] > 0 || op.role[kAmaxO] > 0) return false;
++    if (op.role[kQ] < 0 || op.role[kK] < 0 || op.role[kV] < 0) return false;
++    const GTensor &tq = op.in[op.role[kQ]], &tk = op.in[op.role[kK]], &tv = op.in[op.role[kV]];
++    const cudnnDataType_t io = tq.l.type;
++    if ((io != CUDNN_DATA_HALF && io != CUDNN_DATA_BFLOAT16) || tk.l.type != io || tv.l.type != io || tq.l.rank != 4) return false;
++    for (const GTensor* t : {&tk, &tv})
++      if (t->ragged || t->vdim >= 0 || t->by_value || t->l.rank != 4 || t->l.strides[0] < 0 || t->l.strides[1] < 0 || t->l.strides[2] != t->l.dims[3] ||
++          t->l.strides[3] != 1 || !ptr_of(t->uid))
++        return false;
++    ts::Shape s;
++    s.fmt = io == CUDNN_DATA_HALF ? ts::Fmt::F16 : ts::Fmt::Bf16;
++    s.B = tq.l.dims[0], s.Hq = tq.l.dims[1], s.Sq = tq.l.dims[2], s.D = tq.l.dims[3];
++    s.Hk = tk.l.dims[1], s.Hv = tv.l.dims[1], s.Skv = tk.l.dims[2], s.Dv = tv.l.dims[3];
++    if (s.B < 1 || s.Hq < 1 || s.Sq < 1 || s.D < 1 || s.Dv < 1 || s.Hk < 1 || s.Hv < 1 || s.Skv < 1 || tk.l.dims[0] != s.B || tv.l.dims[0] != s.B ||
++        tk.l.dims[3] != s.D || tv.l.dims[2] != s.Skv || s.Hq % s.Hk || s.Hq % s.Hv ||
++        op.out.l.count() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.Dv))
++      return false;
++    SdpaWindow w;
++    s.c0 = 0, s.c1 = s.Skv;
++    if (op.sub && !op.sub->empty()) {
++      bool rows_ok = false;
++      plan_sdpa_window(op, &w, &rows_ok);
++      if (!rows_ok || w.c1 <= w.c0) return false;
++      s.c0 = w.c0, s.c1 = w.c1, s.lo = w.lo.data(), s.hi = w.hi.data();
++    }
++    if (s.B * s.Hq * s.Sq * (s.c1 - s.c0) < gattn_min_scores()) return false;
++    if (!ts::pick(s.fmt, vgpu::simd::turbo::detect())) return false;
++    const std::vector<double>* qv = nullptr;
++    if (input(tq, &qv) != CUDNN_STATUS_SUCCESS || !qv || qv->size() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.D)) return false;
++    if (op.role[kScale] >= 0) {
++      const std::vector<double>* sv = nullptr;
++      if (input(op.in[op.role[kScale]], &sv) != CUDNN_STATUS_SUCCESS || !sv || sv->empty()) return false;
++      s.scale = (*sv)[0];
++    }
++    const std::vector<float> qf(qv->begin(), qv->end());   // exact: the values are the I/O type's
++    s.width = vgpu::hostpar::thread_cap();
++    auto copier = [&](const GTensor& t) {
++      const uint8_t* base = static_cast<const uint8_t*>(ptr_of(t.uid));
++      const vc::Layout& l = t.l;
++      return [base, &l](uint16_t* dst, int64_t b, int64_t h, int64_t key0, int64_t n) {
++        const uint8_t* from = base + static_cast<size_t>(b * l.strides[0] + h * l.strides[1] + key0 * l.strides[2]) * 2;
++        return cudaMemcpy(dst, from, static_cast<size_t>(n * l.dims[3]) * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
++      };
++    };
++    auto par = [](int64_t items, uint64_t work, const std::function<void(int64_t)>& f) {
++      vgpu::hostpar::parallel_for(vgpu::hostpar::plan(work, items), items, f);
++    };
++    ts::Result res;
++    if (!ts::attention(s, qf.data(), copier(tk), copier(tv), par, &res, vgpu::simd::turbo::detect())) return false;
++    if (std::getenv("VGPU_TURBO_GATTN_TRACE"))   // for tests (scripts/ergo-swa/gattn_check.sh): the path says that it ran
++      std::fprintf(stderr, "[gattn] attention on %s: %lld query rows, keys %lld to %lld of %lld\n", res.target, static_cast<long long>(s.B * s.Hq * s.Sq),
++                   static_cast<long long>(s.c0), static_cast<long long>(s.c1), static_cast<long long>(s.Skv));
++    // The outputs, as run_op stores them: every output after the first, then the first.
++    std::vector<std::vector<double>> outs(1 + op.more.size());
++    if (op.role[kStats] > 0) outs[static_cast<size_t>(op.role[kStats])] = std::move(res.stats);
++    if (op.role[kMax] > 0) outs[static_cast<size_t>(op.role[kMax])] = std::move(res.max);
++    if (op.role[kSumExp] > 0) outs[static_cast<size_t>(op.role[kSumExp])] = std::move(res.sum);
++    *status = CUDNN_STATUS_SUCCESS;
++    for (size_t k = 0; k < op.more.size(); ++k) {
++      if (outs[k + 1].empty()) continue;
++      *status = store(op.more[k], std::move(outs[k + 1]), 1.0, 0.0);
++      if (*status != CUDNN_STATUS_SUCCESS) return true;
++    }
++    *status = store(op.out, std::move(res.out), 1.0, 0.0);
++    return true;
+   }
+ 
+   // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
+@@ -3487,6 +3590,7 @@ cudnnStatus_t Runner::run_moe(const Op& op, const std::vector<const std::vector<
+ 
+ cudnnStatus_t Runner::run_op(const Op& op) {
+   if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
++  if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_gattn(op, &fast)) return fast;  // turbo, patch 0026: large 16-bit attention in single precision
+   std::vector<const std::vector<double>*> in(op.in.size());
+   SdpaWindow window;  // turbo: an attention whose masks keep a band of the keys reads only that band of K and V (plan_sdpa_window)
+   const bool windowed = plan_sdpa_window(op, &window);

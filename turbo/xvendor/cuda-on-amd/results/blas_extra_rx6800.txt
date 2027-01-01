@@ -1,0 +1,127 @@
+scopy n=13 inc 2,3                           CUBLAS_STATUS_SUCCESS            5f20f9c783e2b9c3
+sswap n=13 inc 2,3 (y)                       CUBLAS_STATUS_SUCCESS            5f20f9c783e2b9c3
+sswap (x)                                    CUBLAS_STATUS_SUCCESS            a2228710d4e03e7a
+srot c=0 s=1 (x)                             CUBLAS_STATUS_SUCCESS            c4f7b8a58ac25153
+srot (y)                                     CUBLAS_STATUS_SUCCESS            8d3cb06b568f386a
+isamin n=40                                  CUBLAS_STATUS_SUCCESS            1
+sasum n=40                                   CUBLAS_STATUS_SUCCESS            54
+daxpy n=8                                    CUBLAS_STATUS_SUCCESS            0f2aeb1168907a4e
+ssymv L                                      CUBLAS_STATUS_SUCCESS            4f2fc9ad57c72d1a
+ssyr L                                       CUBLAS_STATUS_SUCCESS            535851d100b8fd9a
+ssyr2 L                                      CUBLAS_STATUS_SUCCESS            72eaeaa9016342e2
+strmv L N nonunit                            CUBLAS_STATUS_SUCCESS            22dce353aeba314a
+strsv L N nonunit                            CUBLAS_STATUS_SUCCESS            8064822eaf35bbed
+strmv L N unit                               CUBLAS_STATUS_SUCCESS            b080a005c37889a3
+strsv L N unit                               CUBLAS_STATUS_SUCCESS            b2ceea22b2090daa
+strmv L T nonunit                            CUBLAS_STATUS_SUCCESS            adfe8277f120fa63
+strsv L T nonunit                            CUBLAS_STATUS_SUCCESS            24646d565ea8a04a
+strmv L T unit                               CUBLAS_STATUS_SUCCESS            44a0d7541536065a
+strsv L T unit                               CUBLAS_STATUS_SUCCESS            c5bff5d063b3b863
+strmv L C nonunit                            CUBLAS_STATUS_SUCCESS            b2a438f6cf0eab2a
+strsv L C nonunit                            CUBLAS_STATUS_SUCCESS            462017b938f941e3
+strmv L C unit                               CUBLAS_STATUS_SUCCESS            d8f022e02ca6df7a
+strsv L C unit                               CUBLAS_STATUS_SUCCESS            fcf15f408ffc8963
+ssymv U                                      CUBLAS_STATUS_SUCCESS            20799737fbade335
+ssyr U                                       CUBLAS_STATUS_SUCCESS            7e1bbccedc2665e0
+ssyr2 U                                      CUBLAS_STATUS_SUCCESS            ccceeaeb73dbec59
+strmv U N nonunit                            CUBLAS_STATUS_SUCCESS            9fe33aa06502c5aa
+strsv U N nonunit                            CUBLAS_STATUS_SUCCESS            3500f88403300c2a
+strmv U N unit                               CUBLAS_STATUS_SUCCESS            703c88b924be5e53
+strsv U N unit                               CUBLAS_STATUS_SUCCESS            833985e08a713d63
+strmv U T nonunit                            CUBLAS_STATUS_SUCCESS            cc99bb0996d1fa3a
+strsv U T nonunit                            CUBLAS_STATUS_SUCCESS            998391bd3363d013
+strmv U T unit                               CUBLAS_STATUS_SUCCESS            a7e80186a5c05c7d
+strsv U T unit                               CUBLAS_STATUS_SUCCESS            20add236a28ba63a
+strmv U C nonunit                            CUBLAS_STATUS_SUCCESS            e9e395c8828d57fa
+strsv U C nonunit                            CUBLAS_STATUS_SUCCESS            b35719918fca4c63
+strmv U C unit                               CUBLAS_STATUS_SUCCESS            9966d64a52f3e213
+strsv U C unit                               CUBLAS_STATUS_SUCCESS            bc6cce66a90433ca
+sger 9x9                                     CUBLAS_STATUS_SUCCESS            2e3c03c93d2e56ed
+sgbmv N kl=2 ku=1                            CUBLAS_STATUS_SUCCESS            0e8cbb9ff7dcc8ed
+sgbmv T kl=2 ku=1                            CUBLAS_STATUS_SUCCESS            d9055933a4fa4a66
+ssymm L L                                    CUBLAS_STATUS_SUCCESS            f3b0dc0ecd7507c3
+strmm L L N nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            888b9ca8caffe883
+strsm L L N nonunit                          CUBLAS_STATUS_SUCCESS            cbdbe6762165b0dd
+strmm L L N unit (out-of-place)              CUBLAS_STATUS_SUCCESS            34c3cf28ba7f425d
+strsm L L N unit                             CUBLAS_STATUS_SUCCESS            c391e09c3ea990ca
+strmm L L T nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            610ee167b771c46a
+strsm L L T nonunit                          CUBLAS_STATUS_SUCCESS            98700c679a65f3ba
+strmm L L T unit (out-of-place)              CUBLAS_STATUS_SUCCESS            901e84ab60f11eea
+strsm L L T unit                             CUBLAS_STATUS_SUCCESS            a694e7387db984ad
+strmm L L C nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            6472da647d29b060
+strsm L L C nonunit                          CUBLAS_STATUS_SUCCESS            e8d660b1e0261e6a
+strmm L L C unit (out-of-place)              CUBLAS_STATUS_SUCCESS            182cdf683f6ec2cd
+strsm L L C unit                             CUBLAS_STATUS_SUCCESS            06734f2b4272136d
+ssymm L U                                    CUBLAS_STATUS_SUCCESS            556d3e3014bae963
+strmm L U N nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            c0ebf6e9ec8efbfd
+strsm L U N nonunit                          CUBLAS_STATUS_SUCCESS            9f90c22b087e5283
+strmm L U N unit (out-of-place)              CUBLAS_STATUS_SUCCESS            7a5a676c82243fbd
+strsm L U N unit                             CUBLAS_STATUS_SUCCESS            d82eef4b9da0c3cd
+strmm L U T nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            e096bfeafef6ecb3
+strsm L U T nonunit                          CUBLAS_STATUS_SUCCESS            20bc0e8aac87a86a
+strmm L U T unit (out-of-place)              CUBLAS_STATUS_SUCCESS            188e3cd459afe530
+strsm L U T unit                             CUBLAS_STATUS_SUCCESS            e65d71d18c945963
+strmm L U C nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            4f96425e4d7cfd70
+strsm L U C nonunit                          CUBLAS_STATUS_SUCCESS            551bfec988e87353
+strmm L U C unit (out-of-place)              CUBLAS_STATUS_SUCCESS            05176b5a9397b2e3
+strsm L U C unit                             CUBLAS_STATUS_SUCCESS            fa4ac7c401937b6a
+ssymm R L                                    CUBLAS_STATUS_SUCCESS            de8cb34b78fab2a5
+strmm R L N nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            8dc2d500a375c963
+strsm R L N nonunit                          CUBLAS_STATUS_SUCCESS            526bfc16a5c602ba
+strmm R L N unit (out-of-place)              CUBLAS_STATUS_SUCCESS            5ae9dbf1bc67f36a
+strsm R L N unit                             CUBLAS_STATUS_SUCCESS            e30fa13ab86576bd
+strmm R L T nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            f8309c181c61aca0
+strsm R L T nonunit                          CUBLAS_STATUS_SUCCESS            bbbe1f7ed3a0f473
+strmm R L T unit (out-of-place)              CUBLAS_STATUS_SUCCESS            d719e9f16216d2ad
+strsm R L T unit                             CUBLAS_STATUS_SUCCESS            cecf4a2c1b1e9053
+strmm R L C nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            9ddf8b816cd84fb3
+strsm R L C nonunit                          CUBLAS_STATUS_SUCCESS            3007a5ad76782b23
+strmm R L C unit (out-of-place)              CUBLAS_STATUS_SUCCESS            bd903343eff4807d
+strsm R L C unit                             CUBLAS_STATUS_SUCCESS            452544156232af83
+ssymm R U                                    CUBLAS_STATUS_SUCCESS            15d9bf6323b66532
+strmm R U N nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            8353556d9bbce743
+strsm R U N nonunit                          CUBLAS_STATUS_SUCCESS            badd69fb6ad85cc3
+strmm R U N unit (out-of-place)              CUBLAS_STATUS_SUCCESS            f4c03fb3c9ef521d
+strsm R U N unit                             CUBLAS_STATUS_SUCCESS            3de7ea239335b2a3
+strmm R U T nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            835f40064a6de68a
+strsm R U T nonunit                          CUBLAS_STATUS_SUCCESS            9c0dd651359f2e9a
+strmm R U T unit (out-of-place)              CUBLAS_STATUS_SUCCESS            e52946b76548687d
+strsm R U T unit                             CUBLAS_STATUS_SUCCESS            37d66316b1b5d91a
+strmm R U C nonunit (out-of-place)           CUBLAS_STATUS_SUCCESS            4633d067484b594a
+strsm R U C nonunit                          CUBLAS_STATUS_SUCCESS            f2e232b9b06e8463
+strmm R U C unit (out-of-place)              CUBLAS_STATUS_SUCCESS            5b98b0146c00f203
+strsm R U C unit                             CUBLAS_STATUS_SUCCESS            fbdedd8b280a640a
+ssyrk L N                                    CUBLAS_STATUS_SUCCESS            4d2c7f01f846f35e
+ssyr2k L N                                   CUBLAS_STATUS_SUCCESS            3fed48b5d521fa4b
+dsyrk L N                                    CUBLAS_STATUS_SUCCESS            acac2342b4dfece4
+ssyrk L T                                    CUBLAS_STATUS_SUCCESS            4640744ea3031545
+ssyr2k L T                                   CUBLAS_STATUS_SUCCESS            d397061b7c9b7c09
+dsyrk L T                                    CUBLAS_STATUS_SUCCESS            5ea5a750a3f0719f
+ssyrk U N                                    CUBLAS_STATUS_SUCCESS            beaac6cfd835b661
+ssyr2k U N                                   CUBLAS_STATUS_SUCCESS            4799a88b151b68fd
+dsyrk U N                                    CUBLAS_STATUS_SUCCESS            b230ccac840963ac
+ssyrk U T                                    CUBLAS_STATUS_SUCCESS            548bbbdf5685c005
+ssyr2k U T                                   CUBLAS_STATUS_SUCCESS            8380f10f6b9bf79c
+dsyrk U T                                    CUBLAS_STATUS_SUCCESS            3098b6f50088da0f
+sgeam N N                                    CUBLAS_STATUS_SUCCESS            27649a797a86a8aa
+sgeam N T                                    CUBLAS_STATUS_SUCCESS            f28b982971f75543
+sgeam T N                                    CUBLAS_STATUS_SUCCESS            8885a1ded84b3ce3
+sgeam T T                                    CUBLAS_STATUS_SUCCESS            5979f2f2b6156113
+sdgmm L                                      CUBLAS_STATUS_SUCCESS            7ab6f8f1dc222e5a
+sdgmm R                                      CUBLAS_STATUS_SUCCESS            360ac8a56d43a8fa
+cgemm N N                                    CUBLAS_STATUS_SUCCESS            79bbc90810467912
+zgemm N N                                    CUBLAS_STATUS_SUCCESS            5a8e2d3f7d033243
+cgemm N C                                    CUBLAS_STATUS_SUCCESS            18de1d05e8565956
+zgemm N C                                    CUBLAS_STATUS_SUCCESS            b1eff94ee1db9d95
+cgemm T N                                    CUBLAS_STATUS_SUCCESS            308e4a3e0eb07bd4
+zgemm T N                                    CUBLAS_STATUS_SUCCESS            f77fffc41804702e
+cgemm T C                                    CUBLAS_STATUS_SUCCESS            fdd74b95a34ff802
+zgemm T C                                    CUBLAS_STATUS_SUCCESS            2d9ceb909a505ddc
+cgemm C N                                    CUBLAS_STATUS_SUCCESS            8120df8c633a5aff
+zgemm C N                                    CUBLAS_STATUS_SUCCESS            dcf19750c75f062c
+cgemm C C                                    CUBLAS_STATUS_SUCCESS            2199d3739207d607
+zgemm C C                                    CUBLAS_STATUS_SUCCESS            17d0a4879de26fa6
+sgemmStridedBatched T,T strides 40/50/35     CUBLAS_STATUS_SUCCESS            ebbd5f243cb212b8
+dgemmStridedBatched N,T                      CUBLAS_STATUS_SUCCESS            29ee7614062f7880
+sgemm device-pointer alpha/beta              CUBLAS_STATUS_SUCCESS            44b59c4809c488ad
+done

@@ -1,0 +1,115 @@
+// Hand-written PTX for the primitives whose full operand space CUDA's intrinsics do not reach:
+//  k_rawshfl : shfl.sync.{up,down,bfly,idx}.b32 d|p with arbitrary b and c (clamp, segmask, junk bits)
+//  k_rawvote : vote.sync.{all,any,uni,ballot} with per-lane (group) member masks and a negated predicate
+.version 8.0
+.target sm_80
+.address_size 64
+
+.visible .entry k_rawshfl(
+	.param .u64 k_rawshfl_param_0,
+	.param .u64 k_rawshfl_param_1,
+	.param .u32 k_rawshfl_param_2,
+	.param .u32 k_rawshfl_param_3
+)
+{
+	.reg .pred 	%p<8>;
+	.reg .b32 	%r<32>;
+	.reg .b64 	%rd<12>;
+
+	ld.param.u64 	%rd1, [k_rawshfl_param_0];
+	ld.param.u64 	%rd2, [k_rawshfl_param_1];
+	ld.param.u32 	%r1, [k_rawshfl_param_2];
+	cvta.to.global.u64 	%rd3, %rd1;
+	cvta.to.global.u64 	%rd4, %rd2;
+	mov.u32 	%r2, %tid.x;
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mad.lo.s32 	%r5, %r3, %r4, %r2;
+	mul.wide.u32 	%rd5, %r5, 4;
+	add.s64 	%rd6, %rd3, %rd5;
+	ld.global.u32 	%r6, [%rd6];
+	mul.wide.u32 	%rd7, %r1, 4;
+	add.s64 	%rd8, %rd6, %rd7;
+	ld.global.u32 	%r7, [%rd8];
+	add.s64 	%rd9, %rd8, %rd7;
+	ld.global.u32 	%r8, [%rd9];
+	mov.u32 	%r9, -1;
+	shfl.sync.up.b32 	%r10|%p1, %r6, %r7, %r8, %r9;
+	selp.b32 	%r11, 1, 0, %p1;
+	shfl.sync.down.b32 	%r12|%p2, %r6, %r7, %r8, %r9;
+	selp.b32 	%r13, 1, 0, %p2;
+	shfl.sync.bfly.b32 	%r14|%p3, %r6, %r7, %r8, %r9;
+	selp.b32 	%r15, 1, 0, %p3;
+	shfl.sync.idx.b32 	%r16|%p4, %r6, %r7, %r8, %r9;
+	selp.b32 	%r17, 1, 0, %p4;
+	mul.wide.u32 	%rd10, %r5, 32;
+	add.s64 	%rd11, %rd4, %rd10;
+	st.global.u32 	[%rd11], %r10;
+	st.global.u32 	[%rd11+4], %r11;
+	st.global.u32 	[%rd11+8], %r12;
+	st.global.u32 	[%rd11+12], %r13;
+	st.global.u32 	[%rd11+16], %r14;
+	st.global.u32 	[%rd11+20], %r15;
+	st.global.u32 	[%rd11+24], %r16;
+	st.global.u32 	[%rd11+28], %r17;
+	ret;
+}
+
+// group size g = arg (1,2,4,8,16,32); member mask of lane = g consecutive lanes holding it.
+// predicate p = ((in[i] >> 8) & 0xff) < 128 ; also the negated form is voted.
+.visible .entry k_rawvote(
+	.param .u64 k_rawvote_param_0,
+	.param .u64 k_rawvote_param_1,
+	.param .u32 k_rawvote_param_2,
+	.param .u32 k_rawvote_param_3
+)
+{
+	.reg .pred 	%p<12>;
+	.reg .b32 	%r<40>;
+	.reg .b64 	%rd<12>;
+
+	ld.param.u64 	%rd1, [k_rawvote_param_0];
+	ld.param.u64 	%rd2, [k_rawvote_param_1];
+	ld.param.u32 	%r1, [k_rawvote_param_3];
+	cvta.to.global.u64 	%rd3, %rd1;
+	cvta.to.global.u64 	%rd4, %rd2;
+	mov.u32 	%r2, %tid.x;
+	mov.u32 	%r3, %ctaid.x;
+	mov.u32 	%r4, %ntid.x;
+	mad.lo.s32 	%r5, %r3, %r4, %r2;
+	mul.wide.u32 	%rd5, %r5, 4;
+	add.s64 	%rd6, %rd3, %rd5;
+	ld.global.u32 	%r6, [%rd6];
+	shr.u32 	%r7, %r6, 8;
+	and.b32 	%r8, %r7, 255;
+	setp.lt.u32 	%p1, %r8, 128;
+	mov.u32 	%r9, %laneid;
+	// M = (0xffffffff >> (32 - g)) << (lane & ~(g-1))
+	sub.s32 	%r10, 32, %r1;
+	mov.u32 	%r11, -1;
+	shr.u32 	%r12, %r11, %r10;
+	sub.s32 	%r13, %r1, 1;
+	not.b32 	%r14, %r13;
+	and.b32 	%r15, %r9, %r14;
+	shl.b32 	%r16, %r12, %r15;
+	vote.sync.all.pred 	%p2, %p1, %r16;
+	vote.sync.any.pred 	%p3, %p1, %r16;
+	vote.sync.uni.pred 	%p4, %p1, %r16;
+	vote.sync.ballot.b32 	%r17, %p1, %r16;
+	vote.sync.all.pred 	%p5, !%p1, %r16;
+	selp.b32 	%r18, 1, 0, %p2;
+	selp.b32 	%r19, 2, 0, %p3;
+	selp.b32 	%r20, 4, 0, %p4;
+	selp.b32 	%r21, 8, 0, %p5;
+	or.b32 	%r22, %r18, %r19;
+	or.b32 	%r23, %r22, %r20;
+	or.b32 	%r24, %r23, %r21;
+	mul.wide.u32 	%rd7, %r5, 16;
+	add.s64 	%rd8, %rd4, %rd7;
+	st.global.u32 	[%rd8], %r24;
+	st.global.u32 	[%rd8+4], %r17;
+	st.global.u32 	[%rd8+8], %r16;
+	vote.sync.ballot.b32 	%r25, !%p1, -1;
+	st.global.u32 	[%rd8+12], %r25;
+	ret;
+}

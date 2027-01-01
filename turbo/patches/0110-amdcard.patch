@@ -1,0 +1,61 @@
+diff --git a/amd/src/hip_api.cpp b/amd/src/hip_api.cpp
+index fdb03a3..624b706 100644
+--- a/amd/src/hip_api.cpp
++++ b/amd/src/hip_api.cpp
+@@ -51,6 +51,8 @@
+ #include "vgpu/registry.hpp"
+ #include "vgpu/runtime/runtime.hpp"
+ #include "vgpu/telemetry.hpp"
++#include "vgpu/amdcard_r30.hpp"    // round 30 part L (patch 0110): a simulated HIP launch on a real AMD card (amdcard_r30.inc)
++#include "vgpu/host_gpu_tol.hpp"
+ #include "vgpu/hip_abi.hpp"
+ #include "vgpu/hip_profiler.hpp"
+ #include "hip_queue.hpp"
+@@ -219,10 +221,13 @@ class ApiCall {
+ 
+ // A module placed on a device gets its ids here, and a profiler is told of
+ // it and its kernels.
++namespace amdcard_r30 { void note_image(const Module& m, const void* image, size_t size); }   // (patch 0110, amdcard_r30.inc)
++
+ void report_loaded(Module& m, int device, const void* image, size_t image_size) {
+   m.code_object_id = g_next_code_object.fetch_add(1);
+   m.kernel_ids.clear();
+   for (size_t i = 0; i < m.object.kernels.size(); ++i) m.kernel_ids.push_back(g_next_kernel.fetch_add(1));
++  amdcard_r30::note_image(m, image, image_size);   // (VGPU_HOST_GPU_AMD=1 only: the card loads the bytes the simulator runs)
+   const auto* p = profiler();
+   if (!p || !p->code_object_loaded) return;
+   // Where ROCm's loader says a code object came from when it was handed one
+@@ -1082,6 +1087,8 @@ void note_dispatch_stats(const Kernel& kernel, int ordinal, const vgpu::amd::Dis
+ // Runs one kernel on one device: the arguments go into device memory as its
+ // kernarg segment, and the dispatch runs to completion before this returns.
+ // On a stream's thread, without s.mutex.
++#include "amdcard_r30.inc"
++
+ hipError_t run_launch(const LaunchJob& job) {
+   vgpu::runtime::Device& d = *job.device;
+   const Module& module = *job.module;
+@@ -1102,6 +1109,8 @@ hipError_t run_launch(const LaunchJob& job) {
+   if (trace)
+     std::fprintf(stderr, "VirtualGPU HIP: launch %s on device %d, grid %ux%ux%u of %ux%ux%u, %u bytes of LDS\n",
+                  kernel.name.c_str(), ordinal, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared);
++  // VGPU_HOST_GPU_AMD=1 (patch 0110): the card ran it, and the simulator's memory holds its result.
++  if (amdcard_r30::before(job)) return hipSuccess;
+   vgpu::MemoryManager& mem = d.memory();
+   uint64_t kernarg = 0;
+   const vgpu::amd::hipprof::Hooks* prof = profiler();
+@@ -1194,6 +1203,7 @@ hipError_t run_launch(const LaunchJob& job) {
+       start = vgpu::amd::hipprof::now_ns();
+     }
+     const vgpu::amd::DispatchStats stats = vgpu::amd::execute(dispatch, mem);
++    amdcard_r30::after(job);   // (patch 0110, VGPU_HOST_GPU_AMD_VERIFY=1: the card's result against this one)
+     note_dispatch_stats(kernel, ordinal, stats);
+     if (prof && prof->launched) {
+       prof->launched(launch, &stats, start, vgpu::amd::hipprof::now_ns(), token);
+@@ -2170,6 +2180,7 @@ hipError_t load_module(State& s, vgpu::runtime::Device* d, const void* image, Mo
+     m->device = s.current;
+     place(*m, d->memory());
+     report_loaded(*m, s.current, image, size);
++    amdcard_r30::note_image(*m, bytes, size);   // (patch 0110: the code object itself, where `image` was an offload bundle)
+     *out = m.get();
+     s.modules.push_back(std::move(m));
+   } catch (const std::exception& e) {

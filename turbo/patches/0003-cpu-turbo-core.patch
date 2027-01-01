@@ -1,0 +1,94 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0a6ad03..91638cf 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -309,6 +309,30 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+   set_source_files_properties(amd/src/gcn_exec.cpp PROPERTIES COMPILE_OPTIONS "-fno-fp-int-builtin-inexact;-falign-loops=32")
+ endif()
+ target_include_directories(vgpu PUBLIC include nvidia/include amd/include "${_gen_dir}")
++# CPU turbo (turbo/, docs/turbo-cpu.md): every src/simd/lanes_turbo*.cpp is in the library, so a new file needs no edit here. lanes_turbo.cpp
++# defines a no-op for each of the four hooks that has no lanes_turbo_<name>.cpp yet (a weak default would keep the real one out of this archive).
++# The bf16 file is written under AVX512-BF16 target pragmas: a compiler that rejects them builds the library without it (the no-op hook, null
++# conversion entry points), and its test and error cases are left out.
++include(CheckCXXSourceCompiles)
++check_cxx_source_compiles("
++#pragma GCC target(\"avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512bf16\")
++#include <immintrin.h>
++__m256bh f(__m512 x, __m512 y, __m512bh a, __m512bh b) { (void)y; (void)_mm512_dpbf16_ps(y, a, b); return _mm512_cvtneps_pbh(x); }
++int main() { return 0; }" VGPU_TURBO_CC_AVX512BF16)
++file(GLOB _turbo_cpu_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/simd/lanes_turbo*.cpp")
++if(NOT VGPU_TURBO_CC_AVX512BF16)
++  list(FILTER _turbo_cpu_srcs EXCLUDE REGEX "lanes_turbo_bf16\\.cpp$")
++endif()
++target_sources(vgpu PRIVATE ${_turbo_cpu_srcs})
++foreach(_hook tensor half bf16 sfu)
++  if("${_hook}" STREQUAL "bf16" AND NOT VGPU_TURBO_CC_AVX512BF16)
++    continue()
++  endif()
++  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/simd/lanes_turbo_${_hook}.cpp")
++    string(TOUPPER ${_hook} _hook_u)
++    set_property(SOURCE src/simd/lanes_turbo.cpp APPEND PROPERTY COMPILE_DEFINITIONS VGPU_TURBO_HAVE_${_hook_u})
++  endif()
++endforeach()
+ target_link_libraries(vgpu PUBLIC ${CMAKE_DL_LIBS})
+ 
+ # With LTO on, every executable that links this archive re-optimises all of it
+@@ -1719,6 +1743,33 @@ endforeach()
+ # An empty VGPU_SIMD is no setting at all: the default table.
+ add_test(NAME test_simd_dispatch_simd_empty COMMAND test_simd_dispatch)
+ set_tests_properties(test_simd_dispatch_simd_empty PROPERTIES ENVIRONMENT "VGPU_SIMD=")
++# CPU turbo (turbo/, docs/turbo-cpu.md): one executable per tests/unit/test_turbo_*.cpp (the census test above is not one of them), each building its own
++# make_turbo table, and tools/turbo-error, which runs every case of tools/turbo-error/cases_*.cpp at every level this CPU has.
++file(GLOB _turbo_cpu_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_turbo_*.cpp")
++list(FILTER _turbo_cpu_tests EXCLUDE REGEX "test_turbo_census\\.cpp$")
++if(NOT VGPU_TURBO_CC_AVX512BF16)
++  list(FILTER _turbo_cpu_tests EXCLUDE REGEX "test_turbo_bf16\\.cpp$")
++endif()
++foreach(_f ${_turbo_cpu_tests})
++  get_filename_component(_n ${_f} NAME_WE)
++  vgpu_unit_test(${_n})
++endforeach()
++if(TARGET test_turbo_core)   # the infrastructure test: simple mode, turbo mode, and turbo with the level lowered to AVX2
++  add_test(NAME test_turbo_core_simple COMMAND test_turbo_core)
++  set_tests_properties(test_turbo_core_simple PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=simple")
++  add_test(NAME test_turbo_core_on COMMAND test_turbo_core)
++  set_tests_properties(test_turbo_core_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++  add_test(NAME test_turbo_core_on_avx2 COMMAND test_turbo_core)
++  set_tests_properties(test_turbo_core_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
++endif()
++file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
++if(NOT VGPU_TURBO_CC_AVX512BF16)
++  list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
++endif()
++add_executable(turbo_error tools/turbo-error/main.cpp tools/turbo-error/metrics.cpp tools/turbo-error/gen.cpp ${_turbo_error_cases})
++target_link_libraries(turbo_error PRIVATE vgpu)
++add_test(NAME turbo_error_selftest COMMAND turbo_error --self-test)
++add_test(NAME turbo_error COMMAND turbo_error --force-level all)
+ # The binary64 lane kernel of the AVX-512 table (dop_m, src/simd/lanes512.inc) against the AVX2 table's, bit for bit, on a host that runs both; on
+ # any other host the executable prints "SKIP: ..." and the test is reported as skipped, not as passed.
+ vgpu_unit_test(test_lanes512)
+diff --git a/src/simd/simd.cpp b/src/simd/simd.cpp
+index f77bf67..a27c60e 100644
+--- a/src/simd/simd.cpp
++++ b/src/simd/simd.cpp
+@@ -17,6 +17,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ #include <vector>
+ 
+ #include "vgpu/simd/fp16.hpp"
++#include "vgpu/simd/turbo.hpp"
+ 
+ #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
+ #include <immintrin.h>
+@@ -608,8 +609,10 @@ int resolve_f16c() {
+ extern const Kernels kAvx2Lazy, kAvx512Lazy;
+ // The checked table the engines get at the level in use, and the lazy one they start on.
+ const Kernels& avx512_final();
+-const Kernels& final_table() { return use_avx512() ? avx512_final() : avx2_final(); }
+-const Kernels& lazy_table() { return use_avx512() ? kAvx512Lazy : kAvx2Lazy; }
++// CPU turbo (turbo/files/include/vgpu/simd/turbo.hpp): the same table with the host's own instructions in it under `--mode turbo` (VGPU_ENTERPRISE_MODE=turbo).
++// The result-cache key holds every VGPU_ variable not ignored (runtime/memo.cpp), so a turbo entry is never served to an exact run.
++const Kernels& final_table() { return turbo::table_for(use_avx512() ? avx512_final() : avx2_final()); }
++const Kernels& lazy_table() { return turbo::table_for(use_avx512() ? kAvx512Lazy : kAvx2Lazy); }
+ void publish(const Kernels* from) {
+   const Kernels* expect = from;
+   detail::g_kernels.compare_exchange_strong(expect, &final_table(), std::memory_order_acq_rel);

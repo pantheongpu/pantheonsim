@@ -1,0 +1,161 @@
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 8943bc1..8c5f469 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -55,6 +55,7 @@
+ #include <vector>
+ 
+ #include "platform.hpp"
++#include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "enum_value.hpp"
+ #include "func_attrs.hpp"
+@@ -1374,6 +1375,10 @@ VGPU_EXPORT void** __cudaRegisterFatBinary(void* fatCubin) {
+     rm->fatbin = fatCubin;
+     RegisteredModule* raw = rm.get();
+     s.modules.push_back(std::move(rm));
++    if (vgpu::hostgpu::r28load_wants(fatCubin)) {   // (round 28 part R: the program gave the card this fatbin's PTX last time; its text is prepared ahead)
++      raw->card_looked = true;
++      vgpu::hostgpu::r28load_ahead(raw->card = vgpu::cuda::card_source_from_registered_fatbin(fatCubin));
++    }
+     if (trace()) {
+       // What the wrapper says it is (magic, version; version 2 carries the relocatable fatbins of a -rdc build), so a
+       // trace shows which registration belongs to which binary.
+@@ -1404,7 +1409,7 @@ VGPU_EXPORT void __cudaRegisterFatBinaryEnd(void** fatCubinHandle) {
+   std::fprintf(stderr, "[vgpu][trace] __cudaRegisterFatBinaryEnd: %p holds %zu registered kernel stubs\n",
+                (void*)fatCubinHandle, kernels);
+ }
+-VGPU_EXPORT void __cudaUnregisterFatBinary(void**) {}
++VGPU_EXPORT void __cudaUnregisterFatBinary(void**) { vgpu::hostgpu::r28load_drain(); }   // (round 28 part R: no worker is left reading the fatbin)
+ // nvcc's host code calls this before its first use of a __managed__ variable
+ // (through __nv_init_managed_rt): the module has to be loaded for the variable
+ // to have its one address, which the host pointer is then set to.
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index f8a7c24..43058ad 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1167,6 +1167,46 @@ run all_off small VGPU_HOST_GPU=turbo "${pol[@]}" || { echo "FAIL: the turbo sma
+ grep -Eq '^host_gpu: 0 launches ran on the card, [0-9]+ in the simulator \([0-9]+ kernels not admitted by turbo mode, [1-9][0-9]* too small,' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: the policy's keep is not counted as too small: $(grep -m1 'launches ran' "$work/all_off.err")"; fails=1; }
+ grep -q '^host_gpu_split: all=0 card=0 ' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: $(grep -m1 '^host_gpu_split' "$work/all_off.err")"; fails=1; }
+ diff -q "$work/off_small.out" "$work/all_off.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ALL=0 changes the output of small"; fails=1; }
++# 74. (round 28 part R, patch 0074, docs/load-r28.md) the card's PTX text prepared ahead, on the PTX-only build of host_gpu_fit.cu (fit75p): with
++#     VGPU_HOST_GPU_LOAD=1 a run leaves a record of the fatbins the card was given as PTX; the next run prepares their text on a worker when they are
++#     registered and the launching thread takes it; a foreign record is ignored; the driver gets the same calls and the output is unchanged.
++if [[ -x "$work/fit75p" ]]; then
++  ld=(STUB_SM=86 VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LOG=1 STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE=card VGPU_HOST_GPU_ROUTE_DIR="$work/ld")
++  loadline() { sed -n "s/^host_gpu_load:.* $2=\([0-9a-z.-]*\).*/\1/p" "$work/$1.err" | tail -1; }
++  rm -rf "$work/ld"; mkdir -p "$work/ld"
++  # (a) the switch off: no line, no record
++  PROG=fit75p run load_off tiny "${ld[@]}" || { echo "FAIL: the PTX run with VGPU_HOST_GPU_LOAD unset failed"; tail -5 "$work/load_off.err"; fails=1; }
++  ! grep -q '^host_gpu_load:' "$work/load_off.err" || { echo "FAIL: host_gpu_load printed with the switch off"; fails=1; }
++  ! ls "$work"/ld/load-*.r28 > /dev/null 2>&1 || { echo "FAIL: a load record was written with the switch off"; fails=1; }
++  grep -q '^cuLaunchKernel$' "$work/load_off.log" || { echo "FAIL: step 74 needs a PTX run that reaches the card: $(calls load_off)"; fails=1; }
++  # (b) the first run with the switch: nothing to prepare, the calls made by the launching thread, a record of one module left
++  PROG=fit75p run load_1 tiny "${ld[@]}" VGPU_HOST_GPU_LOAD=1 || { echo "FAIL: the first VGPU_HOST_GPU_LOAD run failed"; tail -5 "$work/load_1.err"; fails=1; }
++  [[ "$(loadline load_1 record)" == 0 && "$(loadline load_1 ahead)" == 0 && "$(loadline load_1 ptxscans)" == 1 && "$(loadline load_1 ptxscans_ahead)" == 0 ]] || { echo "FAIL: first load run: $(grep '^host_gpu_load' "$work/load_1.err")"; fails=1; }
++  [[ "$(head -1 "$work"/ld/load-*.r28 2>/dev/null)" == "r28load 1" && "$(grep -c '^m ' "$work"/ld/load-*.r28)" == 1 ]] || { echo "FAIL: the load record: $(cat "$work"/ld/load-*.r28 2>&1 | head -5)"; fails=1; }
++  ! grep -q "$work\|fit75p\|tiny" "$work"/ld/load-*.r28 || { echo "FAIL: the load record names the program"; fails=1; }
++  # (c) the second run: the module is prepared when it is registered (VGPU_HOST_GPU_LOAD_WAIT=1: before anything else runs) and every call takes
++  #     the worker's result; the driver sees the calls of the run without the switch, and the output is the same
++  PROG=fit75p run load_2 tiny "${ld[@]}" VGPU_HOST_GPU_LOAD=1 VGPU_HOST_GPU_LOAD_WAIT=1 || { echo "FAIL: the second VGPU_HOST_GPU_LOAD run failed"; tail -5 "$work/load_2.err"; fails=1; }
++  [[ "$(loadline load_2 record)" == 1 && "$(loadline load_2 ahead)" == 1 && "$(loadline load_2 prepared)" == 1 && "$(loadline load_2 ptxscans_ahead)" == 1 ]] || { echo "FAIL: second load run: $(grep '^host_gpu_load' "$work/load_2.err")"; fails=1; }
++  [[ "$(loadline load_2 scans)" == "$(loadline load_2 scans_ahead)" && "$(loadline load_2 rewrites)" == "$(loadline load_2 rewrites_ahead)" ]] || { echo "FAIL: a call of the second load run was not the worker's: $(grep '^host_gpu_load' "$work/load_2.err")"; fails=1; }
++  for t in load_1 load_2; do
++    diff -q "$work/load_off.out" "$work/$t.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_LOAD changes the output of tiny ($t)"; fails=1; }
++    [[ "$(calls $t)" == "$(calls load_off)" ]] || { echo "FAIL: VGPU_HOST_GPU_LOAD changes the driver's calls ($t): $(calls $t) against $(calls load_off)"; fails=1; }
++  done
++  #     ... and without the wait the run is right whoever gets there first (the worker's result taken, waited for, or its job dropped)
++  PROG=fit75p run load_3 tiny "${ld[@]}" VGPU_HOST_GPU_LOAD=1 || { echo "FAIL: the third VGPU_HOST_GPU_LOAD run failed"; tail -5 "$work/load_3.err"; fails=1; }
++  [[ "$(loadline load_3 ahead)" == 1 && $(( $(loadline load_3 prepared) + $(loadline load_3 dropped) )) == 1 ]] || { echo "FAIL: third load run: $(grep '^host_gpu_load' "$work/load_3.err")"; fails=1; }
++  diff -q "$work/load_off.out" "$work/load_3.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_LOAD changes the output of tiny (no wait)"; fails=1; }
++  # (d) a record that is not one is ignored, and replaced
++  for f in "$work"/ld/load-*.r28; do printf 'r28load 1\nparams sm=86\nm zz 0\n' > "$f"; done
++  PROG=fit75p run load_4 tiny "${ld[@]}" VGPU_HOST_GPU_LOAD=1 || { echo "FAIL: the VGPU_HOST_GPU_LOAD run over a bad record failed"; tail -5 "$work/load_4.err"; fails=1; }
++  [[ "$(loadline load_4 record)" == 0 && "$(loadline load_4 ahead)" == 0 ]] || { echo "FAIL: a bad load record was used: $(grep '^host_gpu_load' "$work/load_4.err")"; fails=1; }
++  [[ "$(grep -c '^m ' "$work"/ld/load-*.r28)" == 1 ]] || { echo "FAIL: the bad load record was not replaced"; fails=1; }
++  diff -q "$work/load_off.out" "$work/load_4.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_LOAD changes the output of tiny (bad record)"; fails=1; }
++  # (e) no route directory: the switch does nothing but count
++  PROG=fit75p run load_5 tiny "${ld[@]}" VGPU_HOST_GPU_LOAD=1 VGPU_HOST_GPU_ROUTE_DIR=off || { echo "FAIL: the VGPU_HOST_GPU_LOAD run without a route directory failed"; fails=1; }
++  [[ "$(loadline load_5 record)" == 0 && "$(loadline load_5 written)" == 0 ]] || { echo "FAIL: load without a route directory: $(grep '^host_gpu_load' "$work/load_5.err")"; fails=1; }
++fi
+ # 67. (round 27 part J, patch 0067, docs/route-r27.md) the router: VGPU_HOST_GPU_ROUTE=card sends `small` past the policy as VGPU_HOST_GPU_ALL=1 does,
+ #     =cpu keeps every unit off the card (no module load), the default prints its host_gpu_route line, VGPU_HOST_GPU_ALL set turns it off; the output is the
+ #     mode-off output every way.
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index c0aadae..1a1d2e4 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -52,6 +52,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+ #include "vgpu/host_gpu_r28_libs2.hpp"   // (round 28 part Q)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
++#include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+ #include "vgpu/host_gpu_r26_home.hpp"    // (round 26, patch 0064)
+ #include "vgpu/host_gpu_r27_jit.hpp"     // (round 27 part H, patch 0065)
+@@ -967,6 +968,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r26_all_members.inc"   // (round 26 part C, docs/card-all-r26.md)
+ #include "host_gpu_r26_libs_members.inc"   // (round 26 part D, docs/card-libs-r26.md)
+ #include "host_gpu_r26_graph_members.inc" // (round 26, docs/card-graph-r26.md)
++#include "host_gpu_r28_load_members.inc" // (round 28 part R, patch 0074, docs/load-r28.md)
+ #include "host_gpu_r26_big_members.inc"   // (round 26, docs/card-big-r26.md)
+ #include "host_gpu_r26_home_members.inc"  // (round 26, patch 0064, docs/card-home-r26.md)
+ #include "host_gpu_r27_jit_members.inc"   // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
+@@ -1558,13 +1560,13 @@ struct Runtime::Impl : CardGate {
+       // Round 17: the variables the card's text will read at the simulator's addresses are no reason to keep the module (ptx_card_rewrite, at function_for).
+       std::set<std::string> at_sim;
+       if (ptxcard_on) {
+-        mc.pc = ptx_card_scan(c.bytes);
++        mc.pc = r28load_scan(fn, c.bytes);   // (round 28 part R: a worker's result for the same text, or the call)
+         if (mc.pc.ok) at_sim.insert(mc.pc.globals.begin(), mc.pc.globals.end());
+         else ++pcs.unreadable;
+         if (!mc.pc.ok && logging()) std::fprintf(stderr, "host_gpu: the card's PTX is not rewritten (%s): its variables and stores are as before\n", mc.pc.why.c_str());
+         if (const char* dir = std::getenv("VGPU_HOST_GPU_PTX_DUMP"); dir && *dir) dump_ptx(dir, c.bytes, "orig");
+       }
+-      mc.ptx = scan_ptx_for_card(c.bytes, sw.printf_off, retarget && !wide, sw.ptx_vars_unreferenced, sw.assert_off, ptxcard_on ? &at_sim : nullptr);
++      mc.ptx = r28load_ptxscan(fn, c.bytes, sw.printf_off, retarget && !wide, sw.ptx_vars_unreferenced, sw.assert_off, ptxcard_on ? &at_sim : nullptr);
+       if (wide && mc.ptx.refuse.empty())   // (round 27: the forms the card's architecture lacks, by the card's sm)
+         if (std::string why = r27_retarget_refusal(c.bytes, sm); !why.empty()) mc.ptx.refuse = std::move(why), mc.ptx.never = true;
+       mc.own = c.bytes;
+@@ -2097,7 +2099,7 @@ struct Runtime::Impl : CardGate {
+       bool rewritten = false;
+       if (mode == Mode::Turbo && mc.is_ptx && mc.use_own && ptxcard_on && mc.pc.ok) {
+         const bool record = ptx_record && resident && ensure_wmap();
+-        card_text = ptx_card_rewrite(mc.own, record, window_base, kWmapCells);
++        card_text = r28load_rewrite(mc.own, record, window_base, kWmapCells);   // (round 28 part R)
+         rewritten = card_text.ok;
+         if (rewritten) {
+           bytes = card_text.text.c_str();
+@@ -2255,6 +2257,7 @@ void print_summary(Runtime::Impl* im) {
+                    im->image_rent.s_per_byte * 1e9, im->image_rent.made_bytes / 1048576.0, im->image_rent.made_s, im->push_rent_on ? 1 : 0, ull(im->push_rent.kept),
+                    im->push_rent.bought ? 1 : 0, im->push_rent.spent, im->push_rent.held_bytes / 1048576.0, ull(im->push_rent.kept_early), ull(im->fast_hits));
+     if (turbo) im->r25_summary();   // (round 25)
++    if (turbo && im->r28load_on) im->r28load_summary();   // (round 28 part R)
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
+     if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
+@@ -2526,6 +2529,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->image_rent_on = sw("VGPU_HOST_GPU_IMAGE_RENT", true);
+         r->impl_->push_rent_on = sw("VGPU_HOST_GPU_PUSH_RENT", true);
+         r->impl_->share_keep = sw("VGPU_HOST_GPU_SHARE_KEEP", true);   // (round 25)
++        r->impl_->r28load_init();   // (round 28 part R)
+         r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
+         r->impl_->jit_init();   // (round 27 part H)
+         r->impl_->r27_init(profile.id);   // (round 27 part J: the router, docs/route-r27.md)
+@@ -2565,6 +2569,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+     if (!g_summary_impl) {   // (the first device's runtime prints the summary lines scripts read; the others add one line each: print_card_line)
+       g_summary_impl = r->impl_;
+       std::atexit([] {
++        r28load_drain();   // (round 28 part R: no worker reads a fatbin under the teardown)
+         g_summary_impl->copies_running_at_exit = sample_copies_reap(true);   // (no child is left behind, whatever the summary prints)
+         for (Runtime::Impl* im : g_all_impls) try { im->settle(); } catch (...) {}   // (a launch no one waited for: its kernel ends before the process does)
+         for (Runtime::Impl* im : g_other_impls) im->settle_start();
+@@ -2584,6 +2589,8 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+   }
+ }
+ 
++#include "host_gpu_r28_load_rt.inc"   // (round 28 part R, patch 0074: the process's record and workers)
++
+ void note_program_image(const void* wrapper) {
+   if (history_dir().empty() || !wrapper) return;
+   std::lock_guard<std::mutex> g(g_prog_mu);

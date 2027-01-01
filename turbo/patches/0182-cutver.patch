@@ -1,0 +1,50 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1839,6 +1839,16 @@
+   add_test(NAME test_turbo_firstfwd_r30_merc COMMAND test_turbo_firstfwd_r30)   # patch 0163 (docs/cut120-r36.md): Mercury cubins cut too
+   set_tests_properties(test_turbo_firstfwd_r30_merc PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD_MERC=1")
+ endif()
++if(TARGET test_turbo_cutver_r36)   # patch 0182 (docs/cutver-r36.md): what the loader and the router are told, by driver version (CUTVER_WANT: the answer for sm_120)
++  add_test(NAME test_turbo_cutver_r36_at COMMAND test_turbo_cutver_r36)
++  set_tests_properties(test_turbo_cutver_r36_at PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_CUTVER_DRIVER=620.85.02;CUTVER_WANT=1")
++  add_test(NAME test_turbo_cutver_r36_above COMMAND test_turbo_cutver_r36)
++  set_tests_properties(test_turbo_cutver_r36_above PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_CUTVER_DRIVER=620.85.03;CUTVER_WANT=0")
++  add_test(NAME test_turbo_cutver_r36_unknown COMMAND test_turbo_cutver_r36)
++  set_tests_properties(test_turbo_cutver_r36_unknown PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_LIBCUDA=/nonexistent/libcuda.so.1;CUTVER_WANT=0" ENVIRONMENT_MODIFICATION "VGPU_HOST_GPU_CUTVER_DRIVER=unset:")
++  add_test(NAME test_turbo_cutver_r36_defaults0 COMMAND test_turbo_cutver_r36)
++  set_tests_properties(test_turbo_cutver_r36_defaults0 PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_DEFAULTS=0;VGPU_HOST_GPU_CUTVER_DRIVER=620.70.10;CUTVER_WANT=0" ENVIRONMENT_MODIFICATION "VGPU_HOST_GPU_CUTVER=unset:")
++endif()
+ if(TARGET test_turbo_pick_r33)   # patch 0122 (docs/parseahead-r33.md): extract_ptx_picked against pick_ptx(extract_ptx); the fatbin walk is the shim's
+   target_include_directories(test_turbo_pick_r33 PRIVATE nvidia/src)
+   target_sources(test_turbo_pick_r33 PRIVATE nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -1690,7 +1690,7 @@
+   // finalizer rejects still loads (CUDA_SUCCESS, the SASS unfinalized) and fails the process's NEXT module load, whoever makes it (docs/cutfix-r32.md): a message
+   // in the log counts as a refusal here, the leftover error is taken by a second load of the same bytes, and r36_whole_after_cut gives the card the whole module.
+   bool r36_merc_cut(const ptx::EntryFn& fn, const ModuleCard& mc) const {
+-    return r30ff::merc_on() && mode == Mode::Turbo && !mc.is_ptx && mc.same_as_sim && !mc.from_cut && fn.card && fn.card->whole && fn.sass && fn.sass->sm >= 100 && api.cuModuleLoadDataEx;
++    return mode == Mode::Turbo && !mc.is_ptx && mc.same_as_sim && !mc.from_cut && fn.card && fn.card->whole && fn.sass && fn.sass->sm >= 100 && r30ff::merc_on(fn.sass->sm) && api.cuModuleLoadDataEx;   // (patch 0182: by the driver's version)
+   }
+   CUresult r36_merc_load(CUmodule* mod, const void* bytes) {
+     char err[512] = {0};
+@@ -2521,6 +2521,7 @@
+     if (turbo && r36lt_gate().on)   // (round 36 part H4, patch 0171)
+       std::fprintf(stderr, "host_gpu_latethreads: on=1 driver_wanted=%d modules_held=%llu\n", r36lt_gate().begun.load() ? 1 : 0, static_cast<unsigned long long>(r36lt_gate().held.load()));
+     if (turbo) r30ff::summary();   // (round 30 part H, patch 0107)
++    if (turbo) r36cv::summary(im->want_sm);   // (round 36 part S6, patch 0182)
+     if (turbo) r33pa::summary();   // (round 33 part B, patch 0122)
+     if (turbo) r35hw::summary();   // (round 35 part E, patch 0149)
+     if (turbo) r36et::summary();   // (round 36 part U, patch 0157)
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -1044,7 +1044,8 @@
+     else if (vgpu::profiling::enabled() || vgpu::profiling::hooked()) why = "a profiler";
+     else if (std::any_of(s.managed_vars.begin(), s.managed_vars.end(), [&](const State::ManagedVar& v) { return v.mod == &m; })) why = "a __managed__ variable";
+     else {
+-      m.r30ff_plan = ff::plan(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size());
++      const auto& prof = s.rt->device(dev).profile();   // (patch 0182: whether an sm_100+ image is cut depends on the architecture and the driver)
++      m.r30ff_plan = ff::plan(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size(), ff::merc_on(static_cast<int>(prof.cc_major * 10 + prof.cc_minor)));
+       if (!m.r30ff_plan.ok) why = m.r30ff_plan.why;
+     }
+     ++st.planned;

@@ -1,0 +1,182 @@
+diff --git a/include/vgpu/host_gpu_r26_libs.hpp b/include/vgpu/host_gpu_r26_libs.hpp
+index a98deaa..e9e5552 100644
+--- a/include/vgpu/host_gpu_r26_libs.hpp
++++ b/include/vgpu/host_gpu_r26_libs.hpp
+@@ -24,6 +24,7 @@
+ 
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_r30_libsame.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME)
++#include "vgpu/host_gpu_r31_sametf32.hpp"   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32)
+ 
+ namespace vgpu::hostgpu {
+ 
+@@ -349,6 +350,7 @@ struct LibSwitches {
+   double host_ceiling_fp8 = 2e9;   // VGPU_HOST_GPU_LIBS_HOST_CEIL_FP8: the same for calls with 8-bit float operands
+   bool warm = true;      // VGPU_HOST_GPU_LIBS_WARM: a new shape goes the old way while the library's first call of it runs on a thread of its own (lib_warm_fits)
+   double warm_host_work = 1e9;   // VGPU_HOST_GPU_LIBS_WARM_HOST_WORK
++  bool same_tf32 = false;   // VGPU_HOST_GPU_LIBS_SAME_TF32 (round 31 part C, patch 0114): force for the reduced-precision f32 products only (lib_forced)
+ };
+ inline bool lib_env_flag(const char* v, bool dflt) {
+   if (!v || !*v) return dflt;
+@@ -371,8 +373,13 @@ inline LibSwitches lib_switches(const char* (*get)(const char*)) {
+   s.warm = lib_env_flag(get("VGPU_HOST_GPU_LIBS_WARM"), true);
+   const char* wh = get("VGPU_HOST_GPU_LIBS_WARM_HOST_WORK");
+   if (wh && *wh) s.warm_host_work = std::strtod(wh, nullptr);
++  s.same_tf32 = r31st::on(get);   // (round 31 part C, patch 0114)
+   return s;
+ }
++// Whether call `c` skips the minimum work, the measured rule and the old way: every call under force (LIBS_FORCE, LIBS_SAME), the reduced-precision
++// f32 products under VGPU_HOST_GPU_LIBS_SAME_TF32 (round 31 part C, patch 0114, vgpu/host_gpu_r31_sametf32.hpp).
++template <class Call>
++inline bool lib_forced(const LibSwitches& s, const Call& c) { return s.force || (s.same_tf32 && r31st::call_reduced(c)); }
+ // Directories searched for libcublas / libcublasLt, in order: VGPU_HOST_GPU_LIBS_DIR (colon-separated), $CUDA_HOME/lib64, /usr/local/cuda/lib64,
+ // /usr/local/cuda/lib, /usr/lib/x86_64-linux-gnu. A directory is used only when both libraries of one major version are in it.
+ inline std::vector<std::string> lib_dirs(const char* env_dirs, const char* cuda_home) {
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index e6ad288..98a783c 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -9,7 +9,9 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   std::lock_guard<GateLock> lock(im.mu);
+   im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+-  if (c.work < im.libs.min_work && c.kind != LibCall::kTrsm && !im.r28torchk_small(mem)) {   // (kTrsm, round 29 part B: its operands are on the card already)   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
++  const bool r31forced = lib_forced(im.libs, c);   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32, a reduced-precision f32 product)
++  if (r31forced && !im.libs.force) ++im.r31same_calls;
++  if (c.work < im.libs.min_work && c.kind != LibCall::kTrsm && !im.r28torchk_small(mem) && !r31forced) {   // (kTrsm, round 29 part B: its operands are on the card already)   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
+     ++im.lks.small;
+     return -1;
+   }
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 1d4dee4..0d3ffed 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -93,6 +93,7 @@
+     double pushed = 0, first = 0, pulled = 0, s = 0, kernel_s = 0, load_s = 0, host_s = 0;
+   } lks;
+   LibVerify lib_verify_total;
++  uint64_t r31same_calls = 0;   // (round 31 part C, patch 0114: calls forced by VGPU_HOST_GPU_LIBS_SAME_TF32 alone)
+   // The card's result of a verify call on this thread, until the shim's host path has written its own (lib_done).
+   struct LibPending {
+     bool on = false;
+@@ -491,7 +492,8 @@
+     }
+     // (round 28 part V, VGPU_HOST_GPU_ROUTE2: a cell's route is fixed after a fixed number of calls, and comes from the route table in later runs; -1: the rule)
+     // (round 28 part X, VGPU_HOST_GPU_TORCHK: when it skips the rule the card takes the call, and ROUTE2 neither fixes nor notes it: as libs.force)
+-    const bool r28_norule = libs.force || libs.verify || c.kind == LibCall::kTrsm || r28torchk_no_rule(mem);   // (kTrsm: round 29 part B, patch 0092)
++    const bool r31forced = lib_forced(libs, c);   // (round 31 part C, patch 0114: libs.force, or a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
++    const bool r28_norule = r31forced || libs.verify || c.kind == LibCall::kTrsm || r28torchk_no_rule(mem);   // (kTrsm: round 29 part B, patch 0092)
+     const int r28_fix = r28_norule ? -1 : r28route2_lib_pick(c);
+     const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !r28_norule &&
+                                            lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card &&
+@@ -509,7 +511,7 @@
+     // every run: r28route2_lib_divert; without one, the calls that find it still starting, as before)
+     // (kTrsm, round 29 fold: a triangular solve waits for the starting driver as force and verify do; around it, a short program's solves all went to
+     // the host before the libraries were loaded, and stand-in step 7 of run_host_gpu_r28_libs2_stub.sh saw trsm_calls=0 syms=0000 on a slower start)
+-    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !libs.force && c.kind != LibCall::kTrsm && !lib_slow_on_host) {   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
++    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !r31forced && c.kind != LibCall::kTrsm && !lib_slow_on_host) {   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
+       if (!start_ready) begin_start();
+       bool up = start_ready;
+       if (!up) {
+@@ -534,7 +536,7 @@
+     api.cuCtxSetCurrent(ctx);
+     r26_thread_enter();
+     if (!libs_load()) return refuse("the card's libraries are not loaded");
+-    if (libs.warm && !libs.force && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (a new shape: patch 0029 now, the library warms it meanwhile)
++    if (libs.warm && !r31forced && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (a new shape: patch 0029 now, the library warms it meanwhile)
+       const uint64_t shape = lib_shape(c);
+       if (r28route2_lib_old_way(shape, lib_seen.count(shape) != 0)) {   // (round 28 part V: with VGPU_HOST_GPU_ROUTE2 only the shape's first calls, a fixed number)
+         if (!lib_warming.count(shape) && !lib_seen.count(shape)) lib_warm_start(c, shape);
+@@ -696,6 +698,8 @@
+                  libs.on ? 1 : 0, libs_ok ? 1 : 0, libs_dir.empty() ? "-" : libs_dir.c_str(), ull(lks.card[0]), ull(lks.cost[0]), ull(lks.refused[0]), ull(lks.card[1]), ull(lks.cost[1]),
+                  ull(lks.refused[1]), ull(lks.verified[0]), ull(lks.verified[1]), ull(lks.failed), ull(lks.items), lks.pushed / 1048576.0, lks.first / 1048576.0, lks.pulled / 1048576.0,
+                  lks.s, lks.kernel_s, lks.host_s, lks.load_s, ull(lks.start_host), ull(lks.start_old), ull(lks.warm_calls), ull(lks.warmed), ull(lks.warm_failed), lks.warm_s, libs_why.empty() ? "" : " why=", libs_why.c_str());
++    if (libs.same_tf32)   // (round 31 part C, patch 0114)
++      std::fprintf(stderr, "host_gpu_libsame_tf32: on=1 force=%d calls=%llu\n", libs.force ? 1 : 0, ull(r31same_calls));
+     if (r30libspan_sw)   // (round 30 part B, patch 0101)
+       std::fprintf(stderr, "host_gpu_libspan: on=1 calls=%llu regions=%llu pieces=%llu\n", ull(r30libspan_calls), ull(r30libspan_regions), ull(r30libspan_pieces));
+     if (libs.verify) {
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+index e95290b..5a82184 100644
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -105,6 +105,12 @@ int r26_math(cublasHandle_t h) {
+   return mm;
+ }
+ 
++// (round 31 part C, patch 0114, vgpu/host_gpu_r31_sametf32.hpp) VGPU_HOST_GPU_LIBS_SAME_TF32 and a reduced-precision f32 product: offered at any size.
++bool r31_same_tf32(int at, int bt, int cp, cublasHandle_t h) {
++  static const bool on = vgpu::hostgpu::r31st::on([](const char* n) -> const char* { return std::getenv(n); });
++  return on && vgpu::hostgpu::r31st::gemm_reduced(at, bt, cp, r26_math(h));
++}
++
+ // One hand-over of `gemms` (all of one handle). Fills the regions, the work and the rule's path.
+ bool r26_offer(R26Try& t, cublasHandle_t h, std::vector<vgpu::hostgpu::LibGemm>&& gemms) {
+   using namespace vgpu::hostgpu;
+@@ -132,7 +138,7 @@ bool r26_gemm(R26Try& t, cublasHandle_t h, cublasOperation_t ta, cublasOperation
+   if (!r26_wanted() || t_r26_depth > 0 || !valid(h) || m <= 0 || n <= 0 || k <= 0 || batch <= 0) return false;
+   if (ta == CUBLAS_OP_C || tb == CUBLAS_OP_C || !r26_types(at, bt, ct, cp) || r26_capturing(h)) return false;
+   if (m > INT32_MAX || n > INT32_MAX || k > INT32_MAX || lda > INT32_MAX || ldb > INT32_MAX || ldc > INT32_MAX) return false;
+-  if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * batch < r26_min_work()) return false;
++  if (static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * batch < r26_min_work() && !r31_same_tf32(at, bt, cp, h)) return false;   // (round 31 part C, patch 0114: not a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
+   vgpu::hostgpu::LibGemm g;
+   if (!r26_scalars(h, cp, alpha, beta, &g.alpha, &g.beta)) return false;
+   g.ta = ta;
+diff --git a/nvidia/tests/e2e/host_gpu_warm_exit.cu b/nvidia/tests/e2e/host_gpu_warm_exit.cu
+index b373b0a..307b2a2 100644
+--- a/nvidia/tests/e2e/host_gpu_warm_exit.cu
++++ b/nvidia/tests/e2e/host_gpu_warm_exit.cu
+@@ -28,8 +28,18 @@ int main(int argc, char** argv) {
+     if (gemm(128 + 8 * i)) return 5;
+   const int small = argc > 3 ? std::atoi(argv[3]) : 0;   // (round 30 part I, patch 0108: one product of small x small x small, under the minimum work)
+   if (small > 0 && gemm(small)) return 6;
++  // (round 31 part C, patch 0114: f32 products with the handle in TF32 math, a 16 x 16 x 16 one under the minimum work and a 48 x 48 x 48 one of a new shape)
++  const int tf32 = argc > 4 ? std::atoi(argv[4]) : 0;
++  if (tf32 > 0) {
++    if (cublasSetMathMode(h, CUBLAS_TF32_TENSOR_OP_MATH)) return 7;
++    float* f = reinterpret_cast<float*>(a);
++    float* g = reinterpret_cast<float*>(b);
++    float* o = reinterpret_cast<float*>(c);
++    for (int n : {16, 48})
++      if (cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N, n, n, n, &one, f, n, g, n, &zero, o, n)) return 8;
++  }
+   cudaDeviceSynchronize();
+-  std::printf("products=%d\n", shapes + 1 + (small > 0 ? 1 : 0));
++  std::printf("products=%d\n", shapes + 1 + (small > 0 ? 1 : 0) + (tf32 > 0 ? 2 : 0));
+   std::fflush(stdout);
+   if (how == 1) {
+     std::thread([] { std::exit(0); }).detach();
+diff --git a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+index 94731ef..71a0f0a 100755
+--- a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+@@ -10,6 +10,8 @@
+ #   4. a warm of 1.5 s in flight at exit: the process waits for it and says so (host_gpu_libs_exit), and a warm of 150 ms is waited for silently;
+ #   5. (round 30 part I, patch 0108) VGPU_HOST_GPU_LIBS_SAME=1: every product goes to the card's library, the new shapes too (no old way while they warm)
+ #      and a 16 x 16 x 16 one under the minimum work; without it that one and the new shapes' first calls do not.
++#   6. (round 31 part C, patch 0114) VGPU_HOST_GPU_LIBS_SAME_TF32=1: the two f32 products in TF32 math (16^3 under the minimum work, 48^3 of a new
++#      shape) go to the card's library, and only they: the f16 new shapes still go the old way while they warm. Without it the 16^3 one is not offered.
+ set -uo pipefail
+ export VGPU_HOST_GPU_DEFAULTS="${VGPU_HOST_GPU_DEFAULTS:-0}"   # (round 28 fold, patch 0090: each step pins its switches against the old defaults; step 90 of run_host_gpu_stub.sh runs the new ones)
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+@@ -73,5 +75,20 @@ for same in 0 1; do
+ done
+ grep -Eq '^host_gpu_libs: on=1 loaded=1 dir=[^ ]+ cublas=6/0/0 .* warm_calls=0 ' "$work/same1.err" || { echo "FAIL: LIBS_SAME=1 did not give every product to the card's library: $(grep -m1 '^host_gpu_libs:' "$work/same1.err")"; fails=1; }
+ grep -Eq '^host_gpu_libs: on=1 loaded=1 dir=[^ ]+ cublas=[0-5]/' "$work/same0.err" || { echo "FAIL: without LIBS_SAME every product reached the card's library (step 5 pins nothing): $(grep -m1 '^host_gpu_libs:' "$work/same0.err")"; fails=1; }
++# 6.
++for tf in 0 1; do
++  : > "$work/tf$tf.blas"
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/tf$tf.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
++      STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
++      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_SAME_TF32=$tf timeout 120 "$work/prog" 4 0 0 1 \
++      > "$work/tf$tf.out" 2> "$work/tf$tf.err" || { echo "FAIL: the LIBS_SAME_TF32=$tf run failed: $(tail -2 "$work/tf$tf.err")"; fails=1; }
++  grep -qx 'products=7' "$work/tf$tf.out" || { echo "FAIL: LIBS_SAME_TF32=$tf printed: $(cat "$work/tf$tf.out")"; fails=1; }
++done
++grep -qx 'host_gpu_libsame_tf32: on=1 force=0 calls=2' "$work/tf1.err" || { echo "FAIL: LIBS_SAME_TF32=1 did not force the two TF32 products: $(grep -m1 '^host_gpu_libsame_tf32' "$work/tf1.err")"; fails=1; }
++grep -Eq '^host_gpu_libs: on=1 loaded=1 dir=[^ ]+ cublas=[2-6]/' "$work/tf1.err" || { echo "FAIL: LIBS_SAME_TF32=1 gave the card's library a count other than the TF32 two plus some f16 ones: $(grep -m1 '^host_gpu_libs:' "$work/tf1.err")"; fails=1; }
++grep -Eq '^host_gpu_libs: .* warm_calls=[1-9]' "$work/tf1.err" || { echo "FAIL: LIBS_SAME_TF32=1 also stopped the f16 shapes' old way (not narrow): $(grep -m1 '^host_gpu_libs:' "$work/tf1.err")"; fails=1; }
++! grep -q '^host_gpu_libsame_tf32' "$work/tf0.err" || { echo "FAIL: a libsame_tf32 line without the switch"; fails=1; }
++grep -q 'cuBLAS call (4.1e+03 multiply-adds)' "$work/tf1.err" || { echo "FAIL: LIBS_SAME_TF32=1: no card line for the 16^3 product"; fails=1; }
++grep -q 'cuBLAS call (4.1e+03 multiply-adds)' "$work/tf0.err" && { echo "FAIL: without LIBS_SAME_TF32 the 16^3 product was offered"; fails=1; }
+ if (( fails )); then exit 1; fi
+ echo "PASS: 25 exits with the card library's warms running or queued ended with status 0 ($n warm products in the 20 runs from main; $(grep -m1 -o 'warm_calls=[0-9]* warmed=[0-9]*' "$work/ret1.err") in the first)"

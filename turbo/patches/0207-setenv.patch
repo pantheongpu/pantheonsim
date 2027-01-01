@@ -1,0 +1,295 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4bfe8de..8cb22bd 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -287,6 +287,7 @@ add_library(vgpu STATIC
+   src/core/telemetry.cpp
+   src/core/profiling.cpp
+   src/core/faults.cpp
++  src/core/env_r37.cpp
+   src/core/ras.cpp
+   src/ptx/ast.cpp
+   src/ptx/lexer.cpp
+@@ -358,6 +359,12 @@ foreach(_hook tensor half bf16 sfu)
+   endif()
+ endforeach()
+ target_link_libraries(vgpu PUBLIC ${CMAKE_DL_LIBS})
++# Round 37 part M (patch 0207, docs/setenv-r37.md): every getenv of what links this library is vgpu/env_r37.hpp's, which a setenv on another of the program's threads cannot crash.
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  target_link_options(vgpu INTERFACE "LINKER:--wrap=getenv")
++  # (Machine code, never LTO bytecode: link-time optimization sees no caller of __wrap_getenv, the linker makes them, and drops it.)
++  set_source_files_properties(src/core/env_r37.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
++endif()
+ 
+ # With LTO on, every executable that links this archive re-optimises all of it
+ # at link time. The ~90 unit tests did that on CI: 11 of the 16 minutes of a
+@@ -1407,6 +1414,18 @@ else()
+   message(STATUS "CUDA ABI headers not found: skipping libvgpucudart (core unaffected)")
+ endif()
+ 
++# Round 37 part M (patch 0207): the shim libraries that carry no simulator (not linked to `vgpu`) get the environment's reader on its own.
++# nvidia/tests/e2e/run_host_gpu_r37_setenv_stub.sh fails on a library in shim/ that still takes getenv from the C library.
++if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
++  foreach(_t vgpucustatevec vgpucutensor vgpucutensornet vgpucupti vgpunvjitlink vgpunvfatbin vgpunvrtc vgpunvcomp vgpunvcomp_cpu vgpunvshmem vgpucudss vgpucudss1 vgpucufile vgpucusparselt vgpurocprof vgpuhiprtc)
++    if(TARGET ${_t})
++      target_sources(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core/env_r37.cpp)
++      target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
++      target_link_options(${_t} PRIVATE "LINKER:--wrap=getenv")
++    endif()
++  endforeach()
++endif()
++
+ # CLI
+ add_executable(vgpu_cli src/cli/main.cpp src/cli/demo.cpp src/cli/smi.cpp src/cli/serve.cpp src/cli/shell.cpp src/cli/shell_rootfs.cpp src/cli/run.cpp src/cli/debug.cpp src/cli/test.cpp src/cli/check.cpp src/cli/ncu.cpp
+                src/cli/fault.cpp src/cli/amdsmi.cpp src/cli/regs.cpp src/cli/lspci.cpp
+diff --git a/amd/src/amdcard_r30.inc b/amd/src/amdcard_r30.inc
+index 46ac5d9..5224544 100644
+--- a/amd/src/amdcard_r30.inc
++++ b/amd/src/amdcard_r30.inc
+@@ -239,6 +239,9 @@ bool load_real(Card& c) {
+     c.why = std::string("dlmopen of the C library failed: ") + (e ? e : "?");
+     return false;
+   }
++  // (Round 37 part M, patch 0207, as patch 0189 for the NVIDIA driver.) The namespace's C library starts with the address of the program's array of variables, which the
++  // program's next setenv may free: it gets a copy that nothing frees.
++  if (char*** env = reinterpret_cast<char***>(dlsym(lc, "environ"))) *env = vgpu::hostgpu::r36ls::LiveEnv::copy(&::environ);
+   for (const char* n : {"librocprofiler-register.so.0", "libhsa-runtime64.so.1", "libamd_comgr.so.3"}) {
+     const std::string p = rocm + "/lib/" + n;
+     dlmopen(ns, p.c_str(), RTLD_NOW | RTLD_LOCAL);   // (comgr and the register library may be absent; libamdhip64 says so if it needs them)
+diff --git a/amd/src/hip_api.cpp b/amd/src/hip_api.cpp
+index 624b706..2e352cd 100644
+--- a/amd/src/hip_api.cpp
++++ b/amd/src/hip_api.cpp
+@@ -53,6 +53,7 @@
+ #include "vgpu/telemetry.hpp"
+ #include "vgpu/amdcard_r30.hpp"    // round 30 part L (patch 0110): a simulated HIP launch on a real AMD card (amdcard_r30.inc)
+ #include "vgpu/host_gpu_tol.hpp"
++#include "vgpu/host_gpu_r36_libsettings.hpp"   // (patch 0207: LiveEnv)
+ #include "vgpu/hip_abi.hpp"
+ #include "vgpu/hip_profiler.hpp"
+ #include "hip_queue.hpp"
+diff --git a/amd/src/hiprtc_cache.cpp b/amd/src/hiprtc_cache.cpp
+index b445b46..68dbb59 100644
+--- a/amd/src/hiprtc_cache.cpp
++++ b/amd/src/hiprtc_cache.cpp
+@@ -31,7 +31,7 @@
+ // VGPU_HIPRTC_CACHE_STATS=1 prints what the cache did when the process ends. VGPU_HIPRTC_REAL names the real library where the
+ // search does not find it. docs/cli.md has the table; docs/perf-design/rounds (Round sp71) the measurements.
+ //
+-// Standalone on purpose: no simulator code is linked in, only libc, libdl and the C++ library.
++// Standalone on purpose: no simulator code is linked in, only libc, libdl and the C++ library (and the environment's reader, src/core/env_r37.cpp).
+ #include <dirent.h>
+ #include <dlfcn.h>
+ #include <elf.h>
+@@ -56,7 +56,8 @@
+ #include <unordered_map>
+ #include <vector>
+ 
+-extern char** environ;
++#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
++
+ 
+ #define VGPU_API extern "C" __attribute__((visibility("default")))
+ 
+@@ -592,7 +593,8 @@ std::string compile_environment() {
+   static const char* const kNames[] = {"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
+                                        "COMPILER_PATH", "LIBRARY_PATH", "SOURCE_DATE_EPOCH", "SDKROOT", "TMPDIR"};
+   std::vector<std::string> vars;
+-  for (char** e = environ; e && *e; ++e) {
++  const vgpu::r37env::Walk walk;
++  for (char** e = vgpu::r37env::entries(); *e; ++e) {
+     const char* eq = std::strchr(*e, '=');
+     if (!eq) continue;
+     const std::string name(*e, static_cast<size_t>(eq - *e));
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 2698a05..d144758 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -61,6 +61,7 @@
+ #include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
+ #include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107)
+ #include "vgpu/host_gpu_rt.hpp"
++#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "enum_value.hpp"
+ #include "func_attrs.hpp"
+@@ -2225,13 +2226,14 @@ static vgpu::hostgpu::r36lp::Sites& r36lp_sites() {
+ static bool r36lp_names_site(const vgpu::hostgpu::r36lp::Site& n) {
+   return n.device == t_current_device && n.gen == vgpu::hostgpu::r34lc::g_module_gen.load(std::memory_order_acquire) && n.regs == g_r36lp_regs;
+ }
+-// The environment holds none of the variables r36td_plain asks a launch for. (API lock held; as read_launch_env, the array is read as it is.)
++// The environment holds none of the variables r36td_plain asks a launch for. (Kept while the calling thread's environment is the same.)
+ static bool r36lp_env_plain() {
+-  static auto* seen = new vgpu::hostgpu::r36lp::EnvArray;
+-  static bool plain = false;
+-  if (seen->same(environ)) [[likely]] return plain;
++  static thread_local uint64_t gen = 0;   // (patch 0207)
++  static thread_local bool plain = false;
++  const uint64_t now = vgpu::r37env::generation();
++  if (now == gen) [[likely]] return plain;
+   const vgpu::exec::LaunchEnv env = vgpu::exec::read_launch_env();
+-  seen->note(environ);
++  gen = now;
+   return plain = !(env.fail_alloc || env.fail_launch || env.fail_memcpy || env.trace || env.race || env.race_continue || env.max_steps || env.strict || env.sass_trace);
+ }
+ // The program's own cudaLaunchKernel, before anything else of it. True: `rc` is the call's result. False: nothing was done (or the router has answered
+diff --git a/src/exec/launch_env.cpp b/src/exec/launch_env.cpp
+index af9a5de..1c9c99a 100644
+--- a/src/exec/launch_env.cpp
++++ b/src/exec/launch_env.cpp
+@@ -3,14 +3,11 @@
+ #include <cstdlib>
+ #include <cstring>
+ 
++#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+ #include "vgpu/host_gpu_r28_defaults.hpp"   // (round 29 fold: VGPU_HOST_GPU_DEFAULTS=0 gives public's VGPU_PTX_EXACT default back)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST)
+ namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
+ 
+-#if defined(__linux__)
+-extern "C" char** environ;
+-#endif
+-
+ namespace vgpu::exec {
+ 
+ namespace {
+@@ -22,8 +19,18 @@ LaunchEnv read_launch_env_scan();
+ LaunchEnv read_launch_env() {
+ #if defined(__linux__)
+   if (vgpu::hostgpu::r34lc::cut_on()) {
+-    static thread_local vgpu::hostgpu::r34lc::EnvNote<LaunchEnv> note;
+-    return note.get(environ, [] { return read_launch_env_scan(); });
++    // (patch 0207: kept until r37env sees another entry; it compares the array as EnvNote did, and follows no entry it has not checked)
++    static thread_local uint64_t gen = 0;
++    static thread_local LaunchEnv kept;
++    const uint64_t now = vgpu::r37env::generation();
++    if (now != gen) {
++      kept = read_launch_env_scan();
++      gen = now;
++      vgpu::hostgpu::r34lc::g_cut_counts.env_made.fetch_add(1, std::memory_order_relaxed);
++    } else {
++      vgpu::hostgpu::r34lc::g_cut_counts.env_kept.fetch_add(1, std::memory_order_relaxed);
++    }
++    return kept;
+   }
+ #endif
+   return read_launch_env_scan();
+@@ -43,8 +50,8 @@ LaunchEnv read_launch_env_scan() {
+   const auto take = [](const char*& field, const char* value) {
+     if (value && !field) field = value;
+   };
+-  if (!environ) return e;
+-  for (char** p = environ; *p; ++p) {
++  const vgpu::r37env::Walk walk;
++  for (char** p = vgpu::r37env::entries(); *p; ++p) {
+     const char* s = *p;
+     if (s[0] != 'V' || s[1] != 'G' || s[2] != 'P' || s[3] != 'U' || s[4] != '_') continue;
+     s += 5;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index bd306d4..9cdbf44 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -40,6 +40,7 @@ extern char** environ;
+ #include "vgpu/exec/devrt.hpp"
+ #include "vgpu/exec/worker_pool.hpp"
+ #include "vgpu/host_gpu_env.hpp"
++#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+ #include "vgpu/host_gpu_r36_queues.hpp"   // (round 36 part X7, patch 0187)
+ #include "vgpu/host_gpu_history.hpp"
+ #include "vgpu/host_gpu_idiom.hpp"
+@@ -385,7 +386,8 @@ std::string card_model_text() {
+ // What of the environment changes where a launch runs: every VGPU_HOST_GPU_* variable but the ones that only say where to write or what to print.
+ uint64_t decision_env_hash() {
+   std::vector<std::string> v;
+-  for (char** e = environ; e && *e; ++e) {
++  const r37env::Walk walk;
++  for (char** e = r37env::entries(); *e; ++e) {
+     if (std::strncmp(*e, "VGPU_HOST_GPU_", 14) != 0) continue;
+     if (!std::strncmp(*e, "VGPU_HOST_GPU_HISTORY", 21) || !std::strncmp(*e, "VGPU_HOST_GPU_LOG=", 18) || !std::strncmp(*e, "VGPU_HOST_GPU_PRESTART=", 23) ||
+         !std::strncmp(*e, "VGPU_HOST_GPU_LIBCUDA=", 22) || !std::strncmp(*e, "VGPU_HOST_GPU_PROC_VERSION=", 27))
+diff --git a/src/runtime/host_gpu_r36_helper.inc b/src/runtime/host_gpu_r36_helper.inc
+index 985f32e..ace2f2a 100644
+--- a/src/runtime/host_gpu_r36_helper.inc
++++ b/src/runtime/host_gpu_r36_helper.inc
+@@ -22,7 +22,8 @@ bool r36hl_on() {
+ std::string g_r36hl_mark;   // the file that says this program is a long one
+ 
+ bool r36h_has_library() {
+-  if (r36hl_on() && r36hl::own_settings(environ)) return true;
++  const r37env::Walk walk;
++  if (r36hl_on() && r36hl::own_settings(r37env::entries())) return true;
+   bool found = false;
+   dl_iterate_phdr(
+       [](dl_phdr_info* i, size_t, void* out) {
+@@ -51,7 +52,8 @@ bool r36h_place(const std::string& lib, int slot) {
+     g_r36h_lib = lib;
+     if (g_r36h_cli.empty() || dir.empty()) return void(g_r36h_no = dir.empty() ? "no_dir" : "no_cli");
+     driver_queue_count_begin();   // (the driver's variables as its start sees them)
+-    for (char** e = environ; e && *e; ++e)
++    const r37env::Walk walk;
++    for (char** e = r37env::entries(); *e; ++e)
+       if (std::strncmp(*e, "CUDA_", 5) == 0) g_r36h_env.push_back(*e);
+     std::vector<char*> env;
+     for (std::string& v : g_r36h_env) env.push_back(v.data());
+diff --git a/src/runtime/memo.cpp b/src/runtime/memo.cpp
+index 35867af..f32ff36 100644
+--- a/src/runtime/memo.cpp
++++ b/src/runtime/memo.cpp
+@@ -21,13 +21,13 @@
+ #include <unordered_set>
+ #include <variant>
+ 
++#include "vgpu/env_r37.hpp"
+ #include "vgpu/profiling.hpp"
+ #include "vgpu/ptx/ast.hpp"
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/exec/turbo_counters.hpp"
+ 
+-extern char** environ;
+ 
+ namespace vgpu::memo {
+ 
+@@ -537,7 +537,8 @@ Hash128 DeviceMemo::env_key() {
+                                        "VGPU_TELEMETRY", "VGPU_SESSION",  "VGPU_STATE_DIR",     "VGPU_SASS_LOG", "VGPU_SASS_CACHE",
+                                        "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_HOST_GPU_LOG", "VGPU_REGISTERS_DIR"};
+   std::vector<std::string> vars;
+-  for (char** e = environ; e && *e; ++e) {
++  const r37env::Walk walk;
++  for (char** e = r37env::entries(); *e; ++e) {
+     if (std::strncmp(*e, "VGPU_", 5) != 0) continue;
+     bool skip = false;
+     for (const char* ig : ignore)
+@@ -558,7 +559,7 @@ Hash128 DeviceMemo::env_key() {
+ 
+ Hash128 DeviceMemo::env_hash() {
+   uint64_t sig = 0, n = 0;
+-  for (char** e = environ; e && *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
++  for (char** e = r37env::entries(); *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
+   std::lock_guard<std::mutex> g(mu_);
+   if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
+   env_hash_ = env_key();
+diff --git a/src/sass/jit.cpp b/src/sass/jit.cpp
+index ac94fbe..8f0f7f6 100644
+--- a/src/sass/jit.cpp
++++ b/src/sass/jit.cpp
+@@ -1,4 +1,5 @@
+ // Tier 2 of the SASS executor, milestone 1: see jit.hpp.
++#include "vgpu/env_r37.hpp"
+ #include "vgpu/exec/launch.hpp"
+ #include "jit.hpp"
+ 
+@@ -175,8 +176,11 @@ Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsi
+   // (Patch 0169: a compiler that may outlive this process runs without the program's preloaded libraries. One that writes a file as it ends, a profiler's for
+   // example, wrote it again when the compiler ended, over the program's own.)
+   std::vector<char*> envp;
+-  for (char** e = ::environ; e && *e; ++e)
+-    if (live.keep_fd < 0 || (std::strncmp(*e, "LD_PRELOAD=", 11) != 0 && std::strncmp(*e, "LD_AUDIT=", 9) != 0)) envp.push_back(*e);
++  {
++    const vgpu::r37env::Walk walk;
++    for (char** e = vgpu::r37env::entries(); *e; ++e)
++      if (live.keep_fd < 0 || (std::strncmp(*e, "LD_PRELOAD=", 11) != 0 && std::strncmp(*e, "LD_AUDIT=", 9) != 0)) envp.push_back(*e);
++  }
+   envp.push_back(nullptr);
+   int pfd[2];
+   if (::pipe2(pfd, O_CLOEXEC) != 0) {

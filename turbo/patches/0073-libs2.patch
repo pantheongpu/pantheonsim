@@ -1,0 +1,467 @@
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index 78d0521..8ce9695 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -9,6 +9,7 @@
+ #include "vgpu/host_gpu.hpp"
+ #include "vgpu/host_gpu_cardops.hpp"
+ #include "vgpu/host_gpu_r26_libs.hpp"
++#include "vgpu/host_gpu_r28_libs2.hpp"
+ #include "vgpu/host_gpu_resident.hpp"
+ #include "vgpu/host_gpu_tol.hpp"
+ #include "vgpu/memory.hpp"
+@@ -90,6 +91,9 @@ class Runtime {
+   // it; the shim computes it too and lib_done compares). -1: refused, nothing was changed.
+   int lib_call(MemoryManager& mem, const LibCall& c);
+   void lib_done(MemoryManager& mem, int code, int path, int64_t rows, double work, double seconds);
++  // Round 28 part Q (patch 0073, docs/libs2-r28.md): the same for a cuDNN / cuFFT / cuSOLVER / cuSPARSE call (vgpu/host_gpu_r28_libs2.hpp Lib2Call).
++  int lib2_call(MemoryManager& mem, const Lib2Call& c);
++  void lib2_done(MemoryManager& mem, int code, int family, int64_t rows, double work, double seconds);
+   // Round 26 (docs/card-home-r26.md): the program waits for the device: launches queued on the card end, and their write map is read (settle). Throws as
+   // settle does when one failed.
+   void settle_queue();
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index 2ae6ca4..ae8df5f 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -32,6 +32,7 @@ class Runtime;       // (vgpu/host_gpu_rt.hpp)
+ struct CardSource;   // (vgpu/host_gpu_source.hpp)
+ struct CardOp;       // (vgpu/host_gpu_cardops.hpp, round 17)
+ struct LibCall;      // (vgpu/host_gpu_r26_libs.hpp, round 26 part D)
++struct Lib2Call;     // (vgpu/host_gpu_r28_libs2.hpp, round 28 part Q)
+ }
+ namespace vgpu::memo {
+ class DeviceMemo;
+@@ -117,6 +118,9 @@ class Device {
+   // codes; -1 when there is no host GPU), and what the host path then took or wrote (lib_done).
+   int lib_call(const hostgpu::LibCall& c);
+   void lib_done(int code, int path, int64_t rows, double work, double seconds);
++  // Round 28 part Q (enterprise turbo, docs/libs2-r28.md): the same for a cuDNN / cuFFT / cuSOLVER / cuSPARSE call.
++  int lib2_call(const hostgpu::Lib2Call& c);
++  void lib2_done(int code, int family, int64_t rows, double work, double seconds);
+   // Round 26 (enterprise turbo, docs/card-home-r26.md): the program waits for the device (a synchronize of the context, a stream or an event): launches
+   // turbo queued on the host GPU end first, and a failure of one is thrown here (vgpu::Error). Nothing when there is none.
+   void card_settle();
+diff --git a/nvidia/src/cudnn_api.cpp b/nvidia/src/cudnn_api.cpp
+index 921ac4e..8535106 100644
+--- a/nvidia/src/cudnn_api.cpp
++++ b/nvidia/src/cudnn_api.cpp
+@@ -42,6 +42,7 @@
+ #include <vector>
+ 
+ #include "host_parallel.hpp"
++#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
+ 
+ using namespace vgpu_cudnn;
+ 
+@@ -2833,6 +2834,8 @@ struct BnGeom {
+     });
+   }
+ };
++#include "cudnn_bn_r28_libs2.inc"   // (round 28 part Q, patch 0073: batch normalization on the card's own cuDNN, r28_bn)
++
+ cudnnStatus_t bn_check(const char* fn, cudnnBatchNormMode_t mode, const TensorDesc* X, const TensorDesc* B,
+                        BnGeom* g) {
+   if (!X || !B) return BAD(fn, "a descriptor is null, destroyed or never set");
+@@ -2929,6 +2932,10 @@ cudnnStatus_t bn_forward_training(const char* fn, cudnnHandle_t h, cudnnBatchNor
+   if (s != CUDNN_STATUS_SUCCESS) return s;
+   if (!X->l.same_dims(Y->l)) return BAD(fn, "x and y differ in shape");
+   sync_handle(h);
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_bn(r28, true, mode, sc(alpha, Y->l), sc(beta, Y->l), X, x, Y, y, B, scale, bias, B, running_mean, running_var, save_mean, save_inv_var, eps, exp_avg_factor,
++             fuse.add || fuse.act))
++    return CUDNN_STATUS_SUCCESS;
+   std::vector<double> vx, hs, hb, vz;
+   if (!read(X->l, x, &vx) || !read(B->l, scale, &hs) || !read(B->l, bias, &hb)) return CUDNN_STATUS_EXECUTION_FAILED;
+   if (fuse.add && !read(fuse.Z->l, fuse.z, &vz)) return CUDNN_STATUS_EXECUTION_FAILED;
+@@ -3080,6 +3087,9 @@ cudnnStatus_t bn_inference(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t
+   if (!X->l.same_dims(Y->l)) return BAD(fn, "x and y differ in shape");
+   if (!M->l.same_dims(B->l)) return BAD(fn, "the mean and variance's shape is not the scale's");
+   sync_handle(h);
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_bn(r28, false, mode, sc(alpha, Y->l), sc(beta, Y->l), X, x, Y, y, B, scale, bias, M, mean, var, nullptr, nullptr, eps, 0.0, fuse.add || fuse.act))
++    return CUDNN_STATUS_SUCCESS;
+   std::vector<double> vx, hs, hb, hm, hv, vz;
+   if (!read(X->l, x, &vx) || !read(B->l, scale, &hs) || !read(B->l, bias, &hb) || !read(M->l, mean, &hm) ||
+       !read(M->l, var, &hv))
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index a061927..2dbb109 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -68,6 +68,7 @@
+ #include "vgpu/simd/turbo_gemv_mt.hpp"
+ #include "vgpu/simd/turbo_fp4_gemv.hpp"     // patch 0052: Rows
+ #include "vgpu/runtime/turbo_view.hpp"      // patch 0052
++#include "r28_libs2_try.inc"                // patch 0073 (round 28 part Q)
+ #include "vgpu/host_gpu_cardops.hpp"
+ extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+@@ -3200,6 +3201,7 @@ struct Runner {
+ 
+ #include "cudnn_sdpa_exact.inc"   // turbo, patch 0037: Runner::try_sdpa_exact
+ #include "cudnn_gattn_view.inc"   // turbo, patch 0052: Runner::gattn_host
++#include "cudnn_r28_libs2.inc"    // turbo with a host GPU, patch 0073: r28_conv
+ 
+   // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
+   // only the band is copied off the device (read() copies the span of the layout it is given, which for a whole tensor reaches across every head).
+@@ -3577,6 +3579,8 @@ cudnnStatus_t Runner::run_op(const Op& op) {
+   if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
+   if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_gattn(op, &fast)) return fast;  // turbo, patch 0026: large 16-bit attention in single precision
+   if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_sdpa_exact(op, &fast)) return fast;  // turbo, patch 0037: the rest, exact bits, threaded
++  R28Try r28;   // (round 28 part Q, patch 0073: a convolution on the card's own cuDNN)
++  if (r28_conv(r28, *this, op)) return CUDNN_STATUS_SUCCESS;
+   std::vector<const std::vector<double>*> in(op.in.size());
+   SdpaWindow window;  // turbo: an attention whose masks keep a band of the keys reads only that band of K and V (plan_sdpa_window)
+   const bool windowed = plan_sdpa_window(op, &window);
+diff --git a/nvidia/src/cufft_api.cpp b/nvidia/src/cufft_api.cpp
+index 2ff5d9e..223472e 100644
+--- a/nvidia/src/cufft_api.cpp
++++ b/nvidia/src/cufft_api.cpp
+@@ -46,6 +46,7 @@
+ #include <vector>
+ 
+ #include <cuda_runtime.h>
++#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
+ 
+ #include "capture_defer.hpp"
+ #include "fatbin.hpp"
+@@ -433,6 +434,8 @@ cufftResult exec(cufftHandle handle, const void* idata, void* odata, int directi
+   return exec_plan(p, idata, odata, direction, true);
+ }
+ 
++#include "cufft_r28_libs2.inc"   // (round 28 part Q, patch 0073: a transform on the card's own cuFFT, r28_fft)
++
+ // The transform itself, past the checks. `wait` is whether the stream is waited for first (not when the
+ // graph that runs this is itself on that stream).
+ cufftResult exec_plan(const Plan* plan, const void* idata, void* odata, int direction, bool wait) {
+@@ -449,6 +452,8 @@ cufftResult exec_plan(const Plan* plan, const void* idata, void* odata, int dire
+     p = &padded;
+   }
+   const Geometry g = geometry(*p);
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (wait && r28_fft(r28, *plan, g, idata, odata, direction)) return CUFFT_SUCCESS;
+   // The output is read first so the gaps a strided or padded layout leaves
+   // keep what they held; an in-place transform reads the input just after.
+   std::vector<char> hout(g.out_span * g.oe.size()), hin(g.in_span * g.ie.size());
+diff --git a/nvidia/src/cusolver_api.cpp b/nvidia/src/cusolver_api.cpp
+index 0e63df8..81029d1 100644
+--- a/nvidia/src/cusolver_api.cpp
++++ b/nvidia/src/cusolver_api.cpp
+@@ -38,6 +38,7 @@
+ #include <vector>
+ 
+ #include <cuda_runtime.h>
++#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
+ 
+ #include "capture_defer.hpp"
+ #include "complex_linalg.hpp"
+@@ -375,6 +376,8 @@ VGPU_POTRF(D, double)
+ 
+ /* ---- LU ---- */
+ 
++#include "cusolver_r28_libs2.inc"   // (round 28 part Q, patch 0073: r28_getrf, r28_potrf, r28_syev, r28_gesvdj)
++
+ #define VGPU_GETRF(P, T)                                                                        \
+   VGPU_EXPORT cusolverStatus_t cusolverDn##P##getrf_bufferSize(cusolverDnHandle_t h, int m,     \
+                                                                int n, T*, int, int* lwork) {    \
+@@ -392,6 +395,8 @@ VGPU_POTRF(D, double)
+       set_info(info, -4);                                                                       \
+       return CUSOLVER_STATUS_SUCCESS;                                                           \
+     }                                                                                           \
++    R28Try r28; /* (round 28 part Q, patch 0073) */                                             \
++    if (r28_getrf(r28, h, sizeof(T) == 8 ? 1 : 0, m, n, A, lda, devIpiv, info)) return CUSOLVER_STATUS_SUCCESS; \
+     Mat a;                                                                                      \
+     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
+     std::vector<int> ipiv;                                                                      \
+@@ -836,6 +841,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf(cusolverDnHandle_t h, cusolverDnPa
+     return by_ctype(type, [&](auto t) {
+       return c_potrf<decltype(t)>(A, (int)n, (int)lda, uplo == CUBLAS_FILL_MODE_LOWER, info);
+     });
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_potrf(r28, h, type, uplo, n, A, lda, info)) return CUSOLVER_STATUS_SUCCESS;
+   return by_type(type, [&](auto t) {
+     using T = decltype(t);
+     Mat a;
+@@ -970,6 +977,12 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int
+   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##gesvdj, h, jobz, econ, m, n, A, lda, S, U, ldu, V, ldv, unused12, unused13, info, jp); \
+     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
+     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                                \
++    R28Try r28; /* (round 28 part Q, patch 0073) */                                                                  \
++    if (known(jp) && r28_gesvdj(r28, h, sizeof(T) == 8 ? 1 : 0, jobz, econ, m, n, A, lda, S, U, ldu, V, ldv, info,   \
++                                reinterpret_cast<const JacobiInfo*>(jp)->sweeps, reinterpret_cast<const JacobiInfo*>(jp)->tol)) { \
++      jacobi_note(jp, false);                                                                                        \
++      return CUSOLVER_STATUS_SUCCESS;                                                                                \
++    }                                                                                                                \
+     const cusolverStatus_t st = svd_into<T>(jobz, !econ, m, n, A, lda, S, U, ldu, V, ldv, info);                     \
+     jacobi_note(jp, false);                                                                                          \
+     return st;                                                                                                       \
+@@ -1161,6 +1174,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched(cusolverDnHandle_t h, cusolv
+     });
+   }
+   if (ta != tw) return CUSOLVER_STATUS_NOT_SUPPORTED;
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_syev(r28, h, ta, tw, jobz, uplo, n, A, lda, W, info, batch)) return CUSOLVER_STATUS_SUCCESS;
+   return by_type(ta, [&](auto t) {
+     using T = decltype(t);
+     for (int64_t b = 0; b < batch; ++b) {
+diff --git a/nvidia/src/cusparse_api.cpp b/nvidia/src/cusparse_api.cpp
+index 9344487..ba0095d 100644
+--- a/nvidia/src/cusparse_api.cpp
++++ b/nvidia/src/cusparse_api.cpp
+@@ -40,6 +40,7 @@
+ #include <vector>
+ 
+ #include <cuda_runtime.h>
++#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
+ 
+ #include "capture_defer.hpp"
+ #include "host_parallel.hpp"
+@@ -1230,6 +1231,7 @@ size_t spmv_buffer_bytes(cusparseOperation_t op, const SpMat& A, const DnVec& X,
+   const size_t chunks = up(1536);
+   return A.row_type == CUSPARSE_INDEX_64I || A.col_type == CUSPARSE_INDEX_64I ? 15 + 8 * chunks : 7 + 4 * chunks;
+ }
++#include "cusparse_r28_libs2.inc"   // (round 28 part Q, patch 0073: r28_spmv, r28_spmm)
+ }  // namespace
+ 
+ VGPU_EXPORT cusparseStatus_t cusparseSpMV_bufferSize(cusparseHandle_t h, cusparseOperation_t op,
+@@ -1278,6 +1280,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMV(cusparseHandle_t h, cusparseOperation_
+   if (const cusparseStatus_t st = spmv_check(api, op, A, X, Y, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
+   // The card refuses a null buffer where cusparseSpMV_bufferSize asks for one (A has entries).
+   if (!buffer && spmv_buffer_bytes(op, A, X, Y, ct, alg)) return sp_illegal(api, 10, "externalBuffer", "NULL pointer");
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_spmv(r28, h, op, alpha, A, X, beta, Y, ct, alg)) return CUSPARSE_STATUS_SUCCESS;
+   return any_complex({A.value_type, X.type, Y.type, ct}) ? spmv<cd>(h, op, alpha, A, X, beta, Y, ct)
+                                                          : spmv<double>(h, op, alpha, A, X, beta, Y, ct);
+ }
+@@ -1510,6 +1514,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMM(cusparseHandle_t h, cusparseOperation_
+   const auto& B = *reinterpret_cast<const DnMat*>(matB);
+   const auto& C = *reinterpret_cast<const DnMat*>(matC);
+   if (const cusparseStatus_t st = spmm_check(opA, opB, A, B, C, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
++  R28Try r28;   // (round 28 part Q, patch 0073)
++  if (r28_spmm(r28, h, opA, opB, alpha, A, B, beta, C, ct, alg)) return CUSPARSE_STATUS_SUCCESS;
+   return any_complex({A.value_type, B.type, C.type, ct}) ? spmm<cd>(h, opA, opB, alpha, A, B, beta, C, ct)
+                                                          : spmm<double>(h, opA, opB, alpha, A, B, beta, C, ct);
+ }
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index e7afab1..8943bc1 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -7779,6 +7779,8 @@ extern "C" __attribute__((visibility("default"))) void vgpu_turbo_lib_done_v1(in
+   }
+ }
+ 
++#include "runtime_r28_libs2.inc"   // (round 28 part Q, docs/libs2-r28.md: vgpu_turbo_lib2_call_v1, vgpu_turbo_lib2_done_v1)
++
+ // The same and the cuBLAS split-K table the profile carries (numerics.cublas_splitk: 0 none, 1 t4, 2 a10g). It is only in force when the model is
+ // the Ampere rule (VGPU_TC_EXACT=0 turns the tensor-core sums and the slices off together).
+ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v2(int device, unsigned* chunk, unsigned* chunk_tf32, int* cc, int* splitk) {
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index 26b1245..863a32f 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -176,6 +176,23 @@ int cuMemMap(u64 p, size_t size, size_t off, u64 h, u64 flags) {
+   pthread_mutex_lock(&g_tab_mu); const int r = mem_map_locked(p, size); pthread_mutex_unlock(&g_tab_mu); return r;
+ }
+ int cuMemSetAccess(u64 p, size_t size, const void* d, size_t n) { (void)p; (void)size; (void)d; (void)n; return 0; }
++/* (Round 28 part Q, patch 0073.) The card's own allocations, which the card libraries' callers make for workspaces (patch 0061's and 0073's loaders ask
++ * for these two): addresses of a range of their own, far from the reserved window, backed like a mapping under STUB_KEEP_MEMORY=1. Only when built with
++ * -DSTUB_CARD_ALLOC (run_host_gpu_r28_libs2_stub.sh): the other tests' stand-in driver is as it was, without them. */
++#ifdef STUB_CARD_ALLOC
++static u64 g_alloc_next = 0x400000000000ull;
++int cuMemAlloc_v2(u64* p, size_t n) {
++  note("cuMemAlloc");
++  n = (n + 0xfffff) & ~(size_t)0xfffff;
++  pthread_mutex_lock(&g_tab_mu);
++  *p = g_alloc_next;
++  const int r = mem_map_locked(*p, n);
++  g_alloc_next += n + 0x100000;   /* (a gap: two allocations are never joined into one mapping) */
++  pthread_mutex_unlock(&g_tab_mu);
++  return r;
++}
++int cuMemFree_v2(u64 p) { (void)p; note("cuMemFree"); return 0; }
++#endif
+ int cuMemsetD8_v2(u64 p, unsigned char v, size_t n) { unsigned char* b = backing(p, n); if (b) memset(b, v, n); return 0; }
+ int cuMemcpyHtoD_v2(u64 d, const void* s, size_t n) { unsigned char* b = backing(d, n); note("cuMemcpyHtoD"); if (b) memcpy(b, s, n); return 0; }
+ /* STUB_DTOH_FAIL_AFTER=<n>: the card answers n reads of its memory and fails every later one (999), as a card that died holding data. */
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 256e990..c0aadae 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -50,6 +50,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r25.hpp"   // (round 25)
+ #include "vgpu/host_gpu_r26_all.hpp"   // (round 26 part C)
+ #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
++#include "vgpu/host_gpu_r28_libs2.hpp"   // (round 28 part Q)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+ #include "vgpu/host_gpu_r26_home.hpp"    // (round 26, patch 0064)
+@@ -974,6 +975,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_bigcard_members.inc"  // (round 28 part M, patch 0069, docs/bigcard-r28.md)
+ #include "host_gpu_r28_launchq_members.inc"  // (round 28 part O, patch 0071, docs/launchq-r28.md)
+ #include "host_gpu_r28_memtrack_members.inc"   // (round 28 part P, patch 0072, docs/memtrack-r28.md)
++#include "host_gpu_r28_libs2_members.inc"  // (round 28 part Q, patch 0073, docs/libs2-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2259,6 +2261,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r27_summary();   // (round 27 part J)
+     if (turbo) im->r28memtrack_summary();   // (round 28 part P)
+     if (turbo) im->libs_summary();   // (round 26 part D)
++    if (turbo) im->r28libs2_summary();   // (round 28 part Q)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+@@ -3080,6 +3083,7 @@ void Runtime::Impl::check_wmap(const std::string& kernel) {
+ }
+ #include "host_gpu_cardops.inc"   // (round 17, docs/ergo-cardops.md: attention, product sums and the MXFP4 decode kernel on the card)
+ #include "host_gpu_r26_libs.inc"   // (round 26 part D, docs/card-libs-r26.md: the library shims' calls on the card's cuBLAS / cuBLASLt)
++#include "host_gpu_r28_libs2.inc"   // (round 28 part Q, docs/libs2-r28.md: the same for cuDNN, cuFFT, cuSOLVER and cuSPARSE)
+ 
+ bool Runtime::keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) {
+   std::lock_guard<GateLock> g(impl_->mu);
+diff --git a/src/runtime/host_gpu_r26_libs_ns.inc b/src/runtime/host_gpu_r26_libs_ns.inc
+index ecb274d..820a4b4 100644
+--- a/src/runtime/host_gpu_r26_libs_ns.inc
++++ b/src/runtime/host_gpu_r26_libs_ns.inc
+@@ -20,6 +20,30 @@
+ // copy would free at the thread's end. r26_ns_keys_ok tells whether the namespace stayed inside its keys; when it did not the libraries are not used.
+ constexpr int kR26NsKeys = 12;
+ uint32_t g_r26_key_mask = 0;   // the program's reserved keys, which are the namespace's
++// Round 28 part Q (patch 0073, docs/libs2-r28.md): with VGPU_HOST_GPU_LIBS2=1 the namespace also holds cuDNN, cuFFT, cuSOLVER and cuSPARSE, and cuDNN alone
++// makes more keys than a program has free under 32 (measured with PyTorch: with 15 set apart the namespace ran out, 17 were not free, and with 16 the
++// constructor of libcudnn_graph got a key over 32 that Python's copy also had, read Python's value for it and crashed). So the keys 32 to 63, the second
++// block of 32, are set apart for the namespace too, whole: the program's copy reserves every one of them that is free at load (g_r28_key_mask2), the
++// namespace's copy takes every key under 64 except the reserved. The block of a thread's values for keys 32 to 63 is memory the C library allocates on
++// the first non-null value and frees at the thread's end with its own allocator: r26_thread_enter has the PROGRAM's copy store a value under one of the
++// reserved keys first, on every thread the program started that reaches the namespace, so the block is the program's and the program's copy frees it.
++// (A thread the namespace's libraries start is the namespace's from start to end.) Without the switch nothing here changes.
++uint32_t g_r28_key_mask2 = 0;   // keys 32 + bit
++inline void* r28_ns_mark(int i) { return reinterpret_cast<void*>(static_cast<uintptr_t>(0x52386b6579730000ull + static_cast<unsigned>(i))); }
++// The calling thread's values of the second block's reserved keys set to null by the PROGRAM's C library (which makes the thread's block of values for
++// them the program's, and removes the constructor's marks): before the namespace runs anything on the thread.
++void r28_ns_clear_thread() {
++  for (int i = 0; i < 32; ++i)
++    if (g_r28_key_mask2 >> i & 1) {
++      const pthread_key_t k = static_cast<pthread_key_t>(32 + i);
++      pthread_setspecific(k, &g_r28_key_mask2);
++      pthread_setspecific(k, nullptr);
++    }
++}
++bool r28_ns_block2() {
++  static const bool on = lib2_switches([](const char* n) -> const char* { return std::getenv(n); }).on;
++  return on;
++}
+ using R26KeyCreate = int (*)(pthread_key_t*, void (*)(void*));
+ using R26KeyDelete = int (*)(pthread_key_t);
+ R26KeyCreate g_r26_ns_key_create = nullptr;
+@@ -33,6 +57,7 @@ void r26_thread_enter() {
+   thread_local bool done = false;   // (set only once it is done: a thread that came here before the namespace existed comes again)
+   if (done) return;
+   if (void (*f)() = g_r26_ns_ctype_init.load(std::memory_order_acquire)) {
++    r28_ns_clear_thread();   // (round 28)
+     f();
+     done = true;
+   }
+@@ -43,15 +68,33 @@ __attribute__((constructor)) void r26_reserve_keys() {
+   pthread_key_t got[32];
+   int n = 0;
+   pthread_key_t k;
+-  while (n < 32 && pthread_key_create(&k, nullptr) == 0) {
++  while (pthread_key_create(&k, nullptr) == 0) {
+     if (k >= 32) {
++      if (r28_ns_block2() && k < 64) {   // (round 28: every free key of the second block is the namespace's)
++        g_r28_key_mask2 |= 1u << (k - 32);
++        continue;
++      }
+       pthread_key_delete(k);
+       break;
+     }
+-    got[n++] = k;
++    if (n < 32) got[n++] = k;
++  }
++  // (Round 28.) The runtime is linked into two of the shim libraries (libcudart and libcuda), so this constructor runs twice in a process, both times on
++  // the main thread, and the first run takes the whole second block. It leaves a mark as the main thread's value of each key it took; the other copy,
++  // which got none, finds its mask there. (Not the environment: a setenv here makes the environment a heap array that the program's next setenv frees
++  // while the namespace's C library still reads it.) r28_ns_clear_thread takes the marks away before the namespace runs anything on a thread.
++  if (r28_ns_block2()) {
++    if (g_r28_key_mask2) {
++      for (int i = 0; i < 32; ++i)
++        if (g_r28_key_mask2 >> i & 1) pthread_setspecific(static_cast<pthread_key_t>(32 + i), r28_ns_mark(i));
++    } else {
++      for (int i = 0; i < 32; ++i)
++        if (pthread_getspecific(static_cast<pthread_key_t>(32 + i)) == r28_ns_mark(i)) g_r28_key_mask2 |= 1u << i;
++    }
+   }
+   if (n < kR26NsKeys) {   // (not enough: nothing reserved, the driver loads as before)
+     for (int i = 0; i < n; ++i) pthread_key_delete(got[i]);
++    g_r28_key_mask2 = 0;   // (round 28: this copy does not use the second block; the keys stay set apart for the other copy)
+     return;
+   }
+   for (int i = 0; i < n; ++i) {
+@@ -81,14 +124,18 @@ Lmid_t r26_ns_with_keys(std::string& why) {
+     return -1;
+   }
+   pthread_key_t k;
++  r28_ns_clear_thread();   // (round 28: the loading thread, before the namespace's libraries make keys)
++  const pthread_key_t top = g_r28_key_mask2 ? 64 : 32;   // (round 28: the second block too)
+   while (g_r26_ns_key_create(&k, nullptr) == 0) {   // (every key under 32; the reserved ones go back)
+-    if (k >= 32) {
++    if (k >= top) {
+       g_r26_ns_key_delete(k);
+       break;
+     }
+   }
+   for (pthread_key_t i = 0; i < 32; ++i)
+     if (g_r26_key_mask >> i & 1) g_r26_ns_key_delete(i);
++  for (pthread_key_t i = 0; i < 32; ++i)
++    if (g_r28_key_mask2 >> i & 1) g_r26_ns_key_delete(32 + i);
+   return ns;
+ }
+ 
+@@ -98,9 +145,23 @@ bool r26_ns_keys_ok() {
+   pthread_key_t k;
+   if (g_r26_ns_key_create(&k, nullptr)) return false;
+   g_r26_ns_key_delete(k);
++  if (k >= 32 && k < 64) return g_r28_key_mask2 >> (k - 32) & 1;   // (round 28)
+   return k < 32 && (g_r26_key_mask >> k & 1);
+ }
+ 
++// The keys set apart and the namespace's next one, for the message when it ran out (round 28).
++std::string r28_ns_keys_text() {
++  pthread_key_t k = 0;
++  int next = -1;
++  if (g_r26_ns_key_create && g_r26_ns_key_create(&k, nullptr) == 0) {
++    next = static_cast<int>(k);
++    g_r26_ns_key_delete(k);
++  }
++  char buf[96];
++  std::snprintf(buf, sizeof buf, "under 32: %d, 32 to 63: %d, its next key: %d", __builtin_popcount(g_r26_key_mask), __builtin_popcount(g_r28_key_mask2), next);
++  return buf;
++}
++
+ std::mutex g_r26_ns_mu;
+ // This thread's library call was answered 3 (its shape is being warmed, lib_warm_start): patch 0029 takes its products as before, until lib_done.
+ thread_local bool t_r26_old_path = false;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index fd8b651..35171c0 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -647,6 +647,18 @@ void Device::lib_done(int code, int path, int64_t rows, double work, double seco
+   if (hg && hg->turbo()) hg->lib_done(mem_, code, path, rows, work, seconds);
+ }
+ 
++int Device::lib2_call(const hostgpu::Lib2Call& c) {   // (round 28 part Q)
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return -2;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  return hg && hg->turbo() ? hg->lib2_call(mem_, c) : -2;
++}
++
++void Device::lib2_done(int code, int family, int64_t rows, double work, double seconds) {
++  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
++  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
++  if (hg && hg->turbo()) hg->lib2_done(mem_, code, family, rows, work, seconds);
++}
++
+ void Device::set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source) {
+   LoadedModule* found = find_module(module_id);
+   if (!found) return;

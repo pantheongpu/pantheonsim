@@ -1,0 +1,5 @@
+GPU Time in seconds:
+0.253700
+CPU Time in seconds:
+0.007647
+Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0

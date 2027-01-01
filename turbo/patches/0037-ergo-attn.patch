@@ -1,0 +1,60 @@
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index 5ae06ab..2cc5dbc 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -65,6 +65,8 @@
+ #include "vgpu/exec/tc_fp8.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/simd/turbo_sdpa.hpp"
++#include "vgpu/simd/turbo_sdpa_exact.hpp"   // patch 0037
++#include "vgpu/simd/turbo_gemv_mt.hpp"
+ #include "vgpu/host_gpu_cardops.hpp"
+ extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+@@ -3222,6 +3224,8 @@ struct Runner {
+     return true;
+   }
+ 
++#include "cudnn_sdpa_exact.inc"   // turbo, patch 0037: Runner::try_sdpa_exact
++
+   // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
+   // only the band is copied off the device (read() copies the span of the layout it is given, which for a whole tensor reaches across every head).
+   cudnnStatus_t read_key_window(const GTensor& t, const SdpaWindow& w, std::vector<double>* out) {
+@@ -3628,6 +3632,7 @@ cudnnStatus_t Runner::run_moe(const Op& op, const std::vector<const std::vector<
+ cudnnStatus_t Runner::run_op(const Op& op) {
+   if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
+   if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_gattn(op, &fast)) return fast;  // turbo, patch 0026: large 16-bit attention in single precision
++  if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_sdpa_exact(op, &fast)) return fast;  // turbo, patch 0037: the rest, exact bits, threaded
+   std::vector<const std::vector<double>*> in(op.in.size());
+   SdpaWindow window;  // turbo: an attention whose masks keep a band of the keys reads only that band of K and V (plan_sdpa_window)
+   const bool windowed = plan_sdpa_window(op, &window);
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index 8bb2c56..55e7e35 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -24,6 +24,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/sass/block_order.hpp"
+ #include "vgpu/sass/fp4_direct.hpp"
++#include "vgpu/sass/small_direct.hpp"
+ #include "tier.hpp"
+ #include "jit.hpp"
+ 
+@@ -2960,6 +2961,9 @@ exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec:
+   // code and shape has given the same bits. Does nothing in simple mode, and nothing for any other kernel but look at its parameter sizes.
+   fp4_direct::Attempt fp4(m, m.cubin.kernels[index], cfg, args, mem, profile);
+   if (exec::LaunchStats direct; fp4.run(&direct)) return direct;
++  // Round 19 (vgpu/sass/small_direct.hpp): the small kernels around an Ergo layer's experts and attention, the same way.
++  small_direct::Attempt small(m, m.cubin.kernels[index], cfg, args, mem);
++  if (exec::LaunchStats direct; small.run(&direct)) return direct;
+   Launches dl;
+   dl.mem = &mem;
+   exec::LaunchStats stats;
+@@ -2969,6 +2973,7 @@ exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec:
+     stats = r.run();
+   }
+   fp4.check(stats);
++  small.check(stats);
+   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
+     ChildRunner runner{m, cfg, mem, profile, &stats};
+     exec::devrt::complete_children(dl, mem, runner);

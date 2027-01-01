@@ -1,0 +1,184 @@
+adam-cuda|10000 20 1
+aidw-cuda|100 1 1
+aligned-types-cuda|
+aobench-cuda|1
+aop-cuda|-runs 1
+asmooth-cuda|512 256 9 1
+asyncAllocation-cuda|200 2
+atan2-cuda|100000 1
+atomicAggregate-cuda|1
+atomicCost-cuda|1 1
+atomicIntrinsics-cuda|20 1
+atomicPerf-cuda|1
+atomicReduction-cuda|
+axpby-cuda|1
+babelstream-cuda|
+background-subtract-cuda|256 128 0 2
+backprop-cuda|4096
+base64e-cuda|
+bgmv-cuda|--op bgmv_shrink --tokens 1 --hidden 1024 --rank 16 --loras 4 --repeat 1
+bh-cuda|5000 2
+bilateral-cuda|256 128 0.5 0.5 1
+binomial-cuda|
+bitonic-sort-cuda|16 1
+black-scholes-cuda|1
+blockAccess-cuda|512 512 1
+blockScan-cuda|64 1
+bn-cuda|result 1
+bonds-cuda|1
+boxfilter-cuda|../boxfilter-sycl/data/lenaRGB.ppm 1
+bscan-cuda|10
+bsearch-cuda|65536 1
+bspline-vgh-cuda|
+btree-cuda|20000 2000
+burger-cuda|256 256 1
+bwt-cuda|100000
+car-cuda|1
+cbsfil-cuda|512 512 1
+ccsd-trpdrv-cuda|16 40 1
+chacha20-cuda|1000
+channelShuffle-cuda|2 32 32 1
+channelSum-cuda|32 32 1
+chemv-cuda|
+chi2-cuda|400 4000 200 200 256 1
+clenergy-cuda|
+clock-cuda|
+cmembench-cuda|1
+cobahh-cuda|10000 1
+collision-cuda|1
+colorwheel-cuda|10 256 1
+complex-cuda|100000 1
+compute-score-cuda|-p=10
+concat-cuda|1
+concurrentKernels-cuda|4
+contract-cuda|64 1
+conversion-cuda|1048576 1
+convolutionSeparable-cuda|512 512 1
+cooling-cuda|10000 1
+crc64-cuda|1 1 65536
+cross-cuda|100000 1
+crossEntropy-cuda|1
+crs-cuda|1 2
+d3q19-bgk-cuda|32
+damage-cuda|100000 1
+dct8x8-cuda|512 512 1
+ddbp-cuda|
+degrid-cuda|
+depixel-cuda|128 128 1
+dispatch-cuda|
+distort-cuda|256 256 0.001 1
+divergence-cuda|input.txt 10
+doh-cuda|48 64 1
+dp4a-cuda|1048576 1
+dpid-cuda|64 48 0.5 1
+dslash-cuda|256
+ecdh-cuda|1000 1
+eigenvalue-cuda|256 10
+eikonal-cuda|-s 64
+entropy-cuda|512 512 1
+epistasis-cuda|146 1000 1
+ert-cuda|16 256
+expdist-cuda|1024 1
+extrema-cuda|1
+f16atomic-cuda|4096 1
+f16max-cuda|1
+fdtd3d-cuda|--dimx=96 --dimy=96 --timesteps=10
+fft-cuda|1 1
+fhd-cuda|1000 32768 1
+flame-cuda|1
+flip-cuda|3 64 1
+floydwarshall-cuda|128 1 16
+fluidSim-cuda|10
+fma-cuda|256 256 1031 256 1
+fpc-cuda|256 1
+fpdc-cuda|255 8 1 2
+fresnel-cuda|1
+fsm-cuda|1024
+fwt-cuda|1
+ga-cuda|10000 100 11 1
+gabor-cuda|512 512 1
+gamma-correction-cuda|512 512 256 1
+gaussian-cuda|-q -t -s 256
+gc-cuda|../mis-cuda/internet.egr 1
+geglu-cuda|1
+gelu-cuda|16 256 512 1
+gemv-cuda|-s 16384 -i 1 -x 512 -y 2
+glu-cuda|3 64 1
+goulash-cuda|1 1
+gpp-cuda|benchmark
+grrt-cuda|
+gru-cuda|1024 128 1
+gru2-cuda|64 32 64 128 3 1
+haccmk-cuda|1
+hadamard-cuda|64 1
+hausdorff-cuda|1000 1000 1
+heat-cuda|256 10
+heat2d-cuda|256 256 10
+hellinger-cuda|1
+hexciton-cuda|
+histogram-cuda|--i=1
+hmm-cuda|
+hungarian-cuda|output.txt
+hwt1d-cuda|65536 1
+hybridsort-cuda|r
+hypterm-cuda|1
+idivide-cuda|1
+interleave-cuda|1
+interval-cuda|0 1000
+intrinsics-cast-cuda|10000 1
+intrinsics-simd-cuda|10000 1
+inversek2j-cuda|../inversek2j-sycl/coord_in.txt 1000
+is-cuda|32 32 32
+iso2dfd-cuda|256 256 10
+jaccard-cuda|128 64 1
+jacobi-cuda|
+jacobian-cuda|1 1
+jenkins-hash-cuda|256 65536 1
+kalman-cuda|100 100 3 1
+keccaktreehash-cuda|
+keogh-cuda|256 100000 1
+kernelLaunch-cuda|1000
+kiss-cuda|1
+knn-cuda|1
+kurtosis-cuda|1000000 1
+langevin-cuda|1048576 1
+langford-cuda|
+laplace3d-cuda|32 32 32 10 1
+lavaMD-cuda|-boxes1d 4
+layout-cuda|1
+lci-cuda|
+lda-cuda|1
+ldpc-cuda|
+lebesgue-cuda|10000 1
+libor-cuda|1
+lid-driven-cavity-cuda|
+lif-cuda|100 32 300
+linearprobing-cuda|2 1
+log2-cuda|log2_parameters.config
+logan-cuda|inputs/100k.txt 17 100 1
+logprob-cuda|64 2 1024 1
+lombscargle-cuda|1
+loopback-cuda|0 1
+lud-cuda|-s 256
+lulesh-cuda|-i 2 -s 16 -r 11 -b 1 -c 1
+mallocFree-cuda|1048576
+mandelbrot-cuda|1
+marchingCubes-cuda|1
+mask-cuda|64 64 64 1
+match-cuda|1
+matern-cuda|30 1
+matrix-rotate-cuda|256 1
+maxpool3d-cuda|128 128 8 1
+md-cuda|1 10
+md5hash-cuda|1 1
+mdh-cuda|-itmax 2
+memcpy-cuda|64
+memtest-cuda|1
+merge-cuda|10000 1
+mergeVS-cuda|1
+merkle-cuda|
+metropolis-cuda|-l 32 11 -t 4.7 0.1 -a 10 2 20 10 -h 1.0 -z 7919
+perplexity-cuda|1000 50 1
+shmembench-cuda|1
+silu-cuda|8 8 64 64 1
+zerocopy-cuda|1

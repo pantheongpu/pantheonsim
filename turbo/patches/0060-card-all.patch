@@ -1,0 +1,441 @@
+diff --git a/include/vgpu/host_gpu.hpp b/include/vgpu/host_gpu.hpp
+index 8e54105..e26b3be 100644
+--- a/include/vgpu/host_gpu.hpp
++++ b/include/vgpu/host_gpu.hpp
+@@ -11,6 +11,7 @@
+ #pragma once
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
+@@ -530,7 +531,13 @@ enum class Where : uint8_t {
+ // copies what it returns; a copy in the other direction is never needed for correctness, only for speed.
+ class Residency {
+  public:
+-  explicit Residency(uint64_t chunks = 0) : state_(chunks, Where::Host) { n_[0] = chunks; }
++  explicit Residency(uint64_t chunks = 0) : state_(chunks, Where::Host) {
++    n_[0] = chunks;
++    bump();
++  }
++  // Round 26 part C (patch 0060): a count of every change of any Residency in the process (construction, a chunk's change, a whole launch's), so the
++  // host-GPU runtime can tell that nothing changed since its last launch on the card without a pass over the allocations (Impl::steady_now).
++  static uint64_t epoch() { return epoch_ref().load(std::memory_order_relaxed); }
+   uint64_t chunks() const { return state_.size(); }
+   Where at(uint64_t c) const { return state_[c]; }
+ 
+@@ -559,6 +566,7 @@ class Residency {
+   // for the launch may write any of them; call `card_launched` after it.
+   std::vector<uint64_t> card_prepare() {
+     std::vector<uint64_t> push;
++    if (n_[0] == 0) return push;   // (round 26: nothing is the simulator's alone)
+     for (uint64_t c = 0; c < state_.size(); ++c)
+       if (state_[c] == Where::Host) {
+         push.push_back(c);
+@@ -567,6 +575,8 @@ class Residency {
+     return push;
+   }
+   void card_launched() {
++    if (n_[1] == state_.size()) return;   // (round 26: every chunk is the card's already)
++    bump();
+     std::fill(state_.begin(), state_.end(), Where::Card);
+     n_[0] = n_[2] = 0;
+     n_[1] = state_.size();
+@@ -600,6 +610,7 @@ class Residency {
+     std::vector<uint64_t> pull;
+     for (uint64_t c = 0; c < state_.size(); ++c)
+       if (state_[c] == Where::Card) pull.push_back(c);
++    bump();
+     std::fill(state_.begin(), state_.end(), Where::Host);
+     n_[1] = n_[2] = 0;
+     n_[0] = state_.size();
+@@ -609,7 +620,14 @@ class Residency {
+   void set(uint64_t c, Where w) { put(c, w); }
+ 
+  private:
++  static std::atomic<uint64_t>& epoch_ref() {
++    static std::atomic<uint64_t> e{0};
++    return e;
++  }
++  static void bump() { epoch_ref().fetch_add(1, std::memory_order_relaxed); }
+   void put(uint64_t c, Where w) {
++    if (state_[c] == w) return;
++    bump();
+     --n_[static_cast<unsigned>(state_[c])];
+     ++n_[static_cast<unsigned>(w)];
+     state_[c] = w;
+diff --git a/include/vgpu/host_gpu_rt.hpp b/include/vgpu/host_gpu_rt.hpp
+index 94428c1..2542d42 100644
+--- a/include/vgpu/host_gpu_rt.hpp
++++ b/include/vgpu/host_gpu_rt.hpp
+@@ -87,6 +87,10 @@ class Runtime {
+   // `mem`, when the mode is verifying, is the simulator's memory after the launch it just ran.
+   // Called before the simulator runs a launch: whatever only the card holds comes back, and the card's copy is no longer valid (the launch may write anything).
+   void before_simulated(MemoryManager& mem);
++  // Round 26 part C (patch 0060, docs/card-all-r26.md): whether the CPU host paths of a launch the card did not take (0033's copies, 0041's routing, 0053's
++  // torch.cat) may run before before_simulated: they read and write only through the memory manager's gated accesses (or decline), so the chunks only the
++  // card holds come back one by one as they are read, not all at once. VGPU_HOST_GPU_ALL on, not in a verify run.
++  bool host_paths_gated() const;
+   void note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, double sim_seconds, const MemoryManager* mem = nullptr,
+                       const std::vector<std::vector<uint8_t>>* args = nullptr);
+ 
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index b5b8111..0d8f1c9 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -449,6 +449,12 @@ void c_put(uint8_t* raw, size_t i, cudaDataType t, float v) {
+   }
+ }
+ 
++// Round 26 part C: VGPU_HOST_GPU_SMALL_GEMM=0 stops offering products under 2^20 multiply-adds to the card (see below).
++static bool small_gemm_offered() {
++  static const bool on = [] { const char* v = std::getenv("VGPU_HOST_GPU_SMALL_GEMM"); return !(v && v[0] == '0' && v[1] == 0); }();
++  return on;
++}
++
+ // C = alpha * op(A) * op(B) + beta * C for those types (A and B of one type, as GemmEx takes them); false (nothing
+ // read or written) for any others.
+ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, float alpha, const void* A,
+@@ -461,6 +467,14 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
+   // Round 18 (patch 0036, docs/card-rule.md): when the card does not take it, the host path below is timed and the time given to the runtime, whose rule
+   // compares the two sides as measured on this machine (t_host_timing: the call below is this function again, for the host path alone).
+   static thread_local bool t_host_timing = false;
++  // Round 26 part C (patch 0060, docs/card-all-r26.md): a smaller product is offered too, and the runtime takes it only while the card holds the program's
++  // memory (VGPU_HOST_GPU_ALL; Runtime::card_gemm's own size floor otherwise): on the host it would pull its operands back first. Not timed for the rule.
++  if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == Atype && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C && transb != CUBLAS_OP_C &&
++      static_cast<double>(m) * n * k < 1048576.0 && std::getenv("VGPU_HOST_GPU") && small_gemm_offered()) {
++    int dev = 0;
++    cudaGetDevice(&dev);
++    if (vgpu_turbo_card_gemm_v1(dev, ta ? 1 : 0, tb ? 1 : 0, Atype == CUDA_R_16BF ? 1 : 0, m, n, k, A, lda, B, ldb, C, ldc, alpha, beta) == 1) return true;
++  }
+   if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == Atype && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C && transb != CUBLAS_OP_C &&
+       static_cast<double>(m) * n * k >= 1048576.0) {
+     int dev = 0;
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 47d256b..8879f64 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -102,6 +102,8 @@
+ #  63. turbo mode asks the driver for one work queue (CUDA_DEVICE_MAX_CONNECTIONS=1) and, with a history directory, keeps the driver's compile cache beside it, each unless the user set the
+ #      variable (the stand-in driver writes what it reads at cuInit to $STUB_LOG.env); exact mode does neither;
+ #  64. ... and takes it out of the environment again once the driver has read it (docs section 27), so a child of the program does not inherit it; a user's value, an empty one too, is kept.
++# Every kernel the card can run (round 26 part C, patch 0060):
++#  65. with the wrapper's size policy, a small launch reaches the card path with VGPU_HOST_GPU_ALL=1; without it (the default) the policy keeps it and it counts as too small.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -1101,5 +1103,19 @@ n="$(grep -c '^host_gpu_nosample: kernel=_Z3k[0-9]*Pf .* loop=0 ' "$work/ovh_tur
+ (( n == 50 )) || { echo "FAIL: turbo kernels: expected 50 kernels without a loop, got $n"; fails=1; }
+ run ovh_loop acct VGPU_HOST_GPU=turbo VGPU_HOST_GPU_FIT=0 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=1000 || { echo "FAIL: the turbo acct run failed"; fails=1; }
+ grep -q '^host_gpu_nosample: .* loop=1 ' "$work/ovh_loop.err" || { echo "FAIL: acct, whose kernel loops, was not seen to loop: $(grep -m2 'host_gpu_nosample' "$work/ovh_loop.err")"; fails=1; }
++# 65. (round 26 part C, patch 0060, docs/card-all-r26.md) with the wrapper's size policy set, `small` (64 threads, a few instructions) stays in the simulator with
++#     VGPU_HOST_GPU_ALL=0, the default (the policy keeps it, and the summary's "too small" counts that keep) and reaches the card path with the switch on; the
++#     output is the mode-off output either way.
++pol=(VGPU_HOST_GPU_MIN_THREADS=16384 VGPU_HOST_GPU_MIN_WORK=67108864)
++run all_on small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: the turbo small run with the policy failed"; tail -5 "$work/all_on.err"; fails=1; }
++grep -q '^cuModuleLoadData$' "$work/all_on.log" || { echo "FAIL: VGPU_HOST_GPU_ALL=1 did not send a small launch past the policy: $(calls all_on); $(grep -m3 'host_gpu' "$work/all_on.err")"; fails=1; }
++grep -q '^host_gpu_split: all=1 ' "$work/all_on.err" || { echo "FAIL: no host_gpu_split line with all=1: $(grep -m1 '^host_gpu_split' "$work/all_on.err")"; fails=1; }
++diff -q "$work/off_small.out" "$work/all_on.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ALL changes the output of small"; fails=1; }
++run all_off small VGPU_HOST_GPU=turbo "${pol[@]}" || { echo "FAIL: the turbo small run with VGPU_HOST_GPU_ALL=0 failed"; tail -5 "$work/all_off.err"; fails=1; }
++# (the driver may start, as it does before the policy's decision with a card present; what must not happen is a module load: no launch reached the card)
++! grep -q '^cuModuleLoadData$' "$work/all_off.log" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: the policy did not keep a small launch: $(calls all_off)"; fails=1; }
++grep -Eq '^host_gpu: 0 launches ran on the card, [0-9]+ in the simulator \([0-9]+ kernels not admitted by turbo mode, [1-9][0-9]* too small,' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: the policy's keep is not counted as too small: $(grep -m1 'launches ran' "$work/all_off.err")"; fails=1; }
++grep -q '^host_gpu_split: all=0 card=0 ' "$work/all_off.err" || { echo "FAIL: VGPU_HOST_GPU_ALL=0: $(grep -m1 '^host_gpu_split' "$work/all_off.err")"; fails=1; }
++diff -q "$work/off_small.out" "$work/all_off.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ALL=0 changes the output of small"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/exec/interpreter.cpp b/src/exec/interpreter.cpp
+index d68fe3d..bc34bfb 100644
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -81,6 +81,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection")
+ #include "vgpu/ptx/regalloc.hpp"
+ #include "vgpu/simd/simd.hpp"
+ #include "vgpu/exec/ptx_hybrid_sys.hpp"   // (turbo patch 0051)
++#include "vgpu/host_gpu_r26_all.hpp"     // (turbo patch 0060: the launch split's count of host paths)
+ 
+ namespace vgpu::exec {
+ namespace ptxk { struct Engine; }   // (turbo patch 0039: ptx_host_kernels_dec.inc calls the interpreter's float helpers)
+@@ -17935,12 +17936,15 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
+   {
+     LaunchStats host_stats;
+     const bool plain = !eff.cooperative && !ordered && eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1;
+-    if (ptxk::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;
+-    if (ptxkp::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;   // (patch 0040)
+-    if (ptxf8::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0046)
+-    if (ptxf8b::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0047)
+-    if (ptxfa::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0049)
+-    if (ptxol::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0057)
++    if (ptxk::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats) ||
++        ptxkp::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats) ||   // (patch 0040)
++        ptxf8::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0046)
++        ptxf8b::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0047)
++        ptxfa::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0049)
++        ptxol::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) {   // (patch 0057)
++      hostgpu::r26_note_host_path();   // (patch 0060: the launch split's count)
++      return host_stats;
++    }
+   }
+   // Turbo (patch 0051, docs/ptx-hybrid.md): whether this launch's warps may run the kernel's translated code (until launch_grid returns).
+   const ptxhyb::Scope hyb_scope(fn, eff, env, mem, profile, !eff.cooperative && !ordered && eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index df97f77..517afea 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -48,6 +48,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_rows.hpp"
+ #include "vgpu/host_gpu_r25.hpp"   // (round 25)
++#include "vgpu/host_gpu_r26_all.hpp"   // (round 26 part C)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -474,24 +475,26 @@ struct Runtime::Impl : CardGate {
+       if (!started) {
+         started = true;
+         std::thread([this] { run(); }).detach();
++        cv.notify_all();
+       }
+-      cv.notify_all();
++      // (round 26 part C: no wake-up per launch; the thread looks every poll() at most, so a launch is caught at most poll() late. A notify per arm and
++      // disarm was 10 % of mini-Ergo's decode loop with every launch on the card: perf, docs/card-all-r26.md section 3.)
+     }
++    std::chrono::milliseconds poll() const { return std::chrono::milliseconds(static_cast<int64_t>(std::clamp(limit_s * 1000.0 / 8.0, 10.0, 1000.0))); }
+     void disarm() {
+       if (limit_s <= 0) return;
+       std::lock_guard<std::mutex> g(mu);
+       armed = false;
+-      cv.notify_all();
+     }
+     void run() {
+       std::unique_lock<std::mutex> lk(mu);
+       for (;;) {
+         if (!armed) {
+-          cv.wait(lk);
++          cv.wait_for(lk, poll());
+           continue;
+         }
+         const auto until = deadline;
+-        cv.wait_until(lk, until);
++        cv.wait_until(lk, std::min(until, std::chrono::steady_clock::now() + poll()));
+         if (armed && deadline == until && std::chrono::steady_clock::now() >= until) {
+           std::fprintf(stderr,
+                        "host_gpu: %s has been on the card for more than %g s (VGPU_HOST_GPU_TIMEOUT): a kernel on the card cannot be cancelled and its memory cannot be read back; the process ends. "
+@@ -930,6 +933,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_cardops_members.inc"   // (round 17, docs/ergo-cardops.md)
+ #include "host_gpu_rows_members.inc"      // (round 23, docs/card-rows.md)
+ #include "host_gpu_r25_members.inc"       // (round 25, docs/card-rows-r25.md)
++#include "host_gpu_r26_all_members.inc"   // (round 26 part C, docs/card-all-r26.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -1583,7 +1587,11 @@ struct Runtime::Impl : CardGate {
+         // Several cards: a card holds its own device's window and nothing of another simulated device's, so a pointer into another window (a peer pointer: documented
+         // CUDA, it needs peer access, which card_blocker below already keeps off the card) would fault there, and a fault kills every context of the process (measured,
+         // tools/multicard/va_probe.cu step 9). The simulator answers such a launch as it always did. Not in exact mode, which has the one device.
+-        if (multi && addr_in_other_window(v, slot, kDeviceVaBase, kDeviceVaStride, kDeviceVaWindows)) return unsafe("argument points into another simulated device's memory");
++        // Round 26 part C (patch 0060): only while another simulated device has a runtime. With one, no other window holds memory a launch could reach
++        // without peer access (which card_blocker keeps off the card), and the words this caught were integers: PyTorch's copy kernels pass pairs of
++        // 32-bit strides (0x2100 and 0x10800 is 0x210000010800, "device 1"), which kept mini-Ergo's copies in the simulator, each pulling all the card held.
++        if (multi && addr_in_other_window(v, slot, kDeviceVaBase, kDeviceVaStride, kDeviceVaWindows) && r26_other_windows_live(g_runtimes.load(std::memory_order_relaxed)))
++          return unsafe("argument points into another simulated device's memory");
+       }
+     // Device memory that is not in the allocation table (VMM mappings, IPC, the kernel heap) is not on the card: a pointer to it, from an argument or from
+     // memory, would read what the card never got. Not cached: a mapping can appear between two launches of one kernel.
+@@ -2131,7 +2139,7 @@ void print_summary(Runtime::Impl* im) {
+   if (turbo)
+     std::fprintf(stderr,
+                  "host_gpu: %llu launches ran on the card, %llu in the simulator (%llu kernels not admitted by turbo mode, %llu too small, %llu unsupported launch shapes, %llu failed on the card)\n",
+-                 ull(s.offloaded), ull(s.simulated), ull(s.refused_kernel), ull(s.refused_size), ull(s.refused_launch), ull(s.failed));
++                 ull(s.offloaded), ull(s.simulated), ull(s.refused_kernel), ull(im->speed_keeps().total()), ull(s.refused_launch), ull(s.failed));   // (round 26: every speed rule's keeps)
+   else
+     std::fprintf(stderr,
+                  "host_gpu: %llu launches ran on the card, %llu in the simulator (%llu kernels not in the exact set, %llu too small, %llu unsupported launch shapes, %llu failed on the card)\n",
+@@ -2183,6 +2191,7 @@ void print_summary(Runtime::Impl* im) {
+                    im->image_rent.s_per_byte * 1e9, im->image_rent.made_bytes / 1048576.0, im->image_rent.made_s, im->push_rent_on ? 1 : 0, ull(im->push_rent.kept),
+                    im->push_rent.bought ? 1 : 0, im->push_rent.spent, im->push_rent.held_bytes / 1048576.0, ull(im->push_rent.kept_early), ull(im->fast_hits));
+     if (turbo) im->r25_summary();   // (round 25)
++    if (turbo) im->r26_all_summary();   // (round 26 part C)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+                    im->start_ready ? 1 : 0, im->ks.start_wait_s, im->ks.start_thread_s, im->ks.gemm_load_s, im->ks.mod_load_s, ull(im->ks.verdicts), im->ks.verdict_s,
+@@ -2442,6 +2451,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->image_rent_on = sw("VGPU_HOST_GPU_IMAGE_RENT", true);
+         r->impl_->push_rent_on = sw("VGPU_HOST_GPU_PUSH_RENT", true);
+         r->impl_->share_keep = sw("VGPU_HOST_GPU_SHARE_KEEP", true);   // (round 25)
++        r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+         if (const char* v = std::getenv("VGPU_HOST_GPU_START_NICE"); v && *v) r->impl_->start_nice = std::clamp(std::atoi(v), 0, 19);
+@@ -2538,6 +2548,8 @@ void Runtime::prestart(const DeviceProfile& profile, int ordinal, int physical)
+   rt->impl_->begin_start();   // (idempotent; the thread only touches `api` and `ctx`, which nobody reads before await_start)
+ }
+ 
++bool Runtime::host_paths_gated() const { return impl_->all_on && !impl_->verify && !impl_->dead; }   // (round 26 part C)
++
+ void Runtime::before_simulated(MemoryManager& mem) {
+   if (mem.card_resident_count().load(std::memory_order_relaxed) <= 0) {
+     impl_->verify_card_ran = false;
+@@ -2685,7 +2697,7 @@ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& c
+ bool Runtime::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   Impl& im = *impl_;
+   if (!im.gemm_on || im.dead || im.gemm_broken) return false;
+-  if (static_cast<double>(g.m) * g.n * g.k < static_cast<double>(im.gemm_costs.min_work)) {   // (before the lock: a decode step makes hundreds of small products)
++  if (static_cast<double>(g.m) * g.n * g.k < static_cast<double>(im.gemm_costs.min_work) && !im.all_held(mem)) {   // (before the lock: a decode step makes hundreds of small products; round 26: not while the card holds the memory)
+     ++im.ks.gemm_small;
+     return false;
+   }
+@@ -2720,6 +2732,10 @@ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   if (im.start_failed) return refuse("the driver did not start");
+   if (const char* blocker = mem.card_blocker(im.vmm)) return refuse(blocker);
+   if (ranges_overlap(g.c, ex.c_bytes, g.a, ex.a_bytes) || ranges_overlap(g.c, ex.c_bytes, g.b, ex.b_bytes)) return refuse("the result overlaps an operand");
++  if (im.all_on && mem.card_resident_count().load(std::memory_order_relaxed) > 0) {   // (round 26 part C: the card holds the memory; host_gpu_r26_all_members.inc)
++    if (im.gemm_card_held(mem, g, ex)) return true;
++    if (im.dead) return refuse("the card failed");
++  }
+   const LayoutCache& lay = im.synced_layout(mem, im.vmm);
+   // A launch of the program's left chunks under the gate (the card's alone, or shared): made the simulator's and kept, as before a launch the simulator runs.
+   if (mem.card_resident_count().load(std::memory_order_relaxed) > 0) {
+@@ -3066,7 +3082,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   // simulator's code of the kernel (its instructions counted twice, as the card's build may be longer, and its loop as the flow below finds it), so it
+   // keeps only what the policy would keep after the verdict. With the module's card image not built no PTX record can be ahead (below). The history's
+   // tally of loop-free work counts the simulator's instructions for these launches. VGPU_HOST_GPU_EARLY_POLICY=0: the verdict first, as before.
+-  if (im.early_policy && im.mode == Mode::Turbo && !forced && !im.verify && im.policy.active() && fn.sass && !im.module_cards.count(im.module_key(fn)) &&
++  if (im.early_policy && im.mode == Mode::Turbo && !forced && !im.verify && im.size_rules() && fn.sass && !im.module_cards.count(im.module_key(fn)) &&
+       !im.eligible.count(std::make_pair(im.module_key(fn), fn.name))) {
+     const uint64_t threads = uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2] * cfg.block[0] * cfg.block[1] * cfg.block[2];
+     const Impl::SimShape sh = im.sim_shape(fn);
+@@ -3174,7 +3190,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     im.card_ahead = ahead;
+   }
+   // Round 12: the size policy. A small launch stays in the simulator before anything about the card is looked at (not asked of a sampled launch, nor of a verify run).
+-  if (im.mode == Mode::Turbo && !forced && !im.verify && im.policy.active() && !ahead &&
++  if (im.mode == Mode::Turbo && !forced && !im.verify && im.size_rules() && !ahead &&
+       !im.policy.admits(blocks * uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], static_instrs, dec.loop)) {
+     ++im.policy_kept;
+     ++im.stats.simulated;
+@@ -3236,8 +3252,10 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+   }
+   uint64_t push_bytes = total, card_only_bytes = 0;
++  const bool steady = im.steady_now(&card_only_bytes);   // (round 26 part C: nothing changed since the last launch on the card)
+   if (im.resident) {   // only the chunks the simulator wrote since the card last had them; what the host reads later is paid when it reads
+     push_bytes = 0;
++    if (!steady)
+     for (const auto& [b, a] : im.res) {
+       push_bytes += Impl::host_only_len(a);
+       card_only_bytes += Impl::card_only_len(a);
+@@ -3252,7 +3270,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   // (Round 17: a recorded PTX kernel is charged what its last card launch moved, not every tracked byte: ptx_hist.)
+   const uint64_t policy_bytes = ptx_recording && keeping ? im.ptx_hist.charge(fn.name) : keeping ? std::max(push_bytes, total) : push_bytes;
+   // Round 23 (patch 0050, docs/card-rows.md): a recorded PTX kernel's push is bought once the simulator has spent on the process what it costs (PushRent).
+-  if (fit_send && !im.verify && im.policy.active() && im.push_rent_on && ptx_recording && keeping && !ahead && push_bytes &&
++  if (fit_send && !im.verify && im.size_rules() && im.push_rent_on && ptx_recording && keeping && !ahead && push_bytes &&
+       !im.push_rent.buy(push_bytes, im.rates.move_per_s, static_sim_seconds(blocks, cfg.block[0] * cfg.block[1] * cfg.block[2], static_instrs, im.costs))) {
+     ++im.stats.simulated;
+     if (logging()) {
+@@ -3262,7 +3280,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+     return false;
+   }
+-  if (fit_send && !im.verify && im.policy.active() && im.policy.cost && !ahead &&
++  if (fit_send && !im.verify && im.size_rules() && im.policy.cost && !ahead &&
+       !policy_pays(blocks, cfg.block[0] * cfg.block[1] * cfg.block[2], static_instrs, policy_bytes, im.start_sh != nullptr, im.costs)) {
+     ++im.policy_cost_kept;
+     ++im.stats.simulated;
+@@ -3398,8 +3416,9 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     if (dec.host_args && !im.pin_host_maps(mem)) return fit_refuse(FitRefusal::HostMemory);
+   }
+   const uint64_t pushed_before = im.stats.pushed_bytes;
+-  bool card_only_data = false;   // chunks only the card holds, from earlier launches: lost if the card fails now
++  bool card_only_data = steady && card_only_bytes > 0;   // chunks only the card holds, from earlier launches: lost if the card fails now
+   if (im.resident) {
++    if (!steady)   // (round 26 part C)
+     for (auto& [b, a] : im.res) {
+       card_only_data = card_only_data || a.r.count(Where::Card) > 0;
+       for (const auto& [first, count] : chunk_runs(a.r.host_chunks()))
+@@ -3521,6 +3540,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       }
+     }
+     std::vector<uint64_t> newly;
++    if (!steady || !im.steady_now(nullptr))   // (round 26 part C: unchanged since the last launch, every chunk the card's already)
+     for (auto& [b, a] : im.res) {
+       const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+       if (!launch_recorded) a.r.card_launched();
+@@ -3528,6 +3548,8 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       if (!was) newly.push_back(a.base);
+     }
+     mem.card_void_lookups(newly);
++    im.steady_hits += steady;
++    if (!launch_recorded && !steady) im.steady_mark();
+     im.card_ahead = launch_recorded;
+     if (ahead) ++im.pcs.streak;
+   }
+diff --git a/src/runtime/host_gpu_rows_members.inc b/src/runtime/host_gpu_rows_members.inc
+index 4fb8e3c..fabb75a 100644
+--- a/src/runtime/host_gpu_rows_members.inc
++++ b/src/runtime/host_gpu_rows_members.inc
+@@ -125,7 +125,7 @@
+   const ptx::EntryFn* fast_last_fn = nullptr;
+   uint64_t fast_hits = 0;
+   bool fast_ready() const {
+-    return fast_on && early_policy && mode == Mode::Turbo && !verify && !dead && policy.active() && !logging() && !(hist_hold && !hist_released);
++    return fast_on && early_policy && mode == Mode::Turbo && !verify && !dead && size_rules() && !logging() && !(hist_hold && !hist_released);
+   }
+   // The full path's answer, kept (true), or no answer (false: take the full path).
+   const FastKeep* fast_would_keep(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) const {
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 1eea623..042968c 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -27,6 +27,7 @@
+ #include "vgpu/ptx/parser.hpp"
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/host_gpu_rt.hpp"
++#include "vgpu/host_gpu_r26_all.hpp"   // (turbo patch 0060)
+ #include "vgpu/runtime/turbo_copy.hpp"
+ #include "vgpu/runtime/turbo_route.hpp"
+ #include "vgpu/runtime/turbo_cat.hpp"
+@@ -1332,7 +1333,9 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         return;
+       }
+     }
+-    if (hg) hg->before_simulated(mem_);
++    // (patch 0060: an empty grid touches no memory; with VGPU_HOST_GPU_ALL the host paths below go first, through the gate, host_gpu_rt.hpp host_paths_gated)
++    const bool hg_gated = hg && hg->host_paths_gated(), hg_empty = hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data());
++    if (hg && !hg_gated && !hg_empty) hg->before_simulated(mem_);
+     // CPU turbo, patch 0033 (docs/ergo-ri.md): a launch of one of PyTorch's pure copy kernels is a host memory operation, with the bytes the
+     // kernel would leave (vgpu/runtime/turbo_copy.hpp). The launch checks come first, so a launch the simulator refuses is refused the same.
+     // Not while launches are captured. Round 18 (patch 0036, docs/card-rule.md section 2): also with a card in turbo mode, for a launch the card did not
+@@ -1352,6 +1355,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         check_launch(fn, cfg);
+         const auto copy_t0 = std::chrono::steady_clock::now();
+         if (turbo_copy::run(fn.name, copy_plan, mem_)) {
++          hostgpu::r26_note_host_path();   // (patch 0060)
+           if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count(), &mem_, &args);
+           if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+           digest_launch(mem_, fn.name, args);
+@@ -1372,6 +1376,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         check_launch(fn, cfg);
+         const auto route_t0 = std::chrono::steady_clock::now();
+         turbo_route::apply(fn.name, route_plan, mem_);
++        hostgpu::r26_note_host_path();   // (patch 0060)
+         if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count(), &mem_, &args);
+         if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+         digest_launch(mem_, fn.name, args);
+@@ -1388,12 +1393,14 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+       if (cat == turbo_cat::Outcome::Host) {
+         check_launch(fn, cfg);
+         if (turbo_cat::run(fn.name, cat_plan, mem_)) {
++          hostgpu::r26_note_host_path();   // (patch 0060)
+           if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+           digest_launch(mem_, fn.name, args);
+           return;
+         }
+       }
+     }
++    if (hg_gated && !hg_empty) hg->before_simulated(mem_);   // (patch 0060: the interpreter reads without the gate)
+     // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
+     memo::Ticket mt;
+     exec::LaunchStats mstats;

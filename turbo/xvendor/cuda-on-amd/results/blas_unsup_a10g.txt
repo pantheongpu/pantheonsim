@@ -1,0 +1,7 @@
+Cgemm3m (call 0): 0
+Cgemm3m (call 1): 0
+XtCreate: 0
+Stpttr: 0
+SetEmulationStrategy: 0
+SetSmCountTarget: 0
+Sdot still works after unsupported calls: 0 30

@@ -1,0 +1,377 @@
+diff --git a/include/vgpu/host_gpu_r27_route.hpp b/include/vgpu/host_gpu_r27_route.hpp
+index b8dcbfe55c9b56f4e02c9b06c94e4c5db1c6687e..74266120968ae55f272f1442de78c3c135eda5bc 100644
+--- a/include/vgpu/host_gpu_r27_route.hpp
++++ b/include/vgpu/host_gpu_r27_route.hpp
+@@ -358,6 +358,12 @@ class Router {
+     ruled_[p] = ruled_new_ = true;
+     tried_[p] = lost_[p] = true;
+   }
++  // (round 38 part T, patch 0230) What a record ruled out is open again: the record was another workload's.
++  void unrule() {
++    ruled_new_ = false;
++    for (int p = 0; p < kPolicies; ++p)
++      if (ruled_[p]) ruled_[p] = tried_[p] = lost_[p] = false;
++  }
+   bool past_gate() const { return phase_ != Phase::Gate; }
+   bool gate_cut() const { return gate_cut_; }   // (round 29 part A, gate_bound: this run's cpu gate was ended)
+   uint64_t predicted_skips() const { return pred_skips_; }
+diff --git a/include/vgpu/host_gpu_r28_route2.hpp b/include/vgpu/host_gpu_r28_route2.hpp
+index 72ff596c71357e838c08b6d255d7e27235a89f7e..4a1d84a9b58bdaea83b1c495dd5817b78e218696 100644
+--- a/include/vgpu/host_gpu_r28_route2.hpp
++++ b/include/vgpu/host_gpu_r28_route2.hpp
+@@ -48,6 +48,7 @@
+ #include <vector>
+ 
+ #include "vgpu/host_gpu_r27_route_table.hpp"
++#include "vgpu/host_gpu_r38_routekey.hpp"   // (round 38 part T, patch 0230: VGPU_HOST_GPU_ROUTEKEY)
+ 
+ namespace vgpu::hostgpu::r28route2 {
+ 
+@@ -106,6 +107,7 @@ struct Config2 {
+   // leaves the card once its copies back alone took this many times the other policy's whole work, and cardback_floor_s; 0: never.
+   double cardback_ratio = 1.0, cardback_floor_s = 2.0;
+   bool first_use = false;      // (round 37 part C, patch 0198, VGPU_HOST_GPU_ROUTE_FIRSTUSE; route3 only) a run lost through its one-time loads alone is run once more
++  bool lengths = false;        // (round 38 part T, patch 0230, ROUTEKEY) the priced runs may differ in length: whole runs are compared only between runs of about as many units
+   bool server = false;         // (round 38 part S, patch 0229, VGPU_HOST_GPU_ROUTE_SERVER; route3 only) the whole-run bound leaves idle time out and grows with the units run
+   uint64_t cold_min_units = 0; // (round 30 fold, ASFIXED) a cold-run score from fewer of the policy's own units is recorded as unknown (r30router)
+ };
+@@ -133,6 +135,9 @@ struct Price {
+   double once_s = 0;      // (round 37 part C, patch 0198) while one whole run is priced: its one-time seconds, in wall_s (the table's L line)
+ };
+ 
++// (round 38 part T, patch 0230) Whether the whole runs of two prices say which policy is the cheaper.
++inline bool comparable(const Price& a, const Price& b, const Config2& c) { return !c.lengths || r38rk::same_length(a.units, b.units); }
++
+ struct LibCell {
+   uint8_t pick = 0;   // 0 host, 1 card
+ };
+@@ -218,7 +223,7 @@ inline int choose(const Record2& r, const Config2& c, double* price = nullptr) {
+   bool wall = true;
+   uint32_t ck = kCheckpoints;
+   for (int i = 0; i < n; ++i) {
+-    wall = wall && r.p[cand[i]].wall_n > 0;
++    wall = wall && r.p[cand[i]].wall_n > 0 && comparable(r.p[cand[i]], r.p[cand[0]], c);
+     ck = std::min(ck, r.p[cand[i]].ck);
+   }
+   double m[kPure] = {};
+@@ -364,6 +369,7 @@ class Meter {
+     return net;
+   }
+   bool has_reference() const { return has_ref_; }
++  void no_reference() { has_ref_ = loose_ = false; }   // (round 38 part T, patch 0230)
+   // (round 36 part B4, VGPU_HOST_GPU_ROUTE_ENDCOST) A run on the CPU side never started the driver: ending it starts the driver in the middle of the
+   // program, seconds that a run which goes on does not pay (mini-h2048 on the RTX PRO 6000: a cpu trial ended 0.25 s behind paid 1.1 s). The bound
+   // lets such a run fall behind by that much more.
+@@ -430,6 +436,7 @@ class Meter {
+     const bool steady_ref = c_.route3 && ref_.wall_n > 0 && ref_.steady_n > 0 && ref_.wall_s > 0 && ref_.steady_s < c_.load_share * ref_.wall_s;
+     const double whole = ref_.wall_n > 0 && !steady_ref ? ref_.wall_s : ref_.busy_s;
+     const double cap = c_.trial_share * whole + c_.trial_floor_s + end_cost_, hard = std::max(c_.trial_hard * whole + end_cost_, cap);
++    if (c_.lengths && units_ > (loose_ ? own_units_ : ref_.units) && ref_.units > 0) return false;   // (round 38 part T, patch 0230: a longer run than the reference's is not behind it by that)
+     if (loose_) return behind_loose(wall, hard, by);
+     // The one-time loads alone (they are left out of everything below).
+     if (c_.trial_onetime > 0 && onetime_ - held() > std::max(c_.trial_onetime * whole, c_.trial_onetime_floor_s)) {   // (round 35 part A: held finalizations left out)
+@@ -530,6 +537,7 @@ class Meter {
+     if (ck_ == 0 && wall < 0) return;
+     if (first) ++q.n;
+     for (uint32_t j = 0; j < ck_; ++j) q.prof[j] = c_.route3 ? std::max(j ? q.prof[j - 1] : 0.0, prof_[j] - one_[j]) : prof_[j];   // (the profile is the last run's: one run's times, in order; route3: less one-time costs)
++    if (c_.lengths && wall >= 0 && q.wall_n > 0 && !r38rk::same_length(q.units, units_)) q.wall_n = q.steady_n = 0;   // (round 38 part T, patch 0230: no mean of two lengths)
+     q.ck = ck_;
+     q.units = units_;
+     q.busy_s = c_.route3 ? std::max(0.0, busy_ - onetime_) : busy_;
+@@ -768,6 +776,51 @@ class Session {
+     r_->unfix(kDefault);
+     return true;
+   }
++  // (round 38 part T, patch 0230, VGPU_HOST_GPU_ROUTEKEY) The record taken was another workload's. disown: the run goes on as one with no record, in no policy's
++  // price (its first units were the lent plan's). first_from_start: ... which ran under `p` from its first launch: a whole run of `p`, as first(). move_to: on by
++  // `rec`, the record of the workload it is, under what that settled on.
++  bool whole_run_of(int p) const { return applied_ && !ended_ && plan_.policy == p; }
++  void disown() {
++    rec_ = Record2{};
++    plan_ = Plan{};
++    has_rec_ = applied_ = ended_ = end_saved_ = counted_ = priced_ = pure_ = false;
++    held_count_ = held_capped_ = end_undone_ = defer_counted_ = drop_marks_ = set_aside_ = false;
++    deferred_ = -1;
++    end_ratio_ = end_by_ = 0;
++    end_unit_ = 0;
++    dirty_ = true;
++    meter_.no_reference();
++    r_->unrule();
++    r_->unfix(kDefault);
++  }
++  bool first_from_start(int p) {
++    if (user_ || has_rec_ || applied_) return false;
++    plan_.kind = Plan::First;
++    plan_.policy = p;
++    applied_ = pure_ = true;
++    r_->fix(static_cast<r27::Policy>(p));
++    return true;
++  }
++  void move_to(const Record2& rec) {
++    disown();
++    rec_ = rec;
++    has_rec_ = applied_ = true;
++    const Plan q = plan(&rec_, c_);
++    const int best = choose(rec_, c_);
++    plan_.kind = Plan::Steady;
++    plan_.policy = q.kind == Plan::Trial && best >= 0 ? best : q.policy;
++    if (lost(rec_.p[kCard], kCard)) r_->rule_out(r27::kCard);
++    r_->fix(static_cast<r27::Policy>(plan_.policy));
++  }
++  // A run chosen for the CPU side with nothing to hold it to: far slower than the policy's own priced run was at as many units.
++  bool slower_than_before() const {
++    if (!applied_ || ended_ || plan_.policy != kCpu || meter_.has_reference()) return false;
++    const Price& q = rec_.p[kCpu];
++    if (q.n == 0 || q.ck == 0 || meter_.units() > q.units) return false;
++    const double at = std::max(q.prof[0], profile_at(q, meter_.units()));
++    return meter_.busy() - meter_.onetime() > kSlower * at + kSlowerFloor_s;
++  }
++  static constexpr double kSlower = 2.5, kSlowerFloor_s = 0.5;
+   // (round 36 part T7, patch 0183, VGPU_HOST_GPU_TORCHFIRST) A cold run before its gate goes on under `p` to its end. It stays a cold run, not a price of
+   // `p`, and `p` is what it settled on: the next run is a whole one of `p`.
+   bool go(int p) {
+diff --git a/include/vgpu/host_gpu_r29_router3.hpp b/include/vgpu/host_gpu_r29_router3.hpp
+index 24f10f71e75fb3c17587533928db32ca1f18759a..2ff50fbaf14387b3675a1bb063bd5ef20599e503 100644
+--- a/include/vgpu/host_gpu_r29_router3.hpp
++++ b/include/vgpu/host_gpu_r29_router3.hpp
+@@ -67,8 +67,8 @@ inline bool load_bound(const Price& q, const Config2& c) {
+ // How many times dearer `a` is than `b`: by the steady part when both are mostly their load (rule 4), else by whole run when both have one, else by
+ // busy time at the last checkpoint both reached; 0 unknown.
+ inline double ratio(const Price& a, const Price& b, const Config2& c) {
+-  if (load_bound(a, c) && load_bound(b, c) && b.steady_s > 0 && r35sl::common_load(a, b)) return a.steady_s / b.steady_s;
+-  if (a.wall_n > 0 && b.wall_n > 0 && b.wall_s > 0) return a.wall_s / b.wall_s;
++  if (load_bound(a, c) && load_bound(b, c) && b.steady_s > 0 && comparable(a, b, c) && r35sl::common_load(a, b)) return a.steady_s / b.steady_s;
++  if (a.wall_n > 0 && b.wall_n > 0 && b.wall_s > 0 && comparable(a, b, c)) return a.wall_s / b.wall_s;
+   const uint32_t ck = std::min(a.ck, b.ck);
+   if (ck > 0 && b.prof[ck - 1] > 0) return a.prof[ck - 1] / b.prof[ck - 1];
+   return 0;
+@@ -94,7 +94,7 @@ inline int choose_steady(const Record2& r, const Config2& c, const int* cand, in
+   if (n == 0 || c.load_share <= 0) return -1;
+   for (int i = 0; i < n; ++i) {
+     const Price& q = r.p[cand[i]];
+-    if (q.wall_n == 0 || q.steady_n == 0 || q.wall_s <= 0 || q.steady_s > c.load_share * q.wall_s) return -1;
++    if (q.wall_n == 0 || q.steady_n == 0 || q.wall_s <= 0 || q.steady_s > c.load_share * q.wall_s || !comparable(q, r.p[cand[0]], c)) return -1;
+   }
+   if (!r35sl::common_load_all(r.p, cand, n)) return -1;   // (round 35 part C, STEADYLOAD: what comes before the steady parts is one load, not the work)
+   int cur = -1;
+@@ -133,7 +133,7 @@ inline bool card_first(const Record2& r) { return cold_price(r).n == 0 && r.p[kD
+ 
+ // (round 37 part C, patch 0198, VGPU_HOST_GPU_ROUTE_FIRSTUSE) The policy's one whole run lost to `best`, but not without its one-time loads.
+ inline bool lost_by_first_use(const Price& q, const Price& best, const Config2& c) {
+-  return c.first_use && q.n == 1 && q.wall_n == 1 && best.wall_n > 0 && r37fu::explains(q.wall_s, q.once_s, best.wall_s);
++  return c.first_use && q.n == 1 && q.wall_n == 1 && best.wall_n > 0 && comparable(q, best, c) && r37fu::explains(q.wall_s, q.once_s, best.wall_s);
+ }
+ 
+ // The run's plan with the switch on (route2's plan() otherwise). A record with runs > 0.
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index a4b20b9f3b11645a5002575a30b5bf6c1cb51cfc..9b379802875485927f39f9fc729b2e5c2d2afbb0 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -3759,6 +3759,7 @@ bool Runtime::try_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   if (!im.r28passthru_state.on || im.r32allback_host) return false;   // (the router has not been asked)
+   Impl::R28LaunchqEntry r28launchq_entry(im);
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);
++  im.r38rk_mem = &mem;   // (round 38 part T, patch 0230)
+   const bool cpu_side = im.r38sp_route(mem) || im.r27_launch(fn, cfg, args);   // (r38sp_route: round 38 part B, patch 0218)
+   r34lc::stamp(r34lc::kRoute);
+   if (!cpu_side && !im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) {
+@@ -3801,6 +3802,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn_in, const exec::LaunchConfig& cf
+   im.r34ka_seen(fn_in);   // (round 34 part Q, patch 0137: the module, remembered once for the exit's images ahead)
+   if (im.r38sp_route(mem)) return false;   // (round 38 part B, patch 0218)
+   im.r36tf_unit(fn_in, cfg_in, args, mem);   // (round 36 part T7, patch 0183)
++  im.r38rk_mem = &mem;   // (round 38 part T, patch 0230)
+   if (im.r36td_route(fn_in, cfg_in, args)) return false;   // (round 36 part M5: r27_launch, or the answer the short path already has)
+   // (round 27 part J: the router's policy for this unit; true: the CPU side)
+   if (im.r32allback_cpu_launch()) return false;   // (round 32 part C: VGPU_HOST_GPU_ALLBACK=cpu, all-card backed off to the CPU side)
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 79dd517c745ed2aae387b22fce234a0eebbbae02..2ebd4b93d6b4674331506501b250f4286d251297 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -534,7 +534,7 @@
+       while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && cmd.size() < (1u << 16)) cmd.append(buf, n);
+       std::fclose(f);
+     }
+-    r33pw_file = r33pw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r27::program_key(cmd, {}));
++    r33pw_file = r33pw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r38rk::side_key(cmd, r27::program_key(cmd, {})));
+     if (r33pw_file.empty()) return;
+     if (FILE* f = std::fopen(r33pw_file.c_str(), "rb")) {
+       char buf[1024];
+@@ -634,7 +634,7 @@
+       while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && cmd.size() < (1u << 16)) cmd.append(buf, n);
+       std::fclose(f);
+     }
+-    r34sw_file = r34sw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r27::program_key(cmd, {}));
++    r34sw_file = r34sw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r38rk::side_key(cmd, r27::program_key(cmd, {})));
+     if (r34sw_file.empty()) return;
+     if (FILE* f = std::fopen(r34sw_file.c_str(), "rb")) {
+       char buf[1024];
+@@ -675,7 +675,7 @@
+           while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && cmd.size() < (1u << 16)) cmd.append(buf, n);
+           std::fclose(f);
+         }
+-        const std::string tf = r33pw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r27::program_key(cmd, {}));
++        const std::string tf = r33pw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r38rk::side_key(cmd, r27::program_key(cmd, {})));
+         if (FILE* f = tf.empty() ? nullptr : std::fopen(tf.c_str(), "rb")) {
+           char buf[1024];
+           size_t n = 0;
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+index bf8d141fb0e2f2cf2010db10d4c59a501662fcae..e9a161884d860cbee879782f0bf7eb332239aa9f 100644
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -46,6 +46,7 @@
+   bool r27_table_on = false, r27_table_read = false;
+   uint64_t r27_sig = 0, r27_saves = 0;
+   std::string r27_cmdline;
++  std::vector<std::pair<std::string, uint64_t>> r27_files;   // (the data files at the start; round 38 part T, patch 0230)
+   bool r27_late_key = false, r27_init_files = false;
+   std::string r27_table_path() const {
+     std::string driver;
+@@ -133,6 +134,7 @@
+       }
+       const auto files = r27::data_files();
+       r27_init_files = !files.empty();
++      r27_files = files;
+       r27_sig = r27::program_key(r27_cmdline, files);
+       r27_table_read = true;
+       const r27::Table t = r27::read_table(r27_table_path());
+@@ -243,8 +245,9 @@
+       r36tf_before();   // (round 36 part L5, patch 0176)
+       p = r27->begin(key, r28_now, false, true, r28_pred);
+       if (r28route2) {   // (round 28 part V: the meter, the trial's bound; a plan's or an ended trial's policy)
++        r38rk_unit(r38rk::threads(cfg.grid.data(), cfg.block.data()), name);   // (round 38 part T, patch 0230)
+         r28route2_unit(r28_now, r28_pred);
+-        if (r27->is_fixed()) p = r27->policy();
++        if (r38rk_take_left() || r27->is_fixed()) p = r27->policy();   // (patch 0230: also at the unit that gave a lent record back)
+       }
+       if (r27->take_dirty()) r27_save();
+       if (r27_log) r27_live();
+@@ -287,8 +290,9 @@
+     r36fm_note();
+     r27::Policy p = r27->begin(r27::graph_key(exec), r28_now, false, false);
+     if (r28route2) {
++      r38rk_unit(uint64_t{n} << 16, 0);   // (round 38 part T, patch 0230: a graph's size, by its nodes)
+       r28route2_unit(r28_now, 0);
+-      if (r27->is_fixed()) p = r27->policy();
++      if (r38rk_take_left() || r27->is_fixed()) p = r27->policy();
+     }
+     if (r27->take_dirty()) r27_save();
+     if (r27_log) r27_live();
+diff --git a/src/runtime/host_gpu_r28_load_rt.inc b/src/runtime/host_gpu_r28_load_rt.inc
+index ba0653777d040ca1c86be3d6feba204e7373bd3e..58ea5950eac828ae2cec26d7700ef3aad365d195 100644
+--- a/src/runtime/host_gpu_r28_load_rt.inc
++++ b/src/runtime/host_gpu_r28_load_rt.inc
+@@ -49,7 +49,7 @@ Process& process() {
+         ::closedir(d);
+       }
+     }
+-    p->start(on, dir, record_key(r27::program_key(cmdline, {}), driver, card, "0074 " __DATE__ " " __TIME__), env_threads(std::getenv("VGPU_HOST_GPU_LOAD_THREADS"), std::thread::hardware_concurrency()));
++    p->start(on, dir, record_key(r38rk::side_key(cmdline, r27::program_key(cmdline, {})), driver, card, "0074 " __DATE__ " " __TIME__), env_threads(std::getenv("VGPU_HOST_GPU_LOAD_THREADS"), std::thread::hardware_concurrency()));
+     p->wait = env_on(std::getenv("VGPU_HOST_GPU_LOAD_WAIT"));
+     p->store.hold(&r36lt_gate());   // (round 36 part H4, patch 0171: VGPU_HOST_GPU_LATETHREADS)
+     p->all = on && r30ollbig::loadall_on();   // (round 30 part B, patch 0101: VGPU_HOST_GPU_LOADALL)
+diff --git a/src/runtime/host_gpu_r28_route2_members.inc b/src/runtime/host_gpu_r28_route2_members.inc
+index 3435a9f28146d21710a26cae1c8b363baa734d70..b90ce202f43a7f5ae04e54bef076940677390b1b 100644
+--- a/src/runtime/host_gpu_r28_route2_members.inc
++++ b/src/runtime/host_gpu_r28_route2_members.inc
+@@ -7,6 +7,7 @@
+ #include "host_gpu_r30_router_members.inc"    // (round 30 part G, patch 0106, docs/router-r30.md: VGPU_HOST_GPU_ROUTE3_ASFIXED)
+ #include "host_gpu_r35_coldroute_members.inc"  // (round 35 part A, patch 0145, docs/coldroute-r35.md: VGPU_HOST_GPU_COLDROUTE)
+   std::unique_ptr<r28route2::Session> r28route2;
++#include "host_gpu_r38_routekey_members.inc"     // (round 38 part T, patch 0230, docs/routekey-r38.md: VGPU_HOST_GPU_ROUTEKEY)
+ #include "host_gpu_r36_torchfirst_members.inc"   // (round 36 part L5, patch 0176, docs/torchfirst-r36.md)
+   r28route2::Config2 r28route2_cfg;
+   double r28route2_wait_s = 0;       // seconds waited for the card's queue (settle), in total
+@@ -80,6 +81,7 @@
+       r28route2_cfg.server = r38sb::switch_on(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_ROUTE_SERVER"));   // (round 38 part S, patch 0229)
+       if (r35cr_on()) r28route2_cfg.card_loose_ratio = r35cr::kCardLooseRatio;   // (round 35 part A, patch 0145)
+       num("VGPU_HOST_GPU_COLDROUTE_CARD_RATIO", &r28route2_cfg.card_loose_ratio);
++      r28route2_cfg.lengths = r38rk::on();   // (round 38 part T, patch 0230)
+     }
+     r28route2 = std::make_unique<r28route2::Session>(r28route2_cfg, r27.get(), setting >= 0);
+     r28route2->watch_stops(&backing::refusals(), &kernel_faults());   // (round 37 part I, patch 0211)
+@@ -92,11 +94,15 @@
+       const long hz = ::sysconf(_SC_CLK_TCK);
+       if (ticks >= 0 && boot >= 0 && hz > 0) r28route2_wall0 = std::max(0.0, boot - ticks / static_cast<double>(hz) - r27_now());
+     }
++    r38rk_init();   // (round 38 part T, patch 0230)
+     if (r27_table_on && r27_table_read) {
+       const r28route2::Table2 t = r28route2::read_table2(r28route2_path(), r29r3_on);
+       if (const auto it = t.find(r27_sig); it != t.end()) {
+         r28route2->set_defer(r36ar_defer());   // (round 36 part Q, patch 0152)
+         r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1", r37stop_over(it->second));
++        r38rk_look(t, r27_files, true);
++      } else {
++        r38rk_look(t, r27_files, false);   // (round 38 part T, patch 0230: another run of the program with other arguments)
+       }
+     }
+     r36tf_init();   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+@@ -118,6 +124,9 @@
+     if (const auto it = t.find(r27_sig); it != t.end()) {
+       r28route2->set_defer(r36ar_defer());   // (round 36 part Q, patch 0152)
+       r28route2->take(it->second, std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY") && std::string(std::getenv("VGPU_HOST_GPU_ROUTE2_RETRY")) == "1", r37stop_over(it->second));
++      r38rk_look(t, files, true);
++    } else {
++      r38rk_look(t, files, false);   // (round 38 part T, patch 0230)
+     }
+     r30rt_live(why);
+     return true;
+@@ -190,6 +199,7 @@
+   // The record on disk, merged with this run. `exit_wall`: the whole wall time when the program is exiting, else < 0.
+   void r28route2_save(double exit_wall) {
+     if (!r28route2 || !r27 || !r27_table_on || !r27_table_read || r38br_ever) return;   // (round 38 part A, patch 0217: a program larger than the card ran under no policy)
++    if (r38rk_moved) return r38rk_note();   // (round 38 part T, patch 0230: a run on another variant's record from its middle on)
+     const std::string path = r28route2_path();
+     r28route2::Table2 t = r28route2::read_table2(path, r29r3_on);   // (another run may have written since: its records are kept)
+     r29r3_before_save();
+@@ -203,6 +213,7 @@
+     r28route2->store(t[r27_sig], exit_wall);
+     if (t[r27_sig].runs == 0) t.erase(r27_sig);   // (round 37 part I, patch 0211: the program's first run, and a kernel of it faulted)
+     if (r28route2::write_table2(r27_dir, path, t, r29r3_on)) ++r28route2_saves;
++    r38rk_note();   // (round 38 part T, patch 0230)
+     r30rt_live("save");
+   }
+   // (round 30 part G, docs/router-r30.md) VGPU_HOST_GPU_ROUTE_LOG: at each save (a server's runner is killed and never prints the summary), where the
+@@ -292,4 +303,5 @@
+       std::fprintf(stderr, "host_gpu_route_firstuse: on=1 once_s=%.3f/%.3f/%.3f this_run_s=%.3f\n", r.p[0].once_s, r.p[1].once_s, r.p[2].once_s, std::max(0.0, m.onetime() - m.held()));
+     }
+     r36tf_summary();   // (round 36 part L5, patch 0176)
++    r38rk_summary();   // (round 38 part T, patch 0230)
+   }
+diff --git a/src/runtime/host_gpu_r36_launchpath_members.inc b/src/runtime/host_gpu_r36_launchpath_members.inc
+index af0d40529eecbab9087883e7d0228f747e11e3f7..b2b93e6bf83a1dacba8f762822383e04f84b0cfa 100644
+--- a/src/runtime/host_gpu_r36_launchpath_members.inc
++++ b/src/runtime/host_gpu_r36_launchpath_members.inc
+@@ -45,9 +45,10 @@
+     return true;
+   }
+   // A unit of a fixed run at `t`: r27_launch's steps for it, the clock read once.
+-  void r36lp_unit(void* key, double t, double pred) {
++  void r36lp_unit(void* key, double t, double pred, const uint32_t* shape) {
+     r27->begin_known(*static_cast<r27::KeyStat*>(key), t);
+     r35cr_tick();
++    r38rk_unit(r38rk::threads(shape, shape + 3), 0);   // (round 38 part T, patch 0230)
+     const double cpu = r28route2->wants_cpu(t) ? r28route2_clock(CLOCK_PROCESS_CPUTIME_ID) : -1;
+     const bool ended = r28route2->unit_every(r36lp::kCheckEvery_s, t, cpu, r28route2_wait_s, r28route2_onetime(), r28route2_wall0 < 0 ? -1 : r28route2_wall0 + t, pred);
+     r29r3_after_unit();
+@@ -137,7 +138,7 @@
+     }
+     const auto now = std::chrono::steady_clock::now();
+     if (r27) {
+-      r36lp_unit(c.key, std::chrono::duration<double>(now - r27_t0).count(), pred);
++      r36lp_unit(c.key, std::chrono::duration<double>(now - r27_t0).count(), pred, s.shape.data());
+       if (!r27->steady_on(r27::kCard)) {   // (this unit ended the card's run: r27_launch's end, and the ordinary way with the answer)
+         const r27::Policy p = r27->policy();
+         r27_apply(p);
+diff --git a/src/runtime/host_gpu_r36_newlen_rt.inc b/src/runtime/host_gpu_r36_newlen_rt.inc
+index b0ad89bcf6e52375be736b122148833a811f3c32..c99c6160d024655c509a2f6513dbdca2eb0bc072 100644
+--- a/src/runtime/host_gpu_r36_newlen_rt.inc
++++ b/src/runtime/host_gpu_r36_newlen_rt.inc
+@@ -15,7 +15,7 @@ Keep& keep() {
+     }
+     r27::make_dirs(dir);
+     char name[40];
+-    std::snprintf(name, sizeof name, "/parse-%016llx.r36", static_cast<unsigned long long>(r27::program_key(cmdline, {})));
++    std::snprintf(name, sizeof name, "/parse-%016llx.r36", static_cast<unsigned long long>(r38rk::side_key(cmdline, r27::program_key(cmdline, {}))));
+     return new Keep(dir + name);
+   }();
+   return *k;

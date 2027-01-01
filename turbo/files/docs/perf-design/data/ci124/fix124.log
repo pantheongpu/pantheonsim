@@ -1,0 +1,3 @@
+PASS: first launch 26 ms against a driver start of 2000 ms; driver calls in the big run:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 2 cuModuleLoadData; 2 image elf sm_86; 1 mem_create on 0 for 0; 2 module_load on 0; 2 relocs_to_variables 0; 1 reserve 0x200000000000 on 0;; many launches of 4885 us started the driver after 200 of them
+exit 0
+finished

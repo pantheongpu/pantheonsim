@@ -1,0 +1,410 @@
+kernel vector_add arch=gfx1030 wave=32 lds=0 ftz=False
+  arg0 off=0 size=8 global_buffer
+  arg1 off=8 size=8 global_buffer
+  arg2 off=16 size=8 global_buffer
+  arg3 off=24 size=4 by_value
+ prologue:
+    exec = exec_init.mask
+    v0 = sysval.u32  name=tid.x
+    s6 = sysval.u32  name=ctaid.x
+    br BB0000
+ BB0000:
+    note.b32  text=s_clause 1
+    t1 = sysval.u32  name=ntid.x
+    t2 = sysval.u32  name=ntid.y
+    t3 = bin.b32 t2, 0x10 op=shl
+    t4 = bin.b32 t1, t3 op=or
+    s0 = mov.b32 t4
+    t5 = param.u32  arg=3 part=0 size=4
+    s1 = mov.b32 t5
+    note.b32  text=s_waitcnt 49279
+    s0 = bin.b32 s0, 0xffff op=and
+    scc = flag.b32 s0 kind=nz
+    v0:v1 = mad.wide.u32 s6, s0, v0:v1 @exec
+    s0 = mov.b32 exec
+    t6 = cmp.s32 s1, v0 cmp=gt
+    exec = ballot.pred t6 @exec
+    cbr execz -> BB00a8 else BB0038
+ BB0038:
+    t7 = param.u32  arg=0 part=0 size=8
+    s0 = mov.b32 t7
+    t8 = param.u32  arg=0 part=1 size=8
+    s1 = mov.b32 t8
+    t9 = param.u32  arg=1 part=0 size=8
+    s2 = mov.b32 t9
+    t10 = param.u32  arg=1 part=1 size=8
+    s3 = mov.b32 t10
+    v1 = bin.s32 v0, 0x1f @exec op=sar
+    t11 = param.u32  arg=2 part=0 size=8
+    s4 = mov.b32 t11
+    t12 = param.u32  arg=2 part=1 size=8
+    s5 = mov.b32 t12
+    v0:v1 = bin.b64 v0:v1, 0x2 @exec op=shl
+    note.b32  text=s_waitcnt 49279
+    v2, t13 = addc.u32 s0, v0 @exec
+    vcc = ballot.pred t13 @exec
+    t14 = testbit.pred vcc
+    v3 = addc.u32 s1, v1, t14 @exec
+    v4, t15 = addc.u32 s2, v0 @exec
+    vcc = ballot.pred t15 @exec
+    t16 = testbit.pred vcc
+    v5 = addc.u32 s3, v1, t16 @exec
+    v2 = ld.global.u32 v2:v3 @exec off=0 size=4
+    v3 = ld.global.u32 v4:v5 @exec off=0 size=4
+    v0, t17 = addc.u32 s4, v0 @exec
+    vcc = ballot.pred t17 @exec
+    t18 = testbit.pred vcc
+    v1 = addc.u32 s5, v1, t18 @exec
+    note.b32  text=s_waitcnt 16240
+    v2 = bin.f32 v2, v3 @exec op=add
+    st.global.u32 v0:v1, v2 @exec off=0 size=4 nsrc_addr=1
+    br BB00a8
+ BB00a8:
+    ret
+kernel block_sum arch=gfx1030 wave=32 lds=1024 ftz=False
+  arg0 off=0 size=8 global_buffer
+  arg1 off=8 size=8 global_buffer
+  arg2 off=16 size=4 by_value
+ prologue:
+    exec = exec_init.mask
+    v0 = sysval.u32  name=tid.x
+    s6 = sysval.u32  name=ctaid.x
+    br BB0100
+ BB0100:
+    note.b32  text=s_clause 1
+    t1 = param.u32  arg=2 part=0 size=4
+    s7 = mov.b32 t1
+    t2 = param.u32  arg=0 part=0 size=8
+    s0 = mov.b32 t2
+    t3 = param.u32  arg=0 part=1 size=8
+    s1 = mov.b32 t3
+    t4 = param.u32  arg=1 part=0 size=8
+    s2 = mov.b32 t4
+    t5 = param.u32  arg=1 part=1 size=8
+    s3 = mov.b32 t5
+    t6 = bin.b32 s6, 0x8 @exec op=shl
+    v1 = bin.u32 t6, v0 @exec op=add
+    v3 = mov.b32 0x0 @exec
+    s8 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    t7 = cmp.s32 s7, v1 cmp=gt
+    exec = ballot.pred t7 @exec
+    cbr execz -> BB0190 else BB0134
+ BB0134:
+    t8 = sysval.u32  name=nctaid.x
+    s4 = mov.b32 t8
+    v3 = mov.b32 0x0 @exec
+    note.b32  text=s_waitcnt 49279
+    s5 = bin.b32 s4, 0x8 op=shl
+    scc = flag.b32 s5 kind=nz
+    s4 = mov.b32 0x0
+    br BB014c
+ BB014c:
+    v2 = bin.s32 v1, 0x1f @exec op=sar
+    v4:v5 = bin.b64 v1:v2, 0x2 @exec op=shl
+    v1 = bin.u32 s5, v1 @exec op=add
+    v4, t9 = addc.u32 s0, v4 @exec
+    vcc = ballot.pred t9 @exec
+    t10 = testbit.pred vcc
+    v5 = addc.u32 s1, v5, t10 @exec
+    t11 = cmp.s32 s7, v1 cmp=le
+    vcc = ballot.pred t11 @exec
+    v2 = ld.global.u32 v4:v5 @exec off=0 size=4
+    s4 = bin.b32 vcc, s4 op=or
+    scc = flag.b32 s4 kind=nz
+    note.b32  text=s_waitcnt 16240
+    v3 = bin.f32 v3, v2 @exec op=add
+    exec = bin.b32 exec, s4 op=andn
+    scc = flag.b32 exec kind=nz
+    cbr execnz -> BB014c else BB018c
+ BB018c:
+    exec = bin.b32 exec, s4 op=or
+    scc = flag.b32 exec kind=nz
+    br BB0190
+ BB0190:
+    exec = bin.b32 exec, s8 op=or
+    scc = flag.b32 exec kind=nz
+    v1 = bin.b32 v0, 0x2 @exec op=shl
+    s0 = mov.b32 exec
+    st.lds.u32 v1, v3 @exec off=0
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t12 = cmp.u32 0x80, v0 cmp=gt
+    exec = ballot.pred t12 @exec
+    cbr execz -> BB01d8 else BB01c0
+ BB01c0:
+    t13 = ld.lds.u32 v1 @exec off=0
+    t14 = ld.lds.u32 v1 @exec off=512
+    v2 = mov.b32 t13 @exec
+    v3 = mov.b32 t14 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB01d8
+ BB01d8:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t15 = cmp.u32 0x40, v0 cmp=gt
+    exec = ballot.pred t15 @exec
+    cbr execz -> BB0210 else BB01f8
+ BB01f8:
+    t16 = ld.lds.u32 v1 @exec off=0
+    t17 = ld.lds.u32 v1 @exec off=256
+    v2 = mov.b32 t16 @exec
+    v3 = mov.b32 t17 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB0210
+ BB0210:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t18 = cmp.u32 0x20, v0 cmp=gt
+    exec = ballot.pred t18 @exec
+    cbr execz -> BB0248 else BB0230
+ BB0230:
+    t19 = ld.lds.u32 v1 @exec off=0
+    t20 = ld.lds.u32 v1 @exec off=128
+    v2 = mov.b32 t19 @exec
+    v3 = mov.b32 t20 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB0248
+ BB0248:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t21 = cmp.u32 0x10, v0 cmp=gt
+    exec = ballot.pred t21 @exec
+    cbr execz -> BB0280 else BB0268
+ BB0268:
+    t22 = ld.lds.u32 v1 @exec off=0
+    t23 = ld.lds.u32 v1 @exec off=64
+    v2 = mov.b32 t22 @exec
+    v3 = mov.b32 t23 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB0280
+ BB0280:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t24 = cmp.u32 0x8, v0 cmp=gt
+    exec = ballot.pred t24 @exec
+    cbr execz -> BB02b8 else BB02a0
+ BB02a0:
+    t25 = ld.lds.u32 v1 @exec off=0
+    t26 = ld.lds.u32 v1 @exec off=32
+    v2 = mov.b32 t25 @exec
+    v3 = mov.b32 t26 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB02b8
+ BB02b8:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t27 = cmp.u32 0x4, v0 cmp=gt
+    exec = ballot.pred t27 @exec
+    cbr execz -> BB02f0 else BB02d8
+ BB02d8:
+    t28 = ld.lds.u32 v1 @exec off=0
+    t29 = ld.lds.u32 v1 @exec off=16
+    v2 = mov.b32 t28 @exec
+    v3 = mov.b32 t29 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB02f0
+ BB02f0:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    s0 = mov.b32 exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t30 = cmp.u32 0x2, v0 cmp=gt
+    exec = ballot.pred t30 @exec
+    cbr execz -> BB0328 else BB0310
+ BB0310:
+    t31 = ld.lds.u32 v1 @exec off=0
+    t32 = ld.lds.u32 v1 @exec off=8
+    v2 = mov.b32 t31 @exec
+    v3 = mov.b32 t32 @exec
+    note.b32  text=s_waitcnt 49279
+    v2 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v2 @exec off=0
+    br BB0328
+ BB0328:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    t33 = cmp.u32 0x0, v0 cmp=eq
+    vcc = ballot.pred t33 @exec
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t34 = bin.b32 vcc, exec op=and
+    s0 = mov.b32 exec
+    exec = mov.b32 t34
+    scc = flag.b32 exec kind=nz
+    cbr execz -> BB0360 else BB0348
+ BB0348:
+    t35 = ld.lds.u32 v1 @exec off=0
+    t36 = ld.lds.u32 v1 @exec off=4
+    v2 = mov.b32 t35 @exec
+    v3 = mov.b32 t36 @exec
+    note.b32  text=s_waitcnt 49279
+    v0 = bin.f32 v3, v2 @exec op=add
+    st.lds.u32 v1, v0 @exec off=0
+    br BB0360
+ BB0360:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    note.b32  text=s_waitcnt 49279
+    bar.b32
+    note.b32  text=buffer_gl0_inv
+    t37 = bin.b32 vcc, exec op=and
+    s0 = mov.b32 exec
+    exec = mov.b32 t37
+    scc = flag.b32 exec kind=nz
+    cbr execz -> BB03a4 else BB037c
+ BB037c:
+    v0 = mov.b32 0x0 @exec
+    s7 = mov.b32 0x0
+    s0:s1 = bin.b64 s6:s7, 0x2 op=shl
+    scc = flag.b64 s0:s1 kind=nz
+    s0 = scalar_add.u32 s2, s0 sub=False
+    v1 = ld.lds.u32 v0 @exec off=0
+    s1 = scalar_addc.u32 s3, s1 sub=False
+    note.b32  text=s_waitcnt 49279
+    st.global.u32 s0:s1, v0, v1 @exec off=0 size=4 nsrc_addr=2
+    br BB03a4
+ BB03a4:
+    ret
+kernel mix arch=gfx1030 wave=32 lds=0 ftz=False
+  arg0 off=0 size=8 global_buffer
+  arg1 off=8 size=8 global_buffer
+  arg2 off=16 size=8 global_buffer
+  arg3 off=24 size=4 by_value
+  arg4 off=28 size=4 by_value
+ prologue:
+    exec = exec_init.mask
+    v0 = sysval.u32  name=tid.x
+    s6 = sysval.u32  name=ctaid.x
+    br BB0400
+ BB0400:
+    note.b32  text=s_clause 1
+    t1 = sysval.u32  name=ntid.x
+    t2 = sysval.u32  name=ntid.y
+    t3 = bin.b32 t2, 0x10 op=shl
+    t4 = bin.b32 t1, t3 op=or
+    s0 = mov.b32 t4
+    t5 = param.u32  arg=3 part=0 size=4
+    s8 = mov.b32 t5
+    t6 = param.u32  arg=4 part=0 size=4
+    s9 = mov.b32 t6
+    note.b32  text=s_waitcnt 49279
+    s0 = bin.b32 s0, 0xffff op=and
+    scc = flag.b32 s0 kind=nz
+    v0:v1 = mad.wide.u32 s6, s0, v0:v1 @exec
+    s0 = mov.b32 exec
+    t7 = cmp.s32 s8, v0 cmp=gt
+    exec = ballot.pred t7 @exec
+    cbr execz -> BB0528 else BB0438
+ BB0438:
+    t8 = param.u32  arg=0 part=0 size=8
+    s0 = mov.b32 t8
+    t9 = param.u32  arg=0 part=1 size=8
+    s1 = mov.b32 t9
+    t10 = param.u32  arg=1 part=0 size=8
+    s2 = mov.b32 t10
+    t11 = param.u32  arg=1 part=1 size=8
+    s3 = mov.b32 t11
+    v1 = bin.s32 v0, 0x1f @exec op=sar
+    t12 = param.u32  arg=2 part=0 size=8
+    s4 = mov.b32 t12
+    t13 = param.u32  arg=2 part=1 size=8
+    s5 = mov.b32 t13
+    v0:v1 = bin.b64 v0:v1, 0x2 @exec op=shl
+    note.b32  text=s_waitcnt 49279
+    v2, t14 = addc.u32 s0, v0 @exec
+    vcc = ballot.pred t14 @exec
+    t15 = testbit.pred vcc
+    v3 = addc.u32 s1, v1, t15 @exec
+    s1 = mov.b32 0x0
+    s0 = mov.b32 exec
+    v2 = ld.global.u32 v2:v3 @exec off=0 size=4
+    v3 = mov.b32 s9 @exec
+    note.b32  text=s_waitcnt 16240
+    v5 = bin.b32 0xf, v2 @exec op=and
+    v4 = mov.b32 v2 @exec
+    t16 = cmp.u32 0x0, v5 cmp=ne
+    exec = ballot.pred t16 @exec
+    cbr execz -> BB04e4 else BB0490
+ BB0490:
+    v3 = mov.b32 s9 @exec
+    v4 = mov.b32 v2 @exec
+    s6 = mov.b32 0x19660d
+    br BB04a0
+ BB04a0:
+    v6:v7 = mad.wide.u32 v4, s6, 0x3c6ef35f @exec
+    v5 = bin.u32 0xffffffff, v5 @exec op=add
+    v7 = mov.b32 v3 @exec
+    t17 = cmp.u32 0x0, v5 cmp=eq
+    vcc = ballot.pred t17 @exec
+    v4 = bin.u32 v6, 0xd @exec op=shr
+    s1 = bin.b32 vcc, s1 op=or
+    scc = flag.b32 s1 kind=nz
+    v4 = bin.b32 v4, v6 @exec op=xor
+    v6 = cvt.f32 v4 @exec sty=u8
+    v3 = bin.f32 0x3a83126f, v6 @exec op=mul
+    v3 = fma.f32 0x3f802000, v7, v3 @exec
+    exec = bin.b32 exec, s1 op=andn
+    scc = flag.b32 exec kind=nz
+    cbr execnz -> BB04a0 else BB04e0
+ BB04e0:
+    exec = bin.b32 exec, s1 op=or
+    scc = flag.b32 exec kind=nz
+    br BB04e4
+ BB04e4:
+    exec = bin.b32 exec, s0 op=or
+    scc = flag.b32 exec kind=nz
+    v5, t18 = addc.u32 s4, v0 @exec
+    vcc = ballot.pred t18 @exec
+    t19 = testbit.pred vcc
+    v6 = addc.u32 s5, v1, t19 @exec
+    t20 = cmp.s32 0x3e8, v2 cmp=lt
+    vcc = ballot.pred t20 @exec
+    t22 = un.f32 v3 op=neg
+    t23 = testbit.pred vcc
+    v2 = sel.b32 t22, v3, t23 @exec
+    v0, t24 = addc.u32 s2, v0 @exec
+    vcc = ballot.pred t24 @exec
+    t25 = testbit.pred vcc
+    v1 = addc.u32 s3, v1, t25 @exec
+    st.global.u32 v5:v6, v4 @exec off=0 size=4 nsrc_addr=1
+    st.global.u32 v0:v1, v2 @exec off=0 size=4 nsrc_addr=1
+    br BB0528
+ BB0528:
+    ret

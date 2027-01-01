@@ -1,0 +1,181 @@
+diff --git a/include/vgpu/exec/mufu_model.hpp b/include/vgpu/exec/mufu_model.hpp
+index da8f0b8..4c4168f 100644
+--- a/include/vgpu/exec/mufu_model.hpp
++++ b/include/vgpu/exec/mufu_model.hpp
+@@ -25,13 +25,32 @@ namespace vgpu::mufu {
+ // VGPU_MUFU_EXACT=0 turns the model off: the instructions are then the function at the host's precision, rounded once, as
+ // every release before the model computed them. Unset or anything else: the model. Read when the process starts and again
+ // at each launch (as VGPU_TC_EXACT is), so a test can set it between launches.
+-inline bool parse_enabled(const char* v) { return !(v && v[0] == '0'); }
+-inline std::atomic<bool>& enabled_flag() {
+-  static std::atomic<bool> f{parse_enabled(std::getenv("VGPU_MUFU_EXACT"))};
++//
++// A third value, Turbo (enterprise turbo layer: --mode turbo): the host's own vector instructions, a few ulp from the model
++// (turbo/files/src/simd/lanes_turbo_sfu.cpp), where an executor has a 32-lane kernel for the instruction. It is the default under
++// --mode turbo when VGPU_MUFU_EXACT is unset; VGPU_MUFU_EXACT=1 keeps the model there. enabled() stays "the model is available"
++// (true in Turbo too), so every other executor path keeps computing the model.
++enum class Mode : uint8_t { Exact, Host, Turbo };
++}  // namespace vgpu::mufu
++namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
++namespace vgpu::mufu {
++inline bool turbo_requested() { return vgpu::simd::turbo::cpu_turbo_enabled(); }
++inline Mode parse_mode(const char* v) { return v && v[0] == '0' ? Mode::Host : !v && turbo_requested() ? Mode::Turbo : Mode::Exact; }
++inline std::atomic<uint8_t>& mode_flag() {
++  static std::atomic<uint8_t> f{static_cast<uint8_t>(parse_mode(std::getenv("VGPU_MUFU_EXACT")))};
+   return f;
+ }
+-inline void refresh(const char* v) { enabled_flag().store(parse_enabled(v), std::memory_order_relaxed); }
+-inline bool enabled() { return enabled_flag().load(std::memory_order_relaxed); }
++// Set by install_sfu when a kernel table carries the turbo kernels (kTurboKind + the sub-operation): without them Turbo is not on.
++inline std::atomic<bool>& turbo_kernels() { static std::atomic<bool> f{false}; return f; }
++inline void refresh(const char* v) { mode_flag().store(static_cast<uint8_t>(parse_mode(v)), std::memory_order_relaxed); }
++inline Mode mode() {
++  const Mode m = static_cast<Mode>(mode_flag().load(std::memory_order_relaxed));
++  return m == Mode::Turbo && !turbo_kernels().load(std::memory_order_relaxed) ? Mode::Exact : m;
++}
++inline bool enabled() { return mode() != Mode::Host; }
++inline bool turbo() { return mode() == Mode::Turbo; }
++// Kernels::mufu kinds 4, 5 and 8 are the host-precision RCP, RSQ and SQRT; kTurboKind + op is the turbo kernel of sub-operation op.
++inline constexpr unsigned kTurboKind = 16;
+ 
+ struct Coef { uint64_t c0; int32_t c1, c2; };
+ #include "mufu_tables.inc"
+@@ -196,6 +215,8 @@ inline uint32_t rsq64h(uint32_t hi) {
+ 
+ // Whether the model has the sub-operation: all ten that the instruction encodes.
+ inline bool has(unsigned op) { return op <= OpTanh; }
++// Whether the turbo kernels have it: the eight single-precision ones (not the 64H forms).
++inline bool has_turbo(unsigned op) { return op <= OpTanh && op != OpRcp64h && op != OpRsq64h; }
+ 
+ // The instruction on a raw 32-bit operand (a float's bits; for the 64H forms the upper word of a double).
+ inline uint32_t eval(unsigned op, uint32_t x) {
+diff --git a/src/sass/exec.cpp b/src/sass/exec.cpp
+index 220c187..cfd0c41 100644
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -63,6 +63,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
+ #include "vgpu/exec/imma_frag.hpp"
+ #include "vgpu/exec/ldsm.hpp"
+ #include "vgpu/exec/mufu_model.hpp"
++#include "vgpu/exec/fchk_turbo.hpp"
+ #include "vgpu/exec/window_check.hpp"
+ #include "vgpu/exec/numerics.hpp"
+ #include "vgpu/exec/tc_ampere.hpp"
+diff --git a/src/sass/exec_ops.inc b/src/sass/exec_ops.inc
+index 191c738..d448867 100644
+--- a/src/sass/exec_ops.inc
++++ b/src/sass/exec_ops.inc
+@@ -2076,7 +2076,9 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
+       if (op > 9 || ins.src.empty() || !plain(ins.src[0]) || ins.src[0].bnot || ins.dst[0].kind != Kind::Reg)
+         return false;
+       if ((ins.f[1] || ins.f[2]) && vgpu::mufu::enabled() && vgpu::mufu::has_f16(op)) return false;   // the half-precision forms (.F16, .BF16): exec_float (below) computes them
+-      if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has(op) && vgpu::mufu::enabled()) {
++      if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has_turbo(op) && vgpu::mufu::turbo()) {
++        sk->mufu(vgpu::mufu::kTurboKind + op, r, lanes(0, ins.src[0], true));   // turbo: the host's vector instructions, a few ulp from the unit
++      } else if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has(op) && vgpu::mufu::enabled()) {
+         // The card's unit (vgpu/exec/mufu_model.hpp), unless VGPU_MUFU_EXACT=0: the operand's bits with |x| and -x applied (to the
+         // upper word's sign in the 64H forms too: an RTX 3060's MUFU.RCP64H R, -|R|), the result's bits as the unit gives them.
+         const uint32_t* a = lanes(0, ins.src[0], true);
+@@ -2375,9 +2377,15 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
+       return true;
+     }
+     case Op::FCHK: {
+-      // Whether a / b must take the slow path: always (see exec_float), so the predicate is true on every executing lane.
++      // Whether a / b must take the slow path: always (see exec_float), so the predicate is true on every executing lane. Turbo: from
++      // the operands' exponents (vgpu/exec/fchk_turbo.hpp).
+       if (ins.dst[0].kind != Kind::Pred) return false;
+-      setp(ins.dst[0], kAll);
++      if (!vgpu::mufu::turbo()) {
++        setp(ins.dst[0], kAll);
++        return true;
++      }
++      if (ins.src.size() < 2 || !plain(ins.src[0]) || !plain(ins.src[1])) return false;
++      setp(ins.dst[0], vgpu::mufu::fchk_slow_mask(lanes(0, ins.src[0], false), lanes(1, ins.src[1], false)));
+       return true;
+     }
+     case Op::F2F: {
+@@ -3119,7 +3127,11 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
+       // Whether a / b must take the division's slow path. Saying yes always
+       // is exact: the slow path is correctly rounded for every input, the
+       // fast one only for the inputs this check lets through.
+-      each_lane(ex, [&](unsigned l) { set_pred(w, ins.dst[0], l, true); });
++      // (Turbo: from the operands' exponents, vgpu/exec/fchk_turbo.hpp.)
++      each_lane(ex, [&](unsigned l) {
++        set_pred(w, ins.dst[0], l,
++                 !vgpu::mufu::turbo() || vgpu::mufu::fchk_slow(read32(w, ins.src[0], l), read32(w, ins.src[1], l)));
++      });
+       return;
+     case Op::HSETP2: case Op::HSET2: {
+       const unsigned cmp = ins.f[0], bop = ins.f[1];
+diff --git a/src/sass/tier.cpp b/src/sass/tier.cpp
+index 97fc276..61e9d2f 100644
+--- a/src/sass/tier.cpp
++++ b/src/sass/tier.cpp
+@@ -701,6 +701,9 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+     case Op::FCHK:        // whether a / b needs the division's slow path: always (exec_float), so the predicate is set on the executing lanes
+       if (ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Pred) return;
+       m.dst = static_cast<uint16_t>(ins.dst[0].reg);
++      // The sources, for turbo's FCHK (h_fchk); without them (m.a clear) it leaves the instruction to exec_float.
++      m.a = ins.src.size() >= 2 && plain_kind(ins.src[0]) && plain_kind(ins.src[1]) && src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) &&
++            src32(b, ins.src[1], Dom::Plain, m.s[1], maxreg);
+       accept(Form::Fchk);
+       return;
+     case Op::CALL:        // a call to a fixed address in this section (exec_control; the run loop leaves the functions VirtualGPU provides to it)
+@@ -1350,9 +1353,9 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
+         return;
+       }
+       const Operand& o = ins.src[0];
+-      const bool simd_fn = fn == 4 || fn == 5 || fn == 8;
+-      // The SIMD kernels take |x| and -x applied; the libm ones flush first, so the source keeps its raw bits.
+-      if (!src32(b, o, simd_fn ? Dom::Flt : Dom::Plain, m.s[0], maxreg)) return;
++      // The SIMD kernels take |x| and -x applied (RCP, RSQ, SQRT, and with turbo every function: h_mufu); the others compute from the
++      // instruction itself (tier_float_op), which does not read the source slot.
++      if (!src32(b, o, Dom::Flt, m.s[0], maxreg)) return;
+       if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
+       m.a = fn;
+       m.aux = static_cast<uint8_t>((o.abs ? 1 : 0) | (o.neg ? 2 : 0));
+diff --git a/src/sass/tier_ops.inc b/src/sass/tier_ops.inc
+index 4876523..36ba8fa 100644
+--- a/src/sass/tier_ops.inc
++++ b/src/sass/tier_ops.inc
+@@ -508,13 +508,14 @@ TIER_HANDLER(h_mufu) {
+   TIER_PRELUDE
+   const unsigned fn = op.a;
+   // Every function while the card's unit is modelled (vgpu/exec/mufu_model.hpp), and with VGPU_MUFU_EXACT=0 the libm functions
+-  // (SIN, COS, EX2, LG2, TANH): the interpreter's own code.
+-  if ((fn != 4 && fn != 5 && fn != 8) || vgpu::mufu::enabled()) {
++  // (SIN, COS, EX2, LG2, TANH): the interpreter's own code. Turbo has a kernel for every single-precision one.
++  const bool turbo = vgpu::mufu::has_turbo(fn) && !op.ins->f[1] && !op.ins->f[2] && vgpu::mufu::turbo();
++  if (!turbo && ((fn != 4 && fn != 5 && fn != 8) || vgpu::mufu::enabled())) {
+     c.r->tier_float_op(*c.blk, *c.w, *op.ins, ex);
+     return;
+   }
+   alignas(32) uint32_t t[32], r[32];
+-  c.sk->mufu(fn, r, tier_src<true>(c, op.s[0], t));   // RCP, RSQ, SQRT: the kernel the interpreter's fast path uses
++  c.sk->mufu(turbo ? vgpu::mufu::kTurboKind + fn : fn, r, tier_src<true>(c, op.s[0], t));   // RCP, RSQ, SQRT: the kernel the interpreter's fast path uses
+   tier_store(c, op.dst, ex, r);
+ }
+ 
+@@ -1561,10 +1562,20 @@ TIER_HANDLER(h_plop3) {
+   tier_setp(c, op.dst2, ex, r1);
+ }
+ 
+-// FCHK: whether a / b needs the division's slow path. Always: the slow path is exact for every input (exec_float's rule).
++// FCHK: whether a / b needs the division's slow path. Always: the slow path is exact for every input (exec_float's rule). Turbo: from the
++// operands' exponents (vgpu/exec/fchk_turbo.hpp), by exec_float for a form whose sources the tier does not read (op.a clear).
+ TIER_HANDLER(h_fchk) {
+   TIER_PRELUDE
+-  tier_setp(c, op.dst, ex, kAll);
++  if (!vgpu::mufu::turbo()) {
++    tier_setp(c, op.dst, ex, kAll);
++    return;
++  }
++  if (!op.a) {
++    c.r->tier_float_op(*c.blk, *c.w, *op.ins, ex);
++    return;
++  }
++  alignas(32) uint32_t t[2][32];
++  tier_setp(c, op.dst, ex, vgpu::mufu::fchk_slow_mask(tier_src<false>(c, op.s[0], t[0]), tier_src<false>(c, op.s[1], t[1])));
+ }
+ 
+ TIER_HANDLER(h_s2r) {

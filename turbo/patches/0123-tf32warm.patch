@@ -1,0 +1,355 @@
+diff --git a/include/vgpu/host_gpu_r26_libs.hpp b/include/vgpu/host_gpu_r26_libs.hpp
+index e9e5552..9555082 100644
+--- a/include/vgpu/host_gpu_r26_libs.hpp
++++ b/include/vgpu/host_gpu_r26_libs.hpp
+@@ -25,6 +25,7 @@
+ #include "vgpu/host_gpu_rates.hpp"
+ #include "vgpu/host_gpu_r30_libsame.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME)
+ #include "vgpu/host_gpu_r31_sametf32.hpp"   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32)
++#include "vgpu/host_gpu_r33_tf32warm.hpp"   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_WARM)
+ 
+ namespace vgpu::hostgpu {
+ 
+@@ -351,6 +352,7 @@ struct LibSwitches {
+   bool warm = true;      // VGPU_HOST_GPU_LIBS_WARM: a new shape goes the old way while the library's first call of it runs on a thread of its own (lib_warm_fits)
+   double warm_host_work = 1e9;   // VGPU_HOST_GPU_LIBS_WARM_HOST_WORK
+   bool same_tf32 = false;   // VGPU_HOST_GPU_LIBS_SAME_TF32 (round 31 part C, patch 0114): force for the reduced-precision f32 products only (lib_forced)
++  int tf32_warm = 0;   // VGPU_HOST_GPU_LIBS_TF32_WARM (round 33 part C, patch 0123): r33tw::kStart | kShape, the old ways those products keep (lib_norule, lib_no_old_way)
+ };
+ inline bool lib_env_flag(const char* v, bool dflt) {
+   if (!v || !*v) return dflt;
+@@ -374,12 +376,23 @@ inline LibSwitches lib_switches(const char* (*get)(const char*)) {
+   const char* wh = get("VGPU_HOST_GPU_LIBS_WARM_HOST_WORK");
+   if (wh && *wh) s.warm_host_work = std::strtod(wh, nullptr);
+   s.same_tf32 = r31st::on(get);   // (round 31 part C, patch 0114)
++  s.tf32_warm = r33tw::mode(get);   // (round 33 part C, patch 0123)
+   return s;
+ }
+ // Whether call `c` skips the minimum work, the measured rule and the old way: every call under force (LIBS_FORCE, LIBS_SAME), the reduced-precision
+ // f32 products under VGPU_HOST_GPU_LIBS_SAME_TF32 (round 31 part C, patch 0114, vgpu/host_gpu_r31_sametf32.hpp).
+ template <class Call>
+ inline bool lib_forced(const LibSwitches& s, const Call& c) { return s.force || (s.same_tf32 && r31st::call_reduced(c)); }
++// (round 33 part C, patch 0123, vgpu/host_gpu_r33_tf32warm.hpp) Whether call `c` skips the minimum work and the measured rule: a forced call, or a
++// reduced-precision f32 product under VGPU_HOST_GPU_LIBS_TF32_WARM.
++template <class Call>
++inline bool lib_norule(const LibSwitches& s, const Call& c) { return lib_forced(s, c) || (s.tf32_warm && r31st::call_reduced(c)); }
++// Whether call `c` skips the old way `which` (r33tw::kStart: while the driver starts; r33tw::kShape: while the library warms a new shape): a forced
++// call, or a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_TF32_WARM whose value does not keep that old way.
++template <class Call>
++inline bool lib_no_old_way(const LibSwitches& s, const Call& c, int which) {
++  return lib_forced(s, c) || (s.tf32_warm && !(s.tf32_warm & which) && r31st::call_reduced(c));
++}
+ // Directories searched for libcublas / libcublasLt, in order: VGPU_HOST_GPU_LIBS_DIR (colon-separated), $CUDA_HOME/lib64, /usr/local/cuda/lib64,
+ // /usr/local/cuda/lib, /usr/lib/x86_64-linux-gnu. A directory is used only when both libraries of one major version are in it.
+ inline std::vector<std::string> lib_dirs(const char* env_dirs, const char* cuda_home) {
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 41fe003..0ef0428 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -72,6 +72,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r27_jit.hpp"     // (round 27 part H, patch 0065)
+ #include "vgpu/host_gpu_r27_vars.hpp"    // (round 27 part H, patch 0065)
+ #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
++#include "vgpu/host_gpu_r33_tf32prewarm.hpp"   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM)
+ #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
+ #include "vgpu/host_gpu_r28_callabs.hpp"   // (round 28 part AC, patch 0085)
+ #include "vgpu/host_gpu_r29_verify.hpp"   // (round 29 part B, patch 0092)
+@@ -1360,6 +1361,7 @@ struct Runtime::Impl : CardGate {
+         module_cards.clear();
+         r27_kref.clear();   // (round 27: keyed by the module cards just dropped)
+       }
++      r33pw_begin();   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM, the recorded TF32 shapes queued on the library's warm thread)
+     }
+     return true;
+   }
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index 98a783c..c6650a1 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -11,7 +11,10 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+   const bool r31forced = lib_forced(im.libs, c);   // (round 31 part C, patch 0114: VGPU_HOST_GPU_LIBS_SAME_TF32, a reduced-precision f32 product)
+   if (r31forced && !im.libs.force) ++im.r31same_calls;
+-  if (c.work < im.libs.min_work && c.kind != LibCall::kTrsm && !im.r28torchk_small(mem) && !r31forced) {   // (kTrsm, round 29 part B: its operands are on the card already)   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
++  const bool r33norule = r31forced || lib_norule(im.libs, c);   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_WARM, no minimum work for the class either)
++  if (r33norule && !r31forced) ++im.r33tw_calls;
++  if (im.r33pw_on && r31st::call_reduced(c)) im.r33pw_note(c);   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM's record)
++  if (c.work < im.libs.min_work && c.kind != LibCall::kTrsm && !im.r28torchk_small(mem) && !r33norule) {   // (kTrsm, round 29 part B: its operands are on the card already)   // (not timed: the rule never sees these; round 28 part X: unless the card holds the memory card-first)
+     ++im.lks.small;
+     return -1;
+   }
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index 0d3ffed..7ce26a0 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -94,6 +94,15 @@
+   } lks;
+   LibVerify lib_verify_total;
+   uint64_t r31same_calls = 0;   // (round 31 part C, patch 0114: calls forced by VGPU_HOST_GPU_LIBS_SAME_TF32 alone)
++  uint64_t r33tw_calls = 0, r33tw_start = 0, r33tw_shape = 0;
++  // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM, vgpu/host_gpu_r33_tf32prewarm.hpp; the members are below lib_warm_one)
++  const bool r33pw_on = r33pw::on([](const char* n) -> const char* { return std::getenv(n); });
++  bool r33pw_opened = false;
++  std::string r33pw_file;                // ("" no route directory)
++  std::set<std::string> r33pw_lines;     // the record's lines, and this run's new ones
++  uint64_t r33pw_read = 0, r33pw_queued = 0, r33pw_written = 0, r33pw_dropped = 0;
++  std::set<uint64_t> r33pw_met;   // the class's shapes this process called, each counted once: warmed before its first call (hit), warming then (inflight), neither (miss)
++  uint64_t r33pw_hit = 0, r33pw_inflight = 0, r33pw_miss = 0;   // (round 33 part C, patch 0123: the class's calls under VGPU_HOST_GPU_LIBS_TF32_WARM, and those that went an old way)
+   // The card's result of a verify call on this thread, until the shim's host path has written its own (lib_done).
+   struct LibPending {
+     bool on = false;
+@@ -304,6 +313,7 @@
+     std::vector<LibGemm> gemms;
+     int math = 0;
+     uint64_t shape = 0;
++    bool r33pw = false;   // (round 33 part C, patch 0123: a shape from the VGPU_HOST_GPU_LIBS_TF32_PREWARM record: the library is loaded first, or the job dropped)
+   };
+   std::vector<LibWarmJob> lib_warm_q;   // (under lib_warm_qmu; oldest first)
+   bool lib_warm_worker = false;        // (under lib_warm_qmu)
+@@ -355,6 +365,7 @@
+         j = std::move(lib_warm_q.front());
+         lib_warm_q.erase(lib_warm_q.begin());
+       }
++      if (j.r33pw && !r33pw_libs_ready(j.shape)) continue;   // (round 33 part C, patch 0123)
+       lib_warm_one(j.gemms, j.math, j.shape);
+     }
+   }
+@@ -449,6 +460,91 @@
+     --lib_warm_live;
+   }
+ 
++  // ---- round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM (vgpu/host_gpu_r33_tf32prewarm.hpp) ----
++  // The record's path and lines, once (mu held).
++  void r33pw_open() {
++    if (r33pw_opened) return;
++    r33pw_opened = true;
++    std::string cmd;
++    if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
++      char buf[4096];
++      size_t n;
++      while ((n = std::fread(buf, 1, sizeof buf, f)) > 0 && cmd.size() < (1u << 16)) cmd.append(buf, n);
++      std::fclose(f);
++    }
++    r33pw_file = r33pw::path(r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME")), r27::program_key(cmd, {}));
++    if (r33pw_file.empty()) return;
++    if (FILE* f = std::fopen(r33pw_file.c_str(), "rb")) {
++      char buf[1024];
++      while (std::fgets(buf, sizeof buf, f) && r33pw_lines.size() < r33pw::kMaxShapes) {
++        std::string s(buf);
++        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
++        r33pw::Shape sh;
++        if (r33pw::parse(s, &sh) && r33pw_lines.insert(s).second) ++r33pw_read;
++      }
++      std::fclose(f);
++    }
++  }
++  // The driver has started (await_start, mu held): every recorded shape not seen nor warming yet is queued on the warm thread.
++  void r33pw_begin() {
++    if (!r33pw_on || !libs.on || !libs.gemm || dead || (libs_tried && !libs_ok)) return;
++    r33pw_open();
++    for (const std::string& s : r33pw_lines) {
++      r33pw::Shape sh;
++      if (!r33pw::parse(s, &sh) || lib_warming.count(sh.shape) || lib_seen.count(sh.shape)) continue;
++      if (lib_warm_stop.load()) break;
++      lib_warming.insert(sh.shape);
++      ++lib_warm_live;
++      ++r33pw_queued;
++      std::lock_guard<std::mutex> q(lib_warm_qmu);
++      lib_warm_q.push_back(LibWarmJob{{sh.g}, sh.math, sh.shape, true});
++      if (!lib_warm_worker) {
++        lib_warm_worker = true;
++        {
++          std::lock_guard<std::mutex> g(lib_warm_impls_mu());
++          lib_warm_impls().push_back(this);
++        }
++        std::thread([this] { lib_warm_loop(); }).detach();
++      }
++      lib_warm_cv.notify_one();
++    }
++  }
++  // On the warm thread, before a recorded shape's warm: the library loaded here when nobody has yet. False: the job is dropped (the shape stays unwarmed,
++  // and a call of it later is as without the switch).
++  bool r33pw_libs_ready(uint64_t shape) {
++    std::lock_guard<GateLock> g(mu);
++    if (!libs_tried && !dead && start_ready) {
++      r26_thread_enter();
++      api.cuCtxSetCurrent(ctx);
++      libs_load();
++    }
++    if (libs_ok && !dead && !lib_warm_stop.load()) return true;
++    lib_warming.erase(shape);
++    ++r33pw_dropped;
++    --lib_warm_live;
++    return false;
++  }
++  // A class call (lib_call, mu held): its shape into the record, written again whole (a temporary file renamed over it) when it is new.
++  void r33pw_note(const LibCall& c) {
++    if (!r33pw_on || !r33pw::recordable(c)) return;
++    r33pw_open();
++    if (r33pw_file.empty() || r33pw_lines.size() >= r33pw::kMaxShapes) return;
++    const std::string line = r33pw::format(r33pw::Shape{c.math_mode, lib_shape(c), c.gemms[0]});
++    if (!r33pw_lines.insert(line).second) return;
++    const std::string dir = r33pw_file.substr(0, r33pw_file.rfind('/'));
++    if (!r27::make_dirs(dir)) return;
++    const std::string tmp = r33pw_file + ".tmp." + std::to_string(static_cast<long>(::getpid()));
++    FILE* f = std::fopen(tmp.c_str(), "wb");
++    if (!f) return;
++    bool ok = true;
++    for (const std::string& s : r33pw_lines) ok = ok && std::fprintf(f, "%s\n", s.c_str()) > 0;
++    if (std::fclose(f) != 0 || !ok || std::rename(tmp.c_str(), r33pw_file.c_str()) != 0) {
++      ::unlink(tmp.c_str());
++      return;
++    }
++    ++r33pw_written;
++  }
++
+   int lib_call(MemoryManager& mem, const LibCall& c) {
+     InternalScope internal;
+     R30LibqCall r30q(*this, mem, r30libq_queues, c.kind, libs.verify);   // (round 30 part F, patch 0105: whether this call is queued behind the launches, VGPU_HOST_GPU_LIBQ)
+@@ -493,7 +589,12 @@
+     // (round 28 part V, VGPU_HOST_GPU_ROUTE2: a cell's route is fixed after a fixed number of calls, and comes from the route table in later runs; -1: the rule)
+     // (round 28 part X, VGPU_HOST_GPU_TORCHK: when it skips the rule the card takes the call, and ROUTE2 neither fixes nor notes it: as libs.force)
+     const bool r31forced = lib_forced(libs, c);   // (round 31 part C, patch 0114: libs.force, or a reduced-precision f32 product under VGPU_HOST_GPU_LIBS_SAME_TF32)
+-    const bool r28_norule = r31forced || libs.verify || c.kind == LibCall::kTrsm || r28torchk_no_rule(mem);   // (kTrsm: round 29 part B, patch 0092)
++    const bool r33tw_class = !r31forced && libs.tf32_warm && r31st::call_reduced(c);   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_WARM)
++    if (r33pw_on && r31st::call_reduced(c)) {   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM's counts)
++      const uint64_t sh = lib_shape(c);
++      if (r33pw_met.insert(sh).second) ++(lib_seen.count(sh) ? r33pw_hit : lib_warming.count(sh) ? r33pw_inflight : r33pw_miss);
++    }
++    const bool r28_norule = r31forced || r33tw_class || libs.verify || c.kind == LibCall::kTrsm || r28torchk_no_rule(mem);   // (kTrsm: round 29 part B, patch 0092; round 33 part C: the class skips the rule)
+     const int r28_fix = r28_norule ? -1 : r28route2_lib_pick(c);
+     const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !r28_norule &&
+                                            lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card &&
+@@ -511,7 +612,7 @@
+     // every run: r28route2_lib_divert; without one, the calls that find it still starting, as before)
+     // (kTrsm, round 29 fold: a triangular solve waits for the starting driver as force and verify do; around it, a short program's solves all went to
+     // the host before the libraries were loaded, and stand-in step 7 of run_host_gpu_r28_libs2_stub.sh saw trsm_calls=0 syms=0000 on a slower start)
+-    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !r31forced && c.kind != LibCall::kTrsm && !lib_slow_on_host) {   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
++    if ((!start_ready || r28route2_lib_planned()) && !start_failed && !libs.verify && !lib_no_old_way(libs, c, r33tw::kStart) && c.kind != LibCall::kTrsm && !lib_slow_on_host) {   // (round 33 part C, patch 0123: `!r31forced`, and the class unless VGPU_HOST_GPU_LIBS_TF32_WARM keeps this old way)   // (verify, force and a call the host would take over 0.1 s on wait for it; otherwise: the driver still starting: this call on the host now rather than waiting for it, up to 0.67 s on the L4 rig)
+       if (!start_ready) begin_start();
+       bool up = start_ready;
+       if (!up) {
+@@ -521,12 +622,14 @@
+       up = !r28route2_lib_divert(up);   // (false: this call goes around the driver)
+       if (!up && lib_old_card(c)) {   // (patch 0029 takes it as it did before this patch)
+         ++lks.start_old;
++        if (r33tw_class) ++r33tw_start;
+         t_r26_old_path = true;
+         if (logging()) std::fprintf(stderr, "host_gpu: cuBLAS call (%.3g multiply-adds) the old way: the driver is still starting\n", c.work);
+         return 3;
+       }
+       if (!up) {
+         ++lks.start_host;
++        if (r33tw_class) ++r33tw_start;
+         if (logging()) std::fprintf(stderr, "host_gpu: %s call (%.3g multiply-adds) on the host: the driver is still starting\n", kind ? "cuBLASLt" : "cuBLAS", c.work);
+         return 0;
+       }
+@@ -536,11 +639,12 @@
+     api.cuCtxSetCurrent(ctx);
+     r26_thread_enter();
+     if (!libs_load()) return refuse("the card's libraries are not loaded");
+-    if (libs.warm && !r31forced && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (a new shape: patch 0029 now, the library warms it meanwhile)
++    if (libs.warm && !lib_no_old_way(libs, c, r33tw::kShape) && !libs.verify && !dead && lib_warm_fits(c, kLibWarmCap, libs.warm_host_work)) {   // (round 33 part C, patch 0123: `!r31forced`, and the class unless VGPU_HOST_GPU_LIBS_TF32_WARM keeps this old way)   // (a new shape: patch 0029 now, the library warms it meanwhile)
+       const uint64_t shape = lib_shape(c);
+       if (r28route2_lib_old_way(shape, lib_seen.count(shape) != 0)) {   // (round 28 part V: with VGPU_HOST_GPU_ROUTE2 only the shape's first calls, a fixed number)
+         if (!lib_warming.count(shape) && !lib_seen.count(shape)) lib_warm_start(c, shape);
+         ++lks.warm_calls;
++        if (r33tw_class) ++r33tw_shape;
+         t_r26_old_path = true;
+         if (logging()) std::fprintf(stderr, "host_gpu: cuBLAS call (%.3g multiply-adds) of a new shape: the old way while the library loads its kernel\n", c.work);
+         return 3;
+@@ -700,6 +804,12 @@
+                  lks.s, lks.kernel_s, lks.host_s, lks.load_s, ull(lks.start_host), ull(lks.start_old), ull(lks.warm_calls), ull(lks.warmed), ull(lks.warm_failed), lks.warm_s, libs_why.empty() ? "" : " why=", libs_why.c_str());
+     if (libs.same_tf32)   // (round 31 part C, patch 0114)
+       std::fprintf(stderr, "host_gpu_libsame_tf32: on=1 force=%d calls=%llu\n", libs.force ? 1 : 0, ull(r31same_calls));
++    if (r33pw_on)   // (round 33 part C, patch 0123)
++      std::fprintf(stderr, "host_gpu_libs_tf32prewarm: on=1 record=%d read=%llu queued=%llu dropped=%llu written=%llu hit=%llu inflight=%llu miss=%llu\n",
++                   r33pw_file.empty() ? 0 : 1, ull(r33pw_read), ull(r33pw_queued), ull(r33pw_dropped), ull(r33pw_written), ull(r33pw_hit), ull(r33pw_inflight), ull(r33pw_miss));
++    if (libs.tf32_warm)   // (round 33 part C, patch 0123)
++      std::fprintf(stderr, "host_gpu_libs_tf32warm: on=1 mode=%s forced=%d calls=%llu start_old=%llu shape_old=%llu\n", r33tw::mode_name(libs.tf32_warm),
++                   libs.force || libs.same_tf32 ? 1 : 0, ull(r33tw_calls), ull(r33tw_start), ull(r33tw_shape));
+     if (r30libspan_sw)   // (round 30 part B, patch 0101)
+       std::fprintf(stderr, "host_gpu_libspan: on=1 calls=%llu regions=%llu pieces=%llu\n", ull(r30libspan_calls), ull(r30libspan_regions), ull(r30libspan_pieces));
+     if (libs.verify) {
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+index 5a82184..4e55711 100644
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -106,8 +106,10 @@ int r26_math(cublasHandle_t h) {
+ }
+ 
+ // (round 31 part C, patch 0114, vgpu/host_gpu_r31_sametf32.hpp) VGPU_HOST_GPU_LIBS_SAME_TF32 and a reduced-precision f32 product: offered at any size.
++// (round 33 part C, patch 0123, vgpu/host_gpu_r33_tf32warm.hpp: under VGPU_HOST_GPU_LIBS_TF32_WARM too)
+ bool r31_same_tf32(int at, int bt, int cp, cublasHandle_t h) {
+-  static const bool on = vgpu::hostgpu::r31st::on([](const char* n) -> const char* { return std::getenv(n); });
++  static const bool on = vgpu::hostgpu::r31st::on([](const char* n) -> const char* { return std::getenv(n); }) ||
++                         vgpu::hostgpu::r33tw::mode([](const char* n) -> const char* { return std::getenv(n); }) != 0;
+   return on && vgpu::hostgpu::r31st::gemm_reduced(at, bt, cp, r26_math(h));
+ }
+ 
+diff --git a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+index 71a0f0a..ab2495c 100755
+--- a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+@@ -12,6 +12,11 @@
+ #      and a 16 x 16 x 16 one under the minimum work; without it that one and the new shapes' first calls do not.
+ #   6. (round 31 part C, patch 0114) VGPU_HOST_GPU_LIBS_SAME_TF32=1: the two f32 products in TF32 math (16^3 under the minimum work, 48^3 of a new
+ #      shape) go to the card's library, and only they: the f16 new shapes still go the old way while they warm. Without it the 16^3 one is not offered.
++#   7. (round 33 part C, patch 0123) VGPU_HOST_GPU_LIBS_TF32_WARM: the same two TF32 products are offered (the 16^3 one under the minimum work too) and
++#      each keeps an old way: =1 both (every one of the two goes the start's or the new shape's old way), =start never the new shape's, =shape never the
++#      start's; the f16 shapes keep theirs.
++#   8. (round 33 part C, patch 0123) VGPU_HOST_GPU_LIBS_TF32_PREWARM=1 with LIBS_SAME_TF32=1 and a route directory: the first run writes the two TF32
++#      shapes to its record, the second reads them and queues both on the warm thread when the driver has started (and writes nothing new).
+ set -uo pipefail
+ export VGPU_HOST_GPU_DEFAULTS="${VGPU_HOST_GPU_DEFAULTS:-0}"   # (round 28 fold, patch 0090: each step pins its switches against the old defaults; step 90 of run_host_gpu_stub.sh runs the new ones)
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+@@ -80,7 +85,7 @@ for tf in 0 1; do
+   : > "$work/tf$tf.blas"
+   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/tf$tf.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
+       STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
+-      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_SAME_TF32=$tf timeout 120 "$work/prog" 4 0 0 1 \
++      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_SAME_TF32=$tf VGPU_HOST_GPU_LIBS_TF32_WARM=0 VGPU_HOST_GPU_LIBS_TF32_PREWARM=0 timeout 120 "$work/prog" 4 0 0 1 \
+       > "$work/tf$tf.out" 2> "$work/tf$tf.err" || { echo "FAIL: the LIBS_SAME_TF32=$tf run failed: $(tail -2 "$work/tf$tf.err")"; fails=1; }
+   grep -qx 'products=7' "$work/tf$tf.out" || { echo "FAIL: LIBS_SAME_TF32=$tf printed: $(cat "$work/tf$tf.out")"; fails=1; }
+ done
+@@ -90,5 +95,40 @@ grep -Eq '^host_gpu_libs: .* warm_calls=[1-9]' "$work/tf1.err" || { echo "FAIL:
+ ! grep -q '^host_gpu_libsame_tf32' "$work/tf0.err" || { echo "FAIL: a libsame_tf32 line without the switch"; fails=1; }
+ grep -q 'cuBLAS call (4.1e+03 multiply-adds)' "$work/tf1.err" || { echo "FAIL: LIBS_SAME_TF32=1: no card line for the 16^3 product"; fails=1; }
+ grep -q 'cuBLAS call (4.1e+03 multiply-adds)' "$work/tf0.err" && { echo "FAIL: without LIBS_SAME_TF32 the 16^3 product was offered"; fails=1; }
++# 7.
++for tw in 1 start shape; do
++  : > "$work/tw$tw.blas"
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/tw$tw.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
++      STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
++      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_TF32_WARM=$tw VGPU_HOST_GPU_LIBS_TF32_PREWARM=0 timeout 120 "$work/prog" 4 0 0 1 \
++      > "$work/tw$tw.out" 2> "$work/tw$tw.err" || { echo "FAIL: the LIBS_TF32_WARM=$tw run failed: $(tail -2 "$work/tw$tw.err")"; fails=1; }
++  grep -qx 'products=7' "$work/tw$tw.out" || { echo "FAIL: LIBS_TF32_WARM=$tw printed: $(cat "$work/tw$tw.out")"; fails=1; }
++  line=$(grep -m1 '^host_gpu_libs_tf32warm:' "$work/tw$tw.err")
++  [[ $line =~ ^host_gpu_libs_tf32warm:\ on=1\ mode=$tw\ forced=0\ calls=2\ start_old=([0-9]+)\ shape_old=([0-9]+)$ ]] || { echo "FAIL: LIBS_TF32_WARM=$tw: $line"; fails=1; continue; }
++  so=${BASH_REMATCH[1]}; wo=${BASH_REMATCH[2]}
++  case $tw in
++    1) (( so + wo == 2 )) || { echo "FAIL: LIBS_TF32_WARM=1: the two TF32 products did not both go an old way: $line"; fails=1; } ;;
++    start) (( wo == 0 )) || { echo "FAIL: LIBS_TF32_WARM=start: a TF32 product went the new shape's old way: $line"; fails=1; } ;;
++    shape) (( so == 0 )) || { echo "FAIL: LIBS_TF32_WARM=shape: a TF32 product went around the starting driver: $line"; fails=1; } ;;
++  esac
++  grep -q '4.1e+03 multiply-adds' "$work/tw$tw.err" || { echo "FAIL: LIBS_TF32_WARM=$tw: the 16^3 product was not offered"; fails=1; }
++  grep -Eq '^host_gpu_libs: .* warm_calls=[1-9]' "$work/tw$tw.err" || { echo "FAIL: LIBS_TF32_WARM=$tw stopped the f16 shapes' old way: $(grep -m1 '^host_gpu_libs:' "$work/tw$tw.err")"; fails=1; }
++done
++! grep -q '^host_gpu_libs_tf32warm' "$work/tf1.err" "$work/tf0.err" || { echo "FAIL: a libs_tf32warm line without the switch"; fails=1; }
++# 8.
++rm -rf "$work/pwroute"
++for pw in 1 2; do
++  : > "$work/pw$pw.blas"
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/pw$pw.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
++      STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
++      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_SAME_TF32=1 VGPU_HOST_GPU_LIBS_TF32_PREWARM=1 VGPU_HOST_GPU_LIBS_TF32_WARM=0 \
++      VGPU_HOST_GPU_ROUTE_DIR="$work/pwroute" timeout 120 "$work/prog" 4 0 0 1 > "$work/pw$pw.out" 2> "$work/pw$pw.err" || { echo "FAIL: the LIBS_TF32_PREWARM run $pw failed: $(tail -2 "$work/pw$pw.err")"; fails=1; }
++  grep -qx 'products=7' "$work/pw$pw.out" || { echo "FAIL: LIBS_TF32_PREWARM run $pw printed: $(cat "$work/pw$pw.out")"; fails=1; }
++done
++grep -qx 'host_gpu_libs_tf32prewarm: on=1 record=1 read=0 queued=0 dropped=0 written=2 hit=0 inflight=0 miss=2' "$work/pw1.err" || { echo "FAIL: LIBS_TF32_PREWARM run 1: $(grep -m1 '^host_gpu_libs_tf32prewarm' "$work/pw1.err")"; fails=1; }
++grep -Eqx 'host_gpu_libs_tf32prewarm: on=1 record=1 read=2 queued=2 dropped=0 written=0 hit=[0-2] inflight=[0-2] miss=0' "$work/pw2.err" || { echo "FAIL: LIBS_TF32_PREWARM run 2: $(grep -m1 '^host_gpu_libs_tf32prewarm' "$work/pw2.err")"; fails=1; }
++[ "$(cat "$work"/pwroute/*.tf32 2> /dev/null | wc -l)" = 2 ] || { echo "FAIL: LIBS_TF32_PREWARM: the record does not hold 2 shapes: $(cat "$work"/pwroute/*.tf32 2> /dev/null)"; fails=1; }
++grep -qx 'host_gpu_libsame_tf32: on=1 force=0 calls=2' "$work/pw2.err" || { echo "FAIL: LIBS_TF32_PREWARM changed which calls SAME_TF32 forces: $(grep -m1 '^host_gpu_libsame_tf32' "$work/pw2.err")"; fails=1; }
++! grep -q '^host_gpu_libs_tf32prewarm' "$work/tf1.err" || { echo "FAIL: a libs_tf32prewarm line without the switch"; fails=1; }
+ if (( fails )); then exit 1; fi
+ echo "PASS: 25 exits with the card library's warms running or queued ended with status 0 ($n warm products in the 20 runs from main; $(grep -m1 -o 'warm_calls=[0-9]* warmed=[0-9]*' "$work/ret1.err") in the first)"

@@ -1,0 +1,501 @@
+diff --git a/include/vgpu/host_gpu_r26_graph.hpp b/include/vgpu/host_gpu_r26_graph.hpp
+index 41c6013..d7662bc 100644
+--- a/include/vgpu/host_gpu_r26_graph.hpp
++++ b/include/vgpu/host_gpu_r26_graph.hpp
+@@ -28,6 +28,9 @@ struct NodeView {
+   unsigned grid[3] = {1, 1, 1}, block[3] = {1, 1, 1};
+   size_t shared = 0;
+   const std::vector<std::vector<uint8_t>>* args = nullptr;   // the parameter values, one vector a parameter
++  // Round 28 part U (patch 0077): a copy node instead, one row of device memory to device memory (vgpu/host_gpu_r28_passthru_graph.hpp).
++  bool copy = false;
++  uint64_t copy_dst = 0, copy_src = 0, copy_bytes = 0;
+ };
+ 
+ // What a card graph keeps of a node to know it again.
+@@ -36,8 +39,14 @@ struct NodeKey {
+   unsigned grid[3] = {0, 0, 0}, block[3] = {0, 0, 0};
+   size_t shared = 0;
+   std::vector<std::vector<uint8_t>> args;
++  bool copy = false;   // (round 28 part U)
++  uint64_t copy_dst = 0, copy_src = 0, copy_bytes = 0;
+   static NodeKey of(const NodeView& v) {
+     NodeKey k;
++    k.copy = v.copy;
++    k.copy_dst = v.copy_dst;
++    k.copy_src = v.copy_src;
++    k.copy_bytes = v.copy_bytes;
+     k.func = v.func;
+     for (int i = 0; i < 3; ++i) {
+       k.grid[i] = v.grid[i];
+@@ -48,6 +57,7 @@ struct NodeKey {
+     return k;
+   }
+   bool matches(const NodeView& v) const {
++    if (v.copy != copy || (copy && (v.copy_dst != copy_dst || v.copy_src != copy_src || v.copy_bytes != copy_bytes))) return false;   // (round 28 part U)
+     if (v.func != func || v.shared != shared) return false;
+     for (int i = 0; i < 3; ++i)
+       if (v.grid[i] != grid[i] || v.block[i] != block[i]) return false;
+diff --git a/nvidia/src/runtime_r26_graph.inc b/nvidia/src/runtime_r26_graph.inc
+index 18bed0a..0e1dad6 100644
+--- a/nvidia/src/runtime_r26_graph.inc
++++ b/nvidia/src/runtime_r26_graph.inc
+@@ -5,11 +5,33 @@
+ // the card ran of it is noted to make that graph. Not while a profiler listens (it is told of every node's work), nor for a device graph.
+ #include "vgpu/host_gpu_r26_graph.hpp"
+ #include "vgpu/host_gpu_r28_models.hpp"   // (round 28 part N: which graph edges a card graph may hold)
++#include "vgpu/host_gpu_r28_passthru.hpp"   // (round 28 part U, patch 0077)
++#include "vgpu/host_gpu_r28_passthru_graph.hpp"
++#include "vgpu/host_gpu_r28_fold.hpp"   // (the fold: part N's edge rule for the edges into part U's copy node)
+ 
+ namespace r26g_rt {
+ 
+ // Why a node is not plain (nullptr: it is).
++// Round 28 part U (patch 0077, docs/passthru-r28.md): a copy node a card graph can hold: one row, device memory to device memory, as cudaMemcpyAsync on a
++// capturing stream records it (ggml-cuda of llama.cpp's llama-server, which Ollama 0.40 runs, captures twelve of them in every graph of qwen3.5:4b).
++// The fold (docs/fold-r28.md): the edges into a copy node are asked what the edges into a kernel node are (part N's rule, not_plain below).
++bool r28fold_copy_edges_fit(const GraphNodeRec& n) {
++  static const bool pdl = vgpu::hostgpu::r28n::pdl_on(std::getenv("VGPU_HOST_GPU_GRAPH_PDL"));
++  for (const auto& kv : n.edge_from) {
++    const vgpu::hostgpu::r28fold::Edge e{static_cast<unsigned>(kv.second.from_port), static_cast<unsigned>(kv.second.to_port), static_cast<unsigned>(kv.second.type)};
++    if (vgpu::hostgpu::r28fold::copy_edges_refusal(&e, 1, pdl)) return false;
++  }
++  return true;
++}
++bool r28_card_copy(const GraphNodeRec& n) {
++  return n.type == cudaGraphNodeTypeMemcpy && vgpu::hostgpu::r28pt::graph_copy_on() && n.enabled && !n.work.host_op && !n.work.array_copy && !n.child && n.cond.bodies.empty() &&
++         n.attrs.empty() && r28fold_copy_edges_fit(n) &&
++         vgpu::hostgpu::r28pt::copy_plain(n.work.copy_kind == cudaMemcpyDeviceToDevice, n.work.height, n.work.depth, n.work.bytes, reinterpret_cast<uint64_t>(n.work.dst),
++                                          reinterpret_cast<uint64_t>(n.work.src));
++}
++
+ const char* not_plain(const GraphNodeRec& n) {
++  if (r28_card_copy(n)) return nullptr;
+   if (n.type != cudaGraphNodeTypeKernel) return n.type == cudaGraphNodeTypeMemcpy ? "a copy node" : n.type == cudaGraphNodeTypeMemset ? "a fill node" : n.type == cudaGraphNodeTypeEmpty ? "an empty node" : "a node of another type";
+   if (!n.enabled) return "a disabled node";
+   if (n.work.host_op) return "a host-computed library call";
+@@ -30,16 +52,59 @@ bool plain(const GraphRec& g) {
+       static std::atomic<int> told{0};
+       if (const char* w = std::getenv("VGPU_HOST_GPU_GRAPH_WHY"); w && vgpu::hostgpu::r26g::switch_on(w) && told.fetch_add(1) < 8)
+         std::fprintf(stderr, "host_gpu_graph: a graph of %zu nodes runs node by node: %s (node type %d)\n", g.nodes.size(), why, static_cast<int>(up->type));
++      // (round 28 part U: what the copy or fill is, for the next thing to make replayable)
++      if (const char* w = std::getenv("VGPU_HOST_GPU_GRAPH_WHY"); w && vgpu::hostgpu::r26g::switch_on(w) && told.load() <= 8 &&
++          (up->type == cudaGraphNodeTypeMemcpy || up->type == cudaGraphNodeTypeMemset)) {
++        size_t copies = 0, fills = 0, kernels = 0, at = 0, first = 0;
++        for (const auto& n : g.nodes) {
++          copies += n->type == cudaGraphNodeTypeMemcpy;
++          fills += n->type == cudaGraphNodeTypeMemset;
++          kernels += n->type == cudaGraphNodeTypeKernel;
++          if (n.get() == up.get()) first = at;
++          ++at;
++        }
++        std::fprintf(stderr, "host_gpu_graph:   %zu kernel, %zu copy, %zu fill nodes; the first at place %zu: kind %d, %zu bytes x %zu x %zu, dst %p src %p, closure %d, %zu dependencies\n",
++                     kernels, copies, fills, first, static_cast<int>(up->work.copy_kind), up->work.bytes, up->work.height, up->work.depth, up->work.dst, up->work.src,
++                     up->work.host_op ? 1 : 0, up->deps.size());
++      }
+       return false;
+     }
+   return true;
+ }
+ 
+ // The kernel nodes in the order run_graph runs them.
++// Round 28 part U (patch 0077, docs/passthru-r28.md): topological_order's order in linear time (vgpu::hostgpu::r28pt::topo_order; the runtime's own is
++// quadratic with two ordered maps, and ran before every replay of a card graph). VGPU_HOST_GPU_PASSTHRU=1; a node the index does not know: the runtime's.
++std::vector<GraphNodeRec*> r28_order(const GraphRec& g) {
++  if (!vgpu::hostgpu::r28pt::passthru_env_on()) return topological_order(g);
++  std::unordered_map<const GraphNodeRec*, uint32_t> index;
++  index.reserve(g.nodes.size());
++  for (size_t i = 0; i < g.nodes.size(); ++i) index.emplace(g.nodes[i].get(), static_cast<uint32_t>(i));
++  std::vector<std::vector<uint32_t>> deps(g.nodes.size());
++  for (size_t i = 0; i < g.nodes.size(); ++i)
++    for (const GraphNodeRec* d : g.nodes[i]->deps) {
++      const auto it = index.find(d);
++      if (it == index.end()) return topological_order(g);
++      deps[i].push_back(it->second);
++    }
++  std::vector<GraphNodeRec*> out;
++  out.reserve(g.nodes.size());
++  for (uint32_t i : vgpu::hostgpu::r28pt::topo_order(deps)) out.push_back(g.nodes[i].get());
++  return out;
++}
++
+ void views(const GraphRec& g, std::vector<vgpu::hostgpu::r26g::NodeView>* out) {
+   out->clear();
+-  for (const GraphNodeRec* n : topological_order(g)) {
++  for (const GraphNodeRec* n : r28_order(g)) {
+     vgpu::hostgpu::r26g::NodeView v;
++    if (n->type == cudaGraphNodeTypeMemcpy) {   // (round 28 part U: plain() has let it through)
++      v.copy = true;
++      v.copy_dst = reinterpret_cast<uint64_t>(n->work.dst);
++      v.copy_src = reinterpret_cast<uint64_t>(n->work.src);
++      v.copy_bytes = n->work.bytes;
++      out->push_back(v);
++      continue;
++    }
+     v.func = n->work.func;
+     v.grid[0] = n->work.grid.x;
+     v.grid[1] = n->work.grid.y;
+diff --git a/nvidia/tests/e2e/host_gpu_graph.cu b/nvidia/tests/e2e/host_gpu_graph.cu
+index 6baa3ab..134e130 100644
+--- a/nvidia/tests/e2e/host_gpu_graph.cu
++++ b/nvidia/tests/e2e/host_gpu_graph.cu
+@@ -4,6 +4,7 @@
+ //   argv[1] = replays of the graph (default 12); argv[2] = "mix" adds a float kernel to the graph (a card only: its "float:" lines are the card's arithmetic);
+ //   argv[2] = "pdl" (round 28, docs/models-r28.md) launches the graph's kernels with programmatic stream serialization, as ggml does on sm_90+, so the
+ //   captured graph holds programmatic edges (an sm_90 or newer profile); the printed lines are the same as without it.
++//   argv[2] = "copy" (round 28 part U, patch 0077): a device-to-device copy node in the graph (the first four ints of a to d, then a bump of d).
+ // What it does: (1) 20 launches in a row with no read between them, then a read; (2) a graph of five kernels on three buffers, captured once and replayed,
+ // with a write of the program's between replays and a read in the middle; (3) the graph's first node pointed at another buffer
+ // (cudaGraphExecKernelNodeSetParams) and replayed again; (4) a launch outside the graph between replays.
+@@ -52,6 +53,10 @@ int main(int argc, char** argv) {
+   const int replays = argc > 1 ? std::atoi(argv[1]) : 12;
+   const bool with_mix = argc > 2 && std::strcmp(argv[2], "mix") == 0;
+   const bool pdl = argc > 2 && std::strcmp(argv[2], "pdl") == 0;
++  const bool with_copy = argc > 2 && std::strcmp(argv[2], "copy") == 0;
++  int* d = nullptr;
++  cudaMalloc(&d, 1 << 20);
++  cudaMemset(d, 0, 64);
+   cudaStream_t s;
+   cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
+   int *a = nullptr, *b = nullptr, *c = nullptr;
+@@ -79,6 +84,10 @@ int main(int argc, char** argv) {
+   bump_in(s, b, pdl);
+   bump_in(s, a, pdl);
+   if (with_mix) mix<<<(n + 255) / 256, 256, 0, s>>>(x, n);
++  if (with_copy) {
++    cudaMemcpyAsync(d, a, 4 * sizeof(int), cudaMemcpyDeviceToDevice, s);
++    bump<<<1, 32, 0, s>>>(d, 4);
++  }
+   bump_in(s, c, pdl);
+   bump_in(s, b, pdl);
+   cudaStreamEndCapture(s, &g);
+@@ -103,6 +112,7 @@ int main(int argc, char** argv) {
+   say("after the replays: a", a);
+   say("after the replays: b", b);
+   say("after the replays: c", c);
++  if (with_copy) say("after the replays: d", d);
+   // (3) the first node pointed at c
+   size_t count = 0;
+   cudaGraphGetNodes(g, nullptr, &count);
+@@ -119,6 +129,7 @@ int main(int argc, char** argv) {
+   cudaStreamSynchronize(s);
+   say("after the change: a", a);
+   say("after the change: c", c);
++  if (with_copy) say("after the change: d", d);
+   if (with_mix) {
+     cudaMemcpy(hx.data(), x, n * sizeof(float), cudaMemcpyDeviceToHost);
+     double sum = 0;
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index 3928c9a..f5c3318 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -347,29 +347,34 @@ int cuFuncSetAttribute(void* f, int a, int v) { (void)f; (void)a; (void)v; retur
+  * "capture launch", "cuGraphLaunch", "graph_nodes <n>". STUB_GRAPH_LAUNCH_FAIL=<error>: every graph launch fails with it. */
+ static void* g_capturing;
+ /* Round 28 part T (patch 0076, run_host_gpu_fusion_stub.sh): a device-to-device copy queued on a stream. On a capturing stream it is recorded
+- * ("capture copy") and made again at each cuGraphLaunch, ahead of the launches; else it is made now ("cuMemcpyDtoDAsync"). */
+-static struct { u64 d, s; size_t n; } g_cap_copy[64];
++ * ("capture copy") and made again at each cuGraphLaunch ("graph_copies <n>"); else it is made now ("cuMemcpyDtoDAsync"). In the fold the copy is
++ * 0077's node below (one cuMemcpyDtoDAsync_v2 for both parts: made in its place among the launches, which for 0076's copy is right ahead of its
++ * kernel); g_cap_ncopy counts the copies of the capture for 0076's log line. */
+ static int g_cap_ncopy;
+-int cuMemcpyDtoDAsync_v2(u64 d, u64 s, size_t n, void* st) {
+-  if (g_capturing && st == g_capturing) {
++static u64 g_cap_ptr[4096];
++static int g_cap_n, g_cap_bad;
++/* Round 28 part U (patch 0077): a device-to-device copy on a capturing stream is a node too (len != 0: ptr <- src), logged "capture copy". */
++static u64 g_cap_src[4096], g_cap_len[4096];
++struct stub_graph { int n; u64 ptr[4096]; u64 src[4096]; u64 len[4096]; int ncopy; };
++int cuMemcpyDtoDAsync_v2(u64 d, u64 s, size_t n, void* stream) {
++  if (g_capturing && stream == g_capturing) {
+     note("capture copy");
+-    if (g_cap_ncopy < 64) { g_cap_copy[g_cap_ncopy].d = d; g_cap_copy[g_cap_ncopy].s = s; g_cap_copy[g_cap_ncopy].n = n; ++g_cap_ncopy; }
++    ++g_cap_ncopy;
++    if (g_cap_n < 4096) { g_cap_ptr[g_cap_n] = d; g_cap_src[g_cap_n] = s; g_cap_len[g_cap_n++] = n; }
++    else g_cap_bad = 1;
+     return 0;
+   }
++  note("cuMemcpyDtoDAsync");
+   unsigned char* b = backing(d, n);
+   unsigned char* a = backing(s, n);
+-  note("cuMemcpyDtoDAsync");
+   if (a && b) memmove(b, a, n);
+   return 0;
+ }
+-static u64 g_cap_ptr[4096];
+-static int g_cap_n, g_cap_bad;
+-struct stub_graph { int n; u64 ptr[4096]; int ncopy; struct { u64 d, s; size_t n; } copy[64]; };
+ int cuLaunchKernel(void* f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned sh, void* s, void** p, void** x) {
+   (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)sh; (void)s; (void)p; (void)x;
+   if (g_capturing && s == g_capturing) {
+     note("capture launch");
+-    if (g_cap_n < 4096) g_cap_ptr[g_cap_n++] = p && p[0] ? *(u64*)p[0] : 0;
++    if (g_cap_n < 4096) { g_cap_len[g_cap_n] = 0; g_cap_ptr[g_cap_n++] = p && p[0] ? *(u64*)p[0] : 0; }
+     else g_cap_bad = 1;
+     return env_int("STUB_CARD_OK", 0) ? 0 : 1;
+   }
+@@ -434,7 +439,8 @@ int cuStreamEndCapture(void* s, void** g) {
+   gr->n = g_cap_n;
+   memcpy(gr->ptr, g_cap_ptr, sizeof(u64) * (size_t)g_cap_n);
+   gr->ncopy = g_cap_ncopy;
+-  memcpy(gr->copy, g_cap_copy, sizeof g_cap_copy);
++  memcpy(gr->src, g_cap_src, sizeof(u64) * (size_t)g_cap_n);
++  memcpy(gr->len, g_cap_len, sizeof(u64) * (size_t)g_cap_n);
+   *g = gr;
+   return 0;
+ }
+@@ -454,16 +460,18 @@ int cuGraphLaunch(void* e, void* s) {
+   { char l[48]; snprintf(l, sizeof l, "graph_nodes %d", gr->n); note(l); }
+   if (env_int("STUB_GRAPH_LAUNCH_FAIL", 0)) return env_int("STUB_GRAPH_LAUNCH_FAIL", 0);   /* (refused: nothing ran) */
+   if (gr->ncopy) { char l[48]; snprintf(l, sizeof l, "graph_copies %d", gr->ncopy); note(l); }   /* (patch 0076) */
+-  for (int i = 0; i < gr->ncopy; ++i) {
+-    unsigned char* b = backing(gr->copy[i].d, gr->copy[i].n);
+-    unsigned char* a = backing(gr->copy[i].s, gr->copy[i].n);
+-    if (a && b) memmove(b, a, gr->copy[i].n);
+-  }
+-  if (env_int("STUB_CARD_BUMP", 0))
+-    for (int i = 0; i < gr->n; ++i) {
+-      unsigned char* b = gr->ptr[i] ? backing(gr->ptr[i], 16) : 0;
+-      if (b) { int* v = (int*)b; for (int k = 0; k < 4; ++k) v[k] += 1; }
++  const int bump = env_int("STUB_CARD_BUMP", 0);
++  for (int i = 0; i < gr->n; ++i) {
++    if (gr->len[i]) {   /* (a copy node, in its place: 0077's and, in the fold, 0076's, which is made with or without STUB_CARD_BUMP) */
++      unsigned char* to = backing(gr->ptr[i], gr->len[i]);
++      unsigned char* from = backing(gr->src[i], gr->len[i]);
++      if (to && from) memmove(to, from, gr->len[i]);
++      continue;
+     }
++    if (!bump) continue;
++    unsigned char* b = gr->ptr[i] ? backing(gr->ptr[i], 16) : 0;
++    if (b) { int* v = (int*)b; for (int k = 0; k < 4; ++k) v[k] += 1; }
++  }
+   return 0;
+ }
+ int cuGraphExecDestroy(void* e) { free(e); return 0; }
+diff --git a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+index 8767fa9..f6c7f06 100755
+--- a/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_graph_stub.sh
+@@ -11,6 +11,9 @@
+ #   5. exact mode makes no card graph (its bits are the simulator's), same output;
+ #   6. (round 28, docs/models-r28.md) on an sm_90 profile, the graph's kernels launched with programmatic stream serialization (ggml's form): the captured
+ #      graph holds programmatic edges and is still made a card graph, same output as its mode-off run; VGPU_HOST_GPU_GRAPH_PDL=0 runs it node by node.
++#   7. (round 28 part U, patch 0077, docs/passthru-r28.md) a graph with a device-to-device copy node (the program's "copy" form): node by node without
++#      VGPU_HOST_GPU_PASSTHRU and with VGPU_HOST_GPU_GRAPH_COPY=0; with VGPU_HOST_GPU_PASSTHRU=1 the card graph holds the copy in its place (seven nodes,
++#      "capture copy" in the stand-in's log) and its replays are graph launches; the mode-off output every way.
+ set -uo pipefail
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+ . "$root/tests/shim_guard.sh"
+@@ -46,7 +49,7 @@ run() {   # <tag> [env...]
+   : > "$work/$tag.log"
+   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_LOG="$work/$tag.log" STUB_SM="$cc" STUB_MP="$mp" \
+       STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_CARD_BUMP=1 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU=turbo VGPU_ENTERPRISE_MODE=turbo \
+-      VGPU_HOST_GPU_LOG=1 "$@" "$work/prog" 12 > "$work/$tag.out" 2> "$work/$tag.err"
++      VGPU_HOST_GPU_LOG=1 "$@" "$work/prog" 12 ${GARG:-} > "$work/$tag.out" 2> "$work/$tag.err"
+ }
+ same() { diff -q "$work/off.out" "$work/$1.out" > /dev/null || { echo "FAIL: $1: the output is not the mode-off output:"; diff "$work/off.out" "$work/$1.out" | head -8; fails=1; }; }
+ count() { grep -c "^$2\$" "$work/$1.log"; }
+@@ -98,5 +101,22 @@ if "$nvcc_bin" -std=c++17 -arch=sm_90 -cudart shared -w -Wno-deprecated-gpu-targ
+ else
+   echo "FAIL: host_gpu_graph.cu does not compile for sm_90"; fails=1
+ fi
++# 7. the copy node (the fold: step 6 on part U's branch)
++env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" 12 copy > "$work/off_copy.out" 2> "$work/off_copy.err" || { echo "FAIL: the copy run with the mode off failed"; tail -5 "$work/off_copy.err"; exit 1; }
++grep -q '^int: after the change: d' "$work/off_copy.out" || { echo "FAIL: the mode-off copy run printed no result"; cat "$work/off_copy.out"; exit 1; }
++same_copy() { diff -q "$work/off_copy.out" "$work/$1.out" > /dev/null || { echo "FAIL: $1: the output is not the mode-off output:"; diff "$work/off_copy.out" "$work/$1.out" | head -8; fails=1; }; }
++GARG=copy run copy_plain || { echo "FAIL: the copy run without pass-through failed"; tail -5 "$work/copy_plain.err"; fails=1; }
++same_copy copy_plain
++(( $(count copy_plain cuGraphLaunch) == 0 )) || { echo "FAIL: copy_plain: a card graph of a graph with a copy node, without VGPU_HOST_GPU_PASSTHRU"; fails=1; }
++GARG=copy run copy_off VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_GRAPH_COPY=0 || { echo "FAIL: the copy run with VGPU_HOST_GPU_GRAPH_COPY=0 failed"; tail -5 "$work/copy_off.err"; fails=1; }
++same_copy copy_off
++(( $(count copy_off cuGraphLaunch) == 0 )) || { echo "FAIL: copy_off: a card graph with VGPU_HOST_GPU_GRAPH_COPY=0"; fails=1; }
++GARG=copy run copy_on VGPU_HOST_GPU_PASSTHRU=1 || { echo "FAIL: the copy run with VGPU_HOST_GPU_PASSTHRU=1 failed"; tail -5 "$work/copy_on.err"; fails=1; }
++same_copy copy_on
++gc="$(count copy_on cuGraphLaunch)"
++(( gc >= 12 && gc <= 14 )) || { echo "FAIL: copy_on: $gc card graph launches, expected 12 to 14: $(grep -m3 'host_gpu_graph\|host_gpu_passthru' "$work/copy_on.err" | tr '\n' '|')"; fails=1; }
++grep -q '^graph_nodes 7$' "$work/copy_on.log" || { echo "FAIL: copy_on: a card graph does not have the six kernels and the copy: $(grep -m2 graph_nodes "$work/copy_on.log")"; fails=1; }
++(( $(count copy_on 'capture copy') >= 2 )) || { echo "FAIL: copy_on: the copy node was not captured into the card graphs"; fails=1; }
++grep -Eq '^host_gpu_passthru_graph: copy=1 copy_graphs=[1-9]' "$work/copy_on.err" || { echo "FAIL: copy_on: $(grep -m1 '^host_gpu_passthru_graph' "$work/copy_on.err")"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: graphs on the stand-in card: $g graph launches, $m graphs made; $(grep -m1 '^host_gpu_graph: ' "$work/on.err"); programmatic edges: ${gp:-?} graph launches"; exit 0; }
+ exit 1
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 9e1b771..1c8e426 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -104,6 +104,8 @@
+ #  64. ... and takes it out of the environment again once the driver has read it (docs section 27), so a child of the program does not inherit it; a user's value, an empty one too, is kept.
+ # Every kernel the card can run (round 26 part C, patch 0060):
+ #  65. with the wrapper's size policy, a small launch reaches the card path with VGPU_HOST_GPU_ALL=1; without it (the default) the policy keeps it and it counts as too small.
++#  77. (round 28 part U) pass-through (VGPU_HOST_GPU_PASSTHRU=1 with VGPU_HOST_GPU_ALL=1): entered after a run of card launches, the later launches sent by
++#      the state itself, left when a launch is the simulator's; the driver's launches and the program's output are the ones without the switch.
+ #  67. the router (round 27 part J): VGPU_HOST_GPU_ROUTE=card / cpu / the default / VGPU_HOST_GPU_ALL set; the output unchanged.
+ #  69. the card-local sm_90 forms (round 28 part M): with VGPU_HOST_GPU_BIGCARD=1 the sm_90 ELECT kernel of step 47, whose image the card runs as the simulator's own,
+ #      is admitted and reaches the card; without the switch it stays class never; the output unchanged.
+@@ -1288,5 +1290,27 @@ if [[ -x "$work/fit75p" ]]; then
+   PROG=fit75p run cold_dflt tiny "${cold[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_PTX_LOAD_MS=100 || { echo "FAIL: the cold run with the default wait failed"; fails=1; }
+   [[ "$(coldline cold_dflt waited_launches)" == 1 && "$(coldline cold_dflt kept_launches)" == 0 && "$(grep -c '^cuLaunchKernel$' "$work/cold_dflt.log")" == 3 ]] || { echo "FAIL: the default does not wait: $(grep '^host_gpu_cold' "$work/cold_dflt.err")"; fails=1; }
+ fi
++# 77. (round 28 part U, patch 0077, docs/passthru-r28.md) pass-through, against a stand-in that keeps memory and computes nothing, with card-first admission
++#     (the wrapper's size policy and VGPU_HOST_GPU_ALL=1, as step 65): `streak` (16 launches of two kernels) enters the state after VGPU_HOST_GPU_PASSTHRU_N launches the card took and the state
++#     sends the later ones itself; the driver sees the same launches and the program prints the same line as without the switch. `streakread` (the host
++#     reads between the launches: the gate pulls, the next launch is the ordinary path's) prints the same line too. With a card whose blocks are too
++#     small for `scramble`, every `scramble` is the simulator's: the state is left each time (what the card alone held comes back) and the output is
++#     again the one without the switch. Without the switch there is no host_gpu_passthru line.
++pt=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ALL=1 STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 STUB_INIT_MS=50)
++pt_line() { grep -m1 '^host_gpu_passthru:' "$work/$1.err"; }
++for arg in streak streakread; do
++  run "pt_ref_$arg" $arg "${pt[@]}" || { echo "FAIL: the $arg run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/pt_ref_$arg.err"; fails=1; }
++  run "pt_on_$arg" $arg "${pt[@]}" VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_PASSTHRU_N=4 || { echo "FAIL: the $arg run with VGPU_HOST_GPU_PASSTHRU=1 failed"; tail -5 "$work/pt_on_$arg.err"; fails=1; }
++  diff -q "$work/pt_ref_$arg.out" "$work/pt_on_$arg.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_PASSTHRU changes the output of $arg: $(cat "$work/pt_ref_$arg.out") / $(cat "$work/pt_on_$arg.out")"; fails=1; }
++  [[ "$(grep -c '^cuLaunchKernel$' "$work/pt_ref_$arg.log")" == 16 && "$(grep -c '^cuLaunchKernel$' "$work/pt_on_$arg.log")" == 16 ]] || { echo "FAIL: pass-through, $arg: the card was not given 16 launches both ways: $(calls pt_ref_$arg) / $(calls pt_on_$arg)"; fails=1; }
++  pt_line "pt_on_$arg" | grep -Eq '^host_gpu_passthru: on=1 need=4 in_state=1 enters=1 leaves=0 fast=[1-9]' || { echo "FAIL: pass-through, $arg: $(pt_line pt_on_$arg)"; fails=1; }
++  ! grep -q '^host_gpu_passthru:' "$work/pt_ref_$arg.err" || { echo "FAIL: a host_gpu_passthru line without the switch"; fails=1; }
++done
++pt_line pt_on_streak | grep -q ' fast=12 ordinary_in_state=0 ' || { echo "FAIL: pass-through, streak: the state did not send the 12 launches after its entry: $(pt_line pt_on_streak)"; fails=1; }
++grep -q '^bumps 0 to 0, ' "$work/pt_on_streak.out" || { echo "FAIL: pass-through, streak: the launches did not all go to the stand-in card: $(cat "$work/pt_on_streak.out")"; fails=1; }
++run pt_ref_leave streak "${pt[@]}" STUB_MAX_THREADS=64 || { echo "FAIL: the streak run with a small-block card failed"; tail -5 "$work/pt_ref_leave.err"; fails=1; }
++run pt_on_leave streak "${pt[@]}" STUB_MAX_THREADS=64 VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_PASSTHRU_N=1 || { echo "FAIL: the streak run with a small-block card and VGPU_HOST_GPU_PASSTHRU=1 failed"; tail -5 "$work/pt_on_leave.err"; fails=1; }
++diff -q "$work/pt_ref_leave.out" "$work/pt_on_leave.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_PASSTHRU changes the output when the state is left: $(cat "$work/pt_ref_leave.out") / $(cat "$work/pt_on_leave.out")"; fails=1; }
++pt_line pt_on_leave | grep -Eq '^host_gpu_passthru: on=1 need=1 in_state=[01] enters=8 leaves=[78] ' || { echo "FAIL: pass-through was not entered and left around each scramble: $(pt_line pt_on_leave); $(grep -m1 'launches ran' "$work/pt_on_leave.err")"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 5abcf4b..829db69 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -60,6 +60,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r27_vars.hpp"    // (round 27 part H, patch 0065)
+ #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
+ #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
++#include "vgpu/host_gpu_r28_passthru_graph.hpp"   // (round 28 part U, patch 0077: pass-through, copy nodes in card graphs)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+ #include "vgpu/host_gpu_r28_cold.hpp"   // (round 28 part S, patch 0075: the card's PTX compiled a kernel at a time, in the background)
+@@ -982,6 +983,8 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_libs2_members.inc"  // (round 28 part Q, patch 0073, docs/libs2-r28.md)
+ #include "host_gpu_r28_cold_members.inc"   // (round 28 part S, patch 0075, docs/cold-r28.md)
+ #include "host_gpu_r28_fusion_members.inc"  // (round 28 part T, patch 0076, docs/fusion-r28.md)
++#include "host_gpu_r28_passthru_members.inc"  // (round 28 part U, patch 0077, docs/passthru-r28.md)
++#include "host_gpu_r28_fold_members.inc"  // (round 28 fold, docs/fold-r28.md: where 0076 and 0077 meet)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2270,6 +2273,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r27_summary();   // (round 27 part J)
+     if (turbo) im->r28memtrack_summary();   // (round 28 part P)
+     if (turbo && im->r28cold_on) im->r28cold_summary();   // (round 28 part S)
++    if (turbo) im->r28passthru_summary();   // (round 28 part U)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+@@ -3118,6 +3122,8 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   std::lock_guard<GateLock> g(im.mu);   // one offloaded launch at a time: the card path shares the reserved window
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
+   if (im.r27_launch(fn, cfg, args)) return false;   // (round 27 part J: the router's policy for this unit; true: the CPU side)
++  // (round 28 part U: a known kernel of a program whose launches all go to the card; the fold: not a launch 0076 gives a copy of its input)
++  if (!im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) return true;
+   im.launch_syms = syms;
+   im.fp4_note_work = 0;
+   im.fast_last = nullptr;
+@@ -3146,6 +3152,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   const uint64_t failed_before = im.stats.failed;
+   const auto decide_t0 = std::chrono::steady_clock::now();
+   const bool sent = im.launch(fn, cfg, args, mem, nullptr);
++  im.r28passthru_after(fn, cfg, args, mem, sent);   // (round 28 part U)
+   if (!sent && im.early_kept_now) im.fast_note(fn, args);
+   if (sent) im.r27_sent();   // (round 27 part J)
+   if (sent) im.fp4_native(fn);   // (round 18: the card ran the program's own image of an MXFP4 kernel; 0034's table form need not learn it)
+@@ -3306,7 +3313,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   Impl::ModuleCard* pmc = nullptr;
+   if (im.mode == Mode::Turbo && im.ptxcard_on)
+     if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.is_ptx && mit->second.pc.ok) pmc = &mit->second;
+-  const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify;
++  const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify && !im.r28passthru_live();   // (round 28 part U: no write map in the state)
+   im.r28memtrack_card_side();   // (round 28 part P: chunks nobody touched while the simulator ran are the card's again, not pushed)
+   bool ahead = false;
+   if (ptx_recording && im.ptx_streak && im.card_ahead && !forced) {
+@@ -3694,6 +3701,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   }
+   im.last.card_s = kernel_s;
+   im.r26_note(fn, cfg, f, args, queue, dec.trap, dec.printf, dec.host_args);   // (round 26: queued launches counted, a graph replay's launches noted)
++  im.r28passthru_note(fn, f, queue, dec.printf, dec.trap, dec.host_args);   // (round 28 part U)
+   ++im.stats.card_runs;
+   im.side.on_card(im.stats.pushed_bytes - pushed_before);
+   // (the seconds of the card path, for the machine-readable summary: whatever way this function is left from here on)
+@@ -3706,7 +3714,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   uint64_t launch_written = 0;
+   if (im.resident) {   // the kernel may have written any live chunk: every one is the card's now ...
+     // ... unless its module records its stores (round 17): then the chunks the write map names are the card's, and the others are as they were (on both sides).
+-    if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.recorded && !im.verify && !queue) {
++    if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.recorded && !im.verify && !queue && !im.r28passthru_live()) {
+       const auto m0 = std::chrono::steady_clock::now();
+       launch_recorded = im.read_wmap(&launch_written);
+       im.pcs.map_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - m0).count();
+@@ -3715,7 +3723,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+         im.ptx_hist.note(fn.name, ptx_charged_push(im.stats.pushed_bytes - pushed_before, &im.ptx_first_push_done), launch_written);   // (round 23)
+         if (im.ptx_check && ++im.ptx_check_n % im.ptx_check_every == 0) im.check_wmap(fn.name);
+       }
+-    } else if (queue && im.r26_batch && mit != im.module_cards.end() && mit->second.recorded && !im.verify) {
++    } else if (queue && im.r26_batch && mit != im.module_cards.end() && mit->second.recorded && !im.verify && !im.r28passthru_live()) {
+       launch_recorded = deferred_map = im.r26_defer_map();   // (round 26: the map is read at settle, with the next queued launches' marks)
+     }
+     std::vector<uint64_t> newly;
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index 691606a..6bd8722 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -24,7 +24,9 @@ bool Runtime::Impl::r26_build(const void* exec, std::vector<r26g::NodeKey>&& key
+   void* graph = nullptr;
+   CUresult r = r26_begin_capture(r26_stream, 1 /* CU_STREAM_CAPTURE_MODE_THREAD_LOCAL */);
+   bool captured = !r;
++  size_t r28_at = 0;   // (round 28 part U: the copy nodes, each captured in its place between the kernels)
+   for (R26Note& n : notes) {
++    if (!r) r = r28passthru_capture_copies(p.keys, &r28_at);
+     if (r) break;
+     std::vector<void*> params;
+     params.reserve(n.params.size());
+@@ -36,6 +38,7 @@ bool Runtime::Impl::r26_build(const void* exec, std::vector<r26g::NodeKey>&& key
+     p.trap = p.trap || n.trap;
+     p.prints = p.prints || n.prints;
+   }
++  if (captured && !r) r = r28passthru_capture_copies(p.keys, &r28_at);
+   if (captured) {
+     const CUresult e = r26_end_capture(r26_stream, &graph);
+     if (!r) r = e;
+@@ -84,7 +87,7 @@ bool Runtime::Impl::r26_replay(R26Plan& p) {
+   } else {
+     backed = !(lay.hi && (lay.hi < base || !ensure_mapped(lay.hi)));
+   }
+-  if (!backed) return unfit();
++  if (!backed || !r28passthru_copies_fit(p.keys)) return unfit();   // (round 28 part U: a copy node's two ranges are live allocations)
+   if (keeping() && !keeps.empty()) settle_keeps_for_launch();
+   const uint64_t pushed_before = stats.pushed_bytes;
+   bool card_only_data = false;
+@@ -130,14 +133,16 @@ bool Runtime::Impl::r26_replay(R26Plan& p) {
+   inflight = true;
+   inflight_kernel = "the card graph of " + std::to_string(p.nodes) + " kernels from " + p.first;
+   if (p.trap) r26_queued_trap = true;
+-  if (p.all_recorded) r26_defer_map();
++  const bool r28_map = p.all_recorded && !r28passthru_live();   // (round 28 part U: no write map in the pass-through state)
++  if (r28_map) r26_defer_map();
+   std::vector<uint64_t> newly;
+   for (auto& [b, a] : res) {
+     const bool was = a.slot->load(std::memory_order_relaxed) > 0;
+-    if (!p.all_recorded) a.r.card_launched();
++    if (!r28_map) a.r.card_launched();
+     update_slot(a);
+     if (!was) newly.push_back(a.base);
+   }
++  if (r28_map) r28passthru_copies_mark(p.keys, newly);   // (round 28 part U: a copy node's stores are not in the write map)
+   mem.card_void_lookups(newly);
+   card_ahead = true;
+   side.on_card(stats.pushed_bytes - pushed_before);
+@@ -310,7 +315,8 @@ void learn_end(const void* exec, const NodeView* nodes, size_t n, bool plain) {
+     return;
+   }
+   std::lock_guard<GateLock> g(im->mu);
+-  if (!learned_all(n, l.notes.size(), l.bad, plain)) {
++  const size_t r28_copies = im->r28passthru_copy_nodes(nodes, n, &plain);   // (round 28 part U: copy nodes are no launches; without the driver's call: not plain)
++  if (!learned_all(n - r28_copies, l.notes.size(), l.bad, plain)) {
+     if (l.bad) ++im->r26s.learn_bad;
+     else ++im->r26s.learn_short;
+     if (const char* why = std::getenv("VGPU_HOST_GPU_GRAPH_WHY"); why && switch_on(why) && im->r26s.learn_bad + im->r26s.learn_short <= 8)

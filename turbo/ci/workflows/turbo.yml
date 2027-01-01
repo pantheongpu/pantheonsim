@@ -1,0 +1,347 @@
+name: turbo
+# The turbo layer (docs/turbo.md): it must apply to engine/, rebuild public turbo exactly, compile, and pass the engine's own turbo unit tests.
+# Run it after every change to turbo/ and after every subtree pull of engine/. Two jobs, in parallel, no job waiting for another (docs/ci-review.md):
+#   unit     on the runner itself (no nvcc): the layer check, the host-GPU and CPU-turbo unit tests, the error bounds, the simple-mode regressions;
+#   standin  in the toolchain image (nvcc): ONE engine build with every shim the suites load, then every no-card stand-in suite, several at a time.
+# Until 2026-12-13 these were five jobs (layer, then swa-same-bits, lt-shim-paths, fp4-direct and build-and-unit-tests after it): the engine was
+# built four times per run and every job waited in the runner queue on its own, the four after `layer` only once `layer` had waited and run.
+on:
+  workflow_dispatch:
+  # Pull requests only (and manual): a run on main right after the merge repeated the run the pull request had just passed.
+  pull_request:
+    paths: ['turbo/**', 'engine/**', 'cmake/**', 'CMakeLists.txt', 'docs/turbo.md', 'docs/turbo-cpu-results.md', 'scripts/turbo-error-report.py', 'scripts/toolchain-image.sh', 'scripts/ci/**',
+            'scripts/ergo-swa/**', 'scripts/r15/**', 'scripts/r17/**', 'scripts/r19/**', '.github/workflows/turbo.yml']
+
+# A newer commit supersedes the run in flight for the same pull request or branch.
+concurrency:
+  group: turbo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+# An explicit bash gives `-eo pipefail`.
+defaults:
+  run:
+    shell: bash
+jobs:
+  standin:
+    # The no-card suites, all against one build (scripts/ci/standin-suites.sh lists them; a suite that fails or prints SKIP fails the job, and every
+    # suite runs whatever another one did). What each suite pins:
+    # Patch 0022 (docs/ergo-swa.md): cuDNN attention with a sliding-window mask reads and computes only the kept keys under turbo. The test runs eleven
+    # causal and sliding-window graphs with the path off, on, and in simple mode, and needs the same output bits, and the path to run only where a band is
+    # narrower than the context. Built and run in the toolchain image (it needs nvcc); only the shims the program loads are built.
+    # Patch 0026 (docs/ergo-gattn.md): large 16-bit attention in single precision under turbo. scripts/ergo-swa/gattn_check.sh runs the same program's 17
+    # graphs and needs the path to run exactly where it should, the same bits at 1 and 8 threads and at AVX2, and every output element within one unit
+    # in the last place of simple mode's.
+    # Patch 0037 (docs/ergo-attn.md): scripts/r19/sdpa_exact_check.sh runs the same 17 graphs with the exact threaded attention path on (1 and 8
+    # threads, and its scalar code at AVX2) and off, and needs simple mode's bits in every run and the path to run in every case but the additive bias.
+    # Patch 0027 (docs/ergo-lt.md): the turbo matrix products of the cuBLAS and cuBLASLt shims (16-bit operands with token batches, a bias and
+    # epilogues; block-scaled NVFP4 and MXFP8). The kernels have a unit test (test_turbo_gemm16, below); this job runs the shim paths themselves:
+    # fourteen products in simple and turbo, on one and three host threads, each against a double-precision host sum. Built and run in the
+    # toolchain image (it needs nvcc); only the shims the program loads are built.
+    # Patch 0030 (docs/ergo-fp4mt.md): the MXFP4 decode kernel (one row against packed E2M1 nibbles with one scale per 32) run on the host under
+    # turbo once the simulator's own run of the same code and shape gave the same bits. The host functions have a unit test (test_turbo_fp4_gemv,
+    # below); this job runs the launch path: four programs in simple mode, turbo on one and three host threads, turbo at AVX2, turbo with every
+    # launch checked against the simulator and turbo with the path off, and needs the same output bits and the same counters in all of them, a
+    # kernel with the same shape but different arithmetic to be found out, and a NaN result to fall back. Built and run in the toolchain image
+    # (it needs nvcc); only the shims the programs load are built. Patch 0037 (docs/ergo-attn.md): scripts/r19/small_check.sh does the same for the
+    # small kernels of an Ergo layer (RMS norms, q/k norm with rotary, relu^2, combine): same bits in simple mode, turbo on 1 and 3 threads,
+    # CHECK=all and off, every kind taken, a kernel with relu^2's parameters and other arithmetic found out, a NaN result given back.
+    # Patch 0038 (docs/ergo-fp4pre.md):
+    # the same for the MXFP4 prefill kernel (scripts/r19/fp4pre_check.sh, every turbo CPU level the runner has; unit test test_turbo_fp4_gemm). Built and run in the toolchain image
+    # (it needs nvcc); only the shims the programs load are built. Patch 0064 (docs/card-home-r26.md): the stand-in driver's multi-card test
+    # (nvidia/tests/e2e/run_host_gpu_multi_stub.sh, no card needed), whose steps 12 and 13 pin a single device's queued card launches.
+    # Patch 0073 (docs/libs2-r28.md): library calls on the card's own libraries, with stand-in libraries and the stand-in driver
+    # (nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh, no card needed): the switch, the verify switch, a refused plan, the output unchanged.
+    # Patch 0079 (docs/settle-r28.md): library calls between the program's own launches on the stand-in card, settled by their operands
+    # (nvidia/tests/e2e/run_host_gpu_r28_settle_stub.sh, no card needed): nothing comes back for a call, an in-place operand survives a failing library.
+    # Patch 0080 (docs/torchk-r28.md): a program whose library calls run on the stand-in card runs its own launches there too
+    # (nvidia/tests/e2e/run_host_gpu_r28_torchk_stub.sh, no card needed): the admission starts at the first library call, the calls do not step aside.
+    # Patch 0067 (docs/route-r27.md): the stand-in driver's single-card test (nvidia/tests/e2e/run_host_gpu_stub.sh), whose step 67 pins the router.
+    # Round 28 part M (docs/bigcard-r28.md): the card library's warms at exit (patch 0061's warm thread against the library's finalizer), with a stand-in
+    # cuBLAS (nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh, 25 exits, status 0 required).
+    # Round 28 part T (docs/fusion-r28.md, patch 0076): a ggml-cuda fused kernel launched with its output on its input, the copy VGPU_HOST_GPU_FUSION makes
+    # on the CPU side, on the card and in a card graph (nvidia/tests/e2e/run_host_gpu_fusion_stub.sh).
+    # Round 28 part N (docs/models-r28.md): the stand-in driver's graph test (run_host_gpu_graph_stub.sh), whose step 6 pins card graphs with programmatic edges.
+    # Round 29 and the fold: run_host_gpu_stub.sh steps 90 (patch 0090, the new defaults), 91, 93 and 94 (patches 0091, 0093, 0094); libs2 step 7 (patch 0092,
+    # cuBLAS triangular solves; it skipped itself until the cuBLAS shim was built here). run_host_gpu_alt_stub.sh (patch 0072's step 6, edited by 0090) and
+    # run_host_gpu_vmm_stub.sh are the layer's registered e2e tests that no job ran before.
+    # Round 34: tools/amdcard-r33/run_stub.sh (the AMD card path on a stand-in libamdhip64, rounds 33-34 parts G and R; suite amd-stub, so vgpuhip is built).
+    runs-on: [self-hosted, pantheongpu]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain image
+        id: image
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: echo "ref=$(scripts/toolchain-image.sh cuda13.0)" >> "$GITHUB_OUTPUT"
+      - name: Build the engine and the shims the suites load, check the write watch, run every stand-in suite
+        run: |
+          # (scripts/ci/seccomp-userfaultfd.json is Docker's default seccomp profile (moby/profiles seccomp/default.json) plus one rule allowing
+          #  userfaultfd, which the default has no rule for, with or without --cap-add SYS_PTRACE. The stand-in library suites need the write watch
+          #  that keeps card memory across the simulator's launches; scripts/ci/uffd-probe.c says whether this container has it, before any suite
+          #  runs. The container still runs as the runner's uid with no added capability.)
+          docker run --rm --security-opt seccomp="$PWD/scripts/ci/seccomp-userfaultfd.json" --user "$(id -u):$(id -g)" -e HOME=/tmp/home -e XDG_CACHE_HOME=/w/build/cache \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' \
+            -v "$PWD:/w" -w /w "${{ steps.image.outputs.ref }}" bash -ec '
+              mkdir -p /tmp/home build/cache
+              cmake -B build -DVGPU_LTO=OFF
+              cmake --build build -j4 --target vgpu-enterprise
+              cmake --build build/engine-build -j4 --target vgpucudart vgpucuda vgpucufft vgpucublas vgpucublaslt vgpucudnn vgpuhip
+              cc -O1 -o build/uffd-probe scripts/ci/uffd-probe.c
+              build/uffd-probe
+              scripts/ci/standin-suites.sh build/engine-build 3'
+      - name: Keep the suite logs (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standin-logs
+          path: build/standin-logs
+          retention-days: 3
+          if-no-files-found: ignore
+      # Shared runner: leave no build tree behind.
+      - if: always()
+        run: rm -rf build
+  unit:
+    # Org self-hosted runners (server1 / server2): hosted runners are not used here. No nvcc needed.
+    runs-on: [self-hosted, pantheongpu]
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      # Text and git only (was its own job, which every other job waited for): the layer applies to engine/ and rebuilds public turbo exactly.
+      - run: turbo/tools/check.sh engine
+      # (round 34) Text only, what check.sh does not check: no patch number used twice, the WHOLE layer applies (check.sh applies stage 1 only),
+      # every run_*stub*.sh of the layer is in scripts/ci/standin-suites.sh, no log (*.log/*.out/*.err) or editor junk tracked anywhere.
+      - run: scripts/ci/turbo-lint.sh engine
+      - run: cmake -B build -DVGPU_LTO=OFF
+      - run: cmake --build build -j3 --target vgpu-enterprise
+      # ONE build, in the engine's own tree (build/engine-build, the copy with the layer on it), of everything the steps below run: the unit tests
+      # found by name by scripts/ci/turbo-unit-tests.py (every ctest named test_turbo_*, test_host_gpu_*, test_card_gate, test_hostmap_cache,
+      # test_enterprise_turbo_gate, turbo_error_selftest and the layer's Python self-tests, and whatever executable or module each runs, asked of
+      # ctest), and the engine tests of the regression steps (named here). Until round 34 the unit tests were listed by hand twice (targets and a
+      # ctest regex) and folds kept dropping one; a new tests/unit/test_turbo_*.cpp now needs no edit here. Five builds, each with its own tail, were one.
+      - name: Build the unit tests and the regression targets
+        run: >
+          python3 -I scripts/ci/turbo-unit-tests.py build build/engine-build -j 3
+          test_tier test_mufu_model test_sass_alu_runs test_exec3 test_tc_ampere test_tc_ampere_fast test_simd test_sched test_exact_threads
+          test_ptx_mixed_f32 test_ptx test_ptx_forms test_amd_gcn_tier_same_bits
+          test_warp_stride_load test_gather_sp10 test_warp_stride_access test_load_batch16 test_memhot_sp8 test_memfast test_ptx_mem_runs
+          test_sass_mem_rows test_sass_access_count test_sass_generic_mem test_fastpath
+      # Every test ctest knows in this build has a row in the test profile (the engine's rows plus the layer's own, patch 0210).
+      - name: Test profile rows match ctest's list
+        run: python3 -I build/engine-src/tests/ci/ci_profile.py check-ctest build/engine-build --subset
+      # The unit tests of the host-GPU code, turbo included (test_host_gpu_*, test_card_gate, test_turbo_census, test_hostmap_cache,
+      # test_enterprise_turbo_gate), run with the CPU turbo tests below by the same script.
+      # CPU turbo (docs/turbo-cpu.md), the tests the layer adds: one executable per kernel family (test_turbo_core/tensor/half/sfu, and bf16 where the compiler
+      # can build AVX512-BF16), and the turbo_error harness (every case at every level this CPU has; its self-test first). They catch a kernel that leaves
+      # its documented error bound, a level that selects the wrong table, and a turbo table that is not used (or is used in simple mode).
+      # test_turbo_launch_setup (patch 0025, docs/ergo-launch.md) is not a kernel test: LDC from bank 0 against the words a MOV reads, and launches of
+      # two modules that share a kernel name; it runs three times (as is, VGPU_TIER=0, VGPU_LAUNCH_SETUP=0), every run making the same checks.
+      # test_turbo_copy (patch 0033, docs/ergo-ri.md): PyTorch's copy and index-gather kernels as host memory operations, against the kernels'
+      # source run thread by thread over a MemoryManager; the launches the closed form does not cover must be declined, and a kernel whose host
+      # result differs from the simulator's must be turned off.
+      # test_turbo_cardops (patch 0034, docs/ergo-cardops.md): the rules that decide what the host GPU is asked for (attention, 16-bit sums, the MXFP4 decode
+      # kernel) and what it reads, the trust rule of the MXFP4 kernel, the E2M1 table against the format, and the shipped PTX's entry points. No card needed.
+      # test_turbo_env_slot (patch 0035, docs/ergo-bigcard.md) is not a kernel test either: a variable the host-GPU runtime gives the real driver gets and loses its
+      # name by one byte store, with the environment's array and strings unmoved while four threads call getenv (the start-up crash of round 17).
+      # test_turbo_ergo_attn (patch 0037, docs/ergo-attn.md): the exact attention path against run_sdpa's loops written out (both targets, one and
+      # several threads in any order, Ergo's decode shapes, prefill bands, refusals of non-finite operands), and the small kernels of an Ergo layer
+      # (RMS norms, relu^2, combines, q/k norm with rotary) against their CUDA source run thread by thread.
+      # test_turbo_merc_image (patch 0044, docs/card-rule.md section 7): the card's image of a module with variables also gets the simulator's addresses in
+      # its Mercury relocation tables (CUDA 13 cubins for sm_100 and later), and LDCU is in the exact set. No driver, no card.
+      # test_turbo_card_rates (patch 0036, docs/card-rule.md): the measured card rule (host first, then the card, then the faster by the median of three, with
+      # re-exploration and the copy charged) and the program-image digest. No card needed.
+      # test_turbo_fp8_grouped (patch 0046, docs/qwen4-fp8.md): the Triton FP8 grouped expert matmul (Qwen4-35B-A3B-FP8's routed experts) as host
+      # code against the PTX interpreter, bit for bit; NaN inputs, a changed kernel, a diagnostic and the check's turn-off on a mismatch. Simple, turbo,
+      # turbo scalar.
+      # test_turbo_fp8_batched (patch 0047, docs/qwen4-fp8b.md): the Triton FP8 batched expert matmul (generate()'s decode of Qwen4-35B-A3B-FP8) as
+      # host code against the PTX interpreter, bit for bit; the summation order measured by a probe and order cases that wrong orders fail;
+      # sentinel experts, shared experts, NaN inputs, a changed kernel, a diagnostic and the check's turn-off on a mismatch. Simple, turbo, turbo scalar.
+      # test_turbo_fp8_grouped_sm120, test_turbo_fp8_batched_sm120 (patch 0233, docs/cpubig-r38.md): both on the builds Triton makes for sm_120, whose
+      # mma sums 32 products exactly and rounds once toward zero; five other sums must fail. Simple, turbo, turbo scalar.
+      # test_turbo_cat (patch 0053, docs/qwen4-cat.md): torch.cat's CatArrayBatchedCopy, _contig and _alignedK_contig kernels as host memory
+      # operations, against the three kernels written out thread by thread from Shape.cu; refusals and the check's turn-off on a mismatch.
+      # test_turbo_flash (patch 0049, docs/ergo-flash.md): llama.cpp's flash_attn_ext_vec<64, 1, F16, F16> and flash_attn_combine_results<64> as host code
+      # against the interpreter, bit for bit (NaN, infinities, masks, sinks, KV_max); a changed kernel, a diagnostic, an output over an input, the first-launch
+      # check and its turn-off on a mismatch. Simple and turbo.
+      # test_turbo_oll (patch 0057, docs/ollama-dec.md): more of Ollama's decode kernels as host code (mul_mat_vec_f<half, half> for every block
+      # size) against the interpreter, bit for bit; the refusals, the first-launch check and its turn-off on a mismatch. Simple and turbo.
+      # test_turbo_oll40 (patch 0228, docs/cpuollama-r38.md): Ollama v0.40.21's K-quant products (Q4_K, Q6_K), quantisers, RMS norm, gated delta net and
+      # flash attention as host code against the interpreter, bit for bit; changed kernels, diagnostics, overlaps, the first-launch check. Simple, turbo, turbo
+      # without AVX-512 and turbo scalar.
+      # test_turbo_card_rows (patch 0050, docs/card-rows.md): rent or buy for a module's card image and a recorded PTX kernel's first push, and the
+      # split of a pinned copy's read between host threads. No card needed.
+      # test_turbo_card_rows_r25 (patch 0058, docs/card-rows-r25.md): shared kept chunks taken back without marking, the write watch's calls batched over
+      # ranges, marks released before a pull. Write watch where the kernel has it; no card needed.
+      # test_turbo_card_graph_r26 (patch 0062, docs/card-graph-r26.md): which card launches are queued, when a graph replay gives a card graph and when a
+      # later replay is that graph, the plan table. No card needed.
+      # test_turbo_card_home_r26 (patch 0064, docs/card-home-r26.md): which allocations a push walks, a cached card function's check, when the
+      # program's synchronize waits for the card. No card needed (the launch path: e2e_host_gpu_multi_stub step 13, stand-in driver).
+      # test_turbo_card_all_r26 (patch 0060, docs/card-all-r26.md): VGPU_HOST_GPU_ALL (fit-only admission with a card), the launch split, the speed keeps
+      # the summary's "too small" counts, and the other-window test that kept PyTorch's copies off the card. No card needed.
+      # test_turbo_r28_libs2 (patch 0073, docs/libs2-r28.md): the card's cuDNN / cuFFT / cuSOLVER / cuSPARSE path's driver-free part (regions, switches,
+      # library search, plan key); the card side is nvidia/tests/e2e/run_host_gpu_r28_libs2_stub.sh (stand-in driver and libraries).
+      # test_turbo_r28_settle (patch 0079, docs/settle-r28.md): what comes back before a library call on the card: the protocol the runtime runs, against
+      # a model of the simulator's and the card's memory (operands the card holds, in-place routines, a library that gives up, the rule's host answer,
+      # verify, random programs), byte for byte against one plain memory. The card side is nvidia/tests/e2e/run_host_gpu_r28_settle_stub.sh.
+      # test_turbo_r28_torchk (patch 0080, docs/torchk-r28.md): the rules that keep library calls on the card under the card-first admission and start
+      # that admission at a program's first library call on the card (switches, the user's own choices, verify). The card side is
+      # nvidia/tests/e2e/run_host_gpu_r28_torchk_stub.sh.
+      # test_turbo_router3_r29 (patch 0091, docs/router3-r29.md): VGPU_HOST_GPU_ROUTE3 on synthetic programs (a refused kernel priced, the default's
+      # second run bounded loosely, the card first for a card-eligible program and the record's predictions, the steady part of a program that is mostly
+      # its load) and 0067's gate bound (VGPU_HOST_GPU_ROUTE_GATEBOUND).
+      # test_turbo_r29_ergo2 (patch 0094, docs/ergo2-r29.md): VGPU_HOST_GPU_ERGO2's rules without a driver: the switch, the attention hand-over's shape test and
+      # geometry, the split and scratch layout, the host model of the split-K kernels against double-precision attention, and the float-result product's spans.
+      # test_turbo_r28_ergocard (patch 0086, docs/ergocard-r28.md): under VGPU_HOST_GPU_ALL the order switches keep nothing the card can run, a card
+      # operation reads its operands where they are (a model of the two memories against one plain memory), the census of why a launch stayed in the
+      # simulator. The card side is step 86 of nvidia/tests/e2e/run_host_gpu_stub.sh.
+      # test_turbo_r26_libs (patch 0061, docs/card-libs-r26.md): the card's cuBLAS / cuBLASLt path without a driver: the device regions of a call, the
+      # clash rule, element decoding and the verify comparison, half scalars, the switches and the library search list. No card needed.
+      # test_turbo_card_spread (patch 0063, docs/card-big-r26.md): one simulated device spread over several cards (which cards, when the spread is taken,
+      # placement, the least recently used given back, moves of allocations that share a granule) and the verify switch's comparison. No card needed.
+      # test_turbo_card_jit_r27 (patch 0065, docs/card-eligible-r27.md): PTX for a newer architecture given to the card with its target rewritten (which image,
+      # the forms each card lacks), a .version newer than the driver lowered, and the key and directory of the card's compiled image on disk. No card needed
+      # (the load path: run_host_gpu_stub.sh step 49b, stand-in driver, in the fp4-direct job).
+      # test_turbo_vars_r27 (patch 0065, docs/card-eligible-r27.md section 3): a card image of another build whose variables sit elsewhere: each matched with the
+      # simulator's (by name, a literal by its bytes) and each reference patched with its place; what does not match refuses.
+      # test_turbo_defaults_r28 (patch 0090, docs/fold-r28.md section 8): the round 28 switches that are on when not set, a set value kept,
+      # VGPU_HOST_GPU_DEFAULTS=0 giving the old defaults back (the runtime side: e2e_host_gpu_stub step 90, stand-in driver).
+      # test_turbo_multi2_r28 (patch 0082, docs/multi2-r28.md): when a copy between two devices is made card to card, which destination chunks are
+      # pushed first, and when a peer link stops keeping launches in the simulator (the runtime side: e2e_host_gpu_multi_stub step 16, stand-in driver).
+      # test_turbo_launchq_r28 (patch 0071, docs/launchq-r28.md): when the marks after a card launch are made on the changed allocations alone (Residency's
+      # count of changed objects against the noted list), the sums skipped, a held product queued, the never-used-driver history rule. No card needed
+      # (the launch path and a queued launch's failure: e2e_host_gpu_multi_stub steps 14 and 15, stand-in driver, in the fp4-direct job).
+      # test_turbo_fusion_r28 (patch 0076, docs/fusion-r28.md): ggml-cuda's fused kernels launched with their output on their input: the names, the two
+      # ranges and the overlap test, and the CPU side's copy over a MemoryManager (also with the switch off, and in a verify run's order). The card side:
+      # nvidia/tests/e2e/run_host_gpu_fusion_stub.sh (stand-in driver, in the fp4-direct job).
+      # test_turbo_fusion_host_r28 (patch 0076): the fused F16 product mul_mat_vec_f<half, float, 1, B, true> as host code against the interpreter (eight
+      # block sizes, the gate and the biases, the forms left to the interpreter, the check and the mismatch rule); simple and turbo.
+      # test_turbo_bigcard_r28 (patch 0069, docs/bigcard-r28.md): the card-local sm_90-and-later forms (ENDCOLLECTIVE, ELECT, SYNCS, ARRIVES, USETMAXREG,
+      # UBLKCP, UBLKRED) admitted only with VGPU_HOST_GPU_BIGCARD=1 and the simulator's own image; tensor maps, clusters, tensor memory, JMP stay Never.
+      # test_turbo_callabs_r28 (patch 0085, docs/qwen4call-r28.md): a call through a register to __assertfail right after another such call (two asserts in
+      # one block, torch's reduce_kernel on sm_120) bounded across the first call's return point under VGPU_HOST_GPU_CALLABS; the card side is step 59b of
+      # nvidia/tests/e2e/run_host_gpu_stub.sh. No card needed.
+      # test_turbo_verify_r29 (patch 0092, docs/qwen4prefill-r29.md): VGPU_HOST_GPU_VERIFY_NARROW's switch, the allocations a launch's arguments name, chunk runs.
+      # test_turbo_prefill4_r29 (patch 0092): VGPU_HOST_GPU_PREFILL4's switch, a triangular solve's regions, work and the shapes the card's cuBLAS takes.
+      # test_turbo_route_r27 (patch 0067, docs/route-r27.md): the router's choice on synthetic cost streams (bounded exploration, a switch when the costs
+      # cross, no switch on noise, a queued launch's share of the wait, kMix kept only when cheaper) and the held product under VGPU_HOST_GPU_ALL. No card needed.
+      # test_turbo_memtrack_r28 (patch 0072, docs/memtrack-r28.md): a chunk left on the card is read at its first touch and only then, by one read however
+      # many threads wait; one cancelled, freed or replaced first is never read; the write watch beside it still tells written pages; which reads take
+      # their own bytes. No card (the stand-in driver's step is run_host_gpu_alt_stub.sh step 6).
+      # test_turbo_lean_r28 (patch 0081, docs/lean-r28.md): VGPU_HOST_GPU_LEAN: the kept graph order (only for the same signature, equal to the computed
+      # one), the key match's comparison against memcmp, the launch's argument buffer (nested launches), the kept dlsym answer.
+      # test_turbo_prefill120_r28 (patch 0083, docs/prefill120-r28.md): a program's device-to-host copy answered by the card: the switch, the smallest
+      # copy, when the runtime may take one, which chunk states let the card answer. test_turbo_load_r28 also pins that the record's directory is made.
+      # test_turbo_prefill2_r28 (patch 0084, docs/prefill2-r28.md): VGPU_HOST_GPU_GRAPHSHAPE (which mismatched replays may give a card graph their new
+      # values) and VGPU_HOST_GPU_PARSE1's kept images. The card graph's update itself: run_host_gpu_graph_stub.sh step 9.
+      # test_turbo_loadall_r30 (patch 0101, docs/ollbig-r30.md): VGPU_HOST_GPU_LOADALL's switch, workers and arguments, and VGPU_HOST_GPU_LIBSPAN's cut of an operand across allocations.
+      # test_turbo_load_r30 (patch 0104, docs/load-r30.md): VGPU_HOST_GPU_WLOAD's switch (on with ALL from the round 30 fold) and thread count, the chunks a copy
+      # covers whole, how a copy is cut between threads, when the direct path is wanted, and that a write split over threads leaves the bytes of one write. The direct path: run_host_gpu_stub.sh step 104.
+      # test_turbo_libq_r30 (patch 0105, docs/torchk-r30.md): VGPU_HOST_GPU_LIBQ's switch and which library calls on the card are queued behind the launches.
+      # test_turbo_launch_r30 (patch 0100, docs/launch-r30.md): VGPU_HOST_GPU_LAUNCH's switch (on by default from the round 30 fold), the note that spares cuCtxSetCurrent, when the keep walk is skipped.
+      # test_turbo_router_r30 (patch 0106, docs/router-r30.md): VGPU_HOST_GPU_ROUTE3_ASFIXED without a driver: the switch, the late key's early looks,
+      # and a route3 run's library calls as under a fixed setting (the record's counts and cells kept, not applied).
+      # test_turbo_firstfwd_r30 (patch 0107, docs/firstfwd-r30.md): VGPU_HOST_GPU_FIRSTFWD unset (on by default), =1 (_on) and DEFAULTS=0 (_off): a module's kernels found and cut one at a time as the simulator parses them.
+      # test_turbo_simnames_r30 (patch 0108, docs/moe35-r30.md): VGPU_HOST_GPU_SIM_NAMES's list (kernels kept in the simulator by name, "!" inverts);
+      # the card side is step 59d of nvidia/tests/e2e/run_host_gpu_stub.sh. test_turbo_libsame_r30 (patch 0108): VGPU_HOST_GPU_LIBS_SAME as the library
+      # switches read it (force, minimum work 0 unless set, libs2 too); the card side is step 5 of run_host_gpu_warm_exit_stub.sh. No card needed.
+      # test_turbo_sametf32_r31 (patch 0114, docs/same35-r31.md): VGPU_HOST_GPU_LIBS_SAME_TF32, force for the reduced-precision f32 products only
+      # (TF32/tensor-op math mode, FAST_* compute types); the card side is step 6 of run_host_gpu_warm_exit_stub.sh. No card needed.
+      # test_turbo_cpuamx_r30 (patch 0109, docs/cpuamx-r30.md): VGPU_TURBO_NN_ROWS (gemm_nn rows shared out: the bits of one thread) and
+      # VGPU_TURBO_AMX (tile products within turbo_gemm16's bound, specials refused); the AMX part says it is skipped on a host without AMX.
+      # test_turbo_multi3_r29 (patch 0111, docs/multi3-r29.md): VGPU_HOST_GPU_MULTI3's switches (off unless set; it turns on 0082's copy path), the peer
+      # path of a card pair, the simulator's copy when there is none, the peer pricing of the policy's cost test, the grant masks. No card needed (the
+      # runtime side: run_host_gpu_multi_stub.sh step 17, stand-in driver).
+      # test_turbo_amdcard_r30 (patch 0110, docs/amdcard-r30.md): VGPU_HOST_GPU_AMD's rules without a card: the switch, which code objects run on
+      # which card as they are, the launch shapes kept in the simulator and why, the program's own argument bytes, the granule a mapping ends on.
+      # test_turbo_wmapscan_r32 (patch 0120, docs/prefill2-r32.md): VGPU_HOST_GPU_WMAPSCAN's switch, and the write map's marks found from its set
+      # cells equal wmap_written_chunks over every allocation, same order, on hand-made and random layouts. No card.
+      # test_turbo_parseahead_r33 (patch 0122, docs/parseahead-r33.md): VGPU_HOST_GPU_PARSEAHEAD's switch, and a lazy module's kernels parsed by
+      # the workers behave as the launching thread's own parse (globals, device functions, register estimate, resources, UnsupportedPtx). No card.
+      # test_turbo_pick_r33 (patch 0122): extract_ptx_picked gives pick_ptx(extract_ptx)'s image byte for byte (plain/a/f targets, zstd and stored),
+      # and declines LZ4, a late .target and fatbins with no PTX. No card.
+      # test_turbo_tf32warm_r33 (patch 0123, docs/tf32warm-r33.md): VGPU_HOST_GPU_LIBS_TF32_WARM, the reduced-precision f32 products past the minimum work
+      # and the measured rule but keeping the old ways its value names (1, start, shape); the card side is step 7 of run_host_gpu_warm_exit_stub.sh. No card.
+      # test_turbo_amdcard_r33 (docs/amddelta-r33.md): VGPU_HOST_GPU_AMD_DELTA / _GATE without a card: the card's page signature in the hash kernel's
+      # order, one-word changes always seen, page runs with joined gaps, the dirty marks a host write makes, the size gate's choices.
+      # test_turbo_multi3chk_r33 (patch 0127, docs/multi3-r33.md): VGPU_HOST_GPU_MULTI3_CHECK's switches (on unless 0), the check pattern and which
+      # verdicts keep a card pair a peer pair. No card (the runtime side: run_host_gpu_multi_stub.sh step 18, stand-in driver).
+      # test_turbo_multipol_r34 (patch 0131, docs/multipol-r34.md): VGPU_HOST_GPU_MULTIPOLICY's switches, the peer-link address check on hand-built
+      # SASS, the endpoint's push-once price and rent, 0111 (c)'s rate gate. No card (the runtime side: run_host_gpu_multi_stub.sh step 19).
+      # test_turbo_thin_r29 (patch 0093, docs/thin-r29.md): VGPU_HOST_GPU_THIN's switch, when a copy is queued on the card, which chunks allow it and
+      # how the written chunks change. The path itself: run_host_gpu_stub.sh step 93.
+      # test_turbo_passthru_r28 (patch 0077, docs/passthru-r28.md): pass-through's switch, when the state is entered and left, which launches it sends
+      # itself, and the linear graph order against the runtime's own algorithm.
+      # test_turbo_route2_r28 (patch 0078, docs/route2-r28.md): VGPU_HOST_GPU_ROUTE2 on synthetic programs: a trial bounded by the reference's profile, a
+      # cpu window or trial skipped on its predicted cost, whole-run prices (start and exit, a server's idle time out), the steady policy from the
+      # first launch, a library cell fixed after a fixed number of calls, the table. No card needed.
+      # test_turbo_ptx_hybrid (patch 0051, docs/ptx-hybrid.md): translated host code for PTX kernels with no hand-written path, against the
+      # interpreter, bit for bit and instruction count for count; simple (never on), the build-time pack (_on), the developer JIT (_jit, uses g++).
+      # test_turbo_counters (patch 0066, docs/turbo-jit-r27.md): the SASS executor's memory counters skipped in turbo with no reader (tier, tier off,
+      # JIT), kept in simple mode and in turbo with VGPU_COUNTERS, VGPU_COUNTERS_FILE or VGPU_TURBO_COUNTERS=1; the kernel's results the same in every run.
+      # test_turbo_cold_r28 (patch 0075, docs/cold-r28.md): the card's PTX cut to one kernel a module (every other byte kept, the texts the cut refuses),
+      # the compile workers (a submit returns at once, failures, the worker count, the end of the process) and the wait-or-simulate choice; no card needed
+      # (the launch path: run_host_gpu_stub.sh step 75, stand-in driver, in the fp4-direct job).
+      # test_turbo_load_r28 (patch 0074, docs/load-r28.md): the card's PTX text prepared ahead (a worker's results are the launching thread's own calls,
+      # handed out only for the same text and arguments), the program's record (read back, torn or foreign text refused, ageing) and the workers; no
+      # card needed (the launch path: run_host_gpu_stub.sh step 74, stand-in driver, in the fp4-direct job).
+      # test_turbo_krent_r34 (patch 0135, docs/qwen4speed-r34.md): VGPU_HOST_GPU_KRENT's switch and scope, and a kernel's own rent on part N's Qwen4
+      # numbers (the FP8 expert matmul buys its push at its 4th priced launch; a small kernel never does, nor with another kernel's account). No card.
+      # test_turbo_settle_r35 (patch 0146, docs/qwen4b-r35.md): VGPU_HOST_GPU_SETTLESCAN's joined keep walk against keep_settle's rule (fake watch: shuffled
+      # 2 MiB blocks, a refused span, a run nothing can scan) and its changed-pages scan against the kernel's; VGPU_HOST_GPU_SIMFLOOR's bound. No card.
+      # The list of what ran is build/engine-build/turbo-unit-tests.txt; the step fails below a floor count (a selection that stopped matching).
+      - name: Host-GPU and CPU turbo unit tests
+        run: python3 -I scripts/ci/turbo-unit-tests.py test build/engine-build
+      # test_turbo_route (patch 0041, docs/ergo-moe-route.md): PyTorch's nonzero kernels (cub's count, init and select, then write_indices) and
+      # index_add_'s scatter-add as host memory operations, against the kernels' source over a MemoryManager, the atomics by the engine's own rules
+      # in every order of the threads; the launches the closed form does not cover must be declined, a mismatch must turn the kernel off.
+      # test_turbo_gemm16_view (patch 0042): turbo_gemm16's products with the operator read in place against the copying products, bit for bit.
+      # test_turbo_ptx_dec (patch 0039, docs/ergo-llamadec.md): flash_attn_stream_k_fixup, mul_mat_vec_f and quantize_q8_1 as host code against the
+      # interpreter (same bytes, data with NaN, infinities and subnormals), and the canonical kernel identity: renamed registers and labels are taken, a changed
+      # instruction is not. Simple, turbo, and turbo with the scalar path.
+      # The turbo error as a number: every case at every level, held to the bounds documented in docs/turbo-cpu-results.md ("Error bounds"); the worst
+      # error of each case goes to the job summary. Fails on a bound exceeded, a bound in the code that is not the documented one, or nothing checked.
+      - name: Turbo error against the documented bounds
+        run: python3 -I scripts/turbo-error-report.py "$(find build/engine-build -maxdepth 2 -name turbo_error -type f | head -1)"
+      # Simple-mode regression of the engine tests that run the code the patches edit (the SASS tier and executor, the MUFU model, the SIMD table, the
+      # tensor-core sum), built from the patched copy. Turbo must be invisible here: a patch that changes a bit with turbo off fails one of these.
+      # test_sched and test_exact_threads are the launch on several host threads (patch 0014 edits Runner::run and a hint of the tier's global access).
+      # (The other ~450 engine tests run in the public repository's CI at the pinned commit: docs/testing-and-ci.md, "Coverage".)
+      # test_ptx_mixed_f32 (patch 0043, docs/triton-mixed.md): add/sub/fma.f32.{f16,bf16}, every 16-bit input and rounding mode against a reference
+      # rounded to odd, simple and turbo (its _turbo twin); test_ptx and test_ptx_forms are the front end the patch adds a branch to.
+      - name: Simple-mode regression of the patched paths
+        run: |
+          ctest --test-dir build/engine-build --output-on-failure -R '^(test_ptx_mixed_f32|test_ptx_mixed_f32_turbo|test_ptx|test_ptx_forms|test_tier|test_tier_lanes_avx2|test_mufu_model|test_sass_alu_runs|test_sass_alu_runs_tier0|test_sass_alu_runs_simd_base|test_sass_alu_runs_lanes_avx2|test_exec3|test_tc_ampere|test_tc_ampere_fast|test_tc_ampere_fast_simd_avx512|test_tc_ampere_fast_simd_avx2|test_simd|test_simd_lanes_avx2|test_sched|test_exact_threads)$'
+      # The same for the AMD tier (patch 0010, docs/turbo-amd.md): the four instructions the patch touches, tier against interpreter over the ISA
+      # corpora, with no mode set. (The whole test is 11 minutes; these are its shapes of those four instructions.) Then what one of those
+      # instructions costs in each mode on this runner, printed by test_turbo_amd (a number for the log, not a check).
+      - name: Simple-mode regression of the patched AMD tier
+        shell: bash
+        run: |
+          bin=$(find build/engine-build -maxdepth 2 -name test_amd_gcn_tier_same_bits -type f | head -1)
+          for op in v_exp_f32 v_log_f32 v_sin_f32 v_cos_f32; do
+            VGPU_TIER_ONLY=$op "$bin" 2>&1 | tee tier.txt
+            grep -Eq 'tier handlers: [1-9][0-9]* of' tier.txt   # shapes of this instruction did run
+          done
+          rm -f tier.txt
+          amd=$(find build/engine-build -maxdepth 2 -name test_turbo_amd -type f | head -1)
+          "$amd" | grep -E '^(tier|cost)'
+          VGPU_ENTERPRISE_MODE=turbo "$amd" | grep -E '^(tier|cost)'
+      # Patch 0016 (docs/performance.md, "The memory-load path") is not turbo: it changes how both modes load. Its own test (a warp's loads on a stride and
+      # in one chunk against load_scalar, and a SASS and a PTX kernel against the same kernels lane by lane: bytes, counters, the error of a warp that runs
+      # off its allocation), then the engine's tests of the memory paths it edits (gathers, runs, strided stores, faults armed, trials, counters).
+      # Patch 0017 (docs/performance.md, "The tensor-core path"): its tests are test_tier (the MOVM transpose, the tile's sectors; in the step above) and
+      # test_warp_stride_load (load_tile_rows against load_batch; in the step below).
+      - name: Memory-load paths (patches 0016 and 0017), same bits as lane by lane
+        run: |
+          ctest --test-dir build/engine-build --output-on-failure -R '^(test_warp_stride_load|test_gather_sp10|test_warp_stride_access|test_load_batch16|test_memhot_sp8|test_memfast|test_ptx_mem_runs|test_sass_mem_rows|test_sass_mem_rows_simd_base|test_sass_access_count|test_sass_generic_mem|test_sass_generic_mem_simd_base|test_fastpath|test_exact_threads|test_exact_threads_tier0|test_exact_threads_fastpath0|test_exact_threads_pages0)$'
+      # The write-watch tests print "(no write watch on this machine: ...)" and check nothing else where the kernel or a seccomp profile has no
+      # userfaultfd with UFFD_FEATURE_WP_ASYNC. On these runners it is there, so that line means the tests passed without testing: fail.
+      - name: The write-watch tests really ran
+        run: |
+          ctest --test-dir build/engine-build -V -R '^(test_turbo_card_resident|test_turbo_card_rows_r25|test_turbo_memtrack_r28)$' > watch.txt 2>&1 || { cat watch.txt; exit 1; }
+          if grep -m3 'no write watch on this machine' watch.txt; then echo "::error::the write-watch tests ran without a write watch on $RUNNER_NAME"; exit 1; fi
+          rm -f watch.txt
+      # The probe's own output goes in the log: which CPU levels and kernel features this runner really exercised.
+      - run: turbo/tools/platform-probe.sh
+      # Shared runner: leave no build tree behind.
+      - if: always()
+        run: rm -rf build

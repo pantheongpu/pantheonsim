@@ -1,0 +1,24 @@
+diff --git a/include/vgpu/host_gpu_r28_defaults.hpp b/include/vgpu/host_gpu_r28_defaults.hpp
+index 912f2f1425963988fe8db662520eb61485747453..134f6c946dff2080a66459f126e7ed19994e61e0 100644
+--- a/include/vgpu/host_gpu_r28_defaults.hpp
++++ b/include/vgpu/host_gpu_r28_defaults.hpp
+@@ -89,6 +89,7 @@ inline constexpr const char* kR28DefaultOn[] = {
+     "VGPU_HOST_GPU_CARDMEM",                                     // (round 36 part V7: patch 0185, small touches of memory the card holds stay on the card; docs/gcnfno-r36.md, sm_120 rows and proofs in docs/cardmem-120-r37.md)
+     "VGPU_HOST_GPU_ROUTE_FIRSTUSE",                              // (round 37 part C: patch 0198, a policy that lost its one priced run by its first-use loads runs once more; docs/settle-r37.md)
+     "VGPU_HOST_GPU_UNBACK",                                      // (round 36 part B7: patch 0194, and round 37 part F: patch 0200, freed allocations' card memory given back; docs/queues-r37.md)
++    "VGPU_HOST_GPU_DRVPATH", "VGPU_HOST_GPU_LAUNCHLANE",          // (round 37 part J: patch 0204, driver-API launches by a kept site, and the launch lane; proofs on a second card, two devices and training in docs/proofs-a10g-r38.md)
+     "VGPU_HOST_GPU_GRAPHSEG", "VGPU_HOST_GPU_HOSTREG",           // (round 38 part C: patch 0219, graphs with library calls in segments, copies into registered buffers, docs/prefill-r38.md)
+     "VGPU_HOST_GPU_BIGROUTE",                                    // (round 38 part A: patch 0217, a program larger than the card: its library products share the card; docs/bigroute-r38.md)
+     "VGPU_HOST_GPU_READQ",                                       // (round 38 part D: patch 0220, a small read is queued behind the launches it follows; docs/ptdecode-r38.md)
+diff --git a/tests/unit/test_turbo_defaults_r28.cpp b/tests/unit/test_turbo_defaults_r28.cpp
+index e5947dedafad57233fd6380657b74200df1b5944..b4b8fcf49ca5c967dc43204a1aa020ce7b281de4 100644
+--- a/tests/unit/test_turbo_defaults_r28.cpp
++++ b/tests/unit/test_turbo_defaults_r28.cpp
+@@ -48,6 +48,7 @@ VTEST(the_list_is_the_recommended_one) {
+                         "VGPU_HOST_GPU_LIBS2_MORE_SPARSE", "VGPU_HOST_GPU_LIBSTAY",   // (round 37 part H, docs/spmv-r37.md)
+                         "VGPU_HOST_GPU_CARDSTAY", "VGPU_HOST_GPU_CARDREGS",   // (round 36 parts C4 and P6, docs/qwen4dec-r36.md, docs/granitetext-r36.md)
+                         "VGPU_HOST_GPU_UNBACK",   // (round 37 part F, docs/queues-r37.md)
++                        "VGPU_HOST_GPU_DRVPATH", "VGPU_HOST_GPU_LAUNCHLANE",   // (round 38 part E1, docs/proofs-a10g-r38.md)
+                         "VGPU_HOST_GPU_GRAPHSEG", "VGPU_HOST_GPU_HOSTREG",   // (round 38 part C, docs/prefill-r38.md)
+                         "VGPU_HOST_GPU_BIGROUTE",   // (round 38 part A, docs/bigroute-r38.md)
+                         "VGPU_HOST_GPU_CUTGUARD",   // (round 38 part E2, docs/proofs-120-r38.md)

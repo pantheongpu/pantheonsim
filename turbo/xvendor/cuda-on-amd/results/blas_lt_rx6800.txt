@@ -1,0 +1,3 @@
+cublasLtGetVersion: 130300
+cublasLtCreate: 0 (CUBLAS_STATUS_SUCCESS)
+cublasLtCreate again: 0

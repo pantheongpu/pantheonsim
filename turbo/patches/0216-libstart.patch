@@ -1,0 +1,77 @@
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index f948b46..224bf95 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -4,7 +4,7 @@
+ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   Impl& im = *impl_;
+   // -2: not now and never in this process (the shim stops building calls for this device).
+-  if (!im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return -2;
++  if (!im.libs.on || im.dead || im.libs_refused) return -2;
+   if ((c.kind == LibCall::kGemm && !im.libs.gemm) || (c.kind == LibCall::kLt && !im.libs.lt)) return -2;
+   std::lock_guard<GateLock> lock(im.mu);
+   im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index e7d5c22..39a687c 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -44,6 +44,9 @@
+   };
+   LibSwitches libs = lib_switches([](const char* n) -> const char* { return std::getenv(n); });
+   bool libs_tried = false, libs_ok = false;
++  // (round 37 part H, patch 0216: the load is over and failed. `libs_tried && !libs_ok` said so too, but also while the start thread was still loading
++  // them (patch 0130, without the lock), and a call that saw it then got -2, after which the shim asks no more in this process)
++  std::atomic<bool> libs_refused{false};
+   std::string libs_why, libs_dir;
+   r36ls::BlasHandles lib_blas;   // (round 36, patch 0189: a handle with the program's workspace size, one with none; and the math mode last set on each)
+   void* lib_lt = nullptr;
+@@ -118,8 +121,8 @@
+     return p;
+   }
+   // The shims' calls go here instead of patch 0029's product kernel and patch 0034's sums while the libraries are on and not broken (they are offered first).
+-  bool libs_take_gemm() const { return libs.on && libs.gemm && !(libs_tried && !libs_ok) && !t_r26_old_path; }
+-  bool libs_take_lt() const { return libs.on && libs.lt && !(libs_tried && !libs_ok); }
++  bool libs_take_gemm() const { return libs.on && libs.gemm && !libs_refused && !t_r26_old_path; }
++  bool libs_take_lt() const { return libs.on && libs.lt && !libs_refused; }
+ 
+   // Loads the libraries into the driver's namespace and makes the handles (mu held, context current). Once.
+   bool libs_load() {
+@@ -128,6 +131,7 @@
+     const auto t0 = std::chrono::steady_clock::now();
+     const auto done = [&](bool ok, const std::string& why) {
+       libs_ok = ok;
++      libs_refused = !ok;
+       libs_why = why;
+       lks.load_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+       if (!ok && (logging() || !quiet())) std::fprintf(stderr, "host_gpu: the card's cuBLAS is not used (%s): products go as before\n", why.c_str());
+@@ -542,7 +546,7 @@
+   }
+   // The driver has started (await_start, mu held): every recorded shape not seen nor warming yet is queued on the warm thread.
+   void r33pw_begin() {
+-    if (!r33pw_on || g_r36h || !libs.on || !libs.gemm || dead || (libs_tried && !libs_ok)) return;
++    if (!r33pw_on || g_r36h || !libs.on || !libs.gemm || dead || libs_refused) return;
+     r33pw_open();
+     for (const std::string& s : r33pw_lines) {
+       r33pw::Shape sh;
+diff --git a/src/runtime/host_gpu_r28_libs2.inc b/src/runtime/host_gpu_r28_libs2.inc
+index 4909d08..52bfe03 100644
+--- a/src/runtime/host_gpu_r28_libs2.inc
++++ b/src/runtime/host_gpu_r28_libs2.inc
+@@ -9,7 +9,7 @@ int Runtime::lib2_call(MemoryManager& mem, const Lib2Call& c) {
+     return 1;
+   }
+   // -2: not now and never in this process for this family (the shim stops building its calls for this device).
+-  if (c.family < 0 || c.family >= kL2Families || !im.r28libs2_usable(c.family) || !im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return -2;
++  if (c.family < 0 || c.family >= kL2Families || !im.r28libs2_usable(c.family) || !im.libs.on || im.dead || im.libs_refused) return -2;
+   std::lock_guard<GateLock> lock(im.mu);
+   if (c.op == kL2SpKeep && c.sk.step == r36sk::kCopy && !im.r36sk_copy_fits(c)) return -1;   // (round 36 part W7, patch 0186)
+   if (!c.must && (im.r27_cpu() || im.r27_libs_step_aside(mem))) return -1;   // (the router, as for 0061's calls: the CPU side's unit; card-first with the memory on the card)
+@@ -25,7 +25,7 @@ int Runtime::lib2_call(MemoryManager& mem, const Lib2Call& c) {
+ int Runtime::lib2_engines(MemoryManager& mem, r36cp::Query* q, int64_t plan) {
+   Impl& im = *impl_;
+   const int none = q ? static_cast<int>(r36cp::kSimulators) : -1;
+-  if (!r36cp::process_on() || !im.r28libs2_usable(kL2Conv) || !im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return none;
++  if (!r36cp::process_on() || !im.r28libs2_usable(kL2Conv) || !im.libs.on || im.dead || im.libs_refused) return none;
+   std::lock_guard<GateLock> lock(im.mu);
+   if (!q || q->json_of || !q->dropped.empty()) return im.r36cp_enter_plan(plan, q);
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem) || (q->work < im.r28libs2_sw.min_work && !im.r28torchk_small(mem))) return none;

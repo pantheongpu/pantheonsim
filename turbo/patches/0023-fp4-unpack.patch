@@ -1,0 +1,79 @@
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -58,6 +58,7 @@
+ #include "vgpu/exec/mem_counters.hpp"
+ #include "vgpu/exec/f32x2.hpp"
+ #include "vgpu/exec/numerics.hpp"
++#include "vgpu/exec/fp4_turbo.hpp"
+ #include "vgpu/exec/sass_atomics.hpp"
+ #include "vgpu/exec/tc_ampere.hpp"
+ #include "vgpu/exec/tc_fp8.hpp"
+@@ -8221,6 +8222,16 @@
+         }
+         return 0.0;
+       };
++      if (!op->to_fp8 && fmt == NarrowFmt::E2M1 && !sfl && vgpu::simd::turbo::cpu_turbo_enabled()) {
++        // Turbo: cvt.rn.f16x2.e2m1x2 and its bf16x2 form (the MXFP4 dequantisation's conversion, as the SASS F2FP.UNPACK_B) as a table of the 256 bytes, built with
++        // the functions of the general rule below (vgpu/exec/fp4_turbo.hpp): the same bits. (An infinity cannot come out of an E2M1, so .satfinite changes nothing.)
++        const uint32_t* const t = vgpu::exec::fp4_unpack_table(op->bf16, op->relu);
++        Lanes r;
++        for (uint32_t lane = 0; lane < W_; ++lane)
++          if (m & (Mask{1} << lane)) r[lane] = t[a[lane] & 0xFF];
++        write_reg(w, op->dst, m, r, 32);
++        return;
++      }
+       Lanes r;
+       for (uint32_t lane = 0; lane < W_; ++lane) {
+         if (!(m & (Mask{1} << lane))) continue;
+--- a/src/sass/exec.cpp
++++ b/src/sass/exec.cpp
+@@ -16,6 +16,7 @@
+ // and scoreboards are timing, which VirtualGPU does not model.
+ #include "vgpu/clock_model.hpp"
+ #include "vgpu/exec/devrt.hpp"
++#include "vgpu/exec/fp4_turbo.hpp"
+ #include "vgpu/exec/host_fp.hpp"
+ #include "vgpu/exec/launch_env.hpp"
+ #include "vgpu/exec/lockstep.hpp"
+--- a/src/sass/exec_ops.inc
++++ b/src/sass/exec_ops.inc
+@@ -2282,6 +2282,14 @@
+       return true;
+     }
+     case Op::F2FP: {
++      // Turbo: F2FP.<F16|BF16>.E2M1.UNPACK_B, the MXFP4 dequantisation's conversion, as a table of the 256 bytes: the bits of the general rule below
++      // (turbo/files/include/vgpu/exec/fp4_turbo.hpp builds the table with that rule's own functions).
++      if (ins.f[5] == 4 && ins.f[4] == 14) {
++        if (ins.src.empty() || ins.dst[0].kind != Kind::Reg || !plain(ins.src[0]) || ins.src[0].bnot || !vgpu::simd::turbo::cpu_turbo_enabled()) return false;
++        vgpu::exec::fp4_unpack_warp(lanes(0, ins.src[0], false), ins.f[7] ? 16u : 0u, ins.f[0] != 0, ins.f[2] != 0, r);
++        if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
++        return true;
++      }
+       // Two f32 packed into the halves of a register -- f16 or bf16, to nearest even, .RELU first sending a negative value to 0 (not
+       // the narrow formats, TF32 packs or the unpacks, which take the general path).
+       // (A directed rounding mode (ins.f[1]) and the MERGE_C form (f[5] == 2) are the general rule's.)
+--- a/src/sass/tier.cpp
++++ b/src/sass/tier.cpp
+@@ -4,6 +4,7 @@
+ // on the Instr alone -- and resolves the operands once. A form fast_alu would decline is Form::None, and the
+ // interpreter runs it. The handlers (tier_ops.inc) compute what fast_alu computes.
+ #include "tier.hpp"
++#include "vgpu/exec/fp4_turbo.hpp"   // (cpu_turbo_enabled)
+ 
+ #include <algorithm>
+ #include <cstdlib>
+@@ -1470,6 +1471,14 @@
+       return;
+     }
+     case Op::F2FP: {   // two f32 into f16 or bf16 halves
++      // Turbo: the MXFP4 unpack (F2FP.<F16|BF16>.E2M1.UNPACK_B) is Runner::fast_float's table (vgpu/exec/fp4_turbo.hpp); a form of the tier, so that it does not end the
++      // straight run it sits in (a dequantising kernel has sixteen of them to a block of 32 weights).
++      if (ins.f[5] == 4 && ins.f[4] == 14 && vgpu::simd::turbo::cpu_turbo_enabled()) {
++        if (ins.guard_uniform || ins.src.empty() || ins.dst[0].kind != Kind::Reg) return;
++        interp_regs();
++        accept(Form::FltInterp);
++        return;
++      }
+       if (ins.guard_uniform || ins.src.size() < 2 || ins.f[5] == 4 || ins.f[5] == 2 || ins.f[1] != 0 || ins.f[6] != 0 || ins.f[3] >= 6 || !plain_kind(ins.src[0]) ||
+           !plain_kind(ins.src[1]) || ins.src[0].bnot || ins.src[1].bnot)
+         return;

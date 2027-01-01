@@ -1,0 +1,6 @@
+setting device 0 with name AMD Radeon RX 6800
+GPU Time in seconds:
+1.597519
+CPU Time in seconds:
+20.141912
+Non-Matching CPU-GPU Outputs Beyond Error Threshold of 1.05 Percent: 0

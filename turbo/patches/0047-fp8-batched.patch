@@ -1,0 +1,46 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index dbea4dc..b756e82 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1855,6 +1855,13 @@ if(TARGET test_turbo_fp8_grouped)   # patch 0046 (docs/qwen4-fp8.md): the Triton
+   add_test(NAME test_turbo_fp8_grouped_on_scalar COMMAND test_turbo_fp8_grouped)
+   set_tests_properties(test_turbo_fp8_grouped_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_FP8_GROUPED_SCALAR=1")
+ endif()
++if(TARGET test_turbo_fp8_batched)   # patch 0047 (docs/qwen4-fp8b.md): the Triton FP8 batched expert matmul (generate()'s decode) as host
++  # code; simple (its own registration: the simulator both times), turbo (AVX-512 where there), turbo scalar
++  add_test(NAME test_turbo_fp8_batched_on COMMAND test_turbo_fp8_batched)
++  set_tests_properties(test_turbo_fp8_batched_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++  add_test(NAME test_turbo_fp8_batched_on_scalar COMMAND test_turbo_fp8_batched)
++  set_tests_properties(test_turbo_fp8_batched_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_FP8_BATCHED_SCALAR=1")
++endif()
+ file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
+ if(NOT VGPU_TURBO_CC_AVX512BF16)
+   list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
+diff --git a/src/exec/interpreter.cpp b/src/exec/interpreter.cpp
+index ff5c22f..25437a4 100644
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -17816,6 +17816,7 @@ uint64_t effective_max_steps(uint64_t configured, const char* e) {
+ #include "vgpu/exec/ptx_host_kernels.inc"
+ #include "vgpu/exec/ptx_host_kernels_prefill.inc"   // (turbo patch 0040, docs/ergo-ptxpre.md: llama.cpp's prefill kernels)
+ #include "vgpu/exec/ptx_host_kernels_fp8.inc"       // (turbo patch 0046, docs/qwen4-fp8.md: the Triton FP8 grouped expert matmul)
++#include "vgpu/exec/ptx_host_kernels_fp8b.inc"      // (turbo patch 0047, docs/qwen4-fp8b.md: the Triton FP8 batched expert matmul)
+ 
+ // Round 18 (patch 0036, docs/card-rule.md): whether patch 0031 would run this kernel as host code (asked by the host-GPU mode's order switch,
+ // VGPU_HOST_GPU_PTXK_ORDER). The name, CPU turbo on and the fingerprint: what try_launch asks before it looks at the launch itself.
+@@ -17922,6 +17923,7 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
+     if (ptxk::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;
+     if (ptxkp::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats)) return host_stats;   // (patch 0040)
+     if (ptxf8::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0046)
++    if (ptxf8b::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) return host_stats;   // (patch 0047)
+   }
+ 
+   // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls global
+@@ -18116,6 +18118,7 @@ LaunchStats launch(const EntryFn& fn, const LaunchConfig& in_cfg,
+   ptxk::verify_pending(mem);   // (turbo patch 0031, VGPU_TURBO_PTX_KERNELS=check only: the host code's result against the interpreter's)
+   ptxkp::verify_pending(mem);   // (turbo patch 0040, the same for the prefill kernels)
+   ptxf8::verify_pending(mem);   // (turbo patch 0046: a checked launch of the FP8 expert kernel, the host's bytes against these)
++  ptxf8b::verify_pending(mem);   // (turbo patch 0047: the same for the batched FP8 expert kernel)
+   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
+     ChildRunner runner{*c, mem, profile, progress, &stats};
+     devrt::complete_children(dl, mem, runner);

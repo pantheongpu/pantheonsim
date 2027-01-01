@@ -1,0 +1,134 @@
+diff --git a/include/vgpu/host_gpu_r27_route.hpp b/include/vgpu/host_gpu_r27_route.hpp
+index 9812d05..1adea75 100644
+--- a/include/vgpu/host_gpu_r27_route.hpp
++++ b/include/vgpu/host_gpu_r27_route.hpp
+@@ -249,9 +249,13 @@ class Router {
+     open_wait_ = 0;
+     open_slot_ = cur_;
+     open_rec_ = (win_units_ >= c_.settle_units || t - win_t0_ >= c_.settle_s) && !first_here && fixed_ < 0;
++    open_covers_ = false;
++    open_cover_ = 0;
+     if (open_rec_ && k.covered != window_) {
+       k.covered = window_;
+-      if (cur_ == inc_ || k.ref == ref_win_) win_cover_ += cover_weight(k);
++      open_covers_ = true;
++      if (cur_ == inc_ || k.ref == ref_win_) open_cover_ = cover_weight(k);
++      win_cover_ += open_cover_;
+     }
+     ++win_units_;
+     return route;
+@@ -260,6 +264,22 @@ class Router {
+   void queued() {
+     if (open_) pending_.push_back({open_, open_slot_, open_rec_});
+   }
++  // (round 36 part Y7, patch 0188, docs/firstmove-r36.md; with Config::route3) The open unit paid a load that is paid once (a module put on the card, the
++  // driver's start, a library's load): it is no sample of its policy's price. Its key is recorded, and covers its window, from its next unit on. The
++  // seconds still count against the exploration's budget. mini-B: the kernel a card window opened on had its module loaded by its second launch, a
++  // recorded one; those 2.7 ms ended the window as losing, and the program stayed off the card for the whole run.
++  void one_time() {
++    if (!c_.route3 || !open_ || !open_rec_) return;
++    ++unsampled_;
++    open_rec_ = false;
++    if (open_covers_) {
++      win_cover_ -= open_cover_;
++      open_->covered = ~0u;
++      open_covers_ = false;
++    }
++    if (!pending_.empty() && pending_.back().k == open_) pending_.back().recorded = false;
++  }
++  uint64_t unsampled() const { return unsampled_; }
+   // A wait for the card's queue took `s` seconds inside the open unit: taken out of it and shared out over the queued units.
+   void wait(double s) {
+     if (pending_.empty() || s <= 0) return;
+@@ -472,6 +492,7 @@ class Router {
+           win_cost_ += cost;
+           win_ref_ += open_->mean(inc_);
+           ++win_cmp_;
++          if (cost - open_->mean(inc_) > win_worst_ - win_worst_ref_) win_worst_ = cost, win_worst_ref_ = open_->mean(inc_);
+         }
+       }
+     }
+@@ -535,7 +556,9 @@ class Router {
+                                       : win_cover_ >= c_.window_cover * ref_total_;
+     const bool enough = win_recorded_ >= c_.window_units && win_s >= c_.window_min_s && covered;
+     const bool too_long = win_s >= c_.window_max_s;
+-    const bool losing = win_cmp_ >= c_.abort_min && win_cost_ > c_.abort_ratio * win_ref_ && win_cost_ - win_ref_ > c_.abort_floor_s;
++    // (round 36 part Y7: losing without its one dearest unit too; one slow unit of the first few is a first use, not the policy's price)
++    const double worst = c_.route3 ? win_worst_ : 0, worst_ref = c_.route3 ? win_worst_ref_ : 0, lose_cost = win_cost_ - worst, lose_ref = win_ref_ - worst_ref;
++    const bool losing = win_cmp_ >= c_.abort_min && lose_cost > c_.abort_ratio * lose_ref && lose_cost - lose_ref > c_.abort_floor_s;
+     if (cur_ == inc_) {   // (the reference window)
+       if ((win_recorded_ >= c_.window_units && win_s >= c_.window_min_s && covered) || win_s >= c_.window_max_s) {
+         end_ = 'r';
+@@ -723,6 +746,7 @@ class Router {
+     win_units_ = 0;
+     win_recorded_ = 0;
+     win_cost_ = win_ref_ = 0;
++    win_worst_ = win_worst_ref_ = 0;
+     win_cmp_ = 0;
+     win_rec_ = false;
+   }
+@@ -794,6 +818,9 @@ class Router {
+   double open_t_ = 0, open_wait_ = 0;
+   uint8_t open_slot_ = 0;
+   bool open_rec_ = false;
++  bool open_covers_ = false;                         // (round 36 part Y7: the open unit covers its key in this window, with this weight)
++  double open_cover_ = 0, win_worst_ = 0, win_worst_ref_ = 0;   // (and the window's compared unit that lost the most, its price and the incumbent's)
++  uint64_t unsampled_ = 0;
+   bool started_ = false;
+   double t0_ = 0, win_t0_ = 0, exploit_t_ = 0;
+   uint64_t units_ = 0, exploit_from_ = 0, explored_units_ = 0, switches_ = 0, aborts_ = 0, rechecks_ = 0;
+diff --git a/src/runtime/host_gpu_r27_route_members.inc b/src/runtime/host_gpu_r27_route_members.inc
+index cbd9355..cc241e8 100644
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -189,6 +189,15 @@
+   // The window's policy may send a launch to the card that today's rules would keep (keeps_at_once then answers no, and the launch is checked).
+   bool r27_may_card() const { return r27 && (r27->policy() == r27::kCard || r27->policy() == r27::kMix); }
+ 
++  // (round 36 part Y7, patch 0188, docs/firstmove-r36.md) Before the open unit is queued or ends: a load since the last call was that unit's (r27::Router::one_time).
++  // Not the first pushes: a program that makes its data anew at every step pays those at every step.
++  double r36fm_loads_s = 0;
++  void r36fm_note() {
++    const double s = ks.start_wait_s + ks.gemm_load_s + ks.mod_load_s + lks.load_s;
++    if (s > r36fm_loads_s) r27->one_time();
++    r36fm_loads_s = s;
++  }
++
+   // try_launch, mu held: true when the launch runs on the CPU side (the caller returns false at once).
+   bool r27_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) {
+     if (!r27 || dead) return false;
+@@ -225,6 +234,7 @@
+       if (!name) name = r27::hash_text(fn.name) | 1;
+       const uint64_t key = r27::launch_key(reinterpret_cast<const void*>(static_cast<uintptr_t>(name)), uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2], uint64_t{cfg.block[0]} * cfg.block[1] * cfg.block[2], arg_bytes);
+       const double r28_now = r27_now(), r28_pred = r28route2 ? r28route2_cpu_pred(fn, cfg, key) : 0;
++      r36fm_note();
+       r36tf_before();   // (round 36 part L5, patch 0176)
+       p = r27->begin(key, r28_now, false, true, r28_pred);
+       if (r28route2) {   // (round 28 part V: the meter, the trial's bound; a plan's or an ended trial's policy)
+@@ -250,7 +260,9 @@
+   }
+   // After a launch the card ran: queued (patch 0062), it waits for its share of the next wait.
+   void r27_sent() {
+-    if (r27 && inflight) r27->queued();
++    if (!r27) return;
++    r36fm_note();
++    if (inflight) r27->queued();
+   }
+   // settle()'s wait for the card's queue.
+   void r27_wait(double s) {
+@@ -265,6 +277,7 @@
+     r34gb_armed = r34gb_handed = false;
+     r36rt_before_graph(exec, nodes, n);   // (round 36 part L, patch 0161: VGPU_HOST_GPU_GRAPHWHOLE)
+     const double r28_now = r27_now();
++    r36fm_note();
+     r27::Policy p = r27->begin(r27::graph_key(exec), r28_now, false, false);
+     if (r28route2) {
+       r28route2_unit(r28_now, 0);
+@@ -338,6 +351,7 @@
+     if (r.config().gate_bound) std::fprintf(stderr, "host_gpu_route_gatebound: on=1 cut=%d gate=%s\n", r.gate_cut() ? 1 : 0, r27::policy_name(r.gate_policy()));   // (round 29 part A)
+     r28route2_summary();
+     if (!r27_log) return;
++    std::fprintf(stderr, "host_gpu_route_loads: unsampled=%llu loads_s=%.6f\n", ull(r.unsampled()), r36fm_loads_s);   // (round 36 part Y7)
+     for (const r27::WindowRec& w : r.windows_log())
+       std::fprintf(stderr, "host_gpu_route_window: %s end=%c t=%.4f..%.4f units=%u recorded=%u excess_ms=%.3f\n", r27::policy_name(w.policy), w.end, w.t0, w.t1, w.units,
+                    w.recorded, w.excess * 1e3);

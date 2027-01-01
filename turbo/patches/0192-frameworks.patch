@@ -1,0 +1,276 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1839,6 +1839,10 @@
+   add_test(NAME test_turbo_firstfwd_r30_merc COMMAND test_turbo_firstfwd_r30)   # patch 0163 (docs/cut120-r36.md): Mercury cubins cut too
+   set_tests_properties(test_turbo_firstfwd_r30_merc PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD_MERC=1")
+ endif()
++if(TARGET test_turbo_frameworks_r36)   # patch 0192 (docs/frameworks-r36.md)
++  add_test(NAME test_turbo_frameworks_r36_on COMMAND test_turbo_frameworks_r36)
++  set_tests_properties(test_turbo_frameworks_r36_on PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FRAMEWORKS=1")
++endif()
+ if(TARGET test_turbo_cutver_r36)   # patch 0182 (docs/cutver-r36.md): what the loader and the router are told, by driver version (CUTVER_WANT: the answer for sm_120)
+   add_test(NAME test_turbo_cutver_r36_at COMMAND test_turbo_cutver_r36)
+   set_tests_properties(test_turbo_cutver_r36_at PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_CUTVER_DRIVER=620.85.02;CUTVER_WANT=1")
+--- a/include/vgpu/memory.hpp
++++ b/include/vgpu/memory.hpp
+@@ -50,6 +50,8 @@
+ #include "vgpu/memo.hpp"
+ #include "vgpu/memory_backing.hpp"
+ 
++namespace vgpu::hostgpu::r36fw { struct VmmRange; }   // (round 36 part C7, patch 0192: vgpu/host_gpu_r36_frameworks.hpp)
++
+ namespace vgpu {
+ 
+ // Device windows are 0x2000'0000'0000 to 0x3000'0000'0000. They used to start
+@@ -538,6 +540,8 @@
+   uint64_t reserve(uint64_t size, uint64_t alignment);
+   // Whether any part of [va, va + size) has a handle mapped into it.
+   bool range_mapped(uint64_t va, uint64_t size) const;
++  // (round 36 part C7, patch 0192) The cuMemAddressReserve range holding `va` and the mapping under it; false outside every reservation.
++  bool vmm_range(uint64_t va, hostgpu::r36fw::VmmRange* out) const;
+   // Gives a reservation back. It must have nothing mapped in it.
+   void address_free(uint64_t va, uint64_t size);
+ 
+--- a/include/vgpu/ptx/ast.hpp
++++ b/include/vgpu/ptx/ast.hpp
+@@ -1277,6 +1277,7 @@
+   Addr src;                            // global
+   bool have_src_size = false;
+   Operand src_size;                    // bytes actually read; the rest is zeroed
++  bool size_is_pred = false;           // (round 36 part C7, patch 0192) src_size is a predicate: true writes zeros, false copies
+ };
+ 
+ // The group operations. These carry no data: what they do is order the copies
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -71,6 +71,8 @@
+ #include "r28_libs2_try.inc"                // patch 0073 (round 28 part Q)
+ #include "vgpu/host_gpu_cardops.hpp"
+ #include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
++#include <unistd.h>
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+ extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+ extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+ #include "vgpu/runtime/capture.hpp"
+@@ -3811,6 +3813,7 @@
+ }
+ 
+ #include "cudnn_r36_convplan.inc"   // turbo with a host GPU, patch 0178 (round 36 part N6)
++#include "cudnn_r36_frameworks.inc"   // patch 0192 (round 36 part C7)
+ 
+ // Copies a descriptor into one the caller made, as GetAttribute does for an
+ // attribute that is a descriptor.
+@@ -3927,6 +3930,7 @@
+       if (!d->desc(CUDNN_ATTR_ENGINEHEUR_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
+       break;
+     case CUDNN_BACKEND_EXECUTION_PLAN_DESCRIPTOR: {
++      if (!d->get(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG) && vgpu::hostgpu::r36fw::on()) r36_plan_from_text(d);   // (round 36 part C7, patch 0192)
+       const Desc* cfg = d->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
+       const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
+       if (!eng || !eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
+@@ -4183,6 +4187,12 @@
+       if (!d->get(name)) return give_none();
+       break;
+     case CUDNN_ATTR_EXECUTION_PLAN_JSON_REPRESENTATION: {
++      if (vgpu::hostgpu::r36fw::on())   // (round 36 part C7, patch 0192: a text the plan can be built from again)
++        if (const std::string j = r36_plan_text(d); !j.empty()) {
++          if (count) *count = static_cast<int64_t>(j.size() + 1);
++          if (values && requested > 0) std::memcpy(values, j.c_str(), std::min<size_t>(static_cast<size_t>(requested), j.size() + 1));
++          return CUDNN_STATUS_SUCCESS;
++        }
+       // A plan's serialized form: enough to name it (engine 0), not to
+       // rebuild it -- deserializing plans is not supported.
+       if (const std::string j = r36_plan_json(d); !j.empty()) {   // (round 36 part N6, patch 0178: the card's plan)
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -57,6 +57,7 @@
+ #include "vgpu/sass/exec.hpp"
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "vgpu/host_gpu_r36_eventtime.hpp"   // (round 36 part U, patch 0157: VGPU_HOST_GPU_EVENTTIME)
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192: VGPU_HOST_GPU_FRAMEWORKS)
+ #include "vgpu/cuda_attributes.hpp"
+ #include "vgpu/driver_version.hpp"
+ #include "vgpu/ptx/parser.hpp"
+@@ -4124,7 +4125,13 @@
+     // A device-heap block is no allocation of the host's: the card answers
+     // NOT_FOUND for it.
+     if (owner_memory(s, dptr).heap_contains(dptr)) return CUDA_ERROR_NOT_FOUND;
+-    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) return CUDA_ERROR_INVALID_VALUE;
++    if (vgpu::hostgpu::r36fw::VmmRange v; vgpu::hostgpu::r36fw::on() && owner_memory(s, dptr).vmm_range(dptr, &v)) {   // (round 36 part C7, patch 0192)
++      if (!v.map_size || !v.readable) return CUDA_ERROR_NOT_FOUND;   // (as an A10G answers)
++      if (base) *base = v.map_base;
++      if (size) *size = v.map_size;
++      return CUDA_SUCCESS;
++    }
++    if (!owner_memory(s, dptr).find_allocation(dptr, &b, &sz)) return vgpu::hostgpu::r36fw::on() ? CUDA_ERROR_NOT_FOUND : CUDA_ERROR_INVALID_VALUE;   // (patch 0192: as an A10G answers)
+     if (base) *base = b;
+     if (size) *size = sz;
+     return CUDA_SUCCESS;
+@@ -6737,6 +6744,8 @@
+   PtrKind kind = PtrKind::None;
+   int device = 0;
+   uint64_t base = 0, size = 0;   // the allocation holding the pointer
++  uint64_t vmm_map = 0;          // (round 36 part C7, patch 0192) memory mapped with cuMemMap: the mapping (base and size are the reservation)
++  bool vmm_no_access = false;    // ... that no cuMemSetAccess opened yet
+ };
+ 
+ PtrInfo describe_pointer(ShimState& s, CUdeviceptr ptr) {
+@@ -6768,6 +6777,10 @@
+         pi = {PtrKind::Device, d, b, sz};
+         return pi;
+       }
++      if (vgpu::hostgpu::r36fw::VmmRange v; vgpu::hostgpu::r36fw::on() && mem.owns(ptr) && mem.vmm_range(ptr, &v) && v.map_size) {
++        pi = {PtrKind::Device, d, v.res_base, v.res_size, v.map_base, !v.readable};
++        return pi;
++      }
+     }
+   return pi;
+ }
+@@ -6824,6 +6837,7 @@
+       *static_cast<unsigned int*>(data) = host ? 1 : 2;
+       return CUDA_SUCCESS;
+     case 3:   // DEVICE_POINTER: the address kernels reach it by, which under UVA is its own
++      if (pi.vmm_no_access) return CUDA_ERROR_INVALID_VALUE;   // (patch 0192; measured on an A10G)
+       *static_cast<CUdeviceptr*>(data) = ptr;
+       return CUDA_SUCCESS;
+     case 4:   // HOST_POINTER: none for device memory, which the host cannot address
+@@ -6840,7 +6854,7 @@
+                                         "memory only");
+         return CUDA_ERROR_INVALID_VALUE;
+       }
+-      *static_cast<unsigned long long*>(data) = pi.base;
++      *static_cast<unsigned long long*>(data) = pi.vmm_map ? pi.vmm_map : pi.base;
+       return CUDA_SUCCESS;
+     case 8:   // IS_MANAGED
+       *static_cast<int*>(data) = managed ? 1 : 0;
+--- a/nvidia/src/driver_graph.cpp
++++ b/nvidia/src/driver_graph.cpp
+@@ -36,6 +36,7 @@
+ #include "kept_args.hpp"
+ #include "vgpu/profiling.hpp"
+ #include "vgpu_cuda_graph.h"
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (patch 0192)
+ 
+ #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
+ 
+@@ -1265,6 +1266,8 @@
+     case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return cuGraphExecEventWaitNodeSetEvent(exec, node, params->eventWait.event);
+     case CU_GRAPH_NODE_TYPE_EVENT_RECORD: return cuGraphExecEventRecordNodeSetEvent(exec, node, params->eventRecord.event);
+     case CU_GRAPH_NODE_TYPE_BATCH_MEM_OP: return cuGraphExecBatchMemOpNodeSetParams(exec, node, &params->memOp);
++    // (Round 36 part C7, patch 0192: XLA gives a library call's child graph its new parameters through this call.)
++    case CU_GRAPH_NODE_TYPE_GRAPH: return vgpu::hostgpu::r36fw::on() ? cuGraphExecChildGraphNodeSetParams(exec, node, params->graph.graph) : kNotSupported;
+     default: return kNotSupported;
+   }
+ }
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -20,6 +20,7 @@
+ #include <unistd.h>
+ 
+ #include "vgpu/error.hpp"
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+ 
+ namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
+ 
+@@ -1529,6 +1530,20 @@
+   return base;
+ }
+ 
++bool MemoryManager::vmm_range(uint64_t va, hostgpu::r36fw::VmmRange* out) const {   // (round 36 part C7, patch 0192)
++  SharedGuard table_guard(table_lock_.get());
++  auto r = reserved_.upper_bound(va);
++  if (r == reserved_.begin() || va - (--r)->first >= r->second.size) return false;
++  *out = {r->first, r->second.size, 0, 0, false};
++  auto m = maps_.upper_bound(va);
++  if (m != maps_.begin() && va - (--m)->first < m->second.size) {
++    out->map_base = m->first;
++    out->map_size = m->second.size;
++    out->readable = m->second.readable;
++  }
++  return true;
++}
++
+ bool MemoryManager::range_mapped(uint64_t va, uint64_t size) const {
+   SharedGuard table_guard(table_lock_.get());
+   auto after = maps_.lower_bound(va);
+--- a/src/exec/interpreter.cpp
++++ b/src/exec/interpreter.cpp
+@@ -71,6 +71,7 @@
+ #include "vgpu/exec/texture_grad.hpp"
+ #include "vgpu/error.hpp"
+ #include "vgpu/faults.hpp"
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+ #include "vgpu/host_cpus.hpp"
+ #include "vgpu/exec/devrt.hpp"
+ #include "vgpu/exec/worker_pool.hpp"
+@@ -13149,7 +13150,10 @@
+     const Lanes& srcb = addr_base(w, ctx, ins, op.src, _s_src);
+     Lanes _s_size;
+     const Lanes* size_lanes = nullptr;
+-    if (op.have_src_size) size_lanes = &read_operand(w, ctx, ins, op.src_size, _s_size);
++    const bool fw = hostgpu::r36fw::on();   // (round 36 part C7, patch 0192: a predicate in the size's place, and sizes that are no power of two)
++    Mask zeroed = 0;
++    if (op.have_src_size && fw && op.size_is_pred) zeroed = read_pred(w, ins, std::get<RegOperand>(op.src_size).reg);
++    else if (op.have_src_size) size_lanes = &read_operand(w, ctx, ins, op.src_size, _s_size);
+ 
+     for (uint32_t lane = 0; lane < W_; ++lane) {
+       if (!(m & (Mask{1} << lane))) continue;
+@@ -13162,12 +13166,13 @@
+       // tile that runs off the end of a tensor is handled without a branch.
+       uint64_t readable = op.bytes;
+       if (size_lanes) readable = std::min<uint64_t>((*size_lanes)[lane], op.bytes);
++      if (zeroed & (Mask{1} << lane)) readable = 0;
+       // Fault now if the destination could not take the write: the instruction
+       // that named the address is far more useful to report than the wait that
+       // happens to drain it.
+       check_shared(ctx, ins, static_cast<int>(lane), pc.dst, op.bytes);
+       for (uint64_t off = 0; off < readable;) {
+-        const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(8, readable - off));
++        const uint32_t chunk = fw ? hostgpu::r36fw::chunk_of(readable - off) : static_cast<uint32_t>(std::min<uint64_t>(8, readable - off));
+         const uint64_t v = load_routed(w, ctx, ins, lane, src + off, chunk);
+         std::memcpy(pc.data.data() + off, &v, chunk);
+         off += chunk;
+--- a/src/ptx/parser.cpp
++++ b/src/ptx/parser.cpp
+@@ -5994,6 +5994,10 @@
+           next();
+           op.have_src_size = true;
+           op.src_size = parse_operand();
++          if (const auto* r = std::get_if<RegOperand>(&op.src_size)) {   // (round 36 part C7, patch 0192)
++            const auto d = fn.reg_decls.find(r->reg.name);
++            op.size_is_pred = d != fn.reg_decls.end() && d->second.kind == Type::Kind::Pred;
++          }
+         }
+         ins.op = op;
+       }
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -56,6 +56,7 @@
+ #include "vgpu/host_gpu_r28_settle.hpp"   // (round 28 part W)
+ #include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X)
+ #include "vgpu/host_gpu_r36_torchhelp.hpp"   // (round 36 part Q6, patch 0180)
++#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+ #include "vgpu/host_gpu_r30_libq.hpp"   // (round 30 part F, patch 0105)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r28_prefill2.hpp"   // (round 28 part AE, patch 0084)
+@@ -4195,6 +4196,9 @@
+       im.reset_for_simulator();
+     }
+     if (!quiet()) std::fprintf(stderr, "host_gpu: %s failed on the card (error %d); mode off, the simulator runs it\n", fn.name.c_str(), r);
++    if (!quiet() && vgpu::hostgpu::r36fw::on())   // (round 36 part C7, patch 0192)
++      std::fprintf(stderr, "host_gpu: that launch: grid %u %u %u, block %u %u %u, dynamic shared %llu, static shared %u, %zu parameters\n", cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2],
++                   static_cast<unsigned long long>(cfg.shared_bytes), im.attrs_of(f).static_shared, params.size());
+     im.hist_note_fault(fn.name, r);
+     return false;
+   }
+--- a/src/runtime/host_gpu_r28_libs2_members.inc
++++ b/src/runtime/host_gpu_r28_libs2_members.inc
+@@ -134,6 +134,8 @@
+       while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) maps.append(buf, n);
+       std::fclose(f);
+     }
++    if (vgpu::hostgpu::r36fw::on())   // (round 36 part C7, patch 0192: the wheels beside TensorFlow or JAX)
++      if (const std::string torch = lib2_mapped_dir(maps, "libtorch_cuda.so"); torch.empty()) return vgpu::hostgpu::r36fw::wheel_dir(maps);
+     return lib2_mapped_dir(maps, "libtorch_cuda.so");
+   }
+ 

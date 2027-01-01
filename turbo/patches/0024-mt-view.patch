@@ -1,0 +1,185 @@
+diff --git a/include/vgpu/memory.hpp b/include/vgpu/memory.hpp
+--- a/include/vgpu/memory.hpp
++++ b/include/vgpu/memory.hpp
+@@ -215,6 +215,20 @@
+   // exported, out of range), or two ranges of one allocation that overlap. The caller then makes the pair of calls,
+   // and meets any error where it would have.
+   bool copy_to(MemoryManager& dst_mm, uint64_t dst, uint64_t src, uint64_t len) const;
++  // Where the bytes of [addr, addr + len) are, for a reader that takes them in place instead of copying them out (CPU turbo's library paths,
++  // patch 0024: a matrix-vector product reads its matrix where it lies). One piece per chunk the range touches, in order: `host` points at
++  // the piece's bytes when the chunk is real, and is null for a chunk that is untouched (fill 0) or holds one byte value throughout (fill).
++  // Reading the pieces gives what read(addr, dst, len) would have put in dst. Returns true with `out` filled, or false having done nothing
++  // wherever read() could differ from that or fail: a trial in progress, a fault armed (copies and stuck cells included), a host mapping in
++  // reach of either end, a range not wholly inside one ordinary allocation (freed, mapped, exported, out of range). The caller then calls
++  // read(), and meets any error there. The pointers are good until the allocation is freed; a kernel or a copy that writes the range
++  // meanwhile is seen or not, as on a card.
++  struct ViewPiece {
++    const uint8_t* host;
++    uint64_t len;
++    uint8_t fill;
++  };
++  bool view_run(uint64_t addr, uint64_t len, std::vector<ViewPiece>* out) const;
+   // A kernel's run of `unit`-byte loads or stores (TMA's box rows), done at
+   // once: exactly what load_scalar / store_scalar would do element by
+   // element, each element still one relaxed atomic access, for a run wholly
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -52,6 +53,8 @@
+ #include "host_gemm.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/simd/turbo_gemv.hpp"
++#include "vgpu/simd/turbo_gemv_mt.hpp"
++#include "vgpu/runtime/turbo_view.hpp"
+ #include "host_trsm.hpp"
+ 
+ // Operands are read from and written to the same virtual device memory the
+@@ -463,8 +466,73 @@
+           if (cudaMemcpy(dst + static_cast<size_t>(r) * static_cast<size_t>(k), static_cast<const uint16_t*>(A) + static_cast<size_t>(r0 + r) * static_cast<size_t>(lda), static_cast<size_t>(k) * 2, kD2H) != cudaSuccess) return false;
+         return true;
+       };
+-      if (vgpu::turbo_gemv::gemv_rows(Atype == CUDA_R_16F ? vgpu::turbo_gemv::Fmt::F16 : vgpu::turbo_gemv::Fmt::Bf16, m, k, xv.data(), copy, acc.data(),
+-                                      vgpu::simd::turbo::detect())) {
++      // Patch 0024 (docs/ergo-mt.md): the matrix read where it lies in device memory and its rows shared out between host threads (as many
++      // as the work warrants, never more than VGPU_THREADS); the same bits as the copying pass, which stays for every case the view
++      // declines (MemoryManager::view_run) and under VGPU_TURBO_GEMV_VIEW=0 (debugging, measurements).
++      const auto gfmt = Atype == CUDA_R_16F ? vgpu::turbo_gemv::Fmt::F16 : vgpu::turbo_gemv::Fmt::Bf16;
++      static const bool view_on = [] {
++        const char* v = std::getenv("VGPU_TURBO_GEMV_VIEW");
++        return !(v && v[0] == '0' && !v[1]);
++      }();
++      // VGPU_TURBO_GEMV_TRACE=1 (debugging, measurements): one line on stderr when the process ends, with how many products were read in
++      // place, their bytes and the seconds inside the pass, and how many took the copying pass instead.
++      struct Trace {
++        std::atomic<uint64_t> viewed{0}, bytes{0}, ns{0}, copied{0};
++        bool on = false;
++        Trace() {
++          const char* v = std::getenv("VGPU_TURBO_GEMV_TRACE");
++          on = v && v[0] == '1' && !v[1];
++          if (on) std::atexit([] {
++            const Trace& t = trace();
++            std::fprintf(stderr, "[vgpu] turbo_gemv: %llu products read in place (%llu bytes, %.6f s in the pass), %llu copied\n",
++                         static_cast<unsigned long long>(t.viewed.load()), static_cast<unsigned long long>(t.bytes.load()),
++                         static_cast<double>(t.ns.load()) * 1e-9, static_cast<unsigned long long>(t.copied.load()));
++          });
++        }
++        static Trace& trace() {
++          static Trace t;
++          return t;
++        }
++      };
++      Trace& trace = Trace::trace();
++      const auto trace_t0 = trace.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++      struct ViewCall {
++        vgpu::turbo_gemv::Fmt fmt;
++        int64_t m, k, lda;
++        const uint16_t* x;
++        float* acc;
++        bool ok;
++      } vc{gfmt, m, k, lda, xv.data(), acc.data(), false};
++      const bool viewed =
++          view_on && vgpu::turbo_gemv::pick(gfmt, vgpu::simd::turbo::detect()) &&
++          vgpu_turbo_with_device_view_v1(
++              A, (static_cast<size_t>(m - 1) * static_cast<size_t>(lda) + static_cast<size_t>(k)) * 2,
++              [](void* ctx, const vgpu::MemoryManager::ViewPiece* pieces, size_t count) {
++                ViewCall& c = *static_cast<ViewCall*>(ctx);
++                static_assert(sizeof(vgpu::turbo_gemv::Piece) == sizeof(vgpu::MemoryManager::ViewPiece));
++                std::vector<vgpu::turbo_gemv::Piece> ps(count);
++                for (size_t i = 0; i < count; ++i) ps[i] = {pieces[i].host, pieces[i].len, pieces[i].fill};
++                // Threads pay from about 1.5 MB of matrix, and each needs half a megabyte of it (measured, docs/ergo-mt.md: a 1 MB product, 30
++                // microseconds on one thread from cache, gains nothing from more; a 2 MB one is 1.6 times faster on four).
++                const uint64_t work = static_cast<uint64_t>(c.m) * static_cast<uint64_t>(c.k);
++                const unsigned threads = static_cast<unsigned>(std::min<uint64_t>(vgpu::hostpar::plan(work, c.m, 3u << 18), std::max<uint64_t>(1, work >> 18)));
++                if (threads > 1) vgpu::hostpar::busy_threads().fetch_add(threads, std::memory_order_relaxed);
++                c.ok = vgpu::turbo_gemv::gemv_view(c.fmt, c.m, c.k, c.lda, c.x, ps.data(), ps.size(), c.acc, vgpu::simd::turbo::detect(), threads);
++                if (threads > 1) vgpu::hostpar::busy_threads().fetch_sub(threads, std::memory_order_relaxed);
++              },
++              &vc) &&
++          vc.ok;
++      if (trace.on) {
++        if (viewed) {
++          trace.viewed.fetch_add(1, std::memory_order_relaxed);
++          trace.bytes.fetch_add((static_cast<uint64_t>(m - 1) * static_cast<uint64_t>(lda) + static_cast<uint64_t>(k)) * 2, std::memory_order_relaxed);
++          trace.ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - trace_t0).count()),
++                             std::memory_order_relaxed);
++        } else {
++          trace.copied.fetch_add(1, std::memory_order_relaxed);
++        }
++      }
++      if (viewed || vgpu::turbo_gemv::gemv_rows(gfmt, m, k, xv.data(), copy, acc.data(), vgpu::simd::turbo::detect())) {
+         const size_t cbytes = type_bytes(Ctype);
+         std::vector<uint8_t> cb(static_cast<size_t>(m) * cbytes);
+         for (int i = 0; i < m; ++i) c_put(cb.data(), static_cast<size_t>(i), Ctype, alpha * acc[static_cast<size_t>(i)]);
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -3495,6 +3495,27 @@
+   });
+ }
+ 
++// CPU turbo (patch 0024, docs/ergo-mt.md): a host-computed library call reads an operand where it lies in device memory instead of copying
++// it out with cudaMemcpy. `use` is called once, with the pieces of [src, src + len) (MemoryManager::view_run), under the API lock a
++// cudaMemcpy of the range would hold while it copied, so the allocation cannot be freed under the reader; it may read the pieces from
++// other threads of its own but must not call the runtime. Returns false, `use` not called, wherever the view is declined (view_run) or
++// the call would not have been served; the caller then makes the cudaMemcpy it would have made, and meets any error there. It stands in
++// for a copy the caller makes silenced (vgpu::profiling::Silence), and like the copy it waits for the work queued before it.
++bool vgpu_turbo_with_device_view_v1(const void* src, size_t len, void (*use)(void* ctx, const vgpu::MemoryManager::ViewPiece* pieces, size_t count), void* ctx) {
++  if (!src || !len || !use || !is_device_ptr(src)) return false;
++  async_order(t_stream_ctx.async ? t_stream_ctx.stream : nullptr);
++  bool used = false;
++  const cudaError_t rc = guard("cudaMemcpy", [&](State& s) {
++    std::vector<vgpu::MemoryManager::ViewPiece> pieces;
++    if (owner_memory(s, src).view_run(reinterpret_cast<uint64_t>(src), len, &pieces)) {
++      use(ctx, pieces.data(), pieces.size());
++      used = true;
++    }
++    return cudaSuccess;
++  });
++  return rc == cudaSuccess && used;
++}
++
+ VGPU_EXPORT cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
+   VGPU_NOTE_CALLER();
+   return traced_call("cudaMemcpy", cudaMemcpy_body, dst, src, count, kind);
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -2131,6 +2131,30 @@
+   return true;
+ }
+ 
++// (cold and out of line, as copy_to is: a library call's question, not a kernel's access)
++[[gnu::cold, gnu::noinline]] bool MemoryManager::view_run(uint64_t addr, uint64_t len, std::vector<ViewPiece>* out) const {
++  if (spec_ || len == 0 || !out) return false;
++  const auto armed = [](const uint64_t* pending) { return pending && __atomic_load_n(pending, __ATOMIC_RELAXED); };
++  if (access_fault_ && armed(access_fault_->copy_pending)) return false;   // (run_allocation declines loads, stores and stuck cells)
++  if (host_maps_ && (host_maps_->may_contain(addr) || host_maps_->may_contain(addr + len - 1))) return false;
++  uint64_t base = 0;
++  const Allocation* a = run_allocation(addr, len, 1, &base);
++  if (!a || a->external) return false;
++  VGPU_MEM_TRACE('R', addr, len);
++  out->clear();
++  out->reserve(static_cast<size_t>(len / kChunkSize) + 2);
++  for (uint64_t off = addr - base; len > 0;) {
++    const uint64_t n = std::min(len, kChunkSize - off % kChunkSize);
++    const uint8_t* chunk = a->chunks[off / kChunkSize].load(std::memory_order_acquire);
++    if (!chunk) out->push_back({nullptr, n, 0});   // untouched: reads zero
++    else if (is_uniform(chunk)) out->push_back({nullptr, n, uniform_byte(chunk)});
++    else out->push_back({chunk + off % kChunkSize, n, 0});
++    off += n;
++    len -= n;
++  }
++  return true;
++}
++
+ void MemoryManager::read_chunks(const Allocation& a, uint64_t off, uint8_t* d, uint64_t len) const {
+   while (len > 0) {
+     uint64_t chunk_idx = off / kChunkSize;

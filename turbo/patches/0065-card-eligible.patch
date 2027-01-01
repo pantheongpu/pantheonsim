@@ -1,0 +1,295 @@
+diff --git a/include/vgpu/host_gpu_image.hpp b/include/vgpu/host_gpu_image.hpp
+index f0f846d..2e43964 100644
+--- a/include/vgpu/host_gpu_image.hpp
++++ b/include/vgpu/host_gpu_image.hpp
+@@ -64,11 +64,18 @@ struct CardImage {
+   std::string why;              // !ok: why no such image can be made (the module's kernels then stay in the simulator)
+   std::vector<uint8_t> bytes;   // ok: the cubin to load on the card
+   unsigned applied = 0;         // relocations applied here and taken out
++  std::vector<std::pair<std::string, uint64_t>> left;   // (round 27) references `moved` left to the driver: (the section patched, the offset in it)
+ };
++// (round 27) What `moved` says of a reference the driver is to resolve itself, to the card's own copy of the variable.
++constexpr uint64_t kLeaveToDriver = ~uint64_t{0};
+ 
+ // `var_va(section)`: the simulator's address of a section whose variables the card must address where the simulator holds them, or nullopt
+ // for any other section (whose relocations are left to the driver).
+-inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const std::function<std::optional<uint64_t>(const std::string&)>& var_va) {
++// `moved` (round 27, vgpu/host_gpu_r27_vars.hpp): when given, the address of a reference is not the section's address plus the offset but what it says for
++// (section, offset), the place of the simulator's variable that the card's one at that offset is; nullopt there refuses the image, and kLeaveToDriver leaves
++// the reference to the driver (the card's own copy; `left` lists them).
++inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const std::function<std::optional<uint64_t>(const std::string&)>& var_va,
++                                             const std::function<std::optional<uint64_t>(const std::string&, uint64_t)>* moved = nullptr) {
+   CardImage out;
+   const auto fail = [&](std::string why) {
+     out.ok = false;
+@@ -184,6 +191,16 @@ inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const
+           }
+         }
+       }
++      std::optional<uint64_t> moved_to;
++      if (base && moved) {
++        if (merc) return fail("a relocation of a variable the card's image places elsewhere, in Mercury code");
++        moved_to = (*moved)(name_of(st_shndx), st_value + r_addend);
++        if (!moved_to) return fail("a reference into " + name_of(st_shndx) + " that no variable of the card's image covers");
++        if (*moved_to == kLeaveToDriver) {
++          base.reset();
++          out.left.emplace_back(dst_name, r_offset);
++        }
++      }
+       if (!base) {
+         if (kept * es != o - sh[i].offset) std::memmove(&out.bytes[sh[i].offset + kept * es], &out.bytes[o], es);
+         ++kept;
+@@ -191,7 +208,7 @@ inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const
+       }
+       // A relocation against a variable: applied here as the simulator's loader applies it.
+       if (sh[dst].type == kNobits) return fail("a relocation into " + dst_name + ", which has no bytes");
+-      const uint64_t value = *base + st_value + r_addend;
++      const uint64_t value = moved_to ? *moved_to : *base + st_value + r_addend;
+       if (merc_code) return fail("a Mercury relocation of a variable in " + dst_name);
+       if (code && sass::code_reloc_type(static_cast<uint32_t>(type))) {
+         if (r_offset > sh[dst].size || sh[dst].size - r_offset < 16) return fail("a relocation past the end of " + dst_name);
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index 181869f..bf7a596 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -212,12 +212,39 @@ static void count_relocs(const unsigned char* img) {
+   snprintf(line, sizeof line, "relocs_to_variables %lu", n);
+   note(line);
+ }
++/* Round 27 (patch 0065): the driver's version (STUB_DRIVER_VERSION; unset: the call fails, as with no version, and the mode lowers no .version).
++ * STUB_PTX_ISA=<X*10+Y>: PTX whose .version is newer is refused with 222 (CUDA_ERROR_UNSUPPORTED_PTX_VERSION). */
++int cuDriverGetVersion(int* v) {
++  note("cuDriverGetVersion");
++  const int d = env_int("STUB_DRIVER_VERSION", 0);
++  if (!d) return 1;
++  *v = d;
++  return 0;
++}
++static int stub_ptx_isa(const char* t) {
++  const char* v = strstr(t, ".version");
++  if (!v) return 0;
++  v += 8;
++  while (*v == ' ') ++v;
++  int a = 0, b = 0;
++  while (*v >= '0' && *v <= '9') a = a * 10 + (*v++ - '0');
++  if (*v++ != '.') return 0;
++  while (*v >= '0' && *v <= '9') b = b * 10 + (*v++ - '0');
++  return a * 10 + b;
++}
+ int cuModuleLoadData(void** m, const void* image) {
+   { char l[48]; snprintf(l, sizeof l, "module_load on %d", g_cur); note(l); }
+   note("cuModuleLoadData");
+   g_img = (const unsigned char*)image;
+   if (memcmp(g_img, "\x7f" "ELF", 4) != 0) {   /* PTX text: the driver compiles it (turbo mode gives the card PTX when no cubin of its own runs) */
+     note("image ptx");
++    {   /* (round 27) the PTX version the driver is given, and a driver older than it */
++      const int isa = stub_ptx_isa((const char*)image), max = env_int("STUB_PTX_ISA", 0);
++      char line[48];
++      snprintf(line, sizeof line, "ptx_version %d.%d", isa / 10, isa % 10);
++      note(line);
++      if (max && isa > max) { g_img = 0; return 222; }
++    }
+     {   /* the target line the driver is given: a retargeted module says sm_86 on an sm_86 card */
+       const char* t = strstr((const char*)image, ".target");
+       char line[48] = "ptx_target ?";
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 8879f64..bb19a2c 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -823,7 +823,9 @@ if [[ "$cc" == 86 ]]; then
+   img im_80 fit80 86 "image elf sm_80"                      # the same major, a lower minor
+   img im_ptx fit 90 "image ptx" STUB_MP=132                   # an sm_90 card: the sm_86 cubin does not run, its PTX does
+   img im_75p fit75p 86 "image ptx"                            # a build that holds PTX for compute_75 only: the driver compiles it
+-  img im_none fit 80 none STUB_MP=108                         # an sm_80 card, an sm_86 build: no cubin and no PTX that runs
++  img im_none fit 80 none STUB_MP=108 VGPU_HOST_GPU_JIT_WIDE=0  # an sm_80 card, an sm_86 build: no cubin and no PTX that runs (before round 27)
++  img im_wide80 fit 80 "image ptx" STUB_MP=108                # round 27 (patch 0065): the compute_86 PTX is given to it with its target rewritten
++  grep -q '^ptx_target sm_80$' "$work/im_wide80.log" || { echo "FAIL: im_wide80: the PTX's target was not rewritten: $(calls im_wide80)"; fails=1; }
+   fitoff tiny nvidia/h100
+   PROG=fit90 fitoff tiny nvidia/h100
+   img_h() { PROG=fit90 run "$1" tiny VGPU_GPU=nvidia/h100 STUB_SM="$2" STUB_MP=28 VGPU_HOST_GPU=turbo VGPU_HOST_GPU_LOG=1 || { echo "FAIL: the $1 run failed"; fails=1; }; }
+@@ -843,10 +845,27 @@ if [[ "$cc" == 86 ]]; then
+   grep -q '^ptx_target sm_80$' "$work/rt_80.log" || { echo "FAIL: not retargeted to an sm_80 card: $(grep -E '^image|^ptx_target' "$work/rt_80.log" | tr '\n' ' ')"; fails=1; }
+   rt90 rt_90 90 STUB_MP=132
+   grep -q '^ptx_target sm_90$' "$work/rt_90.log" && [[ "$(fitline rt_90 retargeted)" == 0 ]] || { echo "FAIL: an sm_90 card was given a retargeted module: $(grep -E '^image|^ptx_target' "$work/rt_90.log" | tr '\n' ' ')"; fails=1; }
++  # (round 27, patch 0065, docs/card-eligible-r27.md: the rule before it is VGPU_HOST_GPU_JIT_WIDE=0, which keeps sm_75 and sm_89 cards out)
++  for sm in 75 89; do
++    rt90 rt_old_$sm $sm VGPU_HOST_GPU_JIT_WIDE=0
++    ! grep -q '^cuModuleLoadData$' "$work/rt_old_$sm.log" || { echo "FAIL: plain sm_90 PTX was retargeted for an sm_$sm card with VGPU_HOST_GPU_JIT_WIDE=0"; fails=1; }
++  done
++  # 49b. (round 27) the wider retarget: an sm_89 or sm_75 card is given the sm_90 PTX with its target rewritten (host_gpu_jit: counts it); the output is
++  # the mode-off output. A driver older than the PTX's .version is given the text with the driver's .version (STUB_DRIVER_VERSION=12040: 8.4); without
++  # the lowering (a driver that says no version) it refuses the module (222) and the module stays in the simulator.
++  jitline() { sed -n "s/^host_gpu_jit:.* $2=\([0-9]*\).*/\1/p" "$work/$1.err" | tail -1; }
+   for sm in 75 89; do
+     rt90 rt_$sm $sm
+-    ! grep -q '^cuModuleLoadData$' "$work/rt_$sm.log" || { echo "FAIL: plain sm_90 PTX was retargeted for an sm_$sm card"; fails=1; }
++    grep -q '^image ptx$' "$work/rt_$sm.log" && grep -q "^ptx_target sm_$sm\$" "$work/rt_$sm.log" || { echo "FAIL: plain sm_90 PTX was not given to an sm_$sm card with its target rewritten: $(grep -E '^image|^ptx_target' "$work/rt_$sm.log" | tr '\n' ' '); $(grep -m2 host_gpu "$work/rt_$sm.err")"; fails=1; }
++    [[ "$(fitline rt_$sm retargeted)" == 1 && "$(jitline rt_$sm wide_retargeted)" == 1 ]] || { echo "FAIL: rt_$sm: the wider retarget was not counted: $(grep -E '^host_gpu_(fit|jit)' "$work/rt_$sm.err")"; fails=1; }
++    diff -q "$work/off_f_tiny.out" "$work/rt_$sm.out" > /dev/null || { echo "FAIL: a module retargeted to sm_$sm changes the output"; fails=1; }
+   done
++  rt90 rt_ver 89 STUB_PTX_ISA=84 STUB_DRIVER_VERSION=12040
++  grep -q '^ptx_version 8.4$' "$work/rt_ver.log" && [[ "$(jitline rt_ver lowered)" == 1 ]] && ! grep -q 'cuModuleLoadData failed' "$work/rt_ver.err" || { echo "FAIL: the PTX .version was not lowered to the driver's: $(grep -E '^ptx_version' "$work/rt_ver.log" | tr '\n' ' '); $(grep -E '^host_gpu_jit|cuModuleLoadData failed' "$work/rt_ver.err")"; fails=1; }
++  diff -q "$work/off_f_tiny.out" "$work/rt_ver.out" > /dev/null || { echo "FAIL: a lowered .version changes the output"; fails=1; }
++  rt90 rt_ver_no 89 STUB_PTX_ISA=84
++  grep -q 'cuModuleLoadData failed (222)' "$work/rt_ver_no.err" && [[ "$(jitline rt_ver_no lowered)" == 0 ]] || { echo "FAIL: with no driver version the PTX was lowered or loaded: $(grep -E '^host_gpu_jit|cuModuleLoadData failed' "$work/rt_ver_no.err")"; fails=1; }
++  diff -q "$work/off_f_tiny.out" "$work/rt_ver_no.out" > /dev/null || { echo "FAIL: a refused .version changes the output"; fails=1; }
+   # a card that refuses the compiled module (the driver's JIT fails): the module stays in the simulator, the mode goes on, the output is the mode-off output
+   rt90 rt_jit 86 STUB_CARD_OK=0
+   [[ "$(grep -c '^cuModuleLoadData$' "$work/rt_jit.log")" == 1 ]] && grep -q 'cuModuleLoadData failed (1) for the card.s compute_90 PTX retargeted to sm_86' "$work/rt_jit.err" || { echo "FAIL: a failed JIT of a retargeted module was not said once or was retried: $(calls rt_jit); $(grep -m3 host_gpu "$work/rt_jit.err")"; fails=1; }
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index d2445f1..90951a9 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -53,6 +53,8 @@ extern char** environ;
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+ #include "vgpu/host_gpu_r26_home.hpp"    // (round 26, patch 0064)
++#include "vgpu/host_gpu_r27_jit.hpp"     // (round 27 part H, patch 0065)
++#include "vgpu/host_gpu_r27_vars.hpp"    // (round 27 part H, patch 0065)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -135,6 +137,8 @@ struct Api {
+   CUresult (*cuEventCreate)(CUevent*, unsigned) = nullptr;
+   CUresult (*cuEventRecord)(CUevent, CUstream) = nullptr;
+   CUresult (*cuEventSynchronize)(CUevent) = nullptr;
++  // (round 27, patch 0065: the PTX .version the driver takes; not required: without it nothing is lowered)
++  CUresult (*cuDriverGetVersion)(int*) = nullptr;
+ 
+   bool load(const char* path) {
+     lib = r26_open_driver(path);   // (round 26: dlopen as before, or dlmopen in turbo mode with the card's libraries)
+@@ -165,6 +169,7 @@ struct Api {
+     cuEventCreate = reinterpret_cast<decltype(cuEventCreate)>(dlsym(lib, "cuEventCreate"));
+     cuEventRecord = reinterpret_cast<decltype(cuEventRecord)>(dlsym(lib, "cuEventRecord"));
+     cuEventSynchronize = reinterpret_cast<decltype(cuEventSynchronize)>(dlsym(lib, "cuEventSynchronize"));
++    cuDriverGetVersion = reinterpret_cast<decltype(cuDriverGetVersion)>(dlsym(lib, "cuDriverGetVersion"));   // (round 27)
+     return true;
+   }
+ };
+@@ -951,6 +956,8 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r26_graph_members.inc" // (round 26, docs/card-graph-r26.md)
+ #include "host_gpu_r26_big_members.inc"   // (round 26, docs/card-big-r26.md)
+ #include "host_gpu_r26_home_members.inc"  // (round 26, patch 0064, docs/card-home-r26.md)
++#include "host_gpu_r27_jit_members.inc"   // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
++#include "host_gpu_r27_vars_members.inc"  // (round 27 part H, patch 0065, docs/card-eligible-r27.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -1259,6 +1266,7 @@ struct Runtime::Impl : CardGate {
+       if (host_sm != want_sm) {
+         eligible.clear();
+         module_cards.clear();
++        r27_kref.clear();   // (round 27: keyed by the module cards just dropped)
+       }
+     }
+     return true;
+@@ -1437,7 +1445,8 @@ struct Runtime::Impl : CardGate {
+       }
+       if (sim) {
+         if (const std::string why = variable_layout_mismatch(view.cubin, sim->cubin); !why.empty()) {
+-          mc.refuse = "module variables: " + why;
++          if (r27_vars) r27_vars_module(mc, *sim, view, bytes, n, why);   // (round 27: each variable at the simulator's one, or refused)
++          else mc.refuse = "module variables: " + why;
+           return;
+         }
+       }
+@@ -1516,6 +1525,8 @@ struct Runtime::Impl : CardGate {
+     int pick = pick_card_image(*cands, sm);
+     bool retarget = false;
+     if (pick < 0 && (pick = pick_retarget_image(*cands, sm)) >= 0) retarget = true;   // (plain sm_90 PTX for an sm_80/86/87 card: the target line is rewritten, below)
++    bool wide = false;   // (round 27, patch 0065: any PTX newer than the card, vgpu/host_gpu_r27_jit.hpp)
++    if (pick < 0 && r27_wide && (pick = r27_pick_wide_retarget(*cands, sm)) >= 0) retarget = wide = true;
+     if (pick < 0) return refuse_image("no image of the module runs on the card (sm_" + std::to_string(sm) + "): it holds " + describe_candidates(*cands));
+     const CardCandidate& c = (*cands)[static_cast<size_t>(pick)];
+     if (c.kind == CardCandidate::Ptx) {
+@@ -1530,17 +1541,21 @@ struct Runtime::Impl : CardGate {
+         if (!mc.pc.ok && logging()) std::fprintf(stderr, "host_gpu: the card's PTX is not rewritten (%s): its variables and stores are as before\n", mc.pc.why.c_str());
+         if (const char* dir = std::getenv("VGPU_HOST_GPU_PTX_DUMP"); dir && *dir) dump_ptx(dir, c.bytes, "orig");
+       }
+-      mc.ptx = scan_ptx_for_card(c.bytes, sw.printf_off, retarget, sw.ptx_vars_unreferenced, sw.assert_off, ptxcard_on ? &at_sim : nullptr);
++      mc.ptx = scan_ptx_for_card(c.bytes, sw.printf_off, retarget && !wide, sw.ptx_vars_unreferenced, sw.assert_off, ptxcard_on ? &at_sim : nullptr);
++      if (wide && mc.ptx.refuse.empty())   // (round 27: the forms the card's architecture lacks, by the card's sm)
++        if (std::string why = r27_retarget_refusal(c.bytes, sm); !why.empty()) mc.ptx.refuse = std::move(why), mc.ptx.never = true;
+       mc.own = c.bytes;
+       if (retarget) {
+         mc.retargeted = true;
+         mc.what += " retargeted to sm_" + std::to_string(sm);
+-        mc.own = retarget_ptx_text(c.bytes, sm);
+-        if (mc.own.empty()) return refuse_image("the PTX has no plain `.target sm_90` line to retarget");
++        mc.own = wide ? r27_retarget_text(c.bytes, sm) : retarget_ptx_text(c.bytes, sm);
++        if (mc.own.empty()) return refuse_image(wide ? "the PTX has no `.target sm_` line to retarget" : "the PTX has no plain `.target sm_90` line to retarget");
+         if (!mc.ptx.refuse.empty()) {
+           ++stats.retarget_refused;
+-          return refuse_image(std::string("compute_90 PTX could be retargeted to sm_") + std::to_string(sm) + " but " + mc.ptx.refuse);
++          jit_stats.wide_refused += wide;
++          return refuse_image(std::string("compute_") + std::to_string(c.arch) + (c.suffix ? std::string(1, c.suffix) : std::string()) + " PTX could be retargeted to sm_" + std::to_string(sm) + " but " + mc.ptx.refuse);
+         }
++        jit_stats.wide += wide;
+       }
+       mc.use_own = true;
+       mc.same_as_sim = false;
+@@ -1660,6 +1675,10 @@ struct Runtime::Impl : CardGate {
+       ok = false;
+       v.why_text = mcard.refuse;
+       why = v.why_text.c_str();
++    } else if (const std::string* r27 = r27_kernel_refused(&mcard, fn.name)) {   // (round 27: this kernel of the card's build reads a string the simulator's lacks)
++      ok = false;
++      v.why_text = *r27;
++      why = v.why_text.c_str();
+     } else if (mcard.is_ptx) {   // (turbo mode: the card compiles the PTX itself; what its text holds was scanned when the image was chosen)
+       if (!pscan.refuse.empty() && !pscan.never) {
+         ok = false;
+@@ -2062,7 +2081,7 @@ struct Runtime::Impl : CardGate {
+         }
+       }
+       const auto load_t0 = std::chrono::steady_clock::now();
+-      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999} : api.cuModuleLoadData(&mod, bytes);
++      CUresult load_r = mc.is_ptx && ptxcard_on && mc.pc.ok && !mc.pc.globals.empty() && !rewritten ? CUresult{999} : r27_load(&mod, bytes, mc.is_ptx && mc.use_own);   // (round 27)
+       ks.mod_load_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
+       if (!load_r && rewritten && card_text.table) {   // the table the text reads its addresses from
+         size_t tab_bytes = 0;
+@@ -2212,6 +2231,7 @@ void print_summary(Runtime::Impl* im) {
+                    im->push_rent.bought ? 1 : 0, im->push_rent.spent, im->push_rent.held_bytes / 1048576.0, ull(im->push_rent.kept_early), ull(im->fast_hits));
+     if (turbo) im->r25_summary();   // (round 25)
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
++    if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->libs_summary();   // (round 26 part D)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+@@ -2477,6 +2497,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->push_rent_on = sw("VGPU_HOST_GPU_PUSH_RENT", true);
+         r->impl_->share_keep = sw("VGPU_HOST_GPU_SHARE_KEEP", true);   // (round 25)
+         r->impl_->all_on = policy_on && r26_all_switch(std::getenv("VGPU_HOST_GPU_ALL"), kAllDefault);   // (round 26 part C)
++        r->impl_->jit_init();   // (round 27 part H)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+         r->impl_->fast_on = sw("VGPU_HOST_GPU_FAST_KEEP", true);
+@@ -2834,7 +2855,7 @@ bool Runtime::Impl::card_gemm(MemoryManager& mem, const GemmCall& g) {
+   }
+   // The card's memory behind the operands (as a launch backs it: the window up to the highest address, or range by range under reservations).
+   const uint64_t base = mem.va_base();
+-  if (im.spread_take(lay, base)) {   // (round 26, docs/card-big-r26.md: the window does not fit the card, the product goes to the card that holds its matrix)
++  if (im.spread_take(lay, base, im.vmm && mem.reserved_ranges() != 0)) {   // (round 26, docs/card-big-r26.md: the window does not fit the card, the product goes to the card that holds its matrix)
+     Res* const oa[3] = {ops[0].a, ops[1].a, ops[2].a};
+     Keep* const ok[3] = {ops[0].k, ops[1].k, ops[2].k};
+     const uint64_t of[3] = {ops[0].first, ops[1].first, ops[2].first}, ol[3] = {ops[0].last, ops[1].last, ops[2].last};
+diff --git a/src/runtime/host_gpu_r26_big_members.inc b/src/runtime/host_gpu_r26_big_members.inc
+index 7879e03..a79d1b4 100644
+--- a/src/runtime/host_gpu_r26_big_members.inc
++++ b/src/runtime/host_gpu_r26_big_members.inc
+@@ -53,10 +53,13 @@
+   }
+ 
+   // Whether this product takes the spread path (mu held, the driver up). Starts the spread the first time: the cards, and what card 0 backed before.
+-  bool spread_take(const LayoutCache& lay, uint64_t base) {
++  bool spread_take(const LayoutCache& lay, uint64_t base, bool sparse = false) {
+     spread_configure();
+     if (!spread.on || spread.broken || mode != Mode::Turbo) return false;
+-    const uint64_t live = lay.hi > base ? lay.hi - base : 0;
++    // (round 27, docs/card-eligible-r27.md section 4: under address reservations the card backs each live range alone, so what must fit is their sum, not the
++    // span up to the highest address, which counts the reserved and unmapped space: ggml's pools made a 135M model "32.4 GiB" on a 23 GB card, and the
++    // spread, once on, kept every launch in the simulator. VGPU_HOST_GPU_LIVE_SUM=0: the span, as before.)
++    const uint64_t live = r27_window_live(sparse && r27_live_sum, lay.total, lay.hi, base);
+     // (the one-card path refused when the live window was larger than the card; it also failed to back one that left less than the reserve free)
+     const uint64_t first_total = limits.memory_total > kWindowReserve ? limits.memory_total - kWindowReserve : limits.memory_total;
+     if (!spread_wanted(true, 1, spread.active, spread.always, live, first_total)) return false;

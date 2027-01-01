@@ -1,0 +1,464 @@
+diff --git a/include/vgpu/brlock.hpp b/include/vgpu/brlock.hpp
+index 6565c1e..0629f73 100644
+--- a/include/vgpu/brlock.hpp
++++ b/include/vgpu/brlock.hpp
+@@ -55,6 +55,16 @@ class BigReaderLock {
+   // reader remembered wrong. An allocation is one (a new entry in the table touches no other); a
+   // free is one only if it says so with note_free() before it takes the allocation apart.
+   void lock_quiet() { acquire(false); }
++  // (round 37 part J, patch 0204) Keeps writers out and nothing else: for a holder that changes nothing a reader or an epoch() stands for, and that takes
++  // this lock in no other way meanwhile. False: this thread holds it already.
++  bool lock_alone() {
++    if (written_by_me()) return false;
++    mu_.lock();
++    return true;
++  }
++  // 1: held as by lock_alone. -1: this thread holds the lock already. 0: another has it.
++  int try_alone() { return written_by_me() ? -1 : mu_.try_lock(); }
++  void unlock_alone() { mu_.unlock(); }
+   void unlock() {
+     if (--depth_) return;
+     if (bumped_) {
+diff --git a/include/vgpu/host_gpu_r28_route2.hpp b/include/vgpu/host_gpu_r28_route2.hpp
+index fd9dd64..4e3410a 100644
+--- a/include/vgpu/host_gpu_r28_route2.hpp
++++ b/include/vgpu/host_gpu_r28_route2.hpp
+@@ -792,6 +792,8 @@ class Session {
+     meter_.unit(t, cpu, waits, onetime);
+     return false;
+   }
++  // (round 37 part J, patch 0204, vgpu/host_gpu_r37_lane.hpp) unit() for a launch written down later: the bound is the next unit_every's.
++  void unit_kept(double t, double cpu, double waits, double onetime) { meter_.unit(t, cpu, waits, onetime); }
+   // The trial's bound (at a unit, or at a library call of a program with no launches).
+   bool check(double wall) {
+     if (!applied_ || ended_ || !meter_.has_reference()) return false;
+diff --git a/include/vgpu/host_gpu_r30_launch.hpp b/include/vgpu/host_gpu_r30_launch.hpp
+index df30ec8..4fe0cc6 100644
+--- a/include/vgpu/host_gpu_r30_launch.hpp
++++ b/include/vgpu/host_gpu_r30_launch.hpp
+@@ -44,6 +44,7 @@ class CurrentNote {
+     return r;
+   }
+   static void forget() { slot() = nullptr; }
++  static void* const* note() { return &slot(); }   // (patch 0204: this thread's, to be compared later)
+ 
+  private:
+   static void*& slot() {
+diff --git a/include/vgpu/host_gpu_track.hpp b/include/vgpu/host_gpu_track.hpp
+index 4e93139..4a7bd63 100644
+--- a/include/vgpu/host_gpu_track.hpp
++++ b/include/vgpu/host_gpu_track.hpp
+@@ -185,6 +185,7 @@ class GateLock {
+     if (outer) {
+       depth_ = 0;
+       gen_.fetch_add(1, std::memory_order_acq_rel);   // odd: a section is open
++      if (lane_n.load(std::memory_order_relaxed)) [[unlikely]] lane_fold(lane_ctx);   // (patch 0204, below)
+     } else {
+       ++depth_;
+     }
+@@ -195,6 +196,14 @@ class GateLock {
+     l_.unlock();
+   }
+   uint64_t generation() const { return gen_.load(std::memory_order_acquire); }
++  // Round 37 part J (patch 0204, vgpu/host_gpu_r37_lane.hpp): a launch that changes no residency holds only the writers out, and leaves the generation: equal
++  // before and after, nothing under this lock has changed. What such launches still owe the books (lane_n of them) is written by the next exclusive section.
++  bool lane_lock() { return l_.lock_alone(); }
++  int lane_try() { return l_.try_alone(); }
++  void lane_unlock() { l_.unlock_alone(); }
++  std::atomic<uint32_t> lane_n{0};   // (written under the lock)
++  void (*lane_fold)(void*) = nullptr;
++  void* lane_ctx = nullptr;
+   bool cache_enabled = true;   // false: every access takes the lock (the reference the unit test compares with)
+ 
+  private:
+diff --git a/include/vgpu/runtime/runtime.hpp b/include/vgpu/runtime/runtime.hpp
+index 5c87e66..6738ff8 100644
+--- a/include/vgpu/runtime/runtime.hpp
++++ b/include/vgpu/runtime/runtime.hpp
+@@ -210,6 +210,10 @@ class Device {
+   // Round 36 part U7, patch 0184 (VGPU_HOST_GPU_LAUNCHPATH, vgpu/host_gpu_r36_launchpath.hpp): the card's half of a launch site, and a launch of it.
+   bool learn_site(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, hostgpu::r36lp::CardSite* c);
+   hostgpu::r36lp::Sent launch_site(hostgpu::r36lp::Site& s, void** args);
++  // Round 37 part J, patch 0204 (VGPU_HOST_GPU_LAUNCHLANE, vgpu/host_gpu_r37_lane.hpp): nothing of the device's own bars the lane; its launches' telemetry.
++  // Another number once a module was unloaded or the texture table was asked for to change it (a launch site needs an empty one; read here without the API lock).
++  uint64_t r37lane_epoch() const { return unload_epoch() + (textures_asked_.load(std::memory_order_acquire) << 40); }
++  void r37lane_kernels(uint32_t n) { if (telemetry_) telemetry_->note_kernels_later(static_cast<uint32_t>(physical_), n, hostgpu::r36lp::kTelemetryBatch); }
+   // The checks launch() makes on the configuration before anything runs (grid, block, cluster, shared memory,
+   // registers), throwing Err::LaunchConfig and the like exactly as launch() would. A caller that runs the
+   // launch later (the runtime's asynchronous launches) calls this first, so those refusals stay the launch's own.
+@@ -218,7 +222,10 @@ class Device {
+   // Texture and surface objects live for as long as the device, not the
+   // module: the host creates them, kernels receive them as parameters, and
+   // nothing ties them to the code that reads them.
+-  exec::TextureTable& textures() { return textures_; }
++  exec::TextureTable& textures() {
++    textures_asked_.fetch_add(1, std::memory_order_release);   // (patch 0204)
++    return textures_;
++  }
+   const exec::TextureTable& textures() const { return textures_; }
+ 
+  private:
+@@ -244,6 +251,7 @@ class Device {
+   uint64_t next_module_id_ = 1;
+   uint64_t next_kernel_va_ = kKernelVaBase;   // every kernel ever loaded has its own
+   exec::TextureTable textures_;
++  std::atomic<uint64_t> textures_asked_{0};   // (patch 0204)
+   // A large module is not parsed whole (see load_module): its kernels are
+   // parsed one at a time, the first time each is looked up.
+   struct LazyModule;
+diff --git a/include/vgpu/telemetry.hpp b/include/vgpu/telemetry.hpp
+index 6d82135..37cdbf6 100644
+--- a/include/vgpu/telemetry.hpp
++++ b/include/vgpu/telemetry.hpp
+@@ -168,6 +168,10 @@ class Publisher {
+     if (later_[ordinal].fetch_add(1, std::memory_order_relaxed) + 1 >= batch) flush_kernels(ordinal);
+   }
+   void flush_kernels(uint32_t ordinal);
++  void note_kernels_later(uint32_t ordinal, uint32_t n, uint32_t batch) {   // (patch 0204: `n` at once)
++    if (!shared_ || ordinal >= kMaxDevices) return;
++    if (later_[ordinal].fetch_add(n, std::memory_order_relaxed) + n >= batch) flush_kernels(ordinal);
++  }
+   // `now_ns`, when the caller has just read the steady clock (the one now_ns() in telemetry.cpp reads, in
+   // nanoseconds since its epoch), saves reading it again here.
+   void note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now_ns = -1);
+diff --git a/nvidia/src/cublas_api.cpp b/nvidia/src/cublas_api.cpp
+index caf04fa..21f57bf 100644
+--- a/nvidia/src/cublas_api.cpp
++++ b/nvidia/src/cublas_api.cpp
+@@ -1507,6 +1507,9 @@ VGPU_EXPORT cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta
+                                           int ldc) {
+   if (valid(h))
+     if (const int bad = gemm_bad_arg(ta, tb, m, n, k, lda, ldb, ldc)) return illegal_arg('S', "GEMM ", bad);
++  if (vgpu::hostgpu::r37lane::on() && valid(h) &&   // (patch 0204)
++      r37_lane_product(h, ta, tb, m, n, k, alpha, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb, beta, C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F))
++    return CUBLAS_STATUS_SUCCESS;
+   if (deferred_to_graph(h, [=, a = hold(h, alpha, sizeof(float)),
+                             b = hold(h, beta, sizeof(float))] {
+         cublasSgemm_v2(h, ta, tb, m, n, k, static_cast<const float*>(a.get()), A, lda, B, ldb,
+@@ -2355,6 +2358,7 @@ VGPU_EXPORT cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta,
+       (lda % 4 || ldb % 4 || reinterpret_cast<uintptr_t>(A) % 4 || reinterpret_cast<uintptr_t>(B) % 4 ||
+        tb != CUBLAS_OP_N))
+     return CUBLAS_STATUS_NOT_SUPPORTED;
++  if (r26_types(at, bt, ct, compute) && r37_lane_product(h, ta, tb, m, n, k, alpha, A, at, lda, B, bt, ldb, beta, C, ct, ldc, compute)) return CUBLAS_STATUS_SUCCESS;   // (patch 0204)
+   if (deferred_to_graph(h, [=, al = hold(h, alpha, gemm_scalar_bytes(computeType, Ctype)),
+                             be = hold(h, beta, gemm_scalar_bytes(computeType, Ctype))] {
+         cublasGemmEx(h, ta, tb, m, n, k, al.get(), A, Atype, lda, B, Btype, ldb, be.get(), C,
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+index c6439e0..53920d3 100644
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -4,6 +4,8 @@
+ // compare the two results (VGPU_HOST_GPU_LIBS_VERIFY=1).
+ #include "vgpu/host_gpu_r26_libs.hpp"
+ #include "vgpu/host_gpu_r36_cardstay.hpp"   // (round 36 part C4, patch 0166)
++#include "vgpu/host_gpu_r37_lane.hpp"       // (round 37 part J, patch 0204)
++extern "C" int vgpu_turbo_lane_product_v1(const void* key, const void* A, const void* B, void* C);
+ extern "C" int vgpu_turbo_lib_call_v1(int device, const void* call);
+ extern "C" void vgpu_turbo_lib_done_v1(int device, int code, int path, long long rows, double work, double seconds);
+ 
+@@ -106,6 +108,25 @@ int r26_math(cublasHandle_t h) {
+   return mm;
+ }
+ 
++// (round 37 part J, patch 0204, VGPU_HOST_GPU_LAUNCHLANE) A product whose arguments have passed the routine's checks: queued on the card by the launch lane, when it is
++// open and has sent one with these settings before. False: nothing was done.
++inline bool r37_lane_product(cublasHandle_t h, int ta, int tb, int64_t m, int64_t n, int64_t k, const void* alpha, const void* A, int at, int64_t lda, const void* B, int bt, int64_t ldb,
++                             const void* beta, void* C, int ct, int64_t ldc, int cp) {
++  if (!vgpu::hostgpu::r37lane::on() || t_r26_depth > 0 || !alpha || !beta || !A || !B || !C) return false;
++  const Handle& hh = *reinterpret_cast<Handle*>(h);
++  if (hh.pointer_mode != CUBLAS_POINTER_MODE_HOST || cp == CUBLAS_COMPUTE_16F || cp == CUBLAS_COMPUTE_16F_PEDANTIC || ((m | n | k | lda | ldb | ldc) >> 31)) return false;
++  vgpu::hostgpu::r37lane::ProductKey key;
++  key.ops = vgpu::hostgpu::r37lane::product_ops(ta, tb, r26_math(h));
++  key.compute = cp;
++  key.types[0] = at, key.types[1] = bt, key.types[2] = ct;
++  const int64_t d[6] = {m, n, k, lda, ldb, ldc};
++  for (int i = 0; i < 6; ++i) key.dims[i] = static_cast<int32_t>(d[i]);
++  std::memcpy(&key.alpha, alpha, 4);
++  std::memcpy(&key.beta, beta, 4);
++  key.ws = hh.workspace;
++  return vgpu_turbo_lane_product_v1(&key, A, B, C) != 0;
++}
++
+ // (round 31 part C, patch 0114, vgpu/host_gpu_r31_sametf32.hpp) VGPU_HOST_GPU_LIBS_SAME_TF32 and a reduced-precision f32 product: offered at any size.
+ // (round 33 part C, patch 0123, vgpu/host_gpu_r33_tf32warm.hpp: under VGPU_HOST_GPU_LIBS_TF32_WARM too)
+ bool r31_same_tf32(int at, int bt, int cp, cublasHandle_t h) {
+diff --git a/nvidia/src/driver_api.cpp b/nvidia/src/driver_api.cpp
+index 3ae4bf1..af26a1c 100644
+--- a/nvidia/src/driver_api.cpp
++++ b/nvidia/src/driver_api.cpp
+@@ -70,6 +70,9 @@
+ #include "vgpu/runtime/runtime.hpp"
+ #include "vgpu/topology.hpp"
+ #include "vgpu/host_gpu_r36_cardmem.hpp"   // (round 36 part V7, patch 0185: VGPU_HOST_GPU_CARDMEM)
++#include "vgpu/host_gpu_r37_drvpath.hpp"   // (round 37 part J, patch 0204: VGPU_HOST_GPU_DRVPATH)
++#include "vgpu/exec/launch_env.hpp"
++#include "vgpu/faults.hpp"
+ 
+ namespace {
+ 
+@@ -2956,6 +2959,8 @@ CUresult unpack_extra(const std::vector<vgpu::ptx::ParamDecl>& params, void** ex
+   return CUDA_SUCCESS;
+ }
+ 
++#include "driver_r37_drvpath.inc"   // (round 37 part J, patch 0204)
++
+ CUresult launch_kernel_common(const char* api_name, CUfunction f, unsigned int gridDimX,
+                               unsigned int gridDimY, unsigned int gridDimZ, unsigned int blockDimX,
+                               unsigned int blockDimY, unsigned int blockDimZ,
+@@ -3032,8 +3037,8 @@ CUresult launch_kernel_common(const char* api_name, CUfunction f, unsigned int g
+                               const std::function<void()>*);
+     // The closure below copies the arguments, so it is only built for a stream that is capturing. (A runtime
+     // too old to say is asked the old way, with the closure; one that is not loaded has nothing to record.)
+-    using CapturingFn = bool (*)(void*);
+-    static std::atomic<CapturingFn> capturing_fn{nullptr};
++    using CapturingFn = R37CapturingFn;
++    std::atomic<CapturingFn>& capturing_fn = g_r37dp_capturing;   // (patch 0204: the launch sites ask it too)
+     CapturingFn capturing = capturing_fn.load(std::memory_order_relaxed);
+     if (!capturing) {
+       capturing = reinterpret_cast<CapturingFn>(dlsym(RTLD_DEFAULT, "vgpu_stream_capture_active_v1"));
+@@ -3074,6 +3079,7 @@ CUresult launch_kernel_common(const char* api_name, CUfunction f, unsigned int g
+     const bool profiling = vgpu::profiling::enabled();
+     const uint64_t t0 = profiling ? vgpu::profiling::now_ns() : 0;
+     s.rt->device(rec.device).launch(*rec.fn, cfg, args, rec.syms);
++    if (t_r37dp_learn) r37dp_keep(s, f, rec, cfg, args);   // (patch 0204)
+     if (profiling) {
+       vgpu::profiling::Event ev;
+       ev.kind = vgpu::profiling::EventKind::Kernel;
+@@ -3157,6 +3163,9 @@ VGPU_EXPORT CUresult cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigne
+                                     unsigned int blockDimY, unsigned int blockDimZ,
+                                     unsigned int sharedMemBytes, CUstream hStream,
+                                     void** kernelParams, void** extra) {
++  const R37dpLearn r37dp_learn;   // (round 37 part J, patch 0204, VGPU_HOST_GPU_DRVPATH)
++  if (vgpu::hostgpu::r37dp::on())
++    if (CUresult rc; r37dp_sent("cuLaunchKernel", f, {gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY, blockDimZ, sharedMemBytes}, hStream, kernelParams, extra, &rc)) return rc;
+   if (vgpu::profiling::hooked()) vgpu::profiling::note_symbol(launch_symbol(f));
+   return traced("cuLaunchKernel", cuLaunchKernel_impl, f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
+                 blockDimZ, sharedMemBytes, hStream, kernelParams, extra);
+@@ -3359,6 +3368,7 @@ CUresult get_attribute(ShimState& s, int* pi, int attrib, uintptr_t h, int devic
+ CUresult set_attribute(ShimState& s, int attrib, int value, uintptr_t h, int device) {
+   AttrTarget t;
+   if (!attr_target(s, h, device, &t)) return CUDA_ERROR_INVALID_HANDLE;
++  vgpu::hostgpu::r37dp::attributes_changed();   // (patch 0204: a launch site was kept under the old ones)
+   if (attrib < 0 || attrib > 15) return CUDA_ERROR_INVALID_VALUE;
+   return vgpu_funcattr::set(*t.state, s.rt->device(t.device).profile(), t.fn->static_shared_size, attrib, value,
+                             /*driver=*/true)
+@@ -3444,7 +3454,18 @@ constexpr uint32_t kLaunchAttrClusterDimension = 4;  // CU_LAUNCH_ATTRIBUTE_CLUS
+ }  // namespace
+ 
+ static CUresult cuLaunchKernelEx_impl(const void* config, CUfunction f, void** kernelParams, void** extra);
+-VGPU_EXPORT CUresult cuLaunchKernelEx(const void* config, CUfunction f, void** kernelParams, void** extra) { return traced("cuLaunchKernelEx", cuLaunchKernelEx_impl, config, f, kernelParams, extra); }
++VGPU_EXPORT CUresult cuLaunchKernelEx(const void* config, CUfunction f, void** kernelParams, void** extra) {
++  // (round 37 part J, patch 0204, VGPU_HOST_GPU_DRVPATH: with no attribute the body below acts on, it is cuLaunchKernel; Triton's launcher calls this one)
++  const R37dpLearn r37dp_learn;
++  if (vgpu::hostgpu::r37dp::on() && config) {
++    const auto* c = static_cast<const R37dpLaunchConfig*>(config);
++    const auto* const at = static_cast<const LaunchAttrABI*>(c->attrs);
++    bool plain = at || !c->num_attrs;
++    for (unsigned i = 0; plain && i < c->num_attrs; ++i) plain = vgpu::hostgpu::r37dp::inert_attribute(at[i].id, at[i].value.cooperative);
++    if (CUresult rc; plain && r37dp_sent("cuLaunchKernelEx", f, {c->gx, c->gy, c->gz, c->bx, c->by, c->bz, c->shared_bytes}, c->stream, kernelParams, extra, &rc)) return rc;
++  }
++  return traced("cuLaunchKernelEx", cuLaunchKernelEx_impl, config, f, kernelParams, extra);
++}
+ static CUresult cuLaunchKernelEx_impl(const void* config, CUfunction f, void** kernelParams,
+                                       void** extra) {
+   // CUlaunchConfig: 6x u32 dims, u32 sharedMemBytes, CUstream, attrs*, numAttrs.
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index 49e0747..1de0165 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -57,6 +57,8 @@
+ #include "platform.hpp"
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
++#include "vgpu/host_gpu_r37_lane.hpp"   // (round 37 part J, patch 0204)
++#include "vgpu/host_gpu_track.hpp"
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+ #include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
+ #include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107)
+@@ -1586,7 +1588,7 @@ VGPU_EXPORT void __cudaRegisterManagedVar(void** fatCubinHandle, void** hostVarP
+                  (void*)hostVarPtrAddress, deviceName ? deviceName : "?", size);
+ }
+ 
+-static uint64_t g_r36lp_regs = 0;   // __cudaRegisterFunction calls (a stub registered again names another kernel)
++static std::atomic<uint64_t> g_r36lp_regs{0};   // __cudaRegisterFunction calls (a stub registered again names another kernel)
+ VGPU_EXPORT void __cudaRegisterFunction(void** fatCubinHandle, const char* hostFun, char* deviceFun,
+                                         const char* deviceName, int thread_limit, void* tid,
+                                         void* bid, void* bDim, void* gDim, int* wSize) {
+@@ -1965,15 +1967,20 @@ VGPU_EXPORT cudaError_t __cudaGetKernel(vgpu_cudaKernel_t* kernel, const void* h
+ 
+ extern "C" cudaError_t cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t);
+ 
++// (round 37 part J, patch 0204, VGPU_HOST_GPU_LAUNCHLANE: with the launch lane, before anything else of the call; true: sent, `rc` its result)
++static bool r37lane_quick(const void* func, const dim3& grid, const dim3& block, void** args, size_t shared, cudaStream_t stream, cudaError_t* rc);
++static cudaError_t cudaLaunchKernel_ordinary(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream);
+ VGPU_EXPORT cudaError_t __cudaLaunchKernel(vgpu_cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
+                                           void** args, size_t sharedMem, cudaStream_t stream) {
++  if (cudaError_t rc; r37lane_quick(kernel, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
+   VGPU_NOTE_CALLER();
+-  return cudaLaunchKernel(kernel, gridDim, blockDim, args, sharedMem, stream);
++  return cudaLaunchKernel_ordinary(kernel, gridDim, blockDim, args, sharedMem, stream);
+ }
+ VGPU_EXPORT cudaError_t __cudaLaunchKernel_ptsz(vgpu_cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
+                                                void** args, size_t sharedMem, cudaStream_t stream) {
++  if (cudaError_t rc; r37lane_quick(kernel, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
+   VGPU_NOTE_CALLER();
+-  return cudaLaunchKernel(kernel, gridDim, blockDim, args, sharedMem, stream);
++  return cudaLaunchKernel_ordinary(kernel, gridDim, blockDim, args, sharedMem, stream);
+ }
+ 
+ // Defined with the CUDA Graph machinery below: records this launch instead of
+@@ -2220,6 +2227,7 @@ static void r36td_keep(State& s, const void* func, KernelInfo& ki, const vgpu::p
+ }
+ 
+ // Round 36 part U7 (patch 0184, vgpu/host_gpu_r36_launchpath.hpp, VGPU_HOST_GPU_LAUNCHPATH): the launch sites (API lock held).
++#include "runtime_r37_lane.inc"   // (round 37 part J, patch 0204, VGPU_HOST_GPU_LAUNCHLANE)
+ static vgpu::hostgpu::r36lp::Sites& r36lp_sites() {
+   static auto* n = new vgpu::hostgpu::r36lp::Sites;   // (never destroyed: a launch may come from a static destructor)
+   return *n;
+@@ -2271,6 +2279,7 @@ static bool r36lp_launch(const void* func, const dim3& grid, const dim3& block,
+     if (n->epoch != dev.unload_epoch()) return false;
+     vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLookup);
+     if (dev.launch_site(*n, args) != lp::Sent::Yes) return false;
++    if (vgpu::hostgpu::r37lane::on()) r37lane_open(dev, *n);   // (patch 0204)
+     *rc = cudaSuccess;
+   } catch (const vgpu::Error& e) {
+     *rc = set_error(s, e, "cudaLaunchKernel");
+@@ -2595,14 +2604,21 @@ static cudaError_t cudaLaunchKernel_body(const void* func, dim3 gridDim, dim3 bl
+                             /*cooperative=*/false);
+ }
+ 
+-VGPU_EXPORT cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
+-                                         size_t sharedMem, cudaStream_t stream) {
+-  VGPU_NOTE_CALLER();
++static bool r37lane_quick(const void* func, const dim3& grid, const dim3& block, void** args, size_t shared, cudaStream_t stream, cudaError_t* rc) {
++  return r37lane_launch(func, grid, block, args, shared, stream, rc);
++}
++static cudaError_t cudaLaunchKernel_ordinary(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream) {
+   if (vgpu::hostgpu::r36lp::on())   // (round 36 part U7, patch 0184)
+     if (cudaError_t rc; r36lp_launch(func, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
+   if (vgpu::profiling::hooked()) vgpu::profiling::note_symbol(launch_symbol(func));
+   return traced_call("cudaLaunchKernel", cudaLaunchKernel_body, func, gridDim, blockDim, args, sharedMem, stream);
+ }
++VGPU_EXPORT cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
++                                         size_t sharedMem, cudaStream_t stream) {
++  if (cudaError_t rc; r37lane_quick(func, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;   // (patch 0204)
++  VGPU_NOTE_CALLER();
++  return cudaLaunchKernel_ordinary(func, gridDim, blockDim, args, sharedMem, stream);
++}
+ 
+ // cg::this_grid().sync() is only defined for a kernel launched this way, and
+ // nothing in the PTX distinguishes the two -- the grid barrier is an atomic and
+@@ -8104,6 +8120,7 @@ static void async_wait_event(cudaEvent_t e) {
+     return !r || r->outstanding == 0;
+   });
+ }
++static bool r37lane_async_used() { return g_async_used.load(std::memory_order_relaxed); }   // (patch 0204)
+ static void async_order(cudaStream_t stream) {
+   if (!g_async_used.load(std::memory_order_relaxed) || t_ordered) return;
+   const bool blocking = stream_is_blocking(stream);
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 05c9701..975eb9e 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -118,6 +118,8 @@ extern char** environ;
+ #include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
+ #include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: VGPU_HOST_GPU_CUTGUARD)
++#include "vgpu/host_gpu_r37_drvpath.hpp"   // (round 37 part J, patch 0204: VGPU_HOST_GPU_DRVPATH)
++#include "vgpu/host_gpu_r37_lane.hpp"      // (... VGPU_HOST_GPU_LAUNCHLANE)
+ #include "vgpu/host_gpu_r36_cardregs.hpp"   // (round 36 part P6, patch 0179: VGPU_HOST_GPU_CARDREGS)
+ #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+ namespace vgpu::exec {
+@@ -782,6 +784,7 @@ struct Runtime::Impl : CardGate {
+   bool inflight = false;
+   r36lp::LastName inflight_kernel;   // (round 36 part U7, patch 0184)
+   void settle() {
++    if (mu.lane_n) [[unlikely]] r37lane_fold_at_exit();   // (patch 0204: only the process's end gets here with no lock, which would have written them)
+     if (!inflight) return;
+     inflight = false;
+     api.cuCtxSetCurrent(ctx);
+@@ -1155,6 +1158,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r34_kahead_members.inc"  // (round 34 part Q, patch 0137, docs/kcache-r34.md)
+ #include "host_gpu_r34_copyov_members.inc"  // (round 34 part U, patch 0141, docs/copyoverlap-r34.md)
+ #include "host_gpu_r36_torchdec_members.inc"  // (round 36 part M5, patch 0177, docs/torchdec-r36.md)
++#include "host_gpu_r37_lane_members.inc"   // (round 37 part J, patch 0204, docs/qwen4bypass-r37.md)
+ #include "host_gpu_r36_launchpath_members.inc"   // (round 36 part U7, patch 0184, docs/launchpath-r36.md)
+ #include "host_gpu_r35_settle_members.inc"  // (round 35 part B, patch 0146, docs/qwen4b-r35.md)
+ 
+@@ -2532,13 +2536,17 @@ struct Runtime::Impl : CardGate {
+ };
+ 
+ Runtime::Runtime() : impl_(new Impl) {}
+-Runtime::~Runtime() { delete impl_; }
++Runtime::~Runtime() {
++  if (impl_) impl_->r37lane_gone();   // (patch 0204)
++  delete impl_;
++}
+ 
+ namespace {
+ void print_summary(Runtime::Impl* im) {
+   if (!im || im->start_failed) return;   // (a driver that could not be used already said "mode off")
+   // VGPU_QUIET silences the prose, not a report that was asked for: VGPU_HOST_GPU_VERIFY and VGPU_HOST_GPU_LOG each exist to be read at the end of the run.
+   if (quiet() && !im->verify && !logging()) return;
++  im->r37lane_fold_at_exit();   // (patch 0204)
+   im->r28memtrack_account();   // (round 28 part P: what the lazy chunks read back is in the bytes that came back)
+   const Stats& s = im->stats;
+   const bool turbo = im->mode == Mode::Turbo;
+@@ -2631,6 +2639,12 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28pf_summary();   // (round 28 part AA)
+     if (turbo) im->r29thin_summary();   // (round 29 part C)
+     if (turbo) im->r36lp_summary();
++    if (turbo && r37dp::on()) {   // (round 37 part J, patch 0204)
++      char b[160];
++      r37dp::line(r37dp::g_counts, b, sizeof b);
++      std::fprintf(stderr, "%s\n", b);
++    }
++    if (turbo) im->r37lane_summary();
+     if (turbo) im->r30load_summary();   // (round 30 part E)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
+     if (turbo) im->r36nl_summary(), r36nl::ahead_summary();   // (round 36 part R6, patch 0181)
+@@ -2983,6 +2997,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r28load_drain();   // (round 28 part R: no worker reads a fatbin under the teardown)
+         r33pa::drain();   // (round 33 part B, patch 0122: no worker parses under the teardown)
+         g_summary_impl->copies_running_at_exit = sample_copies_reap(true);   // (no child is left behind, whatever the summary prints)
++        for (Runtime::Impl* im : g_all_impls) im->r37lane_gone();   // (patch 0204: a thread that still launches goes the site's way)
+         for (Runtime::Impl* im : g_all_impls) try { im->settle(); } catch (...) {}   // (a launch no one waited for: its kernel ends before the process does)
+         for (Runtime::Impl* im : g_other_impls) im->settle_start();
+         g_summary_impl->settle_start();
+diff --git a/src/runtime/host_gpu_r36_launchpath_members.inc b/src/runtime/host_gpu_r36_launchpath_members.inc
+index 25bffdf..3d653e4 100644
+--- a/src/runtime/host_gpu_r36_launchpath_members.inc
++++ b/src/runtime/host_gpu_r36_launchpath_members.inc
+@@ -150,6 +150,7 @@
+     ++n.sent;
+     r34lc::stamp(r34lc::kPtPost);
+     r34lc::where(r34lc::kWherePt);
++    if (r37lane::on()) r37lane_card(mem, host, now);   // (patch 0204)
+     return r36lp::Sent::Yes;
+   }
+   // One product on the card's cuBLAS that is as one before it, with the memory as the last ordinary launch left it (every chunk of every allocation the
+@@ -187,6 +188,7 @@
+     ++lks.items;
+     ++lks.card[0];
+     ++r36lp::g_counts.gemm;
++    if (r37lane::on()) r37lane_keep(c);   // (patch 0204)
+     *code = 1;
+     return true;
+   }
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index f9b0cdf..fd66eb1 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -809,7 +809,11 @@ void Device::note_host(int path, int64_t rows, double work, double seconds) {
+ void Device::card_settle() {
+   if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+   hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+-  if (telemetry_) telemetry_->flush_kernels(static_cast<uint32_t>(physical_));   // (patch 0184: nothing waits there without the switch)
++  struct Flush {   // (patch 0184: nothing waits there without the switch; patch 0204: after the wait, whose lock has the launch lane's launches counted)
++    telemetry::Publisher* t;
++    uint32_t d;
++    ~Flush() { if (t) t->flush_kernels(d); }
++  } flush{telemetry_, static_cast<uint32_t>(physical_)};
+   if (hg && hg->turbo()) hg->settle_queue();
+ }
+ 

@@ -1,0 +1,144 @@
+--- a/amd/src/hip_api.cpp
++++ b/amd/src/hip_api.cpp
+@@ -27,6 +27,7 @@
+ #include <map>
+ #include <memory>
+ #include <set>
++#include <shared_mutex>
+ #include <sstream>
+ #include <mutex>
+ #include <string>
+@@ -1115,6 +1116,7 @@
+   if (trace)
+     std::fprintf(stderr, "VirtualGPU HIP: launch %s on device %d, grid %ux%ux%u of %ux%ux%u, %u bytes of LDS\n",
+                  kernel.name.c_str(), ordinal, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared);
++  const amdcard_r30::SimScope sim_scope;   // (patch 0214, VGPU_HOST_GPU_AMD_RESIDENT: until this returns, nothing else goes to the card)
+   // VGPU_HOST_GPU_AMD=1 (patch 0110): the card ran it, and the simulator's memory holds its result.
+   if (amdcard_r30::before(job)) return hipSuccess;
+   vgpu::MemoryManager& mem = d.memory();
+@@ -1379,6 +1381,7 @@
+     }
+     m->object = vgpu::amd::load_code_object(code, "the program's " + gfx + " code");
+     m->device = ordinal;
++    const amdcard_r30::HostOp host_op;   // (patch 0214: no launch lists the module's memory before note_image has named it)
+     place(*m, d.memory());
+     // Its __managed__ variables' pointers, to the memory each already has.
+     for (const State::ManagedVar& v : s.managed_vars)
+@@ -1453,6 +1456,7 @@
+     s.rt->device(d).memory().map_host(reinterpret_cast<uint64_t>(p), p, std::max<size_t>(n, 1));
+ }
+ void unmap_host_everywhere(State& s, void* p) {
++  amdcard_r30::host_gone(reinterpret_cast<uint64_t>(p));   // (patch 0214, VGPU_HOST_GPU_AMD_ADMIT: the card lets go of it first)
+   for (int d = 0; d < s.rt->device_count(); ++d) s.rt->device(d).memory().unmap_host(reinterpret_cast<uint64_t>(p));
+ }
+ // Brings the devices' mappings of registered memory, and g_host_registered,
+@@ -1501,7 +1505,10 @@
+   }
+   const size_t n = size ? size : 1;
+   if (n > (size_t{1} << 47)) return record(s, hipErrorOutOfMemory);   // more than any host has
+-  void* p = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
++  const size_t whole = (n + 4095) / 4096 * 4096;
++  vgpu::runtime::Device& cur = s.rt->device(s.current);
++  void* p = amdcard_r30::host_make(cur.memory(), cur.profile().gcn_arch_full, whole);   // (patch 0214, VGPU_HOST_GPU_AMD_ADMIT: the card's own; else null)
++  if (!p) p = std::aligned_alloc(4096, whole);
+   if (!p) return record(s, hipErrorOutOfMemory);
+   // Zeroed, as ROCm's is: its pinned memory is pages the kernel gives the
+   // driver fresh, and programs (hip-tests' atomics among them) read it
+@@ -1525,7 +1532,7 @@
+   m.erase(it);
+   g_host_flags.erase(reinterpret_cast<uint64_t>(ptr));
+   g_advice.erase(reinterpret_cast<uint64_t>(ptr));
+-  std::free(ptr);
++  if (!amdcard_r30::host_release(ptr)) std::free(ptr);   // (patch 0214)
+   return true;
+ }
+ 
+@@ -1733,9 +1740,11 @@
+                     w);
+   }
+   vgpu::MemoryManager *tm = to.mem, *fm = from.mem;
++  const bool to_dev = to.device, from_dev = from.device;
+   auto work = [=] {
+     const uint64_t start = profile_clock();
+     try {
++      const amdcard_r30::HostOp host_op;   // (patch 0214, VGPU_HOST_GPU_AMD_RESIDENT; card_copy: the row is copied on the card, or false)
+       // (a device-to-device row goes through a buffer; not zeroed first, since all of it is written before it is read)
+       // (a large row between ordinary allocations goes chunk to chunk instead, with no buffer: MemoryManager::copy_to)
+       std::unique_ptr<uint8_t[]> buf;
+@@ -1744,6 +1753,7 @@
+           const uint64_t dva = dst_va + z * dr.slice + y * dr.pitch, sva = src_va + z * sr.slice + y * sr.pitch;
+           const void* source = staged ? static_cast<const void*>(staged->data() + (z * rows + y) * w)
+                                       : reinterpret_cast<const void*>(sva);
++          if (amdcard_r30::card_copy(tm, to_dev, dva, fm, from_dev, from_dev ? sva : reinterpret_cast<uint64_t>(source), w)) continue;
+           if (to_device && from_device) {
+             if (w > 16384 && fm->copy_to(*tm, dva, sva, w)) continue;
+             if (!buf) buf = std::make_unique_for_overwrite<uint8_t[]>(w);
+@@ -1842,10 +1852,12 @@
+   const auto work = [=] {
+         const uint64_t fill_start = profile_clock();
+         try {
++          const amdcard_r30::HostOp host_op;   // (patch 0214)
+           for (uint64_t z = 0; z < r.depth; ++z)
+             for (uint64_t y = 0; y < r.rows; ++y) {
+               const uint64_t at = base + z * r.slice + y * r.pitch;
+               if (on_device) {
++                if (amdcard_r30::card_fill(mem, at, p.data(), static_cast<uint32_t>(p.size()), r.width)) continue;
+                 mem->fill(at, p.data(), static_cast<uint32_t>(p.size()), r.width);
+               } else {
+                 // Host memory the runtime maps is filled where it is.
+@@ -2184,6 +2196,7 @@
+     // The module goes on the device, and the code is told where its
+     // variables are: until that is done, a kernel reaching one reads nothing.
+     m->device = s.current;
++    const amdcard_r30::HostOp host_op;   // (patch 0214)
+     place(*m, d->memory());
+     report_loaded(*m, s.current, image, size);
+     amdcard_r30::note_image(*m, bytes, size);   // (patch 0110: the code object itself, where `image` was an offload bundle)
+@@ -2912,11 +2925,13 @@
+   const ApiCall api("__hipRegisterManagedVar", modules, pointer, init_value, name, size, hip_align);
+   if (!modules || !pointer || !name || !size) return;
+   void* p = nullptr;
++  const amdcard_r30::BeforeMain before_main;   // (patch 0214)
+   if (host_alloc(&p, size, g_managed) != hipSuccess) return;
+   if (init_value) std::memcpy(p, init_value, size);
+   *pointer = p;
+   State& s = state();
+   std::lock_guard<std::mutex> lock(s.mutex);
++  const amdcard_r30::HostOp host_op;   // (patch 0214)
+   auto* fb = reinterpret_cast<FatBinary*>(modules);
+   s.managed_vars.push_back({fb, name, pointer});
+   for (auto& [ordinal, m] : fb->on_device)
+@@ -6662,6 +6677,7 @@
+   }
+   return in_order(stream, [mem, ptr, value, bytes] {
+     try {
++      const amdcard_r30::HostOp host_op;   // (patch 0214)
+       mem->write(reinterpret_cast<uint64_t>(ptr), &value, bytes);
+     } catch (const std::exception& e) {
+       return fail(memory_error_code(e), e.what());
+@@ -8118,6 +8134,7 @@
+     m->object = load_code_object(std::string_view(static_cast<const char*>(bytes), size), "the code object");
+     m->host_image = m->object.image;   // place() gives up the object's own copy
+     vgpu::runtime::Device& d = s.rt->device(ordinal);
++    const amdcard_r30::HostOp host_op;   // (patch 0214: no launch lists the module's memory before note_image has named it)
+     place(*m, d.memory());
+     report_loaded(*m, ordinal, bytes, size);
+     g_loaded.push_back(std::move(m));
+@@ -8290,6 +8307,7 @@
+     }
+   }
+   try {
++    const amdcard_r30::HostOp host_op;   // (patch 0214)
+     if (to && from) {
+       std::vector<uint8_t> buf(n);
+       from->read(src_va, buf.data(), n);
+--- a/amd/src/hip_graph.inc
++++ b/amd/src/hip_graph.inc
+@@ -841,6 +841,7 @@
+         try {
+           if (op->operation == 2 || op->operation == 5) {
+             const uint64_t v = bytes == 8 ? op->value64 : op->value;
++            const amdcard_r30::HostOp host_op;   // (patch 0214)
+             mem->write(at, &v, bytes);
+           } else if (op->operation == 1 || op->operation == 4) {
+             const uint64_t want = bytes == 8 ? op->value64 : op->value;

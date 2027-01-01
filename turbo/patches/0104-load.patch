@@ -1,0 +1,182 @@
+diff --git a/include/vgpu/memory.hpp b/include/vgpu/memory.hpp
+index 00f8525..39c68fc 100644
+--- a/include/vgpu/memory.hpp
++++ b/include/vgpu/memory.hpp
+@@ -210,6 +210,10 @@ class MemoryManager {
+   // Bulk copies (the H2D/D2H/D2D building blocks).
+   void write(uint64_t dst, const void* src, uint64_t len);
+   void read(uint64_t src, void* dst, uint64_t len) const;
++  // Turbo (round 30 part E, patch 0104): whether write(dst, src, len) may be made as several writes of disjoint runs of whole chunks by several threads
++  // at once with the same result: a range wholly inside one ordinary allocation, with nothing listening to writes (result cache, speculation, a fault
++  // armed), no host mapping in reach and no card copy of any allocation (the card gate is asked on the calling thread only).
++  bool write_parallel_ok(uint64_t dst, uint64_t len) const;
+   // A device-to-device copy made chunk to chunk, with no staging buffer: what read(src, tmp, len) followed by
+   // dst_mm.write(dst, tmp, len) leaves in the destination, chunk for chunk (a destination chunk that already holds
+   // the bytes being written as one repeated byte stays unmaterialized, as write() leaves it). Returns true having done
+diff --git a/nvidia/src/runtime_api.cpp b/nvidia/src/runtime_api.cpp
+index e82c717..87f8439 100644
+--- a/nvidia/src/runtime_api.cpp
++++ b/nvidia/src/runtime_api.cpp
+@@ -58,6 +58,7 @@
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
++#include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
+ #include "vgpu/host_gpu_rt.hpp"
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
+ #include "enum_value.hpp"
+@@ -3534,6 +3535,7 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
+     switch (kind) {
+       case cudaMemcpyHostToDevice:
+         if (vgpu::hostgpu::r29thin::write_direct(&dmm, reinterpret_cast<uint64_t>(dst), src, count)) break;   // (round 29 part C: on the card, in its order)
++        if (vgpu::hostgpu::r30load::write(&dmm, reinterpret_cast<uint64_t>(dst), src, count)) break;   // (round 30 part E: a large copy straight to the card, or by several threads)
+         dmm.write(reinterpret_cast<uint64_t>(dst), src, count);
+         break;
+       case cudaMemcpyDeviceToHost:
+diff --git a/nvidia/tests/e2e/host_gpu_lazy.cu b/nvidia/tests/e2e/host_gpu_lazy.cu
+index cc4d891..900223f 100644
+--- a/nvidia/tests/e2e/host_gpu_lazy.cu
++++ b/nvidia/tests/e2e/host_gpu_lazy.cu
+@@ -202,6 +202,35 @@ static int thin_program() {
+   return 0;
+ }
+ 
++// Round 30 part E (run_host_gpu_stub.sh step 104): a weight load. Two buffers (8 MiB + 777 bytes, 6 MiB) are written from the host by one large copy each,
++// the first from byte 333 to 17 bytes before its end (pieces of its first and last chunks are not written: they stay zero), then read back at once (`wloadread`:
++// before any launch), or after two launches of `scramble` over the second buffer. Prints a hash of each buffer.
++static int wload_program(bool read_first) {
++  const size_t na = (8u << 20) + 777, nb = 6u << 20;
++  std::vector<unsigned char> ha(na), hb(nb);
++  uint32_t x = 12345;
++  for (auto& c : ha) c = static_cast<unsigned char>((x = x * 1664525u + 1013904223u) >> 24);
++  for (auto& c : hb) c = static_cast<unsigned char>((x = x * 1664525u + 1013904223u) >> 24);
++  void *a = nullptr, *b = nullptr;
++  cudaMalloc(&a, na);
++  cudaMalloc(&b, nb);
++  cudaMemcpy(static_cast<unsigned char*>(a) + 333, ha.data() + 333, na - 333 - 17, cudaMemcpyHostToDevice);
++  cudaMemcpy(b, hb.data(), nb, cudaMemcpyHostToDevice);
++  if (!read_first)
++    for (int launch = 0; launch < 2; ++launch) scramble<<<int(nb / 4 / 256), 256>>>(static_cast<uint32_t*>(b), int(nb / 4), 64);
++  cudaDeviceSynchronize();
++  std::vector<unsigned char> ba(na), bb(nb);
++  cudaMemcpy(ba.data(), a, na, cudaMemcpyDeviceToHost);
++  cudaMemcpy(bb.data(), b, nb, cudaMemcpyDeviceToHost);
++  uint64_t h1 = 0xcbf29ce484222325ull, h2 = h1;
++  for (unsigned char c : ba) h1 = (h1 ^ c) * 0x100000001b3ull;
++  for (unsigned char c : bb) h2 = (h2 ^ c) * 0x100000001b3ull;
++  std::printf("wload %016llx %016llx\n", static_cast<unsigned long long>(h1), static_cast<unsigned long long>(h2));
++  cudaFree(a);
++  cudaFree(b);
++  return 0;
++}
++
+ static int zerogrid_program() {
+   const int n = 1 << 20;
+   void* d = nullptr;
+@@ -300,6 +329,7 @@ int main(int argc, char** argv) {
+   if (!std::strcmp(mode, "manyfew")) return many_program(150);
+   if (!std::strcmp(mode, "zerogrid")) return zerogrid_program();
+   if (!std::strcmp(mode, "thin")) return thin_program();
++  if (!std::strcmp(mode, "wload") || !std::strcmp(mode, "wloadread")) return wload_program(!std::strcmp(mode, "wloadread"));
+   if (!std::strcmp(mode, "streak") || !std::strcmp(mode, "streakread")) return streak_program(!std::strcmp(mode, "streakread"));
+   const bool small = !std::strcmp(mode, "small"), mufu = !std::strcmp(mode, "mufu");
+   const bool div = !std::strcmp(mode, "div"), rcp = !std::strcmp(mode, "rcp"), divexp_mode = !std::strcmp(mode, "divexp");
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 4158447..b42dac4 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1558,5 +1558,31 @@ if [[ -x "$work/vars80" && -x "$work/fit75p" ]]; then
+   [[ "$(laline la_sass offered)" == 0 && "$(laline la_sass no_ptx)" -ge 1 && "$(ldl la_sass ahead)" == 0 ]] || { echo "FAIL: step 101b: a SASS-only fatbin was offered: $(grep '^host_gpu_load' "$work/la_sass.err" | tr '\n' ' ')"; fails=1; }
+   diff -q "$work/la_sass_off.out" "$work/la_sass.out" > /dev/null || { echo "FAIL: step 101b: VGPU_HOST_GPU_LOADALL changes the output of vars80"; fails=1; }
+ fi
++# 104. (round 30 part E, patch 0104, docs/load-r30.md) a weight load (`wload`: two large host-to-device copies, one that leaves pieces of its first and last
++#      chunks unwritten), against the stand-in that keeps memory and computes nothing, every kernel on the card. With VGPU_HOST_GPU_WLOAD=1 both copies go
++#      straight to the card (host_gpu_wload: direct=2, the pieces at the ends into the simulator's memory) and the program prints what it prints without the
++#      switch, whether it reads the buffers back before any launch (`wloadread`: the gate pulls the card's chunks) or after two. With =par and no card copy yet,
++#      the 8 MiB copy is written by two threads (the 6 MiB one is under two 4 MiB slices and stays whole); the same output. No summary line without the switch.
++wl=("${pt[@]}" VGPU_MEMO=0 VGPU_HOST_GPU_ROUTE_DIR=off)
++wl_line() { grep -m1 '^host_gpu_wload:' "$work/$1.err"; }
++for m in wload wloadread; do
++  run "wl_ref_$m" $m "${wl[@]}" || { echo "FAIL: step 104, $m without the switch failed"; tail -5 "$work/wl_ref_$m.err"; fails=1; }
++  run "wl_on_$m" $m "${wl[@]}" VGPU_HOST_GPU_WLOAD=1 || { echo "FAIL: step 104, $m with VGPU_HOST_GPU_WLOAD=1 failed"; tail -5 "$work/wl_on_$m.err"; fails=1; }
++  grep -q '^wload [0-9a-f]\{16\} [0-9a-f]\{16\}$' "$work/wl_ref_$m.out" || { echo "FAIL: step 104: $m printed $(cat "$work/wl_ref_$m.out")"; fails=1; }
++  diff -q "$work/wl_ref_$m.out" "$work/wl_on_$m.out" > /dev/null || { echo "FAIL: step 104: VGPU_HOST_GPU_WLOAD=1 changes the output of $m: $(cat "$work/wl_ref_$m.out") / $(cat "$work/wl_on_$m.out")"; fails=1; }
++  wl_line "wl_on_$m" | grep -Eq '^host_gpu_wload: direct_on=1 par_on=1 threads=[0-9]+ direct=2 direct_mib=13\.9 edge_mib=0\.1 .* failed=0 ' || { echo "FAIL: step 104: $m: the copies did not go to the card: $(wl_line "wl_on_$m")"; fails=1; }
++  ! grep -q '^host_gpu_wload:' "$work/wl_ref_$m.err" || { echo "FAIL: step 104: a host_gpu_wload line without the switch"; fails=1; }
++done
++run wl_par wload VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_MEMO=0 VGPU_HOST_GPU_ROUTE_DIR=off VGPU_HOST_GPU_WLOAD=par || { echo "FAIL: step 104, wload with =par failed"; tail -5 "$work/wl_par.err"; fails=1; }
++run wl_parref wload VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_MEMO=0 VGPU_HOST_GPU_ROUTE_DIR=off || { echo "FAIL: step 104, wload (the =par reference) failed"; tail -5 "$work/wl_parref.err"; fails=1; }
++diff -q "$work/wl_parref.out" "$work/wl_par.out" > /dev/null || { echo "FAIL: step 104: =par changes the output of wload: $(cat "$work/wl_parref.out") / $(cat "$work/wl_par.out")"; fails=1; }
++wl_line wl_par | grep -Eq '^host_gpu_wload: direct_on=0 par_on=1 .* direct=0 .* par=1 par_mib=8\.0 ' || { echo "FAIL: step 104: =par did not split the copies: $(wl_line wl_par)"; fails=1; }
++# 104b. (round 30 fold, docs/fold-r30.md) VGPU_HOST_GPU_WLOAD unset under the 0090 defaults (VGPU_HOST_GPU_DEFAULTS=1) with VGPU_HOST_GPU_ALL=1: on
++#       (kR29DefaultWith), both copies to the card, the same output; VGPU_HOST_GPU_WLOAD=0 there: no summary line.
++run wl_dflt wload "${wl[@]}" VGPU_HOST_GPU_DEFAULTS=1 || { echo "FAIL: step 104b, wload under the defaults failed"; tail -5 "$work/wl_dflt.err"; fails=1; }
++diff -q "$work/wl_ref_wload.out" "$work/wl_dflt.out" > /dev/null || { echo "FAIL: step 104b: the defaults change the output of wload: $(cat "$work/wl_dflt.out")"; fails=1; }
++wl_line wl_dflt | grep -Eq '^host_gpu_wload: direct_on=1 par_on=1 threads=[0-9]+ direct=2 ' || { echo "FAIL: step 104b: WLOAD not on with ALL under the defaults: $(wl_line wl_dflt)"; fails=1; }
++run wl_dflt0 wload "${wl[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_WLOAD=0 || { echo "FAIL: step 104b, wload with WLOAD=0 failed"; tail -5 "$work/wl_dflt0.err"; fails=1; }
++! grep -q '^host_gpu_wload:' "$work/wl_dflt0.err" || { echo "FAIL: step 104b: a host_gpu_wload line with VGPU_HOST_GPU_WLOAD=0"; fails=1; }
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/core/memory.cpp b/src/core/memory.cpp
+index cd0ef7d..10569bd 100644
+--- a/src/core/memory.cpp
++++ b/src/core/memory.cpp
+@@ -1346,6 +1346,14 @@ void MemoryManager::write(uint64_t dst, const void* src, uint64_t len) {
+   }
+ }
+ 
++bool MemoryManager::write_parallel_ok(uint64_t dst, uint64_t len) const {
++  if (!len || spec_ || memo_sink_ || card_resident_.load(std::memory_order_relaxed) > 0) return false;
++  if (host_maps_ && (host_maps_->may_contain(dst) || host_maps_->may_contain(dst + len - 1))) return false;
++  if (mapped_run(dst, len) || !batch_faults_clear(true)) return false;
++  uint64_t base = 0;
++  return find_ordinary(dst, len, &base) != nullptr;
++}
++
+ bool MemoryManager::host_pieces(uint64_t addr, uint64_t len, std::vector<HostPiece>* pieces,
+                                 bool for_write) const {
+   if (!host_maps_ || !host_maps_->may_contain(addr)) return false;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index a7b4e30..fe411b9 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -57,6 +57,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r28_prefill2.hpp"   // (round 28 part AE, patch 0084)
+ #include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
++#include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
+ #include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
+ #include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
+ #include "vgpu/host_gpu_r30_launch.hpp"   // (round 30 part A, patch 0100)
+@@ -1012,6 +1013,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
+ #include "host_gpu_r29_thin_members.inc"  // (round 29 part C, patch 0093, docs/thin-r29.md)
++#include "host_gpu_r30_load_members.inc"  // (round 30 part E, patch 0104, docs/load-r30.md)
+ #include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
+ #include "host_gpu_r29_verify_members.inc"  // (round 29 part B, patch 0092, docs/qwen4prefill-r29.md)
+ #include "host_gpu_r29_prefill4_members.inc"  // (round 29 part B, patch 0092)
+@@ -2319,6 +2321,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28torchk_summary();   // (round 28 part X)
+     if (turbo) im->r28pf_summary();   // (round 28 part AA)
+     if (turbo) im->r29thin_summary();   // (round 29 part C)
++    if (turbo) im->r30load_summary();   // (round 30 part E)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
+     if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
+     if (turbo) im->r29v_summary();   // (round 29 part B)
+@@ -2600,6 +2603,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
+         r->impl_->r28cold_init();   // (round 28 part S)
+         r->impl_->r28pf_init();   // (round 28 part AA: VGPU_HOST_GPU_PREFILL120)
+         r->impl_->r29thin_init();   // (round 29 part C: VGPU_HOST_GPU_THIN)
++        r->impl_->r30load_init();   // (round 30 part E: VGPU_HOST_GPU_WLOAD)
+         r->impl_->r28pf2_init();   // (round 28 part AE: VGPU_HOST_GPU_GRAPHSHAPE, VGPU_HOST_GPU_PARSE1)
+         r->impl_->home_fast = sw("VGPU_HOST_GPU_HOME_FAST", true);     // (patch 0064)
+         r->impl_->pull_release = sw("VGPU_HOST_GPU_PULL_RELEASE", true);
+@@ -4158,6 +4162,7 @@ bool Runtime::sample_decide(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
+ #include "host_gpu_r26_graph.inc"   // (round 26, docs/card-graph-r26.md: CUDA graphs built on the card)
+ #include "host_gpu_r28_prefill.inc"   // (round 28 part AA, patch 0083: a device-to-host copy answered by the card)
+ #include "host_gpu_r29_thin.inc"   // (round 29 part C, patch 0093: copies into memory the card holds, on the card)
++#include "host_gpu_r30_load.inc"   // (round 30 part E, patch 0104: a weight load straight to the card, read by several threads)
+ 
+ }  // namespace vgpu::hostgpu
+ 

@@ -1,0 +1,153 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 9414b42..999e78c 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -111,6 +111,8 @@
+ #  67. the router (round 27 part J): VGPU_HOST_GPU_ROUTE=card / cpu / the default / VGPU_HOST_GPU_ALL set; the output unchanged.
+ #  69. the card-local sm_90 forms (round 28 part M): with VGPU_HOST_GPU_BIGCARD=1 the sm_90 ELECT kernel of step 47, whose image the card runs as the simulator's own,
+ #      is admitted and reaches the card; without the switch it stays class never; the output unchanged.
++#  86. (round 28 part AD) under VGPU_HOST_GPU_ALL=1 the MXFP4 decode kernel is kept in the simulator by round 18's order switch and the census names
++#      it (host_gpu_ergocard: order_fp4); with VGPU_HOST_GPU_ERGOCARD=1 every launch goes to the card; without ALL the switch is not engaged.
+ #  75. the cold start (round 28 part S): with VGPU_HOST_GPU_COLD=1 a PTX module is given to the driver a kernel at a time, on a worker; a launch whose
+ #      kernel is not compiled yet stays in the simulator without waiting (VGPU_HOST_GPU_COLD_WAIT=0) or waits for that one kernel (=1); a kernel's text
+ #      the driver refuses is tried again as the whole module; without the switch the module is loaded whole, as before; the output unchanged.
+@@ -1401,5 +1403,29 @@ run pf_on_fail streakread "${pf[@]}" STUB_DTOH_FAIL_AFTER=0 VGPU_HOST_GPU_PREFIL
+ [[ $pf_rc_on == "$pf_rc_ref" ]] || { echo "FAIL: step 83: a card that answers no read ended the program with $pf_rc_ref without the switch and $pf_rc_on with it"; fails=1; }
+ diff -q "$work/pf_ref_fail.out" "$work/pf_on_fail.out" > /dev/null || { echo "FAIL: step 83: the failed-read runs print different lines"; fails=1; }
+ grep -q "reading the card's memory back failed" "$work/pf_on_fail.err" || { echo "FAIL: step 83: the failed read is not reported as the gate's pull reports it: $(tail -2 "$work/pf_on_fail.err")"; fails=1; }
++# 86. (round 28 part AD, patch 0086, docs/ergocard-r28.md) host_gpu_r28_ergocard.cu (sm_120a: scale, mxfp4_gemv, bump, four times) on a simulated RTX PRO 6000
++#     and a stand-in sm_120 card that keeps memory and computes nothing, with card-first admission (the wrapper's size policy and VGPU_HOST_GPU_ALL=1, as
++#     step 65). Without the switch the four mxfp4_gemv launches stay in the simulator, kept by round 18's order switch (VGPU_HOST_GPU_FP4_ORDER=host,
++#     the default), which no refusal counter saw before: the census line says order_fp4=4 and names the kernel. With VGPU_HOST_GPU_ERGOCARD=1 all
++#     twelve launches reach the card (fp4_to_card=4). With the switch and no ALL it is not engaged (engaged=0, nothing changes). Needs nvcc 12.8+.
++ec_yaml="$root/nvidia/profiles/rtx-pro-6000-server.yaml"
++if (( nvv >= 128 )) && [[ -f "$ec_yaml" ]]; then
++  "$nvcc_bin" -std=c++17 -cudart shared -w -Wno-deprecated-gpu-targets -gencode arch=compute_120a,code=sm_120a "$root/nvidia/tests/e2e/host_gpu_r28_ergocard.cu" -o "$work/ergocard" ||
++    { echo "FAIL: host_gpu_r28_ergocard.cu does not compile for sm_120a"; fails=1; }
++  ec=(VGPU_GPU=nvidia/rtx-pro-6000-server STUB_SM=120 STUB_MP=188 VGPU_HOST_GPU=turbo "${pol[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1)
++  ec_line() { grep -m1 '^host_gpu_ergocard:' "$work/$1.err"; }
++  PROG=ergocard run ec_off x "${ec[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: the ergocard run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/ec_off.err"; fails=1; }
++  PROG=ergocard run ec_on x "${ec[@]}" VGPU_HOST_GPU_ALL=1 VGPU_HOST_GPU_ERGOCARD=1 || { echo "FAIL: the ergocard run with VGPU_HOST_GPU_ERGOCARD=1 failed"; tail -5 "$work/ec_on.err"; fails=1; }
++  PROG=ergocard run ec_noall x "${ec[@]}" VGPU_HOST_GPU_ERGOCARD=1 || { echo "FAIL: the ergocard run with VGPU_HOST_GPU_ERGOCARD=1 and no ALL failed"; tail -5 "$work/ec_noall.err"; fails=1; }
++  grep -q '^host_gpu: 8 launches ran on the card, 4 in the simulator ' "$work/ec_off.err" || { echo "FAIL: ergocard off: $(grep -m1 'launches ran' "$work/ec_off.err")"; fails=1; }
++  ec_line ec_off | grep -Eq '^host_gpu_ergocard: on=0 engaged=0 sim=4 route=0 fast_keep=0 order_fp4=4 .* other=0 fp4_to_card=0 .*kernels: _Z10mxfp4_gemv[^ ]*:order_fp4=4' ||
++    { echo "FAIL: ergocard off, the census: $(ec_line ec_off)"; fails=1; }
++  grep -q '^host_gpu: 12 launches ran on the card, 0 in the simulator ' "$work/ec_on.err" || { echo "FAIL: ergocard on: $(grep -m1 'launches ran' "$work/ec_on.err"); $(ec_line ec_on)"; fails=1; }
++  ec_line ec_on | grep -Eq '^host_gpu_ergocard: on=1 engaged=1 sim=0 .* fp4_to_card=4 ' || { echo "FAIL: ergocard on, the census: $(ec_line ec_on)"; fails=1; }
++  ec_line ec_noall | grep -Eq '^host_gpu_ergocard: on=1 engaged=0 .* fp4_to_card=0 ' || { echo "FAIL: ergocard without ALL engaged: $(ec_line ec_noall)"; fails=1; }
++  diff -q "$work/ec_off.out" "$work/ec_on.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_ERGOCARD changes the output against the stand-in: $(cat "$work/ec_off.out") / $(cat "$work/ec_on.out")"; fails=1; }
++else
++  echo "(step 86 skipped: nvcc $nvv has no sm_120a, or no profile rtx-pro-6000-server)"
++fi
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index ee52bad..d119c22 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -56,6 +56,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_torchk.hpp"   // (round 28 part X)
+ #include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+ #include "vgpu/host_gpu_r28_prefill2.hpp"   // (round 28 part AE, patch 0084)
++#include "vgpu/host_gpu_r28_ergocard.hpp"   // (round 28 part AD, patch 0086)
+ #include "vgpu/host_gpu_r26_graph.hpp"   // (round 26, patch 0062)
+ #include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074: the card's PTX text prepared ahead of the first forward)
+ #include "vgpu/host_gpu_r26_big.hpp"   // (round 26, part big)
+@@ -997,6 +998,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_torchk_members.inc"  // (round 28 part X, patch 0080, docs/torchk-r28.md)
+ #include "host_gpu_r28_prefill_members.inc"  // (round 28 part AA, patch 0083, docs/prefill120-r28.md)
+ #include "host_gpu_r28_prefill2_members.inc"  // (round 28 part AE, patch 0084, docs/prefill2-r28.md)
++#include "host_gpu_r28_ergocard_members.inc"  // (round 28 part AD, patch 0086, docs/ergocard-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2298,6 +2300,7 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r28torchk_summary();   // (round 28 part X)
+     if (turbo) im->r28pf_summary();   // (round 28 part AA)
+     if (turbo) im->r28pf2_summary();   // (round 28 part AE)
++    if (turbo) im->r28ergocard_summary();   // (round 28 part AD)
+     if (turbo) im->spread_summary();   // (round 26, part big)
+     if (turbo)   // (round 23: the card's one-time costs on the launching thread)
+       std::fprintf(stderr, "host_gpu_start: started=%d wait_s=%.6f thread_s=%.6f gemm_load_s=%.6f mod_load_s=%.6f verdicts=%llu verdict_s=%.6f img_modules=%llu img_list_s=%.6f img_read_s=%.6f img_mib=%.1f\n",
+@@ -3149,6 +3152,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   if (im.r26_keep_in_sim()) return false;   // (round 26: a graph verify's replay runs in the simulator)
+   std::lock_guard<GateLock> g(im.mu);   // one offloaded launch at a time: the card path shares the reserved window
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
++  Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
+   if (im.r27_launch(fn, cfg, args)) return false;   // (round 27 part J: the router's policy for this unit; true: the CPU side)
+   // (round 28 part U: a known kernel of a program whose launches all go to the card; the fold: not a launch 0076 gives a copy of its input)
+   if (!im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) return true;
+@@ -3162,13 +3166,13 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+     const auto key = std::make_pair(im.module_key(fn), fn.name);
+     auto it = im.ptxk_known.find(key);
+     if (it == im.ptxk_known.end()) it = im.ptxk_known.emplace(key, exec::ptx_host_kernel_known(fn)).first;
+-    if (it->second) {
++    if (im.r28ergocard_keep_ptxk(it->second)) {   // (round 28 part AD: not under VGPU_HOST_GPU_ERGOCARD with ALL)
+       ++im.order_kept_ptxk;
+       ++im.stats.simulated;
+       return false;
+     }
+   }
+-  if (im.fp4_order_host && fn.sass && args.size() == 6 && im.fp4_kernel_is_candidate(fn)) {
++  if (im.r28ergocard_keep_fp4(fn, args.size())) {   // (round 28 part AD: not under VGPU_HOST_GPU_ERGOCARD with ALL)
+     ++im.order_kept_fp4;
+     ++im.stats.simulated;
+     return false;
+diff --git a/src/runtime/host_gpu_cardops.inc b/src/runtime/host_gpu_cardops.inc
+index 94289b8..79c0132 100644
+--- a/src/runtime/host_gpu_cardops.inc
++++ b/src/runtime/host_gpu_cardops.inc
+@@ -90,7 +90,8 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+   if (im.start_failed) return refuse("the driver did not start");
+   if (const char* blocker = mem.card_blocker(im.vmm)) return refuse(blocker);
+   const LayoutCache& lay = im.synced_layout(mem, im.vmm);
+-  if (mem.card_resident_count().load(std::memory_order_relaxed) > 0) {   // (as a product of patch 0029: what a launch of the program's left under the gate)
++  const bool r28held = im.r28ergocard_ops_held();   // (round 28 part AD: under VGPU_HOST_GPU_ERGOCARD with ALL the memory stays where it is)
++  if (!r28held && mem.card_resident_count().load(std::memory_order_relaxed) > 0) {   // (as a product of patch 0029: what a launch of the program's left under the gate)
+     im.settle();
+     im.reset_for_simulator();
+   }
+@@ -114,7 +115,7 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+   // (counted after every operand is settled; a chunk two operands share is counted twice, which errs to the host)
+   for (int i = 0; i < job.nin; ++i)
+     for (uint64_t c = ops[i].first; c <= ops[i].last; ++c) {
+-      if (ops[i].k->state[c] == Keep::kKept) continue;
++      if (!im.r28ergocard_op_pushes_chunk(r28held, *ops[i].a, c, ops[i].k->state[c] == Keep::kKept, false)) continue;
+       (ops[i].k->state[c] == Keep::kNever ? push_first : push_again) += chunk_len(*ops[i].a, c);
+     }
+   uint64_t other = job.down_bytes;
+@@ -124,8 +125,9 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+   // Round 18 (patch 0036): the measured rule, but for attention under patch 0026's threshold, whose host path (the exact one) is not timed: that keeps 0034's rate.
+   static const RatePath kOpPath[3] = {RatePath::Sdpa, RatePath::Sums, RatePath::Fp4};
+   const bool measured = im.ops_rates && !(job.host_per_s > 0);
+-  if (measured ? im.rates.choose(kOpPath[job.kind], job.rows, job.work, push_again + other, push_first) != RatePick::Card
+-               : !op_pays(job.work, push_again, push_first, other, costs)) {
++  if ((measured ? im.rates.choose(kOpPath[job.kind], job.rows, job.work, push_again + other, push_first) != RatePick::Card
++                : !op_pays(job.work, push_again, push_first, other, costs)) &&
++      im.r28ergocard_rule_keeps(im.r28ergocard_ks.ops_rule_skipped)) {   // (round 28 part AD: either rule, not under VGPU_HOST_GPU_ERGOCARD with ALL)
+     ++im.os.cost[job.kind];
+     if (logging())
+       std::fprintf(stderr, "host_gpu: %s stays on the host: %.2f MiB to push again, %.2f MiB for the first time, %.2f MiB of its own\n", job.what, push_again / 1048576.0, push_first / 1048576.0,
+@@ -175,7 +177,7 @@ bool Runtime::Impl::ops_run(MemoryManager& mem, CardJob& job) {
+     Operand& o = ops[i];
+     need.clear();
+     for (uint64_t c = o.first; c <= o.last; ++c)
+-      if (o.k->state[c] != Keep::kKept) need.push_back(c);
++      if (im.r28ergocard_op_pushes_chunk(r28held, *o.a, c, o.k->state[c] == Keep::kKept, true)) need.push_back(c);
+     for (const auto& [first, count] : chunk_runs(need)) {
+       im.ptr_buf.resize(count);
+       const int kind = mem.card_chunk_ptrs(o.a->base, first, count, im.ptr_buf.data());
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+index e0e5d1d..66e33b4 100644
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -491,7 +491,8 @@
+     const bool r28_norule = libs.force || libs.verify || r28torchk_no_rule(mem);
+     const int r28_fix = r28_norule ? -1 : r28route2_lib_pick(c);
+     const bool r28_host = r28_fix == 0 || (r28_fix < 0 && !r28_norule &&
+-                                           lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card);
++                                           lib_choose(lib_rates, static_cast<RatePath>(c.path), c.rows, c.work, push_again, push_first, lib_has_fp8(c) ? libs.host_ceiling_fp8 : libs.host_ceiling) != RatePick::Card &&
++                                           r28ergocard_rule_keeps(r28ergocard_ks.libs_rule_skipped));   // (round 28 part AD: not under VGPU_HOST_GPU_ERGOCARD with ALL)
+     if (r28_fix < 0 && !r28_norule && (start_ready || start_failed)) r28route2_lib_note(c, r28_host);   // (a call while the driver starts is not the rule's: it counts for nothing)
+     if (r28_host) {
+       ++lks.cost[kind];

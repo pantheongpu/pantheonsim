@@ -1,0 +1,84 @@
+diff --git a/amd/src/hip_api.cpp b/amd/src/hip_api.cpp
+index a697b05e119682a29b17421d11ada5e9a199a7f8..aeace524b96538cb2c52a9cc2badae48cbb60732 100644
+--- a/amd/src/hip_api.cpp
++++ b/amd/src/hip_api.cpp
+@@ -1965,6 +1965,7 @@ hipError_t hipDeviceReset(void) {
+   s.functions.clear();
+   s.modules.clear();
+   s.hostcalls.clear();   // their memory is about to go with everything else
++  const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+   for (int i = 0; i < s.rt->device_count(); ++i) s.rt->device(i).reset();
+   return record(s, hipSuccess);
+ }
+@@ -1983,6 +1984,7 @@ hipError_t hipMalloc(void** ptr, size_t size) {
+   }
+   const uint64_t start = profile_clock();
+   try {
++    const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+     *ptr = reinterpret_cast<void*>(d->memory().alloc(size));
+   } catch (const std::exception& e) {
+     return record(s, fail(hipErrorOutOfMemory, e.what()));
+@@ -2003,6 +2005,7 @@ hipError_t free_now(void* ptr) {
+   // Another process's pool memory, imported: this process's mapping goes.
+   if (const auto im = g_pool_imports.find(ptr); im != g_pool_imports.end()) {
+     try {
++      const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+       s.rt->device(im->second).memory().abandon(reinterpret_cast<uint64_t>(ptr));
+     } catch (const std::exception& e) {
+       return fail(hipErrorInvalidValue, e.what());
+@@ -2025,6 +2028,7 @@ hipError_t free_now(void* ptr) {
+   // What was never allocated, or was freed already, is the wrong value, as
+   // ROCm's HIP has it.
+   try {
++    const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+     s.rt->device(owner).memory().free(reinterpret_cast<uint64_t>(ptr));
+   } catch (const std::exception& e) {
+     return (fail(hipErrorInvalidValue, e.what()));
+@@ -2253,6 +2257,7 @@ hipError_t hipModuleLoadData(hipModule_t* module, const void* image) {
+         for (Module* done : group->members) {
+           if (done->globals) {
+             try {
++              const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+               d->memory().free(done->globals);
+             } catch (const std::exception&) {
+             }
+@@ -2308,6 +2313,7 @@ hipError_t hipModuleUnload(hipModule_t module) {
+     if (doomed->globals) {
+       if (vgpu::runtime::Device* d = device(s)) {
+         try {
++          const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+           d->memory().free(doomed->globals);
+         } catch (const std::exception&) {
+         }
+@@ -2968,6 +2974,7 @@ void __hipUnregisterFatBinary(void** modules) {
+                           s.functions.end());
+         if (m->globals && s.rt && ordinal < s.rt->device_count()) {
+           try {
++            const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+             s.rt->device(ordinal).memory().free(m->globals);
+           } catch (const std::exception&) {
+           }
+@@ -4395,6 +4402,7 @@ void release_kept(State& s, Pool* pool, uint64_t keep) {
+       continue;
+     }
+     try {
++      const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+       s.rt->device(pool->device).memory().free(k.va);
+     } catch (const std::exception&) {
+     }
+@@ -4446,6 +4454,7 @@ hipError_t pool_alloc(State& s, Pool* pool, void** ptr, size_t size, hipStream_t
+   if (pool->max_size && std::max(pool->reserved_high, pool->reserved()) + size > pool->max_size)
+     return fail(hipErrorOutOfMemory, "the pool is at its maximum size");
+   try {
++    const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+     *ptr = reinterpret_cast<void*>(s.rt->device(pool->device).memory().alloc(size));
+   } catch (const std::exception& e) {
+     return fail(hipErrorOutOfMemory, e.what());
+@@ -8153,6 +8162,7 @@ void unload(const Loaded* m) {
+       for (int d = 0; d < s.rt->device_count(); ++d)
+         if (m->globals && s.rt->device(d).memory().owns(m->globals)) {
+           try {
++            const amdcard_r30::HostOp host_op;   // (patch 0226: not while a launch is on the card, which copies every live allocation)
+             s.rt->device(d).memory().free(m->globals);
+           } catch (const std::exception&) {
+           }

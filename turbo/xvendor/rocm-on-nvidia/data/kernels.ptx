@@ -1,0 +1,1096 @@
+// Lifted from AMDGCN gfx1030 (wave32) by amd2ptx; one thread = one lane, one warp = one wave.
+.version 8.7
+.target sm_86
+.address_size 64
+
+.visible .entry vector_add(
+    .param .u64 vector_add_arg0,
+    .param .u64 vector_add_arg1,
+    .param .u64 vector_add_arg2,
+    .param .u32 vector_add_arg3
+)
+{
+	.reg .b32 %lane, %one, %lanebit, %full, %tpe;
+	.reg .pred %pe, %scc;
+	.reg .b32 %exec;
+	.reg .b32 %s0, %s1, %s2, %s3, %s4, %s5, %s6, %v0, %v1, %v2, %v3, %v4, %v5, %vcc;
+	.reg .b32 %t1, %t10, %t11, %t12, %t2, %t3, %t4, %t5, %t7, %t8, %t9;
+	.reg .pred %t13, %t14, %t15, %t16, %t17, %t18, %t6;
+	.reg .pred %q<15>;
+	.reg .b64 %d<14>;
+	.reg .b32 %x<28>;
+	mov.u32 %lane, %laneid;
+	mov.u32 %one, 1;
+	shl.b32 %lanebit, %one, %lane;
+	mov.b32 %s0, 0;
+	mov.b32 %s1, 0;
+	mov.b32 %s2, 0;
+	mov.b32 %s3, 0;
+	mov.b32 %s4, 0;
+	mov.b32 %s5, 0;
+	mov.b32 %s6, 0;
+	mov.b32 %v0, 0;
+	mov.b32 %v1, 0;
+	mov.b32 %v2, 0;
+	mov.b32 %v3, 0;
+	mov.b32 %v4, 0;
+	mov.b32 %v5, 0;
+	mov.b32 %vcc, 0;
+	setp.ne.u32 %scc, %one, 1;
+L_prologue:
+	// exec_init.mask exec <- 
+	activemask.b32 %exec;
+	mov.b32 %full, %exec;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// sysval.u32 v0 <- 
+	mov.u32 %v0, %tid.x;
+	// sysval.u32 s6 <- 
+	mov.u32 %s6, %ctaid.x;
+L_BB0000:
+	// note.b32  <-    [amd pc 0x2400]
+	// s_clause 1   (scheduling hint, not translated)
+	// sysval.u32 t1 <-    [amd pc 0x2404]
+	mov.u32 %t1, %ntid.x;
+	// sysval.u32 t2 <-    [amd pc 0x2404]
+	mov.u32 %t2, %ntid.y;
+	// bin.b32 t3 <- t2, 0x10   [amd pc 0x2404]
+	shl.b32 %t3, %t2, 16;
+	// bin.b32 t4 <- t1, t3   [amd pc 0x2404]
+	or.b32 %t4, %t1, %t3;
+	// mov.b32 s0 <- t4   [amd pc 0x2404]
+	mov.b32 %s0, %t4;
+	// param.u32 t5 <-    [amd pc 0x240c]
+	ld.param.u32 %t5, [vector_add_arg3];
+	// mov.b32 s1 <- t5   [amd pc 0x240c]
+	mov.b32 %s1, %t5;
+	// note.b32  <-    [amd pc 0x2414]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.b32 s0 <- s0, 0xffff   [amd pc 0x2418]
+	and.b32 %s0, %s0, 65535;
+	// flag.b32 scc <- s0   [amd pc 0x2418]
+	setp.ne.u32 %scc, %s0, 0;
+	// mad.wide.u32 v0:v1 <- s6, s0, v0:v1   [amd pc 0x2420] @exec
+	mul.wide.u32 %d1, %s6, %s0;
+	mov.b64 %d2, {%v0, %v1};
+	add.u64 %d1, %d1, %d2;
+	@%pe mov.b64 {%v0, %v1}, %d1;
+	// mov.b32 s0 <- exec   [amd pc 0x2428]
+	mov.b32 %s0, %exec;
+	// cmp.s32 t6 <- s1, v0   [amd pc 0x242c]
+	setp.gt.s32 %t6, %s1, %v0;
+	// ballot.pred exec <- t6   [amd pc 0x242c] @exec
+	and.pred %q1, %t6, %pe;
+	vote.sync.ballot.b32 %exec, %q1, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q2, %exec, 0;
+	@%q2 bra L_BB00a8;
+L_BB0038:
+	// param.u32 t7 <-    [amd pc 0x2438]
+	ld.param.u64 %d3, [vector_add_arg0];
+	mov.b64 {%x1, %x2}, %d3;
+	mov.b32 %t7, %x1;
+	// mov.b32 s0 <- t7   [amd pc 0x2438]
+	mov.b32 %s0, %t7;
+	// param.u32 t8 <-    [amd pc 0x2438]
+	ld.param.u64 %d4, [vector_add_arg0];
+	mov.b64 {%x3, %x4}, %d4;
+	mov.b32 %t8, %x4;
+	// mov.b32 s1 <- t8   [amd pc 0x2438]
+	mov.b32 %s1, %t8;
+	// param.u32 t9 <-    [amd pc 0x2438]
+	ld.param.u64 %d5, [vector_add_arg1];
+	mov.b64 {%x5, %x6}, %d5;
+	mov.b32 %t9, %x5;
+	// mov.b32 s2 <- t9   [amd pc 0x2438]
+	mov.b32 %s2, %t9;
+	// param.u32 t10 <-    [amd pc 0x2438]
+	ld.param.u64 %d6, [vector_add_arg1];
+	mov.b64 {%x7, %x8}, %d6;
+	mov.b32 %t10, %x8;
+	// mov.b32 s3 <- t10   [amd pc 0x2438]
+	mov.b32 %s3, %t10;
+	// bin.s32 v1 <- v0, 0x1f   [amd pc 0x2440] @exec
+	@%pe shr.s32 %v1, %v0, 31;
+	// param.u32 t11 <-    [amd pc 0x2444]
+	ld.param.u64 %d7, [vector_add_arg2];
+	mov.b64 {%x9, %x10}, %d7;
+	mov.b32 %t11, %x9;
+	// mov.b32 s4 <- t11   [amd pc 0x2444]
+	mov.b32 %s4, %t11;
+	// param.u32 t12 <-    [amd pc 0x2444]
+	ld.param.u64 %d8, [vector_add_arg2];
+	mov.b64 {%x11, %x12}, %d8;
+	mov.b32 %t12, %x12;
+	// mov.b32 s5 <- t12   [amd pc 0x2444]
+	mov.b32 %s5, %t12;
+	// bin.b64 v0:v1 <- v0:v1, 0x2   [amd pc 0x244c] @exec
+	mov.b64 %d9, {%v0, %v1};
+	shl.b64 %d10, %d9, 2;
+	@%pe mov.b64 {%v0, %v1}, %d10;
+	// note.b32  <-    [amd pc 0x2454]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// addc.u32 v2, t13 <- s0, v0   [amd pc 0x2458] @exec
+	add.u32 %x13, %s0, %v0;
+	setp.lt.u32 %q3, %x13, %s0;
+	mov.pred %t13, %q3;
+	@%pe mov.b32 %v2, %x13;
+	// ballot.pred vcc <- t13   [amd pc 0x2458] @exec
+	and.pred %q4, %t13, %pe;
+	vote.sync.ballot.b32 %vcc, %q4, %full;
+	// testbit.pred t14 <- vcc   [amd pc 0x2460]
+	and.b32 %x14, %vcc, %lanebit;
+	setp.ne.u32 %t14, %x14, 0;
+	// addc.u32 v3 <- s1, v1, t14   [amd pc 0x2460] @exec
+	add.u32 %x15, %s1, %v1;
+	setp.lt.u32 %q5, %x15, %s1;
+	selp.u32 %x16, 1, 0, %t14;
+	add.u32 %x17, %x15, %x16;
+	setp.lt.u32 %q6, %x17, %x15;
+	@%pe mov.b32 %v3, %x17;
+	// addc.u32 v4, t15 <- s2, v0   [amd pc 0x2468] @exec
+	add.u32 %x18, %s2, %v0;
+	setp.lt.u32 %q7, %x18, %s2;
+	mov.pred %t15, %q7;
+	@%pe mov.b32 %v4, %x18;
+	// ballot.pred vcc <- t15   [amd pc 0x2468] @exec
+	and.pred %q8, %t15, %pe;
+	vote.sync.ballot.b32 %vcc, %q8, %full;
+	// testbit.pred t16 <- vcc   [amd pc 0x2470]
+	and.b32 %x19, %vcc, %lanebit;
+	setp.ne.u32 %t16, %x19, 0;
+	// addc.u32 v5 <- s3, v1, t16   [amd pc 0x2470] @exec
+	add.u32 %x20, %s3, %v1;
+	setp.lt.u32 %q9, %x20, %s3;
+	selp.u32 %x21, 1, 0, %t16;
+	add.u32 %x22, %x20, %x21;
+	setp.lt.u32 %q10, %x22, %x20;
+	@%pe mov.b32 %v5, %x22;
+	// ld.global.u32 v2 <- v2:v3   [amd pc 0x2478] @exec
+	mov.b64 %d11, {%v2, %v3};
+	@%pe ld.global.u32 %v2, [%d11+0];
+	// ld.global.u32 v3 <- v4:v5   [amd pc 0x2480] @exec
+	mov.b64 %d12, {%v4, %v5};
+	@%pe ld.global.u32 %v3, [%d12+0];
+	// addc.u32 v0, t17 <- s4, v0   [amd pc 0x2488] @exec
+	add.u32 %x23, %s4, %v0;
+	setp.lt.u32 %q11, %x23, %s4;
+	mov.pred %t17, %q11;
+	@%pe mov.b32 %v0, %x23;
+	// ballot.pred vcc <- t17   [amd pc 0x2488] @exec
+	and.pred %q12, %t17, %pe;
+	vote.sync.ballot.b32 %vcc, %q12, %full;
+	// testbit.pred t18 <- vcc   [amd pc 0x2490]
+	and.b32 %x24, %vcc, %lanebit;
+	setp.ne.u32 %t18, %x24, 0;
+	// addc.u32 v1 <- s5, v1, t18   [amd pc 0x2490] @exec
+	add.u32 %x25, %s5, %v1;
+	setp.lt.u32 %q13, %x25, %s5;
+	selp.u32 %x26, 1, 0, %t18;
+	add.u32 %x27, %x25, %x26;
+	setp.lt.u32 %q14, %x27, %x25;
+	@%pe mov.b32 %v1, %x27;
+	// note.b32  <-    [amd pc 0x2498]
+	// s_waitcnt 16240   (scheduling hint, not translated)
+	// bin.f32 v2 <- v2, v3   [amd pc 0x249c] @exec
+	@%pe add.rn.f32 %v2, %v2, %v3;
+	// st.global.u32  <- v0:v1, v2   [amd pc 0x24a0] @exec
+	mov.b64 %d13, {%v0, %v1};
+	@%pe st.global.u32 [%d13+0], %v2;
+L_BB00a8:
+	ret;
+}
+
+
+.visible .entry block_sum(
+    .param .u64 block_sum_arg0,
+    .param .u64 block_sum_arg1,
+    .param .u32 block_sum_arg2
+)
+{
+	.reg .b32 %lane, %one, %lanebit, %full, %tpe;
+	.reg .pred %pe, %scc;
+	.reg .b32 %exec;
+	.reg .b32 %s0, %s1, %s2, %s3, %s4, %s5, %s6, %s7, %s8, %v0, %v1, %v2, %v3, %v4, %v5, %vcc;
+	.reg .b32 %t1, %t13, %t14, %t16, %t17, %t19, %t2, %t20, %t22, %t23, %t25, %t26, %t28, %t29, %t3, %t31;
+	.reg .b32 %t32, %t34, %t35, %t36, %t37, %t4, %t5, %t6, %t8;
+	.reg .pred %t10, %t11, %t12, %t15, %t18, %t21, %t24, %t27, %t30, %t33, %t7, %t9;
+	.reg .pred %q<28>;
+	.reg .b64 %d<14>;
+	.reg .b32 %x<53>;
+	.reg .b32 %ldsb;
+	.shared .align 16 .b8 lds[1024];
+	mov.u32 %lane, %laneid;
+	mov.u32 %one, 1;
+	shl.b32 %lanebit, %one, %lane;
+	mov.u32 %ldsb, lds;
+	mov.b32 %s0, 0;
+	mov.b32 %s1, 0;
+	mov.b32 %s2, 0;
+	mov.b32 %s3, 0;
+	mov.b32 %s4, 0;
+	mov.b32 %s5, 0;
+	mov.b32 %s6, 0;
+	mov.b32 %s7, 0;
+	mov.b32 %s8, 0;
+	mov.b32 %v0, 0;
+	mov.b32 %v1, 0;
+	mov.b32 %v2, 0;
+	mov.b32 %v3, 0;
+	mov.b32 %v4, 0;
+	mov.b32 %v5, 0;
+	mov.b32 %vcc, 0;
+	setp.ne.u32 %scc, %one, 1;
+L_prologue:
+	// exec_init.mask exec <- 
+	activemask.b32 %exec;
+	mov.b32 %full, %exec;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// sysval.u32 v0 <- 
+	mov.u32 %v0, %tid.x;
+	// sysval.u32 s6 <- 
+	mov.u32 %s6, %ctaid.x;
+L_BB0100:
+	// note.b32  <-    [amd pc 0x2500]
+	// s_clause 1   (scheduling hint, not translated)
+	// param.u32 t1 <-    [amd pc 0x2504]
+	ld.param.u32 %t1, [block_sum_arg2];
+	// mov.b32 s7 <- t1   [amd pc 0x2504]
+	mov.b32 %s7, %t1;
+	// param.u32 t2 <-    [amd pc 0x250c]
+	ld.param.u64 %d1, [block_sum_arg0];
+	mov.b64 {%x1, %x2}, %d1;
+	mov.b32 %t2, %x1;
+	// mov.b32 s0 <- t2   [amd pc 0x250c]
+	mov.b32 %s0, %t2;
+	// param.u32 t3 <-    [amd pc 0x250c]
+	ld.param.u64 %d2, [block_sum_arg0];
+	mov.b64 {%x3, %x4}, %d2;
+	mov.b32 %t3, %x4;
+	// mov.b32 s1 <- t3   [amd pc 0x250c]
+	mov.b32 %s1, %t3;
+	// param.u32 t4 <-    [amd pc 0x250c]
+	ld.param.u64 %d3, [block_sum_arg1];
+	mov.b64 {%x5, %x6}, %d3;
+	mov.b32 %t4, %x5;
+	// mov.b32 s2 <- t4   [amd pc 0x250c]
+	mov.b32 %s2, %t4;
+	// param.u32 t5 <-    [amd pc 0x250c]
+	ld.param.u64 %d4, [block_sum_arg1];
+	mov.b64 {%x7, %x8}, %d4;
+	mov.b32 %t5, %x8;
+	// mov.b32 s3 <- t5   [amd pc 0x250c]
+	mov.b32 %s3, %t5;
+	// bin.b32 t6 <- s6, 0x8   [amd pc 0x2514] @exec
+	@%pe shl.b32 %t6, %s6, 8;
+	// bin.u32 v1 <- t6, v0   [amd pc 0x2514] @exec
+	@%pe add.u32 %v1, %t6, %v0;
+	// mov.b32 v3 <- 0x0   [amd pc 0x251c] @exec
+	@%pe mov.b32 %v3, 0;
+	// mov.b32 s8 <- exec   [amd pc 0x2520]
+	mov.b32 %s8, %exec;
+	// note.b32  <-    [amd pc 0x2524]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// cmp.s32 t7 <- s7, v1   [amd pc 0x2528]
+	setp.gt.s32 %t7, %s7, %v1;
+	// ballot.pred exec <- t7   [amd pc 0x2528] @exec
+	and.pred %q1, %t7, %pe;
+	vote.sync.ballot.b32 %exec, %q1, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q2, %exec, 0;
+	@%q2 bra L_BB0190;
+L_BB0134:
+	// sysval.u32 t8 <-    [amd pc 0x2534]
+	mov.u32 %t8, %nctaid.x;
+	// mov.b32 s4 <- t8   [amd pc 0x2534]
+	mov.b32 %s4, %t8;
+	// mov.b32 v3 <- 0x0   [amd pc 0x253c] @exec
+	@%pe mov.b32 %v3, 0;
+	// note.b32  <-    [amd pc 0x2540]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.b32 s5 <- s4, 0x8   [amd pc 0x2544]
+	shl.b32 %s5, %s4, 8;
+	// flag.b32 scc <- s5   [amd pc 0x2544]
+	setp.ne.u32 %scc, %s5, 0;
+	// mov.b32 s4 <- 0x0   [amd pc 0x2548]
+	mov.b32 %s4, 0;
+L_BB014c:
+	// bin.s32 v2 <- v1, 0x1f   [amd pc 0x254c] @exec
+	@%pe shr.s32 %v2, %v1, 31;
+	// bin.b64 v4:v5 <- v1:v2, 0x2   [amd pc 0x2550] @exec
+	mov.b64 %d5, {%v1, %v2};
+	shl.b64 %d6, %d5, 2;
+	@%pe mov.b64 {%v4, %v5}, %d6;
+	// bin.u32 v1 <- s5, v1   [amd pc 0x2558] @exec
+	@%pe add.u32 %v1, %s5, %v1;
+	// addc.u32 v4, t9 <- s0, v4   [amd pc 0x255c] @exec
+	add.u32 %x9, %s0, %v4;
+	setp.lt.u32 %q3, %x9, %s0;
+	mov.pred %t9, %q3;
+	@%pe mov.b32 %v4, %x9;
+	// ballot.pred vcc <- t9   [amd pc 0x255c] @exec
+	and.pred %q4, %t9, %pe;
+	vote.sync.ballot.b32 %vcc, %q4, %full;
+	// testbit.pred t10 <- vcc   [amd pc 0x2564]
+	and.b32 %x10, %vcc, %lanebit;
+	setp.ne.u32 %t10, %x10, 0;
+	// addc.u32 v5 <- s1, v5, t10   [amd pc 0x2564] @exec
+	add.u32 %x11, %s1, %v5;
+	setp.lt.u32 %q5, %x11, %s1;
+	selp.u32 %x12, 1, 0, %t10;
+	add.u32 %x13, %x11, %x12;
+	setp.lt.u32 %q6, %x13, %x11;
+	@%pe mov.b32 %v5, %x13;
+	// cmp.s32 t11 <- s7, v1   [amd pc 0x256c]
+	setp.le.s32 %t11, %s7, %v1;
+	// ballot.pred vcc <- t11   [amd pc 0x256c] @exec
+	and.pred %q7, %t11, %pe;
+	vote.sync.ballot.b32 %vcc, %q7, %full;
+	// ld.global.u32 v2 <- v4:v5   [amd pc 0x2570] @exec
+	mov.b64 %d7, {%v4, %v5};
+	@%pe ld.global.u32 %v2, [%d7+0];
+	// bin.b32 s4 <- vcc, s4   [amd pc 0x2578]
+	or.b32 %s4, %vcc, %s4;
+	// flag.b32 scc <- s4   [amd pc 0x2578]
+	setp.ne.u32 %scc, %s4, 0;
+	// note.b32  <-    [amd pc 0x257c]
+	// s_waitcnt 16240   (scheduling hint, not translated)
+	// bin.f32 v3 <- v3, v2   [amd pc 0x2580] @exec
+	@%pe add.rn.f32 %v3, %v3, %v2;
+	// bin.b32 exec <- exec, s4   [amd pc 0x2584]
+	not.b32 %x14, %s4;
+	and.b32 %exec, %exec, %x14;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2584]
+	setp.ne.u32 %scc, %exec, 0;
+	setp.ne.u32 %q8, %exec, 0;
+	@%q8 bra L_BB014c;
+L_BB018c:
+	// bin.b32 exec <- exec, s4   [amd pc 0x258c]
+	or.b32 %exec, %exec, %s4;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x258c]
+	setp.ne.u32 %scc, %exec, 0;
+L_BB0190:
+	// bin.b32 exec <- exec, s8   [amd pc 0x2590]
+	or.b32 %exec, %exec, %s8;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2590]
+	setp.ne.u32 %scc, %exec, 0;
+	// bin.b32 v1 <- v0, 0x2   [amd pc 0x2594] @exec
+	@%pe shl.b32 %v1, %v0, 2;
+	// mov.b32 s0 <- exec   [amd pc 0x2598]
+	mov.b32 %s0, %exec;
+	// st.lds.u32  <- v1, v3   [amd pc 0x259c] @exec
+	add.u32 %x15, %v1, %ldsb;
+	@%pe st.shared.u32 [%x15+0], %v3;
+	// note.b32  <-    [amd pc 0x25a4]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x25a8]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x25ac]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t12 <- 0x80, v0   [amd pc 0x25b4]
+	mov.b32 %x16, 128;
+	setp.gt.u32 %t12, %x16, %v0;
+	// ballot.pred exec <- t12   [amd pc 0x25b4] @exec
+	and.pred %q9, %t12, %pe;
+	vote.sync.ballot.b32 %exec, %q9, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q10, %exec, 0;
+	@%q10 bra L_BB01d8;
+L_BB01c0:
+	// ld.lds.u32 t13 <- v1   [amd pc 0x25c0] @exec
+	add.u32 %x17, %v1, %ldsb;
+	@%pe ld.shared.u32 %t13, [%x17+0];
+	// ld.lds.u32 t14 <- v1   [amd pc 0x25c0] @exec
+	add.u32 %x18, %v1, %ldsb;
+	@%pe ld.shared.u32 %t14, [%x18+512];
+	// mov.b32 v2 <- t13   [amd pc 0x25c0] @exec
+	@%pe mov.b32 %v2, %t13;
+	// mov.b32 v3 <- t14   [amd pc 0x25c0] @exec
+	@%pe mov.b32 %v3, %t14;
+	// note.b32  <-    [amd pc 0x25c8]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x25cc] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x25d0] @exec
+	add.u32 %x19, %v1, %ldsb;
+	@%pe st.shared.u32 [%x19+0], %v2;
+L_BB01d8:
+	// bin.b32 exec <- exec, s0   [amd pc 0x25d8]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x25d8]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x25dc]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x25e0]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x25e4]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x25e8]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t15 <- 0x40, v0   [amd pc 0x25f0]
+	mov.b32 %x20, 64;
+	setp.gt.u32 %t15, %x20, %v0;
+	// ballot.pred exec <- t15   [amd pc 0x25f0] @exec
+	and.pred %q11, %t15, %pe;
+	vote.sync.ballot.b32 %exec, %q11, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q12, %exec, 0;
+	@%q12 bra L_BB0210;
+L_BB01f8:
+	// ld.lds.u32 t16 <- v1   [amd pc 0x25f8] @exec
+	add.u32 %x21, %v1, %ldsb;
+	@%pe ld.shared.u32 %t16, [%x21+0];
+	// ld.lds.u32 t17 <- v1   [amd pc 0x25f8] @exec
+	add.u32 %x22, %v1, %ldsb;
+	@%pe ld.shared.u32 %t17, [%x22+256];
+	// mov.b32 v2 <- t16   [amd pc 0x25f8] @exec
+	@%pe mov.b32 %v2, %t16;
+	// mov.b32 v3 <- t17   [amd pc 0x25f8] @exec
+	@%pe mov.b32 %v3, %t17;
+	// note.b32  <-    [amd pc 0x2600]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x2604] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x2608] @exec
+	add.u32 %x23, %v1, %ldsb;
+	@%pe st.shared.u32 [%x23+0], %v2;
+L_BB0210:
+	// bin.b32 exec <- exec, s0   [amd pc 0x2610]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2610]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x2614]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x2618]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x261c]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x2620]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t18 <- 0x20, v0   [amd pc 0x2628]
+	mov.b32 %x24, 32;
+	setp.gt.u32 %t18, %x24, %v0;
+	// ballot.pred exec <- t18   [amd pc 0x2628] @exec
+	and.pred %q13, %t18, %pe;
+	vote.sync.ballot.b32 %exec, %q13, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q14, %exec, 0;
+	@%q14 bra L_BB0248;
+L_BB0230:
+	// ld.lds.u32 t19 <- v1   [amd pc 0x2630] @exec
+	add.u32 %x25, %v1, %ldsb;
+	@%pe ld.shared.u32 %t19, [%x25+0];
+	// ld.lds.u32 t20 <- v1   [amd pc 0x2630] @exec
+	add.u32 %x26, %v1, %ldsb;
+	@%pe ld.shared.u32 %t20, [%x26+128];
+	// mov.b32 v2 <- t19   [amd pc 0x2630] @exec
+	@%pe mov.b32 %v2, %t19;
+	// mov.b32 v3 <- t20   [amd pc 0x2630] @exec
+	@%pe mov.b32 %v3, %t20;
+	// note.b32  <-    [amd pc 0x2638]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x263c] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x2640] @exec
+	add.u32 %x27, %v1, %ldsb;
+	@%pe st.shared.u32 [%x27+0], %v2;
+L_BB0248:
+	// bin.b32 exec <- exec, s0   [amd pc 0x2648]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2648]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x264c]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x2650]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x2654]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x2658]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t21 <- 0x10, v0   [amd pc 0x2660]
+	mov.b32 %x28, 16;
+	setp.gt.u32 %t21, %x28, %v0;
+	// ballot.pred exec <- t21   [amd pc 0x2660] @exec
+	and.pred %q15, %t21, %pe;
+	vote.sync.ballot.b32 %exec, %q15, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q16, %exec, 0;
+	@%q16 bra L_BB0280;
+L_BB0268:
+	// ld.lds.u32 t22 <- v1   [amd pc 0x2668] @exec
+	add.u32 %x29, %v1, %ldsb;
+	@%pe ld.shared.u32 %t22, [%x29+0];
+	// ld.lds.u32 t23 <- v1   [amd pc 0x2668] @exec
+	add.u32 %x30, %v1, %ldsb;
+	@%pe ld.shared.u32 %t23, [%x30+64];
+	// mov.b32 v2 <- t22   [amd pc 0x2668] @exec
+	@%pe mov.b32 %v2, %t22;
+	// mov.b32 v3 <- t23   [amd pc 0x2668] @exec
+	@%pe mov.b32 %v3, %t23;
+	// note.b32  <-    [amd pc 0x2670]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x2674] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x2678] @exec
+	add.u32 %x31, %v1, %ldsb;
+	@%pe st.shared.u32 [%x31+0], %v2;
+L_BB0280:
+	// bin.b32 exec <- exec, s0   [amd pc 0x2680]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2680]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x2684]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x2688]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x268c]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x2690]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t24 <- 0x8, v0   [amd pc 0x2698]
+	mov.b32 %x32, 8;
+	setp.gt.u32 %t24, %x32, %v0;
+	// ballot.pred exec <- t24   [amd pc 0x2698] @exec
+	and.pred %q17, %t24, %pe;
+	vote.sync.ballot.b32 %exec, %q17, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q18, %exec, 0;
+	@%q18 bra L_BB02b8;
+L_BB02a0:
+	// ld.lds.u32 t25 <- v1   [amd pc 0x26a0] @exec
+	add.u32 %x33, %v1, %ldsb;
+	@%pe ld.shared.u32 %t25, [%x33+0];
+	// ld.lds.u32 t26 <- v1   [amd pc 0x26a0] @exec
+	add.u32 %x34, %v1, %ldsb;
+	@%pe ld.shared.u32 %t26, [%x34+32];
+	// mov.b32 v2 <- t25   [amd pc 0x26a0] @exec
+	@%pe mov.b32 %v2, %t25;
+	// mov.b32 v3 <- t26   [amd pc 0x26a0] @exec
+	@%pe mov.b32 %v3, %t26;
+	// note.b32  <-    [amd pc 0x26a8]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x26ac] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x26b0] @exec
+	add.u32 %x35, %v1, %ldsb;
+	@%pe st.shared.u32 [%x35+0], %v2;
+L_BB02b8:
+	// bin.b32 exec <- exec, s0   [amd pc 0x26b8]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x26b8]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x26bc]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x26c0]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x26c4]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x26c8]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t27 <- 0x4, v0   [amd pc 0x26d0]
+	mov.b32 %x36, 4;
+	setp.gt.u32 %t27, %x36, %v0;
+	// ballot.pred exec <- t27   [amd pc 0x26d0] @exec
+	and.pred %q19, %t27, %pe;
+	vote.sync.ballot.b32 %exec, %q19, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q20, %exec, 0;
+	@%q20 bra L_BB02f0;
+L_BB02d8:
+	// ld.lds.u32 t28 <- v1   [amd pc 0x26d8] @exec
+	add.u32 %x37, %v1, %ldsb;
+	@%pe ld.shared.u32 %t28, [%x37+0];
+	// ld.lds.u32 t29 <- v1   [amd pc 0x26d8] @exec
+	add.u32 %x38, %v1, %ldsb;
+	@%pe ld.shared.u32 %t29, [%x38+16];
+	// mov.b32 v2 <- t28   [amd pc 0x26d8] @exec
+	@%pe mov.b32 %v2, %t28;
+	// mov.b32 v3 <- t29   [amd pc 0x26d8] @exec
+	@%pe mov.b32 %v3, %t29;
+	// note.b32  <-    [amd pc 0x26e0]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x26e4] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x26e8] @exec
+	add.u32 %x39, %v1, %ldsb;
+	@%pe st.shared.u32 [%x39+0], %v2;
+L_BB02f0:
+	// bin.b32 exec <- exec, s0   [amd pc 0x26f0]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x26f0]
+	setp.ne.u32 %scc, %exec, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x26f4]
+	mov.b32 %s0, %exec;
+	// note.b32  <-    [amd pc 0x26f8]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x26fc]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x2700]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// cmp.u32 t30 <- 0x2, v0   [amd pc 0x2708]
+	mov.b32 %x40, 2;
+	setp.gt.u32 %t30, %x40, %v0;
+	// ballot.pred exec <- t30   [amd pc 0x2708] @exec
+	and.pred %q21, %t30, %pe;
+	vote.sync.ballot.b32 %exec, %q21, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q22, %exec, 0;
+	@%q22 bra L_BB0328;
+L_BB0310:
+	// ld.lds.u32 t31 <- v1   [amd pc 0x2710] @exec
+	add.u32 %x41, %v1, %ldsb;
+	@%pe ld.shared.u32 %t31, [%x41+0];
+	// ld.lds.u32 t32 <- v1   [amd pc 0x2710] @exec
+	add.u32 %x42, %v1, %ldsb;
+	@%pe ld.shared.u32 %t32, [%x42+8];
+	// mov.b32 v2 <- t31   [amd pc 0x2710] @exec
+	@%pe mov.b32 %v2, %t31;
+	// mov.b32 v3 <- t32   [amd pc 0x2710] @exec
+	@%pe mov.b32 %v3, %t32;
+	// note.b32  <-    [amd pc 0x2718]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v2 <- v3, v2   [amd pc 0x271c] @exec
+	@%pe add.rn.f32 %v2, %v3, %v2;
+	// st.lds.u32  <- v1, v2   [amd pc 0x2720] @exec
+	add.u32 %x43, %v1, %ldsb;
+	@%pe st.shared.u32 [%x43+0], %v2;
+L_BB0328:
+	// bin.b32 exec <- exec, s0   [amd pc 0x2728]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2728]
+	setp.ne.u32 %scc, %exec, 0;
+	// cmp.u32 t33 <- 0x0, v0   [amd pc 0x272c]
+	mov.b32 %x44, 0;
+	setp.eq.u32 %t33, %x44, %v0;
+	// ballot.pred vcc <- t33   [amd pc 0x272c] @exec
+	and.pred %q23, %t33, %pe;
+	vote.sync.ballot.b32 %vcc, %q23, %full;
+	// note.b32  <-    [amd pc 0x2730]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x2734]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x2738]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// bin.b32 t34 <- vcc, exec   [amd pc 0x2740]
+	and.b32 %t34, %vcc, %exec;
+	// mov.b32 s0 <- exec   [amd pc 0x2740]
+	mov.b32 %s0, %exec;
+	// mov.b32 exec <- t34   [amd pc 0x2740]
+	mov.b32 %exec, %t34;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2740]
+	setp.ne.u32 %scc, %exec, 0;
+	setp.eq.u32 %q24, %exec, 0;
+	@%q24 bra L_BB0360;
+L_BB0348:
+	// ld.lds.u32 t35 <- v1   [amd pc 0x2748] @exec
+	add.u32 %x45, %v1, %ldsb;
+	@%pe ld.shared.u32 %t35, [%x45+0];
+	// ld.lds.u32 t36 <- v1   [amd pc 0x2748] @exec
+	add.u32 %x46, %v1, %ldsb;
+	@%pe ld.shared.u32 %t36, [%x46+4];
+	// mov.b32 v2 <- t35   [amd pc 0x2748] @exec
+	@%pe mov.b32 %v2, %t35;
+	// mov.b32 v3 <- t36   [amd pc 0x2748] @exec
+	@%pe mov.b32 %v3, %t36;
+	// note.b32  <-    [amd pc 0x2750]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.f32 v0 <- v3, v2   [amd pc 0x2754] @exec
+	@%pe add.rn.f32 %v0, %v3, %v2;
+	// st.lds.u32  <- v1, v0   [amd pc 0x2758] @exec
+	add.u32 %x47, %v1, %ldsb;
+	@%pe st.shared.u32 [%x47+0], %v0;
+L_BB0360:
+	// bin.b32 exec <- exec, s0   [amd pc 0x2760]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2760]
+	setp.ne.u32 %scc, %exec, 0;
+	// note.b32  <-    [amd pc 0x2764]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bar.b32  <-    [amd pc 0x2768]
+	bar.sync 0;
+	// note.b32  <-    [amd pc 0x276c]
+	// buffer_gl0_inv    (scheduling hint, not translated)
+	// bin.b32 t37 <- vcc, exec   [amd pc 0x2774]
+	and.b32 %t37, %vcc, %exec;
+	// mov.b32 s0 <- exec   [amd pc 0x2774]
+	mov.b32 %s0, %exec;
+	// mov.b32 exec <- t37   [amd pc 0x2774]
+	mov.b32 %exec, %t37;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x2774]
+	setp.ne.u32 %scc, %exec, 0;
+	setp.eq.u32 %q25, %exec, 0;
+	@%q25 bra L_BB03a4;
+L_BB037c:
+	// mov.b32 v0 <- 0x0   [amd pc 0x277c] @exec
+	@%pe mov.b32 %v0, 0;
+	// mov.b32 s7 <- 0x0   [amd pc 0x2780]
+	mov.b32 %s7, 0;
+	// bin.b64 s0:s1 <- s6:s7, 0x2   [amd pc 0x2784]
+	mov.b64 %d8, {%s6, %s7};
+	shl.b64 %d9, %d8, 2;
+	mov.b64 {%s0, %s1}, %d9;
+	// flag.b64 scc <- s0:s1   [amd pc 0x2784]
+	mov.b64 %d10, {%s0, %s1};
+	setp.ne.u64 %scc, %d10, 0;
+	// scalar_add.u32 s0 <- s2, s0   [amd pc 0x2788]
+	add.u32 %x48, %s2, %s0;
+	setp.lt.u32 %scc, %x48, %s2;
+	mov.b32 %s0, %x48;
+	// ld.lds.u32 v1 <- v0   [amd pc 0x278c] @exec
+	add.u32 %x49, %v0, %ldsb;
+	@%pe ld.shared.u32 %v1, [%x49+0];
+	// scalar_addc.u32 s1 <- s3, s1   [amd pc 0x2794]
+	selp.u32 %x52, 1, 0, %scc;
+	add.u32 %x50, %s3, %s1;
+	setp.lt.u32 %q26, %x50, %s3;
+	add.u32 %x51, %x50, %x52;
+	setp.lt.u32 %q27, %x51, %x50;
+	or.pred %scc, %q26, %q27;
+	mov.b32 %s1, %x51;
+	// note.b32  <-    [amd pc 0x2798]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// st.global.u32  <- s0:s1, v0, v1   [amd pc 0x279c] @exec
+	cvt.u64.u32 %d12, %v0;
+	mov.b64 %d13, {%s0, %s1};
+	add.u64 %d11, %d13, %d12;
+	@%pe st.global.u32 [%d11+0], %v1;
+L_BB03a4:
+	ret;
+}
+
+
+.visible .entry mix(
+    .param .u64 mix_arg0,
+    .param .u64 mix_arg1,
+    .param .u64 mix_arg2,
+    .param .u32 mix_arg3,
+    .param .u32 mix_arg4
+)
+{
+	.reg .b32 %lane, %one, %lanebit, %full, %tpe;
+	.reg .pred %pe, %scc;
+	.reg .b32 %exec;
+	.reg .b32 %s0, %s1, %s2, %s3, %s4, %s5, %s6, %s8, %s9, %v0, %v1, %v2, %v3, %v4, %v5, %v6;
+	.reg .b32 %v7, %vcc;
+	.reg .b32 %t1, %t10, %t11, %t12, %t13, %t2, %t22, %t3, %t4, %t5, %t6, %t8, %t9;
+	.reg .pred %t14, %t15, %t16, %t17, %t18, %t19, %t20, %t23, %t24, %t25, %t7;
+	.reg .pred %q<20>;
+	.reg .b64 %d<15>;
+	.reg .b32 %x<34>;
+	mov.u32 %lane, %laneid;
+	mov.u32 %one, 1;
+	shl.b32 %lanebit, %one, %lane;
+	mov.b32 %s0, 0;
+	mov.b32 %s1, 0;
+	mov.b32 %s2, 0;
+	mov.b32 %s3, 0;
+	mov.b32 %s4, 0;
+	mov.b32 %s5, 0;
+	mov.b32 %s6, 0;
+	mov.b32 %s8, 0;
+	mov.b32 %s9, 0;
+	mov.b32 %v0, 0;
+	mov.b32 %v1, 0;
+	mov.b32 %v2, 0;
+	mov.b32 %v3, 0;
+	mov.b32 %v4, 0;
+	mov.b32 %v5, 0;
+	mov.b32 %v6, 0;
+	mov.b32 %v7, 0;
+	mov.b32 %vcc, 0;
+	setp.ne.u32 %scc, %one, 1;
+L_prologue:
+	// exec_init.mask exec <- 
+	activemask.b32 %exec;
+	mov.b32 %full, %exec;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// sysval.u32 v0 <- 
+	mov.u32 %v0, %tid.x;
+	// sysval.u32 s6 <- 
+	mov.u32 %s6, %ctaid.x;
+L_BB0400:
+	// note.b32  <-    [amd pc 0x2800]
+	// s_clause 1   (scheduling hint, not translated)
+	// sysval.u32 t1 <-    [amd pc 0x2804]
+	mov.u32 %t1, %ntid.x;
+	// sysval.u32 t2 <-    [amd pc 0x2804]
+	mov.u32 %t2, %ntid.y;
+	// bin.b32 t3 <- t2, 0x10   [amd pc 0x2804]
+	shl.b32 %t3, %t2, 16;
+	// bin.b32 t4 <- t1, t3   [amd pc 0x2804]
+	or.b32 %t4, %t1, %t3;
+	// mov.b32 s0 <- t4   [amd pc 0x2804]
+	mov.b32 %s0, %t4;
+	// param.u32 t5 <-    [amd pc 0x280c]
+	ld.param.u32 %t5, [mix_arg3];
+	// mov.b32 s8 <- t5   [amd pc 0x280c]
+	mov.b32 %s8, %t5;
+	// param.u32 t6 <-    [amd pc 0x280c]
+	ld.param.u32 %t6, [mix_arg4];
+	// mov.b32 s9 <- t6   [amd pc 0x280c]
+	mov.b32 %s9, %t6;
+	// note.b32  <-    [amd pc 0x2814]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// bin.b32 s0 <- s0, 0xffff   [amd pc 0x2818]
+	and.b32 %s0, %s0, 65535;
+	// flag.b32 scc <- s0   [amd pc 0x2818]
+	setp.ne.u32 %scc, %s0, 0;
+	// mad.wide.u32 v0:v1 <- s6, s0, v0:v1   [amd pc 0x2820] @exec
+	mul.wide.u32 %d1, %s6, %s0;
+	mov.b64 %d2, {%v0, %v1};
+	add.u64 %d1, %d1, %d2;
+	@%pe mov.b64 {%v0, %v1}, %d1;
+	// mov.b32 s0 <- exec   [amd pc 0x2828]
+	mov.b32 %s0, %exec;
+	// cmp.s32 t7 <- s8, v0   [amd pc 0x282c]
+	setp.gt.s32 %t7, %s8, %v0;
+	// ballot.pred exec <- t7   [amd pc 0x282c] @exec
+	and.pred %q1, %t7, %pe;
+	vote.sync.ballot.b32 %exec, %q1, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q2, %exec, 0;
+	@%q2 bra L_BB0528;
+L_BB0438:
+	// param.u32 t8 <-    [amd pc 0x2838]
+	ld.param.u64 %d3, [mix_arg0];
+	mov.b64 {%x1, %x2}, %d3;
+	mov.b32 %t8, %x1;
+	// mov.b32 s0 <- t8   [amd pc 0x2838]
+	mov.b32 %s0, %t8;
+	// param.u32 t9 <-    [amd pc 0x2838]
+	ld.param.u64 %d4, [mix_arg0];
+	mov.b64 {%x3, %x4}, %d4;
+	mov.b32 %t9, %x4;
+	// mov.b32 s1 <- t9   [amd pc 0x2838]
+	mov.b32 %s1, %t9;
+	// param.u32 t10 <-    [amd pc 0x2838]
+	ld.param.u64 %d5, [mix_arg1];
+	mov.b64 {%x5, %x6}, %d5;
+	mov.b32 %t10, %x5;
+	// mov.b32 s2 <- t10   [amd pc 0x2838]
+	mov.b32 %s2, %t10;
+	// param.u32 t11 <-    [amd pc 0x2838]
+	ld.param.u64 %d6, [mix_arg1];
+	mov.b64 {%x7, %x8}, %d6;
+	mov.b32 %t11, %x8;
+	// mov.b32 s3 <- t11   [amd pc 0x2838]
+	mov.b32 %s3, %t11;
+	// bin.s32 v1 <- v0, 0x1f   [amd pc 0x2840] @exec
+	@%pe shr.s32 %v1, %v0, 31;
+	// param.u32 t12 <-    [amd pc 0x2844]
+	ld.param.u64 %d7, [mix_arg2];
+	mov.b64 {%x9, %x10}, %d7;
+	mov.b32 %t12, %x9;
+	// mov.b32 s4 <- t12   [amd pc 0x2844]
+	mov.b32 %s4, %t12;
+	// param.u32 t13 <-    [amd pc 0x2844]
+	ld.param.u64 %d8, [mix_arg2];
+	mov.b64 {%x11, %x12}, %d8;
+	mov.b32 %t13, %x12;
+	// mov.b32 s5 <- t13   [amd pc 0x2844]
+	mov.b32 %s5, %t13;
+	// bin.b64 v0:v1 <- v0:v1, 0x2   [amd pc 0x284c] @exec
+	mov.b64 %d9, {%v0, %v1};
+	shl.b64 %d10, %d9, 2;
+	@%pe mov.b64 {%v0, %v1}, %d10;
+	// note.b32  <-    [amd pc 0x2854]
+	// s_waitcnt 49279   (scheduling hint, not translated)
+	// addc.u32 v2, t14 <- s0, v0   [amd pc 0x2858] @exec
+	add.u32 %x13, %s0, %v0;
+	setp.lt.u32 %q3, %x13, %s0;
+	mov.pred %t14, %q3;
+	@%pe mov.b32 %v2, %x13;
+	// ballot.pred vcc <- t14   [amd pc 0x2858] @exec
+	and.pred %q4, %t14, %pe;
+	vote.sync.ballot.b32 %vcc, %q4, %full;
+	// testbit.pred t15 <- vcc   [amd pc 0x2860]
+	and.b32 %x14, %vcc, %lanebit;
+	setp.ne.u32 %t15, %x14, 0;
+	// addc.u32 v3 <- s1, v1, t15   [amd pc 0x2860] @exec
+	add.u32 %x15, %s1, %v1;
+	setp.lt.u32 %q5, %x15, %s1;
+	selp.u32 %x16, 1, 0, %t15;
+	add.u32 %x17, %x15, %x16;
+	setp.lt.u32 %q6, %x17, %x15;
+	@%pe mov.b32 %v3, %x17;
+	// mov.b32 s1 <- 0x0   [amd pc 0x2868]
+	mov.b32 %s1, 0;
+	// mov.b32 s0 <- exec   [amd pc 0x286c]
+	mov.b32 %s0, %exec;
+	// ld.global.u32 v2 <- v2:v3   [amd pc 0x2870] @exec
+	mov.b64 %d11, {%v2, %v3};
+	@%pe ld.global.u32 %v2, [%d11+0];
+	// mov.b32 v3 <- s9   [amd pc 0x2878] @exec
+	@%pe mov.b32 %v3, %s9;
+	// note.b32  <-    [amd pc 0x287c]
+	// s_waitcnt 16240   (scheduling hint, not translated)
+	// bin.b32 v5 <- 0xf, v2   [amd pc 0x2880] @exec
+	@%pe and.b32 %v5, 15, %v2;
+	// mov.b32 v4 <- v2   [amd pc 0x2884] @exec
+	@%pe mov.b32 %v4, %v2;
+	// cmp.u32 t16 <- 0x0, v5   [amd pc 0x2888]
+	mov.b32 %x18, 0;
+	setp.ne.u32 %t16, %x18, %v5;
+	// ballot.pred exec <- t16   [amd pc 0x2888] @exec
+	and.pred %q7, %t16, %pe;
+	vote.sync.ballot.b32 %exec, %q7, %full;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	setp.eq.u32 %q8, %exec, 0;
+	@%q8 bra L_BB04e4;
+L_BB0490:
+	// mov.b32 v3 <- s9   [amd pc 0x2890] @exec
+	@%pe mov.b32 %v3, %s9;
+	// mov.b32 v4 <- v2   [amd pc 0x2894] @exec
+	@%pe mov.b32 %v4, %v2;
+	// mov.b32 s6 <- 0x19660d   [amd pc 0x2898]
+	mov.b32 %s6, 1664525;
+L_BB04a0:
+	// mad.wide.u32 v6:v7 <- v4, s6, 0x3c6ef35f   [amd pc 0x28a0] @exec
+	mul.wide.u32 %d12, %v4, %s6;
+	add.u64 %d12, %d12, 1013904223;
+	@%pe mov.b64 {%v6, %v7}, %d12;
+	// bin.u32 v5 <- 0xffffffff, v5   [amd pc 0x28ac] @exec
+	@%pe add.u32 %v5, 4294967295, %v5;
+	// mov.b32 v7 <- v3   [amd pc 0x28b0] @exec
+	@%pe mov.b32 %v7, %v3;
+	// cmp.u32 t17 <- 0x0, v5   [amd pc 0x28b4]
+	mov.b32 %x19, 0;
+	setp.eq.u32 %t17, %x19, %v5;
+	// ballot.pred vcc <- t17   [amd pc 0x28b4] @exec
+	and.pred %q9, %t17, %pe;
+	vote.sync.ballot.b32 %vcc, %q9, %full;
+	// bin.u32 v4 <- v6, 0xd   [amd pc 0x28b8] @exec
+	@%pe shr.u32 %v4, %v6, 13;
+	// bin.b32 s1 <- vcc, s1   [amd pc 0x28bc]
+	or.b32 %s1, %vcc, %s1;
+	// flag.b32 scc <- s1   [amd pc 0x28bc]
+	setp.ne.u32 %scc, %s1, 0;
+	// bin.b32 v4 <- v4, v6   [amd pc 0x28c0] @exec
+	@%pe xor.b32 %v4, %v4, %v6;
+	// cvt.f32 v6 <- v4   [amd pc 0x28c4] @exec
+	and.b32 %x20, %v4, 255;
+	@%pe cvt.rn.f32.u32 %v6, %x20;
+	// bin.f32 v3 <- 0x3a83126f, v6   [amd pc 0x28c8] @exec
+	@%pe mul.rn.f32 %v3, 0f3A83126F, %v6;
+	// fma.f32 v3 <- 0x3f802000, v7, v3   [amd pc 0x28d0] @exec
+	@%pe fma.rn.f32 %v3, 0f3F802000, %v7, %v3;
+	// bin.b32 exec <- exec, s1   [amd pc 0x28d8]
+	not.b32 %x21, %s1;
+	and.b32 %exec, %exec, %x21;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x28d8]
+	setp.ne.u32 %scc, %exec, 0;
+	setp.ne.u32 %q10, %exec, 0;
+	@%q10 bra L_BB04a0;
+L_BB04e0:
+	// bin.b32 exec <- exec, s1   [amd pc 0x28e0]
+	or.b32 %exec, %exec, %s1;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x28e0]
+	setp.ne.u32 %scc, %exec, 0;
+L_BB04e4:
+	// bin.b32 exec <- exec, s0   [amd pc 0x28e4]
+	or.b32 %exec, %exec, %s0;
+	and.b32 %tpe, %exec, %lanebit;
+	setp.ne.u32 %pe, %tpe, 0;
+	// flag.b32 scc <- exec   [amd pc 0x28e4]
+	setp.ne.u32 %scc, %exec, 0;
+	// addc.u32 v5, t18 <- s4, v0   [amd pc 0x28e8] @exec
+	add.u32 %x22, %s4, %v0;
+	setp.lt.u32 %q11, %x22, %s4;
+	mov.pred %t18, %q11;
+	@%pe mov.b32 %v5, %x22;
+	// ballot.pred vcc <- t18   [amd pc 0x28e8] @exec
+	and.pred %q12, %t18, %pe;
+	vote.sync.ballot.b32 %vcc, %q12, %full;
+	// testbit.pred t19 <- vcc   [amd pc 0x28f0]
+	and.b32 %x23, %vcc, %lanebit;
+	setp.ne.u32 %t19, %x23, 0;
+	// addc.u32 v6 <- s5, v1, t19   [amd pc 0x28f0] @exec
+	add.u32 %x24, %s5, %v1;
+	setp.lt.u32 %q13, %x24, %s5;
+	selp.u32 %x25, 1, 0, %t19;
+	add.u32 %x26, %x24, %x25;
+	setp.lt.u32 %q14, %x26, %x24;
+	@%pe mov.b32 %v6, %x26;
+	// cmp.s32 t20 <- 0x3e8, v2   [amd pc 0x28f8]
+	mov.b32 %x27, 1000;
+	setp.lt.s32 %t20, %x27, %v2;
+	// ballot.pred vcc <- t20   [amd pc 0x28f8] @exec
+	and.pred %q15, %t20, %pe;
+	vote.sync.ballot.b32 %vcc, %q15, %full;
+	// un.f32 t22 <- v3   [amd pc 0x2900]
+	neg.f32 %t22, %v3;
+	// testbit.pred t23 <- vcc   [amd pc 0x2900]
+	and.b32 %x28, %vcc, %lanebit;
+	setp.ne.u32 %t23, %x28, 0;
+	// sel.b32 v2 <- t22, v3, t23   [amd pc 0x2900] @exec
+	@%pe selp.b32 %v2, %v3, %t22, %t23;
+	// addc.u32 v0, t24 <- s2, v0   [amd pc 0x2908] @exec
+	add.u32 %x29, %s2, %v0;
+	setp.lt.u32 %q16, %x29, %s2;
+	mov.pred %t24, %q16;
+	@%pe mov.b32 %v0, %x29;
+	// ballot.pred vcc <- t24   [amd pc 0x2908] @exec
+	and.pred %q17, %t24, %pe;
+	vote.sync.ballot.b32 %vcc, %q17, %full;
+	// testbit.pred t25 <- vcc   [amd pc 0x2910]
+	and.b32 %x30, %vcc, %lanebit;
+	setp.ne.u32 %t25, %x30, 0;
+	// addc.u32 v1 <- s3, v1, t25   [amd pc 0x2910] @exec
+	add.u32 %x31, %s3, %v1;
+	setp.lt.u32 %q18, %x31, %s3;
+	selp.u32 %x32, 1, 0, %t25;
+	add.u32 %x33, %x31, %x32;
+	setp.lt.u32 %q19, %x33, %x31;
+	@%pe mov.b32 %v1, %x33;
+	// st.global.u32  <- v5:v6, v4   [amd pc 0x2918] @exec
+	mov.b64 %d13, {%v5, %v6};
+	@%pe st.global.u32 [%d13+0], %v4;
+	// st.global.u32  <- v0:v1, v2   [amd pc 0x2920] @exec
+	mov.b64 %d14, {%v0, %v1};
+	@%pe st.global.u32 [%d14+0], %v2;
+L_BB0528:
+	ret;
+}

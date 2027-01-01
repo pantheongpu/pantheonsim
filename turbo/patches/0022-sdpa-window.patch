@@ -1,0 +1,218 @@
+diff --git a/nvidia/src/cudnn_backend.cpp b/nvidia/src/cudnn_backend.cpp
+index 1173e4c..f9af3e6 100644
+--- a/nvidia/src/cudnn_backend.cpp
++++ b/nvidia/src/cudnn_backend.cpp
+@@ -2819,6 +2819,23 @@ void run_rope(const Op& op, const std::vector<const std::vector<double>*>& in, s
+     }
+ }
+ 
++// Enterprise patch 0022: whether the windowed attention path below is on. Only under `vgpu-enterprise --mode turbo` (VGPU_ENTERPRISE_MODE=turbo, the
++// gate the CPU turbo kernels use); VGPU_TURBO_SWA=0 is a debugging opt-out (it exists to time the patch against the unpatched path in one build).
++bool swa_enabled() {
++  static const bool on = [] {
++    const char* m = std::getenv("VGPU_ENTERPRISE_MODE");
++    const char* o = std::getenv("VGPU_TURBO_SWA");
++    return m && std::strcmp(m, "turbo") == 0 && !(o && std::strcmp(o, "0") == 0);
++  }();
++  return on;
++}
++
++// The keys an attention operation's masks keep: keys [c0, c1) are the only ones any query row keeps, and row i keeps keys lo[i] to hi[i] (lo > hi: none).
++struct SdpaWindow {
++  int64_t c0 = 0, c1 = 0;
++  std::vector<int64_t> lo, hi;
++};
++
+ /* ---- running a graph ---- */
+ 
+ // Runs a scheduled graph: inputs from the variant pack (device memory, or
+@@ -2944,7 +2961,119 @@ struct Runner {
+     return CUDNN_STATUS_SUCCESS;
+   }
+ 
+-  cudnnStatus_t run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs);
++  // Turbo (enterprise patch 0022, docs/ergo-swa.md): the keys that an attention operation's score subgraph keeps, when that subgraph is nothing but
++  // diagonal band masks that fill with minus infinity (cuDNN's causal and sliding-window masks, the way cudnn-frontend emits them: a right bound, and a
++  // left bound for a window) and every number they read is one by-value scalar. Then a key outside every row's band is not read, multiplied or summed:
++  // it would only be masked to minus infinity, which the softmax turns into a probability of exactly 0, and a zero term adds no bit to either sum
++  // (docs/turbo-cpu.md, "same bits"). Anything else (a bias, padding, a sink, dropout, paged or ragged keys, a mask that is not -inf) returns false
++  // and the operation runs as before. Each row's range is computed in closed form and checked against the mask's own predicate at its edges.
++  bool plan_sdpa_window(const Op& op, SdpaWindow* w) {
++    if (!swa_enabled() || op.kind != Kind::SdpaFwd || !op.sub || op.sub->empty() || op.dropout != 0.0) return false;
++    for (int r : {kSeqQ, kSeqKV, kCuQ, kCuKV, kPageK, kPageV, kSink, kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
++      if (op.role[r] >= 0) return false;
++    if (op.role[kQ] < 0 || op.role[kK] < 0 || op.role[kV] < 0) return false;
++    const GTensor &tq = op.in[op.role[kQ]], &tk = op.in[op.role[kK]], &tv = op.in[op.role[kV]];
++    for (const GTensor* t : {&tk, &tv})
++      if (t->ragged || t->vdim >= 0 || t->by_value || t->l.rank != 4 || t->l.strides[0] < 0 || t->l.strides[1] < 0 || t->l.strides[2] < 0 || !ptr_of(t->uid)) return false;
++    const int64_t Sq = tq.l.dims[2], Skv = tk.l.dims[2];
++    if (tq.l.rank != 4 || tv.l.dims[2] != Skv || Sq < 1 || Skv < 2) return false;
++    struct Band {
++      bool left_mode, have_sq, have_skv;
++      cudnnPointwiseMode_t cmp;
++      double bound, sq, skv;
++    };
++    std::vector<Band> bands;
++    auto scalar_of = [&](const Op& so, int role, double* out) {
++      if (so.role[role] < 0) return true;
++      const GTensor& t = so.in[so.role[role]];
++      const std::vector<double>* v = nullptr;
++      if (t.l.count() != 1 || input(t, &v) != CUDNN_STATUS_SUCCESS || !v || v->size() != 1) return false;
++      *out = (*v)[0];
++      return true;
++    };
++    int64_t chain = op.sub_in;
++    for (const Op& so : *op.sub) {
++      if (so.kind != Kind::BandMask || so.role[kX] < 0 || so.in[so.role[kX]].uid != chain) return false;
++      const vc::Layout& X = so.in[so.role[kX]].l;
++      const cudnnDataType_t tx = X.type, ty = so.out.l.type;
++      if (X.rank != 4 || X.dims[2] != Sq || X.dims[3] != Skv || (tx != CUDNN_DATA_FLOAT && tx != CUDNN_DATA_DOUBLE) ||
++          (ty != CUDNN_DATA_FLOAT && ty != CUDNN_DATA_DOUBLE) || so.alpha != 1.0)
++        return false;
++      switch (so.cmp) {
++        case CUDNN_POINTWISE_CMP_GE: case CUDNN_POINTWISE_CMP_GT: case CUDNN_POINTWISE_CMP_LE: case CUDNN_POINTWISE_CMP_LT: break;
++        default: return false;
++      }
++      Band b{so.role[kLeft] >= 0, so.role[kSeqQ] >= 0, so.role[kSeqKV] >= 0, so.cmp, 0.0, 0.0, 0.0};
++      double fill = 0.0;
++      if (so.role[kFill] < 0 || !scalar_of(so, kFill, &fill) || fill != -INFINITY) return false;
++      if (!scalar_of(so, b.left_mode ? kLeft : kShift, &b.bound) || !scalar_of(so, kSeqQ, &b.sq) || !scalar_of(so, kSeqKV, &b.skv)) return false;
++      bands.push_back(b);
++      chain = so.out.uid;
++    }
++    if (chain != op.sub_out) return false;
++    w->lo.assign(static_cast<size_t>(Sq), 0);
++    w->hi.assign(static_cast<size_t>(Sq), Skv - 1);
++    const double big = 1e15;
++    for (int64_t i = 0; i < Sq; ++i) {
++      int64_t lo = 0, hi = Skv - 1;
++      for (const Band& b : bands) {
++        const double row = static_cast<double>(i);
++        // the threshold t that col is compared with: right mode  col ? a  with a = row + bound + skv - sq; left mode  col + c ? row  i.e.  col ? row - c.
++        const double a = b.left_mode ? row - (b.bound - (b.have_skv ? b.skv : 0.0) + (b.have_sq ? b.sq : 0.0))
++                                     : row + b.bound + (b.have_skv ? b.skv : 0.0) - (b.have_sq ? b.sq : 0.0);
++        if (!(std::fabs(a) < big)) return false;
++        // upper: col <= a or col < a. lower: col >= a or col > a. Which one depends on the mode and the comparison (in_band's own forms).
++        int64_t blo = 0, bhi = Skv - 1;
++        const bool upper = b.left_mode ? (b.cmp == CUDNN_POINTWISE_CMP_LE || b.cmp == CUDNN_POINTWISE_CMP_LT)
++                                       : (b.cmp == CUDNN_POINTWISE_CMP_GE || b.cmp == CUDNN_POINTWISE_CMP_GT);
++        const bool strict = b.cmp == CUDNN_POINTWISE_CMP_GT || b.cmp == CUDNN_POINTWISE_CMP_LT;
++        if (upper) bhi = static_cast<int64_t>(strict ? std::ceil(a) - 1.0 : std::floor(a));
++        else blo = static_cast<int64_t>(strict ? std::floor(a) + 1.0 : std::ceil(a));
++        lo = std::max(lo, blo), hi = std::min(hi, bhi);
++      }
++      // the closed form against the mask's own predicate, at both edges of the range (and one key outside each)
++      auto kept = [&](int64_t col) {
++        for (const Band& b : bands)
++          if (!in_band(b.left_mode, b.cmp, static_cast<double>(i), static_cast<double>(col), b.bound, b.sq, b.skv, b.have_sq, b.have_skv)) return false;
++        return true;
++      };
++      if (lo <= hi) {
++        if (!kept(lo) || !kept(hi) || (lo > 0 && kept(lo - 1)) || (hi + 1 < Skv && kept(hi + 1))) return false;
++      } else {
++        lo = 1, hi = 0;  // nothing kept in this row (any key checked below)
++        if (kept(0) || kept(Skv - 1) || kept(Skv / 2)) return false;
++      }
++      w->lo[static_cast<size_t>(i)] = lo, w->hi[static_cast<size_t>(i)] = hi;
++    }
++    w->c0 = Skv, w->c1 = 0;
++    for (int64_t i = 0; i < Sq; ++i)
++      if (w->lo[static_cast<size_t>(i)] <= w->hi[static_cast<size_t>(i)]) {
++        w->c0 = std::min(w->c0, w->lo[static_cast<size_t>(i)]);
++        w->c1 = std::max(w->c1, w->hi[static_cast<size_t>(i)] + 1);
++      }
++    return w->c1 > w->c0 && w->c1 - w->c0 < Skv;
++  }
++
++  // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
++  // only the band is copied off the device (read() copies the span of the layout it is given, which for a whole tensor reaches across every head).
++  cudnnStatus_t read_key_window(const GTensor& t, const SdpaWindow& w, std::vector<double>* out) {
++    const vc::Layout& l = t.l;
++    vc::Layout piece = l;
++    piece.dims[0] = 1, piece.dims[1] = 1, piece.dims[2] = w.c1 - w.c0;
++    const size_t eb = vc::type_bytes(l.type), per = piece.count();
++    out->assign(static_cast<size_t>(l.dims[0] * l.dims[1]) * per, 0.0);
++    std::vector<double> one;
++    for (int64_t b = 0; b < l.dims[0]; ++b)
++      for (int64_t h = 0; h < l.dims[1]; ++h) {
++        const uint8_t* base = static_cast<const uint8_t*>(ptr_of(t.uid)) + static_cast<size_t>(b * l.strides[0] + h * l.strides[1] + w.c0 * l.strides[2]) * eb;
++        if (!vc::read(piece, base, &one) || one.size() != per) return CUDNN_STATUS_EXECUTION_FAILED;
++        std::copy(one.begin(), one.end(), out->begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(b * l.dims[1] + h) * per));
++      }
++    return CUDNN_STATUS_SUCCESS;
++  }
++
++  cudnnStatus_t run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs,
++                         const SdpaWindow* win = nullptr);
+   cudnnStatus_t run_moe(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<double>* y);
+   cudnnStatus_t run_op(const Op& op);
+ };
+@@ -3020,7 +3149,7 @@ void sdpa_dropout_mask(uint64_t seed, int64_t offset, int64_t B, int64_t H, int6
+ //   dQ = scale dS K, dK = scale dS^T Q,
+ // grouped K/V heads summing their query heads' gradients.
+ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in,
+-                               std::vector<std::vector<double>>* outs) {
++                               std::vector<std::vector<double>>* outs, const SdpaWindow* win) {
+   const bool fwd = op.kind == Kind::SdpaFwd;
+   const vc::Layout &QL = op.in[op.role[kQ]].l, &KL = op.in[op.role[kK]].l, &VL = op.in[op.role[kV]].l;
+   const int64_t B = QL.dims[0], Hq = QL.dims[1], Sq = QL.dims[2], D = QL.dims[3], Dv = VL.dims[3];
+@@ -3028,6 +3157,8 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
+   const std::vector<double>& Q = *in[op.role[kQ]];
+   std::vector<double> K = *in[op.role[kK]], V = *in[op.role[kV]];
+   int64_t Skv = KL.dims[2];
++  // Turbo (plan_sdpa_window): K and V hold only the keys [win->c0, win->c1); the masks are applied from the plan below, not run.
++  if (win) Skv = win->c1 - win->c0;
+   // Each batch's sequence lengths: given directly, or as the differences of
+   // cumulative ones (cu[b + 1] - cu[b]; measured on an RTX 3060: the same
+   // result as the lengths themselves, padded or ragged); the full extent
+@@ -3084,7 +3215,19 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
+         vgpu::hostgemm::gemm<double, double>(true, false, Sq, Skv, D, q, D, k, D,
+                                              [=](int64_t i, int64_t j, double acc) { s[i * Skv + j] = static_cast<float>(acc * scale); });
+     }
+-  cudnnStatus_t st = modify_scores(op, &S);
++  cudnnStatus_t st = CUDNN_STATUS_SUCCESS;
++  if (win) {
++    // What the band masks leave of the scores: a key outside its row's range is minus infinity, the rest unchanged.
++    for (int64_t bh = 0; bh < B * Hq; ++bh)
++      for (int64_t i = 0; i < Sq; ++i) {
++        const int64_t lo = win->lo[static_cast<size_t>(i)] - win->c0, hi = win->hi[static_cast<size_t>(i)] - win->c0;
++        double* s = S.data() + static_cast<size_t>(bh * Sq + i) * static_cast<size_t>(Skv);
++        for (int64_t j = 0; j < Skv; ++j)
++          if (j < lo || j > hi) s[j] = -INFINITY;
++      }
++  } else {
++    st = modify_scores(op, &S);
++  }
+   if (st != CUDNN_STATUS_SUCCESS) return st;
+   std::vector<bool> row_live(static_cast<size_t>(B * Hq * Sq), true);
+   if (padded)
+@@ -3286,7 +3429,20 @@ cudnnStatus_t Runner::run_moe(const Op& op, const std::vector<const std::vector<
+ cudnnStatus_t Runner::run_op(const Op& op) {
+   if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
+   std::vector<const std::vector<double>*> in(op.in.size());
++  SdpaWindow window;  // turbo: an attention whose masks keep a band of the keys reads only that band of K and V (plan_sdpa_window)
++  const bool windowed = plan_sdpa_window(op, &window);
++  if (windowed && std::getenv("VGPU_TURBO_SWA_TRACE"))  // for tests (scripts/ergo-swa/same_bits.sh): the path says that it ran
++    std::fprintf(stderr, "[swa] windowed attention: keys %lld to %lld of %lld\n", static_cast<long long>(window.c0), static_cast<long long>(window.c1),
++                 static_cast<long long>(op.in[op.role[kK]].l.dims[2]));
++  std::vector<std::vector<double>> kv_band(windowed ? 2 : 0);
+   for (size_t i = 0; i < op.in.size(); ++i) {
++    if (windowed && (static_cast<int>(i) == op.role[kK] || static_cast<int>(i) == op.role[kV])) {
++      std::vector<double>& band = kv_band[static_cast<int>(i) == op.role[kK] ? 0 : 1];
++      cudnnStatus_t s = read_key_window(op.in[i], window, &band);
++      if (s != CUDNN_STATUS_SUCCESS) return s;
++      in[i] = &band;
++      continue;
++    }
+     cudnnStatus_t s = input(op.in[i], &in[i]);
+     if (s != CUDNN_STATUS_SUCCESS) return s;
+   }
+@@ -3383,7 +3539,7 @@ cudnnStatus_t Runner::run_op(const Op& op) {
+     case Kind::NoEngine: break;
+     case Kind::SdpaFwd:
+     case Kind::SdpaBwd: {
+-      cudnnStatus_t s = run_sdpa(op, in, &outs);
++      cudnnStatus_t s = run_sdpa(op, in, &outs, windowed ? &window : nullptr);
+       if (s != CUDNN_STATUS_SUCCESS) return s;
+       break;
+     }

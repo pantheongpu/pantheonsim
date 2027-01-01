@@ -1,0 +1,45 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -90,6 +90,7 @@
+ #include "vgpu/host_gpu_r29_multi3.hpp"   // (round 29 part G, patch 0111: several cards on a fast link)
+ #include "vgpu/host_gpu_r32_wmapscan.hpp"   // (round 32 part D, patch 0120: VGPU_HOST_GPU_WMAPSCAN)
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
++#include "vgpu/host_gpu_r34_coldstart.hpp"   // (round 34 part S, patch 0139: VGPU_HOST_GPU_COLDSTART)
+ #include "vgpu/host_gpu_r33_warmlock.hpp"   // (round 33 part F, patch 0125: VGPU_HOST_GPU_WARMLOCK)
+ #include "vgpu/host_gpu_r34_safewarm.hpp"   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM)
+ #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
+@@ -1048,6 +1049,7 @@
+ #include "host_gpu_r29_ergo2_members.inc"  // (round 29 part D, patch 0094, docs/ergo2-r29.md)
+ #include "host_gpu_r30_launch_members.inc"  // (round 30 part A, patch 0100, docs/launch-r30.md)
+ #include "host_gpu_r29_multi3_members.inc"  // (round 29 part G, patch 0111, docs/multi3-r29.md)
++#include "host_gpu_r34_coldstart_members.inc"  // (round 34 part S, patch 0139, docs/coldstart-r34.md)
+ #include "host_gpu_r32_allback_members.inc"  // (round 32 part C, patch 0119, docs/allback-r32.md)
+ #include "host_gpu_r33_allback1_members.inc"  // (round 33 part E, patch 0124, docs/allback1-r33.md)
+ #include "host_gpu_r34_kahead_members.inc"  // (round 34 part Q, patch 0137, docs/kcache-r34.md)
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -370,6 +370,7 @@
+         lib_warm_q.erase(lib_warm_q.begin());
+       }
+       if (j.r33pw && !r33pw_libs_ready(j.shape)) continue;   // (round 33 part C, patch 0123)
++      if (r34cs_before(j)) continue;   // (round 34 part S, patch 0139: VGPU_HOST_GPU_COLDSTART, the shapes finalized by a helper process first; no lock held)
+       lib_warm_one(j.gemms, j.math, j.shape);
+     }
+   }
+@@ -992,7 +993,7 @@
+   }
+ 
+   void libs_summary() const {
+-    for (int i = 0; i < 200 && !lib_warm_stop.load() && lib_warm_live.load() > 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // (a warm still running: up to 2 s; none after lib_warm_halt)
++    for (int i = 0; i < 200 && !lib_warm_stop.load() && lib_warm_live.load() > 0 && !r34cs_busy.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));   // (a warm still running: up to 2 s; none after lib_warm_halt; none while patch 0139's helper works)
+     const auto ull = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+     std::fprintf(stderr,
+                  "host_gpu_libs: on=%d loaded=%d dir=%s cublas=%llu/%llu/%llu lt=%llu/%llu/%llu (card/host by rule/refused) verified=%llu/%llu failed=%llu items=%llu pushed_mib=%.1f "
+@@ -1023,4 +1024,5 @@
+                    ull(v.calls), ull(v.calls_differing), ull(v.elems), ull(v.diff_elems), ull(v.diff_bytes), v.worst_rel, v.diff_elems ? v.sum_rel / static_cast<double>(v.diff_elems) : 0.0,
+                    v.worst_abs, ull(v.wrong));
+     }
++    r34cs_summary();   // (round 34 part S, patch 0139)
+   }

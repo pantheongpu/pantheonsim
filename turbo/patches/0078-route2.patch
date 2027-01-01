@@ -1,0 +1,108 @@
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index f5c3318..93a0530 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -6,6 +6,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
++#include <ctype.h>
+ #include <pthread.h>
+ 
+ typedef unsigned long long u64;
+@@ -274,6 +275,7 @@ static const char* strrstr_entry(const char* t) {
+ int cuModuleLoadData(void** m, const void* image) {
+   { char l[48]; snprintf(l, sizeof l, "module_load on %d", g_cur); note(l); }
+   note("cuModuleLoadData");
++  if (getenv("STUB_CTYPE")) { volatile int sp = isspace(*(const unsigned char*)image); (void)sp; }   /* (round 28 part AB) the real PTX compiler reads the C library's character tables on the calling thread */
+   g_img = (const unsigned char*)image;
+   if (memcmp(g_img, "\x7f" "ELF", 4) != 0) {   /* PTX text: the driver compiles it (turbo mode gives the card PTX when no cubin of its own runs) */
+     note("image ptx");
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 1c8e426..bf37eaf 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1312,5 +1312,43 @@ run pt_ref_leave streak "${pt[@]}" STUB_MAX_THREADS=64 || { echo "FAIL: the stre
+ run pt_on_leave streak "${pt[@]}" STUB_MAX_THREADS=64 VGPU_HOST_GPU_PASSTHRU=1 VGPU_HOST_GPU_PASSTHRU_N=1 || { echo "FAIL: the streak run with a small-block card and VGPU_HOST_GPU_PASSTHRU=1 failed"; tail -5 "$work/pt_on_leave.err"; fails=1; }
+ diff -q "$work/pt_ref_leave.out" "$work/pt_on_leave.out" > /dev/null || { echo "FAIL: VGPU_HOST_GPU_PASSTHRU changes the output when the state is left: $(cat "$work/pt_ref_leave.out") / $(cat "$work/pt_on_leave.out")"; fails=1; }
+ pt_line pt_on_leave | grep -Eq '^host_gpu_passthru: on=1 need=1 in_state=[01] enters=8 leaves=[78] ' || { echo "FAIL: pass-through was not entered and left around each scramble: $(pt_line pt_on_leave); $(grep -m1 'launches ran' "$work/pt_on_leave.err")"; fails=1; }
++# 78. (round 28 part V, patch 0078, docs/route2-r28.md) VGPU_HOST_GPU_ROUTE2=1: one policy per run from the record. A first run is today's default and
++#     leaves a record in a table of its own (<hex>.route2); the second is the card's trial (a module is loaded), the third cpu's (none is); a trial whose
++#     reference took no time at all (the record edited so) ends at once and the run goes back to the reference's policy; a corrupt file is ignored;
++#     without the switch no line is printed. The output is the mode-off output every time.
++r2=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2")
++for i in 1 2 3; do run route2_$i small "${r2[@]}" || { echo "FAIL: route2 run $i failed"; tail -5 "$work/route2_$i.err"; fails=1; }; done
++grep -q '^host_gpu_route2: on=1 plan=cold policy=default ref=- record=0 ' "$work/route2_1.err" || { echo "FAIL: route2, first run: $(grep -m1 '^host_gpu_route2:' "$work/route2_1.err")"; fails=1; }
++[[ $(head -1 "$work"/rt2/*.route2 2>/dev/null) == "pantheonsim-route2 1" ]] || { echo "FAIL: route2 table file: $(ls "$work/rt2" 2>&1)"; fails=1; }
++! ls "$work"/rt2/*.route > /dev/null 2>&1 || { echo "FAIL: route2 wrote 0067's table too"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=trial policy=card ref=default record=1 runs=1 pure=1 ended=0 ' "$work/route2_2.err" || { echo "FAIL: route2, second run: $(grep -m1 '^host_gpu_route2:' "$work/route2_2.err")"; fails=1; }
++grep -q '^cuModuleLoadData$' "$work/route2_2.log" || { echo "FAIL: route2: the card's trial loaded no module: $(calls route2_2)"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=trial policy=cpu ref=[a-z]* record=1 runs=2 pure=1 ended=0 ' "$work/route2_3.err" || { echo "FAIL: route2, third run: $(grep -m1 '^host_gpu_route2:' "$work/route2_3.err")"; fails=1; }
++! grep -q '^cuModuleLoadData$' "$work/route2_3.log" || { echo "FAIL: route2: cpu's trial loaded a module on the card: $(calls route2_3)"; fails=1; }
++#     A trial that ends: a fresh table, a first run, then its record's default price set to nothing: the card's trial is behind at its first unit.
++r2e=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2e" VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=0)
++run route2_e1 small "${r2e[@]}" || { echo "FAIL: route2 run e1 failed"; fails=1; }
++for f in "$work"/rt2e/*.route2; do sed -i -E 's/^(P [0-9a-f]+ 0 1 1) [^ ]+ /\1 0.000001 /' "$f"; done
++run route2_e2 small "${r2e[@]}" || { echo "FAIL: route2 run e2 failed"; tail -5 "$work/route2_e2.err"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=trial policy=card ref=default record=1 runs=1 pure=0 ended=1 ' "$work/route2_e2.err" || { echo "FAIL: route2: the trial did not end: $(grep -m1 '^host_gpu_route2:' "$work/route2_e2.err")"; fails=1; }
++grep -Eq '^P [0-9a-f]+ 1 0 0 0 0 0 1 0 0$' "$work"/rt2e/*.route2 || { echo "FAIL: route2: the ended trial is not in the record: $(cat "$work"/rt2e/*.route2 2>&1 | head -5)"; fails=1; }
++#     A corrupt file is ignored (a first run again), and without the switch nothing of this patch runs.
++for f in "$work"/rt2/*.route2; do printf 'pantheonsim-route2 1\nnot a record\n' > "$f"; done
++run route2_4 small "${r2[@]}" || { echo "FAIL: route2 run 4 failed"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=cold policy=default ref=- record=0 ' "$work/route2_4.err" || { echo "FAIL: route2: a corrupt file was not ignored: $(grep -m1 '^host_gpu_route2:' "$work/route2_4.err")"; fails=1; }
++! grep -q '^host_gpu_route2' "$work/route_t2.err" || { echo "FAIL: route2 ran without its switch"; fails=1; }
++for t in route2_1 route2_2 route2_3 route2_4 route2_e1 route2_e2; do diff -q "$work/off_small.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t changes the output of small"; fails=1; }; done
++#     (round 28 part AB, docs/trialcost-r28.md) A run planned on the host alone (a cpu trial: no prestart, the driver not loaded) whose trial ends and
++#     hands the run to a policy that uses the card: the driver starts at that launch, on the launching thread, and the module's load must find the
++#     driver's namespace's C library set up on that thread (STUB_CTYPE=1: the stand-in's module load reads isspace there, as the real driver's PTX
++#     compiler does; before the fix this was the SIGSEGV of Ollama granite3.1-moe:1b's second ROUTE2 run). The card's price is set to
++#     nothing, so the cpu trial is behind at its first unit.
++r2c=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt2c" VGPU_HOST_GPU_ROUTE2_TRIAL_HARD=0 VGPU_HOST_GPU_ROUTE2_TRIAL_SHARE=0 VGPU_HOST_GPU_ROUTE2_TRIAL_FLOOR_S=0 STUB_CTYPE=1)
++for i in 1 2; do run route2_c$i small "${r2c[@]}" || { echo "FAIL: route2 run c$i failed"; tail -5 "$work/route2_c$i.err"; fails=1; }; done
++for f in "$work"/rt2c/*.route2; do sed -i -E 's/^(P [0-9a-f]+ 1 [1-9][0-9]* [1-9][0-9]*) [^ ]+ /\1 0.000001 /' "$f"; done
++run route2_c3 small "${r2c[@]}" || { echo "FAIL: route2 run c3 (a cpu trial that ends on the card) failed: $(tail -3 "$work/route2_c3.err" | tr '\n' ' ')"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=trial policy=cpu ref=card record=1 runs=2 pure=0 ended=1 ' "$work/route2_c3.err" || { echo "FAIL: route2: the cpu trial did not end: $(grep -m1 '^host_gpu_route2:' "$work/route2_c3.err")"; fails=1; }
++grep -q '^cuModuleLoadData$' "$work/route2_c3.log" || { echo "FAIL: route2: the ended cpu trial loaded no module on the card: $(calls route2_c3)"; fails=1; }
++for t in route2_c1 route2_c2 route2_c3; do diff -q "$work/off_small.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t changes the output of small"; fails=1; }; done
+ (( fails == 0 )) && { echo "PASS: first launch $first ms against a driver start of $init_ms ms; driver calls in the big run: $(calls on_big); many launches of ${many_us:-?} us started the driver after ${many_at:-?} of them"; exit 0; }
+ exit 1
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 829db69..4d863ca 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -64,6 +64,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+ #include "vgpu/host_gpu_r28_cold.hpp"   // (round 28 part S, patch 0075: the card's PTX compiled a kernel at a time, in the background)
++#include "vgpu/host_gpu_r28_route2.hpp"        // (round 28 part V, patch 0078: VGPU_HOST_GPU_ROUTE2, docs/route2-r28.md)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -2645,6 +2646,7 @@ void Runtime::prestart(const DeviceProfile& profile, int ordinal, int physical)
+   if (!rt || rt->impl_->mode != Mode::Turbo || !rt->impl_->fit) return;
+   std::lock_guard<GateLock> g(rt->impl_->mu);
+   if (rt->impl_->hist_init()) return;   // section 17: the history says the driver is not needed yet (a launch that needs it starts it then)
++  if (rt->impl_->r28route2_no_prestart()) return;   // (round 28 part V, patch 0078: this run is planned on the host alone; the same rule)
+   rt->impl_->begin_start();   // (idempotent; the thread only touches `api` and `ctx`, which nobody reads before await_start)
+ }
+ 
+@@ -3293,6 +3295,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     if (dec.kind == Impl::Refused::Code) {
+       ++im.stats.refused_kernel;
+       ++(dec.rr == TurboRefusal::Never ? im.stats.refused_never : dec.rr == TurboRefusal::Off ? im.stats.refused_off : dec.rr == TurboRefusal::Atomics ? im.stats.refused_atomics : im.stats.refused_exact);
++      im.r28route2_refused(fn.name);   // (round 28 part V, patch 0078: the card policy is ruled out for a program with a refused kernel)
+     } else if (dec.kind == Impl::Refused::Image) {
+       ++im.stats.refused_image;
+     } else {
+diff --git a/src/runtime/host_gpu_r26_libs.inc b/src/runtime/host_gpu_r26_libs.inc
+index 18ac2dd..db7452a 100644
+--- a/src/runtime/host_gpu_r26_libs.inc
++++ b/src/runtime/host_gpu_r26_libs.inc
+@@ -7,6 +7,7 @@ int Runtime::lib_call(MemoryManager& mem, const LibCall& c) {
+   if (!im.libs.on || im.dead || (im.libs_tried && !im.libs_ok)) return -2;
+   if ((c.kind == LibCall::kGemm && !im.libs.gemm) || (c.kind == LibCall::kLt && !im.libs.lt)) return -2;
+   std::lock_guard<GateLock> lock(im.mu);
++  im.r28route2_lib_check();   // (round 28 part V, patch 0078: a trial's bound, for a program of library calls and no launches; mu is held)
+   if (im.r27_cpu() || im.r27_libs_step_aside(mem)) return -1;   // (round 27 part J: the CPU side's unit; card-first with the memory on the card: 0060's held product)
+   if (c.work < im.libs.min_work) {   // (not timed: the rule never sees these)
+     ++im.lks.small;

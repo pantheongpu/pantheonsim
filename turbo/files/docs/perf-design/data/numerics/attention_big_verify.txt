@@ -1,0 +1,3 @@
+host_gpu: verify _Z17attention_kernel1PKfS0_PfS1_ii (admitted): 268570781 words compared, 1 different, 0 outside tolerance, 0 zero or denormal on both sides; largest difference 0.015625, relative 2.3841784e-07
+host_gpu: verify _Z17attention_kernel2PKfS0_Pfi (admitted): 268570781 words compared, 0 different, 0 outside tolerance, 0 zero or denormal on both sides; largest difference 0, relative 0
+host_gpu: verify _Z17attention_kernel3PKfS0_Pfii (admitted): 268570781 words compared, 0 different, 0 outside tolerance, 0 zero or denormal on both sides; largest difference 0, relative 0

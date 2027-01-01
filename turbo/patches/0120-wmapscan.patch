@@ -1,0 +1,117 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index c355767..6d448c5 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -84,6 +84,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_route2.hpp"        // (round 28 part V, patch 0078: VGPU_HOST_GPU_ROUTE2, docs/route2-r28.md)
+ #include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082: copies between two devices' cards, peer links)
+ #include "vgpu/host_gpu_r29_multi3.hpp"   // (round 29 part G, patch 0111: several cards on a fast link)
++#include "vgpu/host_gpu_r32_wmapscan.hpp"   // (round 32 part D, patch 0120: VGPU_HOST_GPU_WMAPSCAN)
+ namespace vgpu::exec {
+ bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
+ }
+@@ -888,7 +889,21 @@ struct Runtime::Impl : CardGate {
+   struct ModuleCard;
+   bool sync_ptx_table(ModuleCard& mc);
+   bool read_wmap(uint64_t* written_bytes);
++  bool read_wmap_r17(uint64_t* written_bytes);   // (round 17's read; read_wmap calls it unless VGPU_HOST_GPU_WMAPSCAN is on)
++  bool r32wm_read(uint64_t* written_bytes);       // (round 32 part D, patch 0120)
+   void check_wmap(const std::string& kernel);
++  // (round 32 part D, patch 0120: VGPU_HOST_GPU_WMAPSCAN, the map read from its set cells; VGPU_HOST_GPU_WMAPSCAN_STATS=1 prints the line with it off)
++  const bool r32wm_on = r32wm::on();
++  const bool r32wm_stats = r32wm_on || r32wm::on_value(std::getenv("VGPU_HOST_GPU_WMAPSCAN_STATS"));
++  std::vector<std::pair<uint64_t, uint64_t>> r32wm_ranges;
++  std::vector<Res*> r32wm_res;
++  std::vector<r32wm::Mark> r32wm_marks;
++  void* r32wm_pin = nullptr;   // (the map's bytes come back into pinned memory, kWmapCells bytes, made once; wmap_buf when it cannot be made)
++  bool r32wm_pin_failed = false;
++  struct R32WmStats {
++    uint64_t reads = 0, set_spans = 0, marks = 0;
++    double s = 0;
++  } r32wms;
+ 
+   struct CardKeepStats {
+     uint64_t marked = 0, settled = 0, still = 0, lapsed = 0, kept_pushes_saved_bytes = 0;
+@@ -2368,6 +2383,9 @@ void print_summary(Runtime::Impl* im) {
+                    im->ptxcard_on ? 1 : 0, im->ptx_record && !im->wmap_failed ? 1 : 0, im->ptx_streak ? 1 : 0, ull(im->pcs.modules), ull(im->pcs.unreadable), ull(im->pcs.relocated), ull(im->pcs.sites),
+                    ull(im->pcs.launches), ull(im->pcs.streak), im->pcs.written_chunks * (kChunkSize / 1048576.0), im->pcs.map_bytes / 1024.0, im->pcs.map_s, im->pcs.load_s, ull(im->pcs.table_writes),
+                    ull(im->pcs.no_symbol), ull(im->pcs.check_chunks), ull(im->pcs.check_missed));
++    if (turbo && im->r32wm_stats)   // (round 32 part D, patch 0120)
++      std::fprintf(stderr, "host_gpu_wmapscan: on=%d reads=%llu read_s=%.6f set_spans=%llu marks=%llu\n", im->r32wm_on ? 1 : 0, ull(im->r32wms.reads), im->r32wms.s,
++                   ull(im->r32wms.set_spans), ull(im->r32wms.marks));
+     if (turbo) im->ops_summary();   // (round 17)
+     if (turbo) im->r26_summary();   // (round 26)
+     if (turbo) im->r28fusion_summary();   // (round 28 part T, patch 0076)
+@@ -3123,6 +3141,14 @@ bool Runtime::Impl::sync_ptx_table(ModuleCard& mc) {
+ // After a launch of a recorded module: the chunks its stores named become the card's alone; the map's bytes that were set are cleared for the next launch.
+ // False: the map could not be read (the caller then takes every chunk for written, as before round 17).
+ bool Runtime::Impl::read_wmap(uint64_t* written_bytes) {
++  if (!r32wm_stats) return read_wmap_r17(written_bytes);
++  const auto t0 = std::chrono::steady_clock::now();
++  const bool ok = r32wm_on ? r32wm_read(written_bytes) : read_wmap_r17(written_bytes);   // (round 32 part D, patch 0120)
++  ++r32wms.reads;
++  r32wms.s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++  return ok;
++}
++bool Runtime::Impl::read_wmap_r17(uint64_t* written_bytes) {
+   std::vector<std::pair<uint64_t, uint64_t>> ranges;
+   ranges.reserve(res.size());
+   for (const auto& [b, a] : res) ranges.emplace_back(a.base, a.size);
+@@ -3161,6 +3187,57 @@ bool Runtime::Impl::read_wmap(uint64_t* written_bytes) {
+   return true;
+ }
+ 
++// (round 32 part D, patch 0120, vgpu/host_gpu_r32_wmapscan.hpp) read_wmap_r17's copies, marks and clears, with the marks found from the set cells of each span
++// (r32wm::marks_by_cell: the same chunks in the same order as wmap_written_chunks over every allocation) instead of every allocation's cells.
++bool Runtime::Impl::r32wm_read(uint64_t* written_bytes) {
++  r32wm_ranges.clear();
++  r32wm_res.clear();
++  for (auto& [b, a] : res) {
++    r32wm_ranges.emplace_back(a.base, a.size);
++    r32wm_res.push_back(&a);
++  }
++  const std::vector<std::pair<uint64_t, uint64_t>> spans = wmap_spans(r32wm_ranges, window_base, kWmapCells, 4096);
++  uint64_t total = 0;
++  for (const auto& sp : spans) total += sp.second;
++  if (!r32wm_pin && !r32wm_pin_failed && (!api.cuMemHostAlloc || api.cuMemHostAlloc(&r32wm_pin, kWmapCells, 0))) {
++    r32wm_pin = nullptr;
++    r32wm_pin_failed = true;
++  }
++  uint8_t* buf = static_cast<uint8_t*>(r32wm_pin);
++  if (!buf || total > kWmapCells) {
++    wmap_buf.resize(total);
++    buf = wmap_buf.data();
++  }
++  uint64_t off = 0;
++  for (const auto& [first, count] : spans) {
++    if (api.cuMemcpyDtoH(buf + off, wmap + first, count)) return false;
++    off += count;
++  }
++  pcs.map_bytes += total;
++  off = 0;
++  for (const auto& [first, count] : spans) {
++    const uint8_t* const map = buf + off;
++    off += count;
++    if (!r32wm::marks_by_cell(r32wm_ranges, window_base, map, first, count, kChunkSize, r32wm_marks)) continue;
++    ++r32wms.set_spans;
++    r32wms.marks += r32wm_marks.size();
++    uint32_t skip = ~0u;   // (read_wmap_r17: a chunk past the Residency's count ends that allocation's marks)
++    for (const r32wm::Mark& m : r32wm_marks) {
++      if (m.range == skip) continue;
++      Res& a = *r32wm_res[m.range];
++      if (m.chunk >= a.r.chunks()) {
++        skip = m.range;
++        continue;
++      }
++      a.r.set(m.chunk, Where::Card);
++      *written_bytes += chunk_len(a, m.chunk);
++      ++pcs.written_chunks;
++    }
++    api.cuMemsetD8(wmap + first, 0, count);
++  }
++  return true;
++}
++
+ // VGPU_HOST_GPU_PTX_CHECK=1: every chunk the map did not name must still be what the simulator holds. A chunk that is not was written without a record: it is
+ // said, counted (host_gpu_ptxcard: check_missed) and made the card's, so the run goes on with the right bytes.
+ void Runtime::Impl::check_wmap(const std::string& kernel) {

@@ -1,0 +1,246 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3833440..521e169 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1793,6 +1793,16 @@ foreach(_f ${_turbo_cpu_tests})
+   get_filename_component(_n ${_f} NAME_WE)
+   vgpu_unit_test(${_n})
+ endforeach()
++if(TARGET test_turbo_fusion_r28)   # patch 0076 (docs/fusion-r28.md): the switch off (nothing copied), and a verify run's order (the copy before the card)
++  add_test(NAME test_turbo_fusion_r28_off COMMAND test_turbo_fusion_r28)
++  set_tests_properties(test_turbo_fusion_r28_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FUSION=0")
++  add_test(NAME test_turbo_fusion_r28_verify COMMAND test_turbo_fusion_r28)
++  set_tests_properties(test_turbo_fusion_r28_verify PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FUSION=1;VGPU_HOST_GPU_VERIFY=1")
++endif()
++if(TARGET test_turbo_fusion_host_r28)   # patch 0076: ggml-cuda's fused F16 product as host code; simple (the interpreter twice) and turbo
++  add_test(NAME test_turbo_fusion_host_r28_on COMMAND test_turbo_fusion_host_r28)
++  set_tests_properties(test_turbo_fusion_host_r28_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
++endif()
+ if(TARGET test_turbo_core)   # the infrastructure test: simple mode, turbo mode, and turbo with the level lowered to AVX2
+   add_test(NAME test_turbo_core_simple COMMAND test_turbo_core)
+   set_tests_properties(test_turbo_core_simple PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=simple")
+@@ -4667,6 +4677,13 @@ set_tests_properties(e2e_host_gpu_multi_stub PROPERTIES
+   TIMEOUT 600)
+ 
+ # Round 26 (patch 0062, docs/card-graph-r26.md): CUDA graphs and queued launches on the card in turbo mode; with the stand-in driver (any machine) and on a card.
++add_test(NAME e2e_host_gpu_fusion_stub
++         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_fusion_stub.sh)
++set_tests_properties(e2e_host_gpu_fusion_stub PROPERTIES
++  DEPENDS "vgpucudart;vgpucuda"
++  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
++  SKIP_REGULAR_EXPRESSION "^SKIP:"
++  TIMEOUT 600)
+ add_test(NAME e2e_host_gpu_graph_stub
+          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph_stub.sh)
+ set_tests_properties(e2e_host_gpu_graph_stub PROPERTIES
+diff --git a/nvidia/tests/e2e/host_gpu_stub_driver.c b/nvidia/tests/e2e/host_gpu_stub_driver.c
+index d6bff78..3928c9a 100644
+--- a/nvidia/tests/e2e/host_gpu_stub_driver.c
++++ b/nvidia/tests/e2e/host_gpu_stub_driver.c
+@@ -127,6 +127,9 @@ int cuMemAddressReserve(u64* p, size_t size, size_t align, u64 addr, u64 flags)
+   note("cuMemAddressReserve");
+   snprintf(l, sizeof l, "reserve 0x%llx on %d", addr, g_cur);
+   note(l);
++  /* (patch 0076: a reservation with no address asked for gets one of the stand-in's own, as the real driver gives one: the mode's scratch buffers) */
++  static u64 g_next_free = 0x7e0000000000ull;
++  if (!addr) { addr = g_next_free; g_next_free += (size + 0xffffffull) & ~0xffffffull; }
+   *p = addr;
+   return 0;
+ }
+@@ -343,9 +346,25 @@ int cuFuncSetAttribute(void* f, int a, int v) { (void)f; (void)a; (void)v; retur
+  * STUB_CARD_BUMP its pointer is kept), and each cuGraphLaunch of the graph made from it "computes" every recorded launch again, in order. Logged lines:
+  * "capture launch", "cuGraphLaunch", "graph_nodes <n>". STUB_GRAPH_LAUNCH_FAIL=<error>: every graph launch fails with it. */
+ static void* g_capturing;
++/* Round 28 part T (patch 0076, run_host_gpu_fusion_stub.sh): a device-to-device copy queued on a stream. On a capturing stream it is recorded
++ * ("capture copy") and made again at each cuGraphLaunch, ahead of the launches; else it is made now ("cuMemcpyDtoDAsync"). */
++static struct { u64 d, s; size_t n; } g_cap_copy[64];
++static int g_cap_ncopy;
++int cuMemcpyDtoDAsync_v2(u64 d, u64 s, size_t n, void* st) {
++  if (g_capturing && st == g_capturing) {
++    note("capture copy");
++    if (g_cap_ncopy < 64) { g_cap_copy[g_cap_ncopy].d = d; g_cap_copy[g_cap_ncopy].s = s; g_cap_copy[g_cap_ncopy].n = n; ++g_cap_ncopy; }
++    return 0;
++  }
++  unsigned char* b = backing(d, n);
++  unsigned char* a = backing(s, n);
++  note("cuMemcpyDtoDAsync");
++  if (a && b) memmove(b, a, n);
++  return 0;
++}
+ static u64 g_cap_ptr[4096];
+ static int g_cap_n, g_cap_bad;
+-struct stub_graph { int n; u64 ptr[4096]; };
++struct stub_graph { int n; u64 ptr[4096]; int ncopy; struct { u64 d, s; size_t n; } copy[64]; };
+ int cuLaunchKernel(void* f, unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned g, unsigned sh, void* s, void** p, void** x) {
+   (void)f; (void)a; (void)b; (void)c; (void)d; (void)e; (void)g; (void)sh; (void)s; (void)p; (void)x;
+   if (g_capturing && s == g_capturing) {
+@@ -357,6 +376,7 @@ int cuLaunchKernel(void* f, unsigned a, unsigned b, unsigned c, unsigned d, unsi
+   note("cuLaunchKernel");
+   { char l[48]; snprintf(l, sizeof l, "launch on %d", g_cur); note(l); }
+   ++g_pending_launches;
++  if (env_int("STUB_LOG_ARG0", 0) && p && p[0]) { char l[64]; snprintf(l, sizeof l, "arg0 0x%llx", *(u64*)p[0]); note(l); }   /* (patch 0076) */
+   /* STUB_CARD_BUMP=1 (with STUB_KEEP_MEMORY=1 and STUB_CARD_OK=1): the card "computes" host_gpu_multi.cu's `bump`: it adds 1 to the first four ints of the first pointer
+    * argument, in its own memory, so what the program prints shows whether the card held the memory it was sent and whether the simulator pulled it back. */
+   if (env_int("STUB_CARD_BUMP", 0) && p && p[0]) {
+@@ -403,7 +423,7 @@ int cuMemHostUnregister(void* p) {
+ int cuMemHostGetDevicePointer_v2(u64* d, void* p, unsigned flags) { (void)flags; *d = (u64)p + (u64)env_int("STUB_HOSTPTR_SHIFT", 0); return 0; }
+ 
+ int cuStreamCreate(void** s, unsigned flags) { (void)flags; note("cuStreamCreate"); *s = (void*)0x5000; return 0; }
+-int cuStreamBeginCapture_v2(void* s, int mode) { (void)mode; note("cuStreamBeginCapture"); g_capturing = s; g_cap_n = 0; g_cap_bad = 0; return 0; }
++int cuStreamBeginCapture_v2(void* s, int mode) { (void)mode; note("cuStreamBeginCapture"); g_capturing = s; g_cap_n = 0; g_cap_bad = 0; g_cap_ncopy = 0; return 0; }
+ int cuStreamEndCapture(void* s, void** g) {
+   note("cuStreamEndCapture");
+   if (s != g_capturing) return 1;
+@@ -413,6 +433,8 @@ int cuStreamEndCapture(void* s, void** g) {
+   if (!gr) return 2;
+   gr->n = g_cap_n;
+   memcpy(gr->ptr, g_cap_ptr, sizeof(u64) * (size_t)g_cap_n);
++  gr->ncopy = g_cap_ncopy;
++  memcpy(gr->copy, g_cap_copy, sizeof g_cap_copy);
+   *g = gr;
+   return 0;
+ }
+@@ -431,6 +453,12 @@ int cuGraphLaunch(void* e, void* s) {
+   note("cuGraphLaunch");
+   { char l[48]; snprintf(l, sizeof l, "graph_nodes %d", gr->n); note(l); }
+   if (env_int("STUB_GRAPH_LAUNCH_FAIL", 0)) return env_int("STUB_GRAPH_LAUNCH_FAIL", 0);   /* (refused: nothing ran) */
++  if (gr->ncopy) { char l[48]; snprintf(l, sizeof l, "graph_copies %d", gr->ncopy); note(l); }   /* (patch 0076) */
++  for (int i = 0; i < gr->ncopy; ++i) {
++    unsigned char* b = backing(gr->copy[i].d, gr->copy[i].n);
++    unsigned char* a = backing(gr->copy[i].s, gr->copy[i].n);
++    if (a && b) memmove(b, a, gr->copy[i].n);
++  }
+   if (env_int("STUB_CARD_BUMP", 0))
+     for (int i = 0; i < gr->n; ++i) {
+       unsigned char* b = gr->ptr[i] ? backing(gr->ptr[i], 16) : 0;
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 72d0bbb..5abcf4b 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -10,6 +10,7 @@
+ // The real driver is loaded next to the shim with dlopen (RTLD_DEEPBIND: its symbols are its own), from a thread that is given
+ // a deadline, because a reservation outside the card's address range can hang instead of failing (WSL2).
+ #include "vgpu/host_gpu_rt.hpp"
++#include "vgpu/runtime/host_gpu_r28_fusion_cpu.hpp"   // (round 28 part T, patch 0076)
+ 
+ #include <dlfcn.h>
+ #include <sys/resource.h>
+@@ -980,6 +981,7 @@ struct Runtime::Impl : CardGate {
+ #include "host_gpu_r28_memtrack_members.inc"   // (round 28 part P, patch 0072, docs/memtrack-r28.md)
+ #include "host_gpu_r28_libs2_members.inc"  // (round 28 part Q, patch 0073, docs/libs2-r28.md)
+ #include "host_gpu_r28_cold_members.inc"   // (round 28 part S, patch 0075, docs/cold-r28.md)
++#include "host_gpu_r28_fusion_members.inc"  // (round 28 part T, patch 0076, docs/fusion-r28.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2300,6 +2302,7 @@ void print_summary(Runtime::Impl* im) {
+                    ull(im->pcs.no_symbol), ull(im->pcs.check_chunks), ull(im->pcs.check_missed));
+     if (turbo) im->ops_summary();   // (round 17)
+     if (turbo) im->r26_summary();   // (round 26)
++    if (turbo) im->r28fusion_summary();   // (round 28 part T, patch 0076)
+     if (turbo) im->home_summary();  // (patch 0064)
+     if (turbo) im->r28launchq_summary();  // (round 28 part O)
+     if (logging())
+@@ -3548,6 +3551,16 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     }
+     return false;
+   }
++  // Round 28 part T (patch 0076, docs/fusion-r28.md): a ggml-cuda fused kernel launched with its output on its input runs on a copy of that input made
++  // on the card (r28fusion_copy, below); one that cannot have the copy stays in the simulator, which makes its own.
++  if (const char* const r28f_why = im.r28fusion_begin(fn, cfg, args)) {
++    ++im.stats.simulated;
++    if (logging()) {
++      im.last.kept = r28f_why;
++      std::fprintf(stderr, "host_gpu: %s stays in the simulator: %s\n", fn.name.c_str(), r28f_why);
++    }
++    return false;
++  }
+   if (turbo) {   // the card's own limits, against this launch's shape and this kernel's registers and shared memory
+     const FitRefusal fr = fits_card(im.limits, im.attrs_of(f), cfg.grid.data(), cfg.block.data(), cfg.shared_bytes, sparse_window ? im.backed_bytes() : hi > base ? hi - base : 0);
+     if (fr != FitRefusal::None) return fit_refuse(fr);
+@@ -3644,7 +3657,8 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+   // Round 26 (patch 0062): with one device too, unless the kernel is given mapped host memory (r26g::queue_launch; VGPU_HOST_GPU_BATCH=0 as before).
+   const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify, dec.printf, dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
+   im.watchdog.arm(fn.name);
+-  CUresult r = cfg.cooperative ? im.api.cuLaunchCooperativeKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data())
++  CUresult r = im.r28fusion_copy(params);   // (patch 0076: the overlapped input's copy, queued ahead of the kernel)
++  if (!r) r = cfg.cooperative ? im.api.cuLaunchCooperativeKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data())
+                                : im.api.cuLaunchKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data(), nullptr);
+   if (!r && !queue) r = im.api.cuCtxSynchronize();
+   if (!queue || r) im.watchdog.disarm();
+diff --git a/src/runtime/host_gpu_r26_graph.inc b/src/runtime/host_gpu_r26_graph.inc
+index ce655c2..691606a 100644
+--- a/src/runtime/host_gpu_r26_graph.inc
++++ b/src/runtime/host_gpu_r26_graph.inc
+@@ -29,7 +29,8 @@ bool Runtime::Impl::r26_build(const void* exec, std::vector<r26g::NodeKey>&& key
+     std::vector<void*> params;
+     params.reserve(n.params.size());
+     for (auto& a : n.params) params.push_back(a.data());
+-    r = api.cuLaunchKernel(static_cast<CUfunction>(n.f), n.grid[0], n.grid[1], n.grid[2], n.block[0], n.block[1], n.block[2], n.shared, r26_stream, params.data(), nullptr);
++    r = r28fusion_capture(n, r26_stream);   // (patch 0076)
++    if (!r) r = api.cuLaunchKernel(static_cast<CUfunction>(n.f), n.grid[0], n.grid[1], n.grid[2], n.block[0], n.block[1], n.block[2], n.shared, r26_stream, params.data(), nullptr);
+     if (std::find(p.modules.begin(), p.modules.end(), n.module) == p.modules.end()) p.modules.push_back(n.module);
+     p.all_recorded = p.all_recorded && n.recorded;
+     p.trap = p.trap || n.trap;
+diff --git a/src/runtime/host_gpu_r26_graph_members.inc b/src/runtime/host_gpu_r26_graph_members.inc
+index 3a344cc..446474a 100644
+--- a/src/runtime/host_gpu_r26_graph_members.inc
++++ b/src/runtime/host_gpu_r26_graph_members.inc
+@@ -54,6 +54,7 @@
+     const void* module = nullptr;   // module_key: its constant banks are copied before the graph runs
+     bool recorded = false, trap = false, prints = false;
+     std::string name;
++    uint64_t r28fusion_src = 0, r28fusion_dst = 0, r28fusion_bytes = 0;   // (patch 0076: a copy on the card ahead of the kernel, host_gpu_r28_fusion_members.inc)
+   };
+   struct R26Plan {
+     std::vector<r26g::NodeKey> keys;
+@@ -111,6 +112,7 @@
+     }
+     n.shared = cfg.shared_bytes;
+     n.params = args;
++    r28fusion_note(n);   // (patch 0076)
+     n.module = module_key(fn);
+     if (const auto mit = module_cards.find(n.module); mit != module_cards.end()) n.recorded = mit->second.recorded;
+     n.trap = trap;
+diff --git a/src/runtime/runtime.cpp b/src/runtime/runtime.cpp
+index 35171c0..aabfdc4 100644
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -31,6 +31,7 @@
+ #include "vgpu/runtime/turbo_copy.hpp"
+ #include "vgpu/runtime/turbo_route.hpp"
+ #include "vgpu/runtime/turbo_cat.hpp"
++#include "vgpu/runtime/host_gpu_r28_fusion_cpu.hpp"
+ #include "vgpu/simd/turbo.hpp"
+ #include "vgpu/exec/launch_env.hpp"
+ #include "vgpu/host_stats.hpp"
+@@ -1343,13 +1344,19 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+     // it allows, a cluster it lacks) is refused as the plain simulator refuses it, with the same error, before the card is asked. (Exact mode's card is the profile.)
+     // (a grid or block with a zero dimension is the mode's own to refuse, with its own log line, and the simulator then gives its error)
+     if (hg && hg->turbo() && !hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data()) && !hg->keeps_at_once(fn, cfg, args)) check_launch(fn, cfg);   // (round 23)
+-    if (hg && hg->try_launch(fn, cfg, args, mem_, syms)) {
++    // Round 28 part T (patch 0076, docs/fusion-r28.md), turbo mode with VGPU_HOST_GPU_FUSION=1: a ggml-cuda fused kernel launched with its output on its
++    // input runs on a private copy of that input (vgpu/runtime/host_gpu_r28_fusion_cpu.hpp). Here for a verify run (the copy before either side runs);
++    // below for a launch the card left to the CPU side (the card makes its own copy for a launch it runs). Not while launches are captured.
++    const bool r28f_turbo = (hg ? hg->turbo() : simd::turbo::cpu_turbo_enabled()) && !(cap.dir && *cap.dir);
++    const auto r28f_again = [&](const std::vector<std::vector<uint8_t>>& with_copy) { launch(fn, in_cfg, with_copy, syms); };
++    if (r28fusion::cpu_take(fn.name, cfg.grid.data(), args, mem_, r28f_turbo, true, r28f_again)) return;
++    if (hg && !r28fusion::skip_card() && hg->try_launch(fn, cfg, args, mem_, syms)) {
+       if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+       return;
+     }
+     // Host-GPU mode: the first blocks of a launch nothing is known of are timed in a forked copy of the process, and what they say may send the
+     // launch to the card (vgpu/host_gpu.hpp "The first blocks of a launch, timed"). Nothing of the sample exists in this process afterwards.
+-    if (hostgpu::Runtime::SamplePlan plan; hg && hg->sample_plan(fn, &plan)) {
++    if (hostgpu::Runtime::SamplePlan plan; hg && !r28fusion::skip_card() && hg->sample_plan(fn, &plan)) {
+       hostgpu::Runtime::SampleRun run;
+       run.driver_started_at_fork = hg->driver_start_begun();
+       run.part.block_limit_s = plan.block_limit_s;   // (bounded blocks, Round sp75: the copy's LaunchPart takes these three from here)
+@@ -1363,6 +1370,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
+         return;
+       }
+     }
++    if (r28fusion::cpu_take(fn.name, cfg.grid.data(), args, mem_, r28f_turbo, false, r28f_again)) return;   // (patch 0076: the CPU side has the launch)
+     // (patch 0060: an empty grid touches no memory; with VGPU_HOST_GPU_ALL the host paths below go first, through the gate, host_gpu_rt.hpp host_paths_gated)
+     const bool hg_gated = hg && hg->host_paths_gated(), hg_empty = hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data());
+     if (hg && !hg_gated && !hg_empty) hg->before_simulated(mem_);

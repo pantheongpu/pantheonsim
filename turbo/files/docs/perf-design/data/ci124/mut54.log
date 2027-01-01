@@ -1,0 +1,22 @@
+=== mutation N0_none
+step54 PASS
+=== mutation N1_red_counts_as_an_atomic
+FAIL: VGPU_HOST_GPU_ATOMICS=0 kept a PTX module with a float reduction (class float-red) out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 reserve 0x200000000000 on 0;; host_gpu_
+host_gpu_refused: kernel=_Z4tinyPii class=atomics insn=PTX (class atomic-float)
+FAIL: VGPU_HOST_GPU_TURBO_OFF=atomics kept a PTX module with a float reduction (class float-red) out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 reserve 0x200000000000 on 0;; h
+host_gpu_refused: kernel=_Z4tinyPii class=off insn=PTX (class atomic-float)
+FAIL: TURBO_OFF=red did not keep a PTX module with a float reduction out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 cuModuleLoadData; 1 image ptx; 1 mem_create on 0 for 0; 1 m
+FAIL: TURBO_OFF=red: no class line for the PTX module: 
+step54 FAIL
+=== mutation N2_red_has_no_class
+FAIL: TURBO_OFF=red did not keep a PTX module with a float reduction out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 cuModuleLoadData; 1 image ptx; 1 mem_create on 0 for 0; 1 m
+FAIL: TURBO_OFF=red: no class line for the PTX module: 
+step54 FAIL
+=== mutation N3_atom_float_is_a_reduction
+FAIL: VGPU_HOST_GPU_ATOMICS=0 did not keep a PTX module with a float atomic out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 cuModuleLoadData; 1 image ptx; 1 mem_create on 0 for
+FAIL: VGPU_HOST_GPU_ATOMICS=0: no class line for the PTX module: 
+FAIL: VGPU_HOST_GPU_TURBO_OFF=atomics did not keep a PTX module with a float atomic out of the card:  1 ctx_retain 0; 1 cuDeviceGet; 1 cuDeviceGetCount; 1 cuDevicePrimaryCtxRetain; 1 cuInit; 1 cuMemAddressReserve; 1 cuModuleLoadData; 1 image ptx; 1 mem_create 
+FAIL: VGPU_HOST_GPU_TURBO_OFF=atomics: no class line for the PTX module: 
+step54 FAIL
+=== restored
+finished

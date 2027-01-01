@@ -1,0 +1,190 @@
+--- a/src/ptx/parser.cpp
++++ b/src/ptx/parser.cpp
+@@ -2,6 +2,7 @@
+ //
+ // Anything outside the subset throws Err::UnsupportedPtx naming the exact
+ // instruction, source line, and kernel — never a silent wrong answer.
++#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
+ #include "vgpu/ptx/parser.hpp"
+ #include "vgpu/ptx/builder.hpp"
+ #include "vgpu/ptx/contract.hpp"
+@@ -459,7 +460,7 @@
+     return t;
+   }
+ 
+-  bool peek_punct(const std::string& p, size_t off = 0) const {
++  bool peek_punct(std::string_view p, size_t off = 0) const {
+     return peek(off).kind == Token::Kind::Punct && peek(off).text == p;
+   }
+ 
+@@ -751,6 +752,7 @@
+     reg_retval_.clear();
+     call_slots_.clear();
+     declared_regs_.clear();
++    r36_regs_.clear(), r36_last_ = false;   // (round 36 part K5, patch 0175)
+     fn_arrays_.clear();
+     if (peek_punct("(")) {
+       next();
+@@ -879,6 +881,7 @@
+     current_kernel_ = fn.name;
+     call_slots_.clear();
+     declared_regs_.clear();
++    r36_regs_.clear(), r36_last_ = false;   // (round 36 part K5, patch 0175)
+     fn_arrays_.clear();
+     if (peek_punct("(")) {
+       next();
+@@ -1222,6 +1225,20 @@
+       }
+     }
+     const bool wide = ty.bits > 32 && ty.kind != Type::Kind::Pred;
++    // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT: a register the function has not met goes into its three tables beside the one declared before
++    // it, which is where the next of a bank belongs nine times in ten; the tables are the same.)
++    if (r36_front_ && fn.reg_ids.size() == r36_regs_.size() && !r36_regs_.count(nm)) {
++      const uint32_t id = wide ? fn.num_regs64++ : fn.num_regs32++;
++      ++fn.num_regs;
++      r36_decl_ = fn.reg_decls.emplace_hint(r36_last_ ? std::next(r36_decl_) : fn.reg_decls.end(), nm, ty);
++      r36_wide_ = fn.reg_wide.emplace_hint(r36_last_ ? std::next(r36_wide_) : fn.reg_wide.end(), nm, wide);
++      r36_id_ = fn.reg_ids.emplace_hint(r36_last_ ? std::next(r36_id_) : fn.reg_ids.end(), nm, id);
++      r36_last_ = true;
++      declared_regs_.insert(source_name);
++      if (nm != source_name) declared_regs_.insert(nm);
++      r36_regs_.emplace(nm, std::make_pair(id, wide));
++      return;
++    }
+     if (fn.reg_ids.count(nm)) {
+       auto was = fn.reg_wide.find(nm);
+       const bool was_wide = was != fn.reg_wide.end() && was->second;
+@@ -1529,6 +1546,8 @@
+   // dense within each file, so both can be plain vectors.
+   Reg intern(const std::string& source_name) {
+     const std::string& name = scoped(source_name);
++    if (r36_front_)
++      if (const auto f = r36_regs_.find(name); f != r36_regs_.end()) return Reg{name, f->second.first, f->second.second};   // (round 36 part K5, patch 0175)
+     auto wit = cur_fn_->reg_wide.find(name);
+     bool wide = wit != cur_fn_->reg_wide.end() && wit->second;
+     auto it = cur_fn_->reg_ids.find(name);
+@@ -1538,6 +1557,7 @@
+       cur_fn_->reg_wide.emplace(name, wide);
+       ++cur_fn_->num_regs;
+     }
++    if (r36_front_) r36_regs_.emplace(name, std::make_pair(it->second, wide));
+     return Reg{name, it->second, wide};
+   }
+ 
+@@ -6108,7 +6128,15 @@
+   size_t pos_ = 0;
+   std::string current_kernel_;
+   std::set<std::string> call_slots_;
+-  std::set<std::string> declared_regs_;  // every .reg name in the current kernel
++  std::unordered_set<std::string> declared_regs_;  // every .reg name in the current kernel
++  // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT) The current function's registers by name (id, wide): its reg_ids and reg_wide, looked up by hash.
++  // A register's width cannot change once it is in reg_ids (declare_reg refuses). And where the last one was put in the function's tables.
++  const bool r36_front_ = hostgpu::r36pf::front_on();
++  std::unordered_map<std::string, std::pair<uint32_t, bool>> r36_regs_;
++  bool r36_last_ = false;
++  std::map<std::string, Type>::iterator r36_decl_;
++  std::map<std::string, bool>::iterator r36_wide_;
++  std::map<std::string, uint32_t>::iterator r36_id_;
+   // The element size and count of every declared array, for the element form
+   // `var[imm]` (PTX ISA 5.1.5: the address of element imm). Variables of the
+   // module (.global, .const, module-scope .shared) and of the current function
+--- a/src/ptx/regalloc.cpp
++++ b/src/ptx/regalloc.cpp
+@@ -1,4 +1,5 @@
+ #include <cstring>
++#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
+ #include "vgpu/ptx/regalloc.hpp"
+ 
+ #include <algorithm>
+@@ -178,12 +179,56 @@
+   collect(ins, defs, uses, /*keyed=*/true);
+ }
+ 
++// (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT, docs/prefill-r36.md) analyze_registers below with its equations solved over basic blocks
++// (vgpu/host_gpu_r36_prefill.hpp, pressure). tests/unit/test_turbo_prefill_r36.cpp compares the two.
++static RegisterUsage analyze_registers_r36(const EntryFn& fn, RegisterUsage out) {
++  const size_t n = fn.body.size();
++  hostgpu::r36pf::RegLists defs, uses;
++  std::vector<uint32_t> d, u;
++  size_t cap = 2;
++  for (const Instr& ins : fn.body) {
++    d.clear(), u.clear();
++    collect(ins, d, u);
++    for (uint32_t id : d) if (id < fn.num_regs) defs.ids.push_back(id);
++    for (uint32_t id : u) if (id < fn.num_regs) uses.ids.push_back(id);
++    defs.end(), uses.end();
++    if (const auto* bx = std::get_if<OpBrx>(&ins.op)) cap = std::max(cap, bx->targets.size() + 1);
++  }
++  const auto succ = [&](size_t i, size_t* buf) -> int {
++    const Instr& ins = fn.body[i];
++    int cnt = 0;
++    if (std::holds_alternative<OpRet>(ins.op)) return 0;
++    const auto* br = std::get_if<OpBra>(&ins.op);
++    const auto* bx = std::get_if<OpBrx>(&ins.op);
++    if (br && br->target < n) buf[cnt++] = br->target;
++    if (bx)
++      for (size_t t : bx->targets)
++        if (t < n) buf[cnt++] = t;
++    if (((!br && !bx) || ins.has_pred) && i + 1 < n) buf[cnt++] = i + 1;
++    return cnt;
++  };
++  std::vector<uint32_t> width(fn.num_regs, 1), is_pred(fn.num_regs, 0);
++  for (const auto& [name, id] : fn.reg_ids) {
++    if (id >= fn.num_regs) continue;
++    auto it = fn.reg_decls.find(name);
++    if (it == fn.reg_decls.end()) continue;
++    if (it->second.kind == Type::Kind::Pred) is_pred[id] = 1;
++    width[id] = slots_for(it->second);
++  }
++  const hostgpu::r36pf::Pressure p = hostgpu::r36pf::pressure(n, fn.num_regs, defs, uses, width, is_pred, cap, succ);
++  out.peak_live = p.live;
++  out.pred_regs = p.pred;
++  out.regs_per_thread = std::max(((p.live + kAllocGranularity - 1) / kAllocGranularity) * kAllocGranularity, uint32_t{kAllocGranularity});
++  return out;
++}
++
+ RegisterUsage analyze_registers(const EntryFn& fn) {
+   RegisterUsage out;
+   out.local_bytes = fn.local_frame_size;
+   if (fn.num_regs == 0 || fn.body.empty()) return out;
+ 
+   const size_t n = fn.body.size();
++  if (hostgpu::r36pf::front_on()) return analyze_registers_r36(fn, out);   // (round 36 part K5, patch 0175: the same numbers, over basic blocks)
+ 
+   // Per-instruction definitions and uses, deduplicated.
+   std::vector<std::vector<uint32_t>> defs(n), uses(n);
+--- a/src/runtime/runtime.cpp
++++ b/src/runtime/runtime.cpp
+@@ -39,6 +39,7 @@
+ #include "vgpu/host_stats.hpp"
+ #include "vgpu/memory_backing.hpp"
+ #include "vgpu/exec/lockstep.hpp"
++#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
+ #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+ #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140)
+ #include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161)
+@@ -295,6 +296,7 @@
+   std::string text;
+   std::vector<Piece> pieces;
+   std::string decls;                                    // header and declarations, in order
++  std::string slim;                                     // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT: decls without number lists; empty: not made)
+   std::vector<std::string> func_order, entry_order;     // definitions, in the module's order
+   std::unordered_map<std::string, size_t> func_piece, entry_piece;   // name -> index into pieces
+   std::vector<std::string> global_func_refs;            // functions global initialisers name
+@@ -345,7 +347,7 @@
+ }
+ template <class Lazy, class PieceT>
+ std::string lazy_source(const Lazy& lz, const std::set<size_t>& want, const PieceT& entry) {
+-  std::string src = lz.decls;
++  std::string src = lz.slim.empty() ? lz.decls : lz.slim;
+   for (size_t at : want)   // in the module's order, as the whole module has them
+     src.append(lz.text, lz.pieces[at].begin, lz.pieces[at].end - lz.pieces[at].begin).push_back('\n');
+   src.append(lz.text, entry.begin, entry.end - entry.begin).push_back('\n');
+@@ -415,6 +417,7 @@
+           lazy->entry_order.push_back(pc.name);
+         } else {
+           lazy->decls.append(ptx_src, pc.begin, pc.end - pc.begin).push_back('\n');
++          if (hostgpu::r36pf::front_on()) hostgpu::r36pf::slim_declaration(ptx_src, pc.begin, pc.end, &lazy->slim), lazy->slim.push_back('\n');   // (round 36 part K5, patch 0175)
+         }
+       }
+     }

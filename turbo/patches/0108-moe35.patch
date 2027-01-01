@@ -1,0 +1,178 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index c752a20..d687448 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -71,6 +71,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r28_callabs.hpp"   // (round 28 part AC, patch 0085)
+ #include "vgpu/host_gpu_r29_verify.hpp"   // (round 29 part B, patch 0092)
+ #include "vgpu/host_gpu_r29_prefill4.hpp"   // (round 29 part B, patch 0092)
++#include "vgpu/host_gpu_r30_simnames.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_SIM_NAMES)
+ #include "vgpu/host_gpu_r28_passthru_graph.hpp"   // (round 28 part U, patch 0077: pass-through, copy nodes in card graphs)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+@@ -1029,6 +1030,8 @@ struct Runtime::Impl : CardGate {
+   history::Limits hist_lim;
+   std::map<std::string, history::Kernel> hist_kernels;   // this process's, by kernel
+   uint64_t hist_kept = 0, hist_threads = 0;
++  const r30sn::List r30sn_list = r30sn::parse(std::getenv("VGPU_HOST_GPU_SIM_NAMES"));   // (round 30 part I, patch 0108)
++  uint64_t r30sn_kept = 0;
+   double hist_loopfree_work = 0;   // threads x static instructions of the launches of kernels without a loop (the verdict was asked of them)   // launches kept in the simulator by the history (a hold, or a kernel known to fail)
+ 
+   // Reads the history once (idempotent); true when the process is to hold the driver back. Called with the gate held.
+@@ -2269,6 +2272,8 @@ void print_summary(Runtime::Impl* im) {
+                    im->host_known ? im->host_mp : 0u, ull(s.refused_image), ull(s.refused_fit), ull(s.retargeted), ull(s.retarget_refused));
+     std::fprintf(stderr, "host_gpu_refusals: refused_never=%llu refused_atomics=%llu refused_off=%llu refused_exact=%llu refused_safety=%llu too_small=%llu failed=%llu\n",
+                  ull(s.refused_never), ull(s.refused_atomics), ull(s.refused_off), ull(s.refused_exact), ull(s.refused_launch), ull(s.refused_size), ull(s.failed));
++    if (im->r30sn_list.on())   // (round 30 part I, patch 0108)
++      std::fprintf(stderr, "host_gpu_simnames: invert=%d names=%zu kept=%llu\n", im->r30sn_list.invert ? 1 : 0, im->r30sn_list.subs.size(), ull(im->r30sn_kept));
+     std::fprintf(stderr, "host_gpu_sampled: sampled=%llu sent=%llu timeouts=%llu cost_s=%.6f after_driver=%llu copies_running_at_exit=%zu copies_left=%zu\n", ull(s.sampled),
+                  ull(s.sample_sent), ull(s.sample_timeouts), s.sample_seconds, ull(s.sample_after_driver), im->copies_running_at_exit, sample_copies_reap(false));
+     std::fprintf(stderr, "host_gpu_streak: sent=%llu card_only_mib=%.1f rule=%d\n", ull(s.streak_sent), s.streak_card_only_bytes / 1048576.0, im->streak_rule ? 1 : 0);
+@@ -3266,6 +3271,16 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       return false;
+     }
+   }
++  // Round 30 part I (patch 0108, vgpu/host_gpu_r30_simnames.hpp): a kernel VGPU_HOST_GPU_SIM_NAMES names stays in the simulator (a verify run's too).
++  if (!forced && r30sn::keeps(im.r30sn_list, fn.name)) {
++    ++im.r30sn_kept;
++    ++im.stats.simulated;
++    if (logging()) {
++      im.last.kept = "named: VGPU_HOST_GPU_SIM_NAMES";
++      std::fprintf(stderr, "host_gpu: %s stays in the simulator: VGPU_HOST_GPU_SIM_NAMES\n", fn.name.c_str());
++    }
++    return false;
++  }
+   // Round 18 (patch 0036, docs/card-rule.md section 2): a small launch of a module whose card image was never needed stays in the simulator before the
+   // verdict is made. The verdict reads the card's image of the module (extraction, decompression, analysis, the variables' relocation: 0.5 s of CPU on the
+   // launching thread for PyTorch's modules on the RTX PRO 6000, every launch of which the size policy then kept). The test is the policy's own, on the
+diff --git a/include/vgpu/host_gpu_r26_libs.hpp b/include/vgpu/host_gpu_r26_libs.hpp
+index 5909d8f..a98deaa 100644
+--- a/include/vgpu/host_gpu_r26_libs.hpp
++++ b/include/vgpu/host_gpu_r26_libs.hpp
+@@ -23,6 +23,7 @@
+ #include <vector>
+ 
+ #include "vgpu/host_gpu_rates.hpp"
++#include "vgpu/host_gpu_r30_libsame.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME)
+ 
+ namespace vgpu::hostgpu {
+ 
+@@ -359,9 +360,10 @@ inline LibSwitches lib_switches(const char* (*get)(const char*)) {
+   s.gemm = lib_env_flag(get("VGPU_HOST_GPU_LIBS_GEMM"), true);
+   s.lt = lib_env_flag(get("VGPU_HOST_GPU_LIBS_LT"), true);
+   s.verify = lib_env_flag(get("VGPU_HOST_GPU_LIBS_VERIFY"), false);
+-  s.force = lib_env_flag(get("VGPU_HOST_GPU_LIBS_FORCE"), false);
++  const bool r30same = r30ls::same_on(get);   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME, every call the card can take on its library)
++  s.force = r30same || lib_env_flag(get("VGPU_HOST_GPU_LIBS_FORCE"), false);
+   const char* mw = get("VGPU_HOST_GPU_LIBS_MIN_WORK");
+-  s.min_work = mw && *mw ? std::strtod(mw, nullptr) : 65536.0;
++  s.min_work = r30ls::min_work(r30same, mw, 65536.0);
+   const char* hc = get("VGPU_HOST_GPU_LIBS_HOST_CEIL");
+   if (hc && *hc) s.host_ceiling = std::strtod(hc, nullptr);
+   const char* hc8 = get("VGPU_HOST_GPU_LIBS_HOST_CEIL_FP8");
+diff --git a/include/vgpu/host_gpu_r28_libs2.hpp b/include/vgpu/host_gpu_r28_libs2.hpp
+index 15f34d0..8af5416 100644
+--- a/include/vgpu/host_gpu_r28_libs2.hpp
++++ b/include/vgpu/host_gpu_r28_libs2.hpp
+@@ -189,9 +189,10 @@ inline Lib2Switches lib2_switches(const char* (*get)(const char*)) {
+     s.ceiling[f] = c && *c ? std::strtod(c, nullptr) : lib2_default_ceiling(f);
+   }
+   s.verify = lib_env_flag(get("VGPU_HOST_GPU_LIBS2_VERIFY"), false);
+-  s.force = lib_env_flag(get("VGPU_HOST_GPU_LIBS2_FORCE"), false);
++  const bool r30same = r30ls::same_on(get);   // (round 30 part I, patch 0108: VGPU_HOST_GPU_LIBS_SAME)
++  s.force = r30same || lib_env_flag(get("VGPU_HOST_GPU_LIBS2_FORCE"), false);
+   const char* mw = get("VGPU_HOST_GPU_LIBS2_MIN_WORK");
+-  if (mw && *mw) s.min_work = std::strtod(mw, nullptr);
++  s.min_work = r30ls::min_work(r30same, mw, s.min_work);
+   return s;
+ }
+ // The shims' side of the switch: whether a shim builds calls of `family` at all (turbo with a host GPU asked for, the patch on, the family on).
+diff --git a/nvidia/src/cublas_r26_libs.inc b/nvidia/src/cublas_r26_libs.inc
+index b5db454..e95290b 100644
+--- a/nvidia/src/cublas_r26_libs.inc
++++ b/nvidia/src/cublas_r26_libs.inc
+@@ -14,8 +14,9 @@ std::atomic<uint32_t> g_r26_never{0};   // devices (a bit per ordinal under 32)
+ // Calls under VGPU_HOST_GPU_LIBS_MIN_WORK multiply-adds (default 65536) are not built at all (the runtime would refuse them).
+ double r26_min_work() {
+   static const double w = [] {
+-    const char* v = std::getenv("VGPU_HOST_GPU_LIBS_MIN_WORK");
+-    return v && *v ? std::strtod(v, nullptr) : 65536.0;
++    // (round 30 part I, patch 0108: 0 under VGPU_HOST_GPU_LIBS_SAME unless the variable is set)
++    return vgpu::hostgpu::r30ls::min_work(vgpu::hostgpu::r30ls::same_on([](const char* n) -> const char* { return std::getenv(n); }),
++                                          std::getenv("VGPU_HOST_GPU_LIBS_MIN_WORK"), 65536.0);
+   }();
+   return w;
+ }
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index a22f785..572b5df 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1190,6 +1190,20 @@ for i in 1 2 3 4 5; do
+   run nv_hist hist VGPU_HOST_GPU=turbo VGPU_HOST_GPU_VERIFY=1 VGPU_HOST_GPU_VERIFY_NARROW=1 STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the narrow verify run of hist failed"; fails=1; }
+   diff -q "$work/off_hist.out" "$work/nv_hist.out" > /dev/null || { echo "FAIL: narrow verify changes the sums of an integer reduction (run $i): the simulator lost updates"; fails=1; break; }
+ done
++# 59d. (round 30 part I, patch 0108, vgpu/host_gpu_r30_simnames.hpp) VGPU_HOST_GPU_SIM_NAMES: a kernel named in the list stays in the simulator (the
++# mode-off output, no card launch, the summary's count and the log's reason); "!name" keeps every kernel but the one named, which goes to the card as without the list.
++run sn_keep mufu VGPU_HOST_GPU=turbo VGPU_HOST_GPU_SIM_NAMES=nothing_by_this_name,use_expf VGPU_HOST_GPU_LOG=1 STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the SIM_NAMES run of mufu failed"; tail -5 "$work/sn_keep.err"; fails=1; }
++diff -q "$work/off_mufu.out" "$work/sn_keep.out" > /dev/null || { echo "FAIL: SIM_NAMES changes the output of mufu"; fails=1; }
++line="$(grep '^host_gpu_turbo:' "$work/sn_keep.err" | tail -1)"; lc="$(field launches_card)"
++(( ${lc:-1} == 0 )) || { echo "FAIL: a kernel SIM_NAMES names reached the card: $line"; fails=1; }
++grep -Eq '^host_gpu_simnames: invert=0 names=2 kept=4$' "$work/sn_keep.err" || { echo "FAIL: SIM_NAMES's summary: $(grep host_gpu_simnames "$work/sn_keep.err")"; fails=1; }
++grep -q 'use_expf.* stays in the simulator: VGPU_HOST_GPU_SIM_NAMES$' "$work/sn_keep.err" || { echo "FAIL: SIM_NAMES's log line is missing"; fails=1; }
++run sn_none mufu VGPU_HOST_GPU=turbo STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the turbo run of mufu failed"; tail -5 "$work/sn_none.err"; fails=1; }
++line="$(grep '^host_gpu_turbo:' "$work/sn_none.err" | tail -1)"; lc0="$(field launches_card)"
++run sn_inv mufu VGPU_HOST_GPU=turbo VGPU_HOST_GPU_SIM_NAMES='!use_expf' STUB_CARD_OK=1 "${reach[@]}" || { echo "FAIL: the inverted SIM_NAMES run of mufu failed"; tail -5 "$work/sn_inv.err"; fails=1; }
++line="$(grep '^host_gpu_turbo:' "$work/sn_inv.err" | tail -1)"; lc="$(field launches_card)"
++(( ${lc0:-0} > 0 && ${lc:-0} == ${lc0:-0} )) && grep -Eq '^host_gpu_simnames: invert=1 names=1 kept=0$' "$work/sn_inv.err" || { echo "FAIL: '!use_expf' kept use_expf from the card ($lc card launches, $lc0 without the list): $line $(grep host_gpu_simnames "$work/sn_inv.err")"; fails=1; }
++! grep -q '^host_gpu_simnames' "$work/sn_none.err" || { echo "FAIL: a run without SIM_NAMES printed its summary line"; fails=1; }
+ # 58. (#660, #662) what a kernel kept in the simulator costs the mode: 50 kernels of one launch each and a looping kernel stay in the simulator and say so. These pin the size rules, which
+ # turbo mode asks with VGPU_HOST_GPU_FIT=0 (the default FIT=1 would send every one of them to the card).
+ for arg in kernels repeat; do
+diff --git a/nvidia/tests/e2e/host_gpu_warm_exit.cu b/nvidia/tests/e2e/host_gpu_warm_exit.cu
+index ea771c4..b373b0a 100644
+--- a/nvidia/tests/e2e/host_gpu_warm_exit.cu
++++ b/nvidia/tests/e2e/host_gpu_warm_exit.cu
+@@ -26,8 +26,10 @@ int main(int argc, char** argv) {
+   std::this_thread::sleep_for(std::chrono::milliseconds(800));
+   for (int i = 1; i <= shapes; ++i)
+     if (gemm(128 + 8 * i)) return 5;
++  const int small = argc > 3 ? std::atoi(argv[3]) : 0;   // (round 30 part I, patch 0108: one product of small x small x small, under the minimum work)
++  if (small > 0 && gemm(small)) return 6;
+   cudaDeviceSynchronize();
+-  std::printf("products=%d\n", shapes + 1);
++  std::printf("products=%d\n", shapes + 1 + (small > 0 ? 1 : 0));
+   std::fflush(stdout);
+   if (how == 1) {
+     std::thread([] { std::exit(0); }).detach();
+diff --git a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+index 6b11c6c..94731ef 100755
+--- a/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_warm_exit_stub.sh
+@@ -7,7 +7,9 @@
+ #   1. returning from main with warms running and queued ends with status 0, 20 times in a row, and no product starts after the finalizer;
+ #   2. exit() from another thread than main, while warms run, the same (5 times);
+ #   3. the warms ran (the stand-in library saw products), so the exit really found them;
+-#   4. a warm of 1.5 s in flight at exit: the process waits for it and says so (host_gpu_libs_exit), and a warm of 150 ms is waited for silently.
++#   4. a warm of 1.5 s in flight at exit: the process waits for it and says so (host_gpu_libs_exit), and a warm of 150 ms is waited for silently;
++#   5. (round 30 part I, patch 0108) VGPU_HOST_GPU_LIBS_SAME=1: every product goes to the card's library, the new shapes too (no old way while they warm)
++#      and a 16 x 16 x 16 one under the minimum work; without it that one and the new shapes' first calls do not.
+ set -uo pipefail
+ export VGPU_HOST_GPU_DEFAULTS="${VGPU_HOST_GPU_DEFAULTS:-0}"   # (round 28 fold, patch 0090: each step pins its switches against the old defaults; step 90 of run_host_gpu_stub.sh runs the new ones)
+ root="$(cd "$(dirname "$0")/../../.." && pwd)"
+@@ -60,5 +62,16 @@ grep -q '^host_gpu_libs: on=1 loaded=1 ' "$work/ret1.err" || { echo "FAIL: the s
+ STUB_BLAS_MS=1500 run slow 0
+ grep -q '^host_gpu_libs_exit: the process waited [0-9.]* s at exit' "$work/slow.err" || { echo "FAIL: a 1.5 s warm at exit was not reported: $(grep -m2 -E '^host_gpu_libs' "$work/slow.err")"; fails=1; }
+ ! grep -q '^host_gpu_libs_exit' "$work/ret1.err" || { echo "FAIL: a short wait at exit was reported: $(grep -m1 '^host_gpu_libs_exit' "$work/ret1.err")"; fails=1; }
++# 5.
++for same in 0 1; do
++  : > "$work/same$same.blas"
++  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/same$same.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
++      STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
++      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_LIBS_SAME=$same timeout 120 "$work/prog" 4 0 16 \
++      > "$work/same$same.out" 2> "$work/same$same.err" || { echo "FAIL: the LIBS_SAME=$same run failed: $(tail -2 "$work/same$same.err")"; fails=1; }
++  grep -qx 'products=6' "$work/same$same.out" || { echo "FAIL: LIBS_SAME=$same printed: $(cat "$work/same$same.out")"; fails=1; }
++done
++grep -Eq '^host_gpu_libs: on=1 loaded=1 dir=[^ ]+ cublas=6/0/0 .* warm_calls=0 ' "$work/same1.err" || { echo "FAIL: LIBS_SAME=1 did not give every product to the card's library: $(grep -m1 '^host_gpu_libs:' "$work/same1.err")"; fails=1; }
++grep -Eq '^host_gpu_libs: on=1 loaded=1 dir=[^ ]+ cublas=[0-5]/' "$work/same0.err" || { echo "FAIL: without LIBS_SAME every product reached the card's library (step 5 pins nothing): $(grep -m1 '^host_gpu_libs:' "$work/same0.err")"; fails=1; }
+ if (( fails )); then exit 1; fi
+ echo "PASS: 25 exits with the card library's warms running or queued ended with status 0 ($n warm products in the 20 runs from main; $(grep -m1 -o 'warm_calls=[0-9]* warmed=[0-9]*' "$work/ret1.err") in the first)"

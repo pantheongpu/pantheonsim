@@ -1,0 +1,41 @@
+diff --git a/src/runtime/host_gpu_r26_libs_members.inc b/src/runtime/host_gpu_r26_libs_members.inc
+--- a/src/runtime/host_gpu_r26_libs_members.inc
++++ b/src/runtime/host_gpu_r26_libs_members.inc
+@@ -416,11 +416,13 @@
+       api.cuCtxSetCurrent(ctx);
+       const bool r34_lock = r33wl_on && !r34_held;   // (round 34 part D, patch 0130)
+       r33wl::warm_product(r34_lock, mu, [&] {
++        const auto r35_t0 = std::chrono::steady_clock::now();   // (round 35 part A, patch 0145)
+         if (!lib_warm_blas && (lf.create(&lib_warm_blas) || !lib_warm_blas)) ok = false;
+         if (ok && math != lib_warm_math) {
+           ok = lf.set_math(lib_warm_blas, math) == 0;
+           lib_warm_math = ok ? math : -1;
+         }
++        r35cr_warm(std::chrono::duration<double>(std::chrono::steady_clock::now() - r35_t0).count(), r34_held);
+         return 0;
+       }, [](int) {});
+       for (const LibGemm& g0 : gemms) {
+@@ -433,6 +435,7 @@
+           break;
+         }
+         r33wl::warm_product(r34_lock, mu, [&] {   // (round 33 part F, patch 0125: the fill and the product enqueued with mu held)
++        const auto r35_t0 = std::chrono::steady_clock::now();   // (round 35 part A, patch 0145: the enqueue's time, the lock's wait left out)
+         api.cuMemsetD8(s, 0, need);
+         const uint64_t a = s, b = a + lib_matrix_bytes(g.lda, g.ta ? g.m : g.k, g.atype) +
+                                      (g.batch > 1 && !g.pointers() ? static_cast<uint64_t>(g.batch - 1) * lib_elem_bytes(g.atype) * g.sa : 0);
+@@ -462,6 +465,7 @@
+                       static_cast<int>(g.ldb), be, vp(cc), g.ctype, static_cast<int>(g.ldc), g.compute, g.algo);
+         }
+         r33wl_locked += r34_lock;
++        r35cr_warm(std::chrono::duration<double>(std::chrono::steady_clock::now() - r35_t0).count(), r34_held);   // (a driver finalization, patch 0145)
+         return r;
+         }, [&](int r) {   // (the card waited for, and the scratch freed, with mu released)
+         if (r || api.cuCtxSynchronize()) ok = false;
+@@ -674,6 +678,7 @@
+           ++r34sw_late;
+           continue;
+         }
++        if (r35cr_sw_skip(sh.g, sh.math)) continue;   // (round 35 part A, patch 0145: with COLDSTART, a shape no helper finalized yet is the warm thread's)
+         ++lib_warm_live;
+         lib_warm_one({sh.g}, sh.math, sh.shape, true);
+       }

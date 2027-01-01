@@ -1,0 +1,88 @@
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index bd306d4..4b829e0 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -110,6 +110,7 @@ extern char** environ;
+ #include "vgpu/host_gpu_r34_graphbound.hpp"   // (round 34 part V, patch 0142: VGPU_HOST_GPU_GRAPHBOUND)
+ #include "vgpu/host_gpu_r35_graphpred.hpp"   // (round 35 part D, patch 0148: VGPU_HOST_GPU_GRAPHPRED)
+ #include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161: ROUTE_EXITCOST, HOSTMEMO, GRAPHWHOLE)
++#include "vgpu/host_gpu_r37_archtile.hpp"   // (round 37 part D, patch 0199: cub and thrust kernels of another architecture's build)
+ #include "vgpu/host_gpu_r36_torchfirst.hpp"   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+ #include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
+ #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
+@@ -1670,6 +1671,7 @@ struct Runtime::Impl : CardGate {
+     std::string what;                       // "sm_86 cubin", "compute_75 PTX": for the log
+     PtxScan ptx;                            // is_ptx: what the text scan found
+     bool same_as_sim = true;
++    int arch = 0, sim_arch = 0;             // (round 37 part D, patch 0199) what the card's image and the simulator's were compiled for
+     bool retargeted = false;                // turbo: plain sm_90 PTX given to an older card with its target line rewritten (pick_retarget_image)
+     bool counted_retarget = false;
+     bool from_cut = false;                  // (round 36, patch 0155) the whole module, after the driver refused a cut of it
+@@ -1682,6 +1684,7 @@ struct Runtime::Impl : CardGate {
+     std::vector<uint64_t> tab_vals;         // ... as last written
+   };
+   std::map<const void*, ModuleCard> module_cards;
++  uint64_t r37at_named = 0, r37at_shaped = 0;   // (round 37 part D, patch 0199: kernels refused as cub's or thrust's, and by the shape of their build)
+ 
+   // The module a kernel is in, as the tables here know it: the images the card may be given (turbo mode, one per module), else the simulator's cubin.
+   const void* module_key(const ptx::EntryFn& fn) const {
+@@ -1830,6 +1833,8 @@ struct Runtime::Impl : CardGate {
+     if (pick < 0 && r27_wide && (pick = r27_pick_wide_retarget(*cands, sm)) >= 0) retarget = wide = true;
+     if (pick < 0) return refuse_image("no image of the module runs on the card (sm_" + std::to_string(sm) + "): it holds " + describe_candidates(*cands));
+     const CardCandidate& c = (*cands)[static_cast<size_t>(pick)];
++    mc.arch = c.arch;   // (round 37 part D, patch 0199)
++    mc.sim_arch = sim ? sim->sm : r37at::ptx_arch(fn.card ? fn.card->list(want_sm) : *cands, want_sm);
+     if (c.kind == CardCandidate::Ptx) {
+       mc.is_ptx = true;
+       mc.what = "compute_" + std::to_string(c.arch) + (c.suffix ? std::string(1, c.suffix) : std::string()) + " PTX";
+@@ -1987,6 +1992,12 @@ struct Runtime::Impl : CardGate {
+       ok = false;
+       v.why_text = mcard.refuse;
+       why = v.why_text.c_str();
++    } else if (turbo && r37at::refused(fn.name, mcard.sim_arch, mcard.arch)) {   // (round 37 part D, patch 0199)
++      ok = false;
++      image_refusal = true;
++      ++r37at_named;
++      v.why_text = "the program shapes this launch for the simulated card's image (sm_" + std::to_string(mcard.sim_arch) + "), and the card's was compiled for sm_" + std::to_string(mcard.arch);
++      why = v.why_text.c_str();
+     } else if (const std::string* r27 = r27_kernel_refused(&mcard, fn.name)) {   // (round 27: this kernel of the card's build reads a string the simulator's lacks)
+       ok = false;
+       v.why_text = *r27;
+@@ -2045,6 +2056,27 @@ struct Runtime::Impl : CardGate {
+         }
+       }
+     }
++    if (turbo && ok && mcard.sim_arch != mcard.arch) {   // (round 37 part D, patch 0199: a build whose shape goes by its architecture)
++      const auto shape = [&](const sass::Module* m) -> const sass::CubinKernel* {
++        if (!m) return nullptr;
++        const auto it = m->kernel_index.find(fn.name);
++        return it != m->kernel_index.end() && it->second < m->cubin.kernels.size() ? &m->cubin.kernels[it->second] : nullptr;
++      };
++      const sass::CubinKernel *ka = shape(fn.sass.get()), *kb = mcard.is_ptx ? nullptr : shape(mv);
++      r37at::Build a{mcard.sim_arch, 0, 0}, b{mcard.arch, 0, 0};
++      a.max_threads = ka ? ka->max_threads : fn.max_ntid[0] * std::max(1u, fn.max_ntid[1]) * std::max(1u, fn.max_ntid[2]);
++      if (ka && kb) a.shared = ka->shared_bytes, b.shared = kb->shared_bytes;   // (PTX: its bound only)
++      const int64_t bound = kb ? kb->max_threads : mcard.is_ptx ? r37at::ptx_bound(mcard.own, fn.name) : -1;
++      b.max_threads = bound < 0 ? a.max_threads : static_cast<uint32_t>(bound);
++      if (r37at::built_apart(a, b)) {
++        ok = false;
++        image_refusal = true;
++        ++r37at_shaped;
++        v.why_text = "the card's build of the kernel (sm_" + std::to_string(b.arch) + ": launch bound " + std::to_string(b.max_threads) + ", " + std::to_string(b.shared) +
++                     " bytes shared) is not shaped as the simulated card's (sm_" + std::to_string(a.arch) + ": " + std::to_string(a.max_threads) + ", " + std::to_string(a.shared) + ")";
++        why = v.why_text.c_str();
++      }
++    }
+     const bool runnable_here = ok;
+     if (!ok) {
+       v.kind = turbo && image_refusal ? Refused::Image : Refused::Safety;
+@@ -2576,6 +2608,9 @@ void print_summary(Runtime::Impl* im) {
+     if (turbo) im->r33allback1_summary();   // (round 33 part E)
+     if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
++    if (turbo && im->r37at_named + im->r37at_shaped)   // (round 37 part D, patch 0199)
++      std::fprintf(stderr, "host_gpu_archtile: refused_kernels=%llu named=%llu shaped=%llu\n", static_cast<unsigned long long>(im->r37at_named + im->r37at_shaped),
++                   static_cast<unsigned long long>(im->r37at_named), static_cast<unsigned long long>(im->r37at_shaped));
+     if (turbo) im->r28callabs_summary();   // (round 28 part AC)
+     if (turbo) im->r27_summary();   // (round 27 part J)
+     if (turbo) im->r28memtrack_summary();   // (round 28 part P)

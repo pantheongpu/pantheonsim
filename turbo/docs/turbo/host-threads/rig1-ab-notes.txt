@@ -1,0 +1,26 @@
+First rig (c7i.8xlarge Spot, reclaimed 2026-11-19 10:08 UTC), 4 cores / 8 threads (CPUs 12-15,28-31). Figures copied from the session log
+before the rig was lost; the JSON of these A/B runs went with the rig. A = base (51778e4f), B = patch 0014. A/B > 1: B is faster.
+Wall seconds, median of 5 alternating pairs (min..max of the per-pair ratio). Other agents were measuring on the other cores.
+
+conv_f16 32 256, simple, perf stat (3 runs each), base then patch 0014 (final form: shape hint stored only when it changes):
+  1 thread   cycles 10.332e9 -> 10.384e9 (+0.5%)   instructions 47.658e9 -> 47.693e9 (+0.07%)   L1-dcache-load-misses 6.16e6 -> 6.58e6   wall 2.754 s -> 2.767 s
+  4 threads  cycles 13.526e9 -> 10.405e9 (-23%)    instructions 47.665e9 -> 47.695e9            L1-dcache-load-misses 14.17e6 -> 6.51e6  wall 0.926 s -> 0.719 s (1.29x)
+
+Programs at 4 threads, base against a build with the shape-hint change (and the turbo block-order rule), 5 pairs:
+  gemm_f16          simple 1.767 -> 1.763 s  1.001 (1.001..1.073)    turbo 0.224 -> 0.195 s  1.146 (1.107..1.148)
+  attention_f16     simple 3.249 -> 3.747 s  0.871 (0.844..1.028) *  turbo 0.399 -> 0.351 s  1.136 (1.064..1.341)
+  conv_f16          simple 0.970 -> 0.734 s  1.278 (1.013..1.610)    turbo 0.718 -> 0.530 s  1.345 (1.261..1.365)
+  transformer_virus simple 1.906 -> 1.922 s  0.977 (0.948..1.047)    turbo 0.034 -> 0.034 s  1.000 (0.869..1.150)
+  atomic_virus      simple 1.812 -> 1.789 s  1.004 (0.842..1.026)    turbo 1.787 -> 1.797 s  0.979 (0.949..1.064)
+  all_reduce 2 GPUs simple 0.249 -> 0.236 s  1.038 (0.972..1.105)    turbo 0.240 -> 0.240 s  1.013 (0.973..1.076)
+  p2p_thrasher      simple 1.200 -> 1.209 s  0.998 (0.991..1.019)    turbo 1.176 -> 1.205 s  0.980 (0.960..1.015)
+  * one noisy row (the range crosses 1; the base-against-base control of that hour gave transformer_virus 0.877 (0.783..1.096) at 4 threads).
+
+Control of the same hour (base against base, 3 pairs): 1 thread within 0.2% on the long programs (all_reduce +-2%); 4 threads 1.000 to 1.017
+on gemm, attention, conv, atomic_virus, all_reduce, p2p_thrasher, and 0.877 (0.783..1.096) on transformer_virus.
+
+Tried on the first rig and dropped (each a full build and the same conv_f16 measurement):
+  * the lookup-way hint (MOp::way) kept per thread, always: 4 threads 0.920 -> 0.736 s, 1 thread 2.770 -> 2.841 s (-2.6%);
+  * the same only while a launch runs on several threads (select form): 4 threads 0.937 -> 0.738 s, 1 thread -2.0%; (branch form): 1 thread -4.0%;
+  * the shape hint alone (no change to the lookup): 4 threads 0.920 -> 0.738 s. The whole gain is the shape hint, so the lookup-way
+    changes were not kept. The one-thread losses moved with every build while the instruction count stayed within 0.3%: code placement.

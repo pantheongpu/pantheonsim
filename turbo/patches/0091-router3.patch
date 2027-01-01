@@ -1,0 +1,66 @@
+diff --git a/nvidia/tests/e2e/run_host_gpu_stub.sh b/nvidia/tests/e2e/run_host_gpu_stub.sh
+index 36b48e3..6673ecb 100755
+--- a/nvidia/tests/e2e/run_host_gpu_stub.sh
++++ b/nvidia/tests/e2e/run_host_gpu_stub.sh
+@@ -1365,6 +1365,25 @@ run route2_c3 small "${r2c[@]}" || { echo "FAIL: route2 run c3 (a cpu trial that
+ grep -q '^host_gpu_route2: on=1 plan=trial policy=cpu ref=card record=1 runs=2 pure=0 ended=1 ' "$work/route2_c3.err" || { echo "FAIL: route2: the cpu trial did not end: $(grep -m1 '^host_gpu_route2:' "$work/route2_c3.err")"; fails=1; }
+ grep -q '^cuModuleLoadData$' "$work/route2_c3.log" || { echo "FAIL: route2: the ended cpu trial loaded no module on the card: $(calls route2_c3)"; fails=1; }
+ for t in route2_c1 route2_c2 route2_c3; do diff -q "$work/off_small.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t changes the output of small"; fails=1; }; done
++# 91. (round 29 part A, patch 0091, docs/router3-r29.md) VGPU_HOST_GPU_ROUTE3=1: route2 with its four missing rules, in a table of its own (<hex>.route3,
++#     with the cold run's own record, an X line); no <hex>.route2 and no <hex>.route is written; the summary says on=3 and prints a host_gpu_route3 line;
++#     the second run is a planned one (a trial or a choice); a route3 table is not read as a route2 one. And VGPU_HOST_GPU_ROUTE_GATEBOUND=1 (0067's gate
++#     bound) prints its line. The output is the mode-off output every time.
++r3=(VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE3=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt3")
++for i in 1 2; do run route3_$i small "${r3[@]}" || { echo "FAIL: route3 run $i failed"; tail -5 "$work/route3_$i.err"; fails=1; }; done
++grep -q '^host_gpu_route2: on=3 plan=cold policy=default ref=- record=0 ' "$work/route3_1.err" || { echo "FAIL: route3, first run: $(grep -m1 '^host_gpu_route2:' "$work/route3_1.err")"; fails=1; }
++grep -q '^host_gpu_route3: on=1 first_push_s=' "$work/route3_1.err" || { echo "FAIL: route3: no host_gpu_route3 line"; fails=1; }
++[[ $(head -1 "$work"/rt3/*.route3 2>/dev/null) == "pantheonsim-route3 1" ]] || { echo "FAIL: route3 table file: $(ls "$work/rt3" 2>&1)"; fails=1; }
++grep -Eq '^X [0-9a-f]+ ' "$work"/rt3/*.route3 || { echo "FAIL: route3: no cold record in the table: $(head -3 "$work"/rt3/*.route3 2>&1)"; fails=1; }
++! ls "$work"/rt3/*.route2 "$work"/rt3/*.route > /dev/null 2>&1 || { echo "FAIL: route3 wrote route2's or 0067's table: $(ls "$work/rt3")"; fails=1; }
++grep -Eq '^host_gpu_route2: on=3 plan=(trial|choice|steady) .* record=1 runs=1 ' "$work/route3_2.err" || { echo "FAIL: route3, second run: $(grep -m1 '^host_gpu_route2:' "$work/route3_2.err")"; fails=1; }
++mkdir -p "$work/rt3x"; for f in "$work"/rt3/*.route3; do cp "$f" "$work/rt3x/$(basename "${f%.route3}").route2"; done
++run route3_x small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE2=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt3x" || { echo "FAIL: route2 on a route3 table failed"; fails=1; }
++grep -q '^host_gpu_route2: on=1 plan=cold ' "$work/route3_x.err" || { echo "FAIL: route2 read a route3 table: $(grep -m1 '^host_gpu_route2:' "$work/route3_x.err")"; fails=1; }
++run gate91 small VGPU_HOST_GPU=turbo "${pol[@]}" VGPU_HOST_GPU_ROUTE_GATEBOUND=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt91g" || { echo "FAIL: step 91, the gate bound's run failed"; fails=1; }
++grep -q '^host_gpu_route_gatebound: on=1 cut=0 ' "$work/gate91.err" || { echo "FAIL: step 91: no gate bound line: $(grep -m1 '^host_gpu_route_gatebound' "$work/gate91.err")"; fails=1; }
++! grep -q '^host_gpu_route3\|^host_gpu_route_gatebound' "$work/route_t2.err" || { echo "FAIL: route3 or the gate bound ran without its switch"; fails=1; }
++for t in route3_1 route3_2 route3_x gate91; do diff -q "$work/off_small.out" "$work/$t.out" > /dev/null || { echo "FAIL: $t changes the output of small"; fails=1; }; done
+ # 83. (round 28 part AA, patch 0083, docs/prefill120-r28.md) a program's device-to-host copy answered by the card, against the stand-in that keeps memory
+ #     and computes nothing, with card-first admission and pass-through (no write map: after a launch every chunk is the card's alone). `streakread`
+ #     copies its 4 MiB buffer back after each of 8 launches and once at the end: with VGPU_HOST_GPU_PREFILL120=1 those nine copies are the card's own
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index d119c22..789b355 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -3615,6 +3615,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     if (dec.host_args && !im.pin_host_maps(mem)) return fit_refuse(FitRefusal::HostMemory);
+   }
+   const uint64_t pushed_before = im.stats.pushed_bytes;
++  const double r29r3_t0 = im.r29r3_push_begin();   // (round 29 part A, patch 0091: the first push of each allocation is a one-time cost)
+   bool card_only_data = false;   // chunks only the card holds, from earlier launches: lost if the card fails now
+   // (patch 0064: asked only when something fails, instead of counted on every launch; queued launches whose map is unread may hold some)
+   const auto card_holds_data = [&] {
+@@ -3630,6 +3631,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       Res& a = *ap;
+       if (a.r.count(Where::Host) == 0) continue;
+       im.home_touched.push_back(&a);
++      const uint64_t r29r3_before = im.stats.pushed_bytes;
+       for (const auto& [first, count] : chunk_runs(a.r.host_chunks()))
+         for (uint64_t c = first; c < first + count;) {
+           const uint64_t n_chunks = std::min<uint64_t>(first + count - c, (32ull << 20) / kChunkSize);
+@@ -3647,6 +3649,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+           im.stats.pushed_bytes += bytes;
+           c += n_chunks;
+         }
++      im.r29r3_alloc_pushed(a.base, im.stats.pushed_bytes - r29r3_before);
+       a.r.card_prepare();   // the pushed chunks are Both now
+     }
+     if (!im.push_finish()) {   // (round 23: the last pinned blocks; a failure is the copy's, as above)
+@@ -3668,6 +3671,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+       }
+     if (!im.push_finish()) { im.dead = true; ++im.stats.failed; ++im.stats.simulated; return false; }
+   }
++  im.r29r3_push_end(r29r3_t0, im.stats.pushed_bytes - pushed_before);
+   // The module's constant banks with __constant__ variables, from the window, which holds the simulator's bytes now (module_card).
+   if (const auto mc = im.module_cards.find(im.module_key(fn)); mc != im.module_cards.end())
+     for (const Impl::BankCopy& b : mc->second.copies)

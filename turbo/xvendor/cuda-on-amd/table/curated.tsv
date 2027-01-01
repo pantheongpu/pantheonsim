@@ -1,0 +1,137 @@
+# cuda	hip	impl	tests	notes   (hand-curated rows merged into xv_table.tsv by xvtable.py build)
+cudaMalloc	hipMalloc	direct		
+cudaFree	hipFree	direct		
+cudaMemcpyAsync	hipMemcpyAsync	direct		same kind enum; stream handle through xv_stream
+cudaMemset	hipMemset	direct		
+cudaMemsetAsync	hipMemsetAsync	direct		
+cudaMemGetInfo	hipMemGetInfo	direct		
+cudaHostAlloc	hipHostMalloc	direct		HIP names it hipHostMalloc; flags Portable/Mapped/WriteCombined have the same numbers (const rows)
+cudaFreeHost	hipHostFree	direct		
+cudaHostGetDevicePointer	hipHostGetDevicePointer	direct		
+cudaMallocManaged	hipMallocManaged	direct		HIP managed memory on RDNA2 without XNACK is device memory with host access rules that differ from CUDA; untested
+cudaMallocPitch	hipMallocPitch	direct		pitch alignment is HIP's, not CUDA's 512 bytes: programs must use the returned pitch (they do)
+cudaMemcpy2D	hipMemcpy2D	direct		
+cudaMemcpy2DAsync	hipMemcpy2DAsync	direct		
+cudaMemset2D	hipMemset2D	direct		
+cudaGetDeviceCount	hipGetDeviceCount	direct		
+cudaGetDevice	hipGetDevice	direct		
+cudaSetDevice	hipSetDevice	direct		
+cudaSetDeviceFlags	hipSetDeviceFlags	direct		flag values equal
+cudaGetDeviceFlags	hipGetDeviceFlags	direct		
+cudaDeviceCanAccessPeer	hipDeviceCanAccessPeer	direct		
+cudaStreamCreate	hipStreamCreate	direct		
+cudaStreamCreateWithFlags	hipStreamCreateWithFlags	direct		cudaStreamNonBlocking = hipStreamNonBlocking = 1
+cudaStreamCreateWithPriority	hipStreamCreateWithPriority	direct		priority ranges differ (CUDA: lower number = higher priority, range -5..0; HIP same sign convention, range from hipDeviceGetStreamPriorityRange)
+cudaStreamDestroy	hipStreamDestroy	direct		
+cudaStreamQuery	hipStreamQuery	direct		hipErrorNotReady (600) = cudaErrorNotReady (600)
+cudaStreamWaitEvent	hipStreamWaitEvent	direct		
+cudaStreamGetFlags	hipStreamGetFlags	direct		
+cudaEventCreate	hipEventCreate	direct		
+cudaEventCreateWithFlags	hipEventCreateWithFlags	direct		
+cudaEventRecord	hipEventRecord	direct		
+cudaEventQuery	hipEventQuery	direct		
+cudaEventElapsedTime	hipEventElapsedTime	direct		
+cudaEventDestroy	hipEventDestroy	direct		
+cudaMallocHost	hipHostMalloc	custom		cudaMallocHost(ptr,size) = hipHostMalloc(ptr,size,hipHostMallocDefault)
+cudaGetLastError	-	custom		the shim keeps its own thread-local last error: HIP codes are mapped, shim-generated errors (unsupported call, translation failure) land there too
+cudaPeekAtLastError	-	custom		as cudaGetLastError, without clearing
+cudaGetErrorName	hipGetErrorName	custom		name from the CUDA side of the err rows (HIP names differ for 74 codes)
+cudaGetErrorString	hipGetErrorString	custom		CUDA code -> HIP code -> hipGetErrorString; HIP copies the CUDA texts for the shared codes
+cudaGetDeviceProperties	hipGetDevicePropertiesR0600	custom		struct mapping in shim/xv_rt.cpp: same-name fields copied, compute capability advertised (default 7.5, XV_CC=maj.min), clockRate etc. no longer exist in the CUDA 13 struct
+cudaDeviceGetAttribute	hipDeviceGetAttribute	custom		enum value translated through the attr rows (59 of 138 numbers differ); a CUDA attribute HIP lacks returns cudaErrorInvalidValue except the few answered from the property struct
+cudaRuntimeGetVersion	-	custom		reports 13020 (the CUDA the binary was built against)
+cudaDriverGetVersion	hipDriverGetVersion	custom		reports 13020: the ABI the shim implements, not the AMD driver version
+cudaLaunchKernel	hipModuleLaunchKernel	custom		legacy explicit launch by host function address
+__cudaRegisterFatBinary	-	custom		extracts the fatbin PTX at registration; no GPU work yet (lazy translation at first launch)
+__cudaRegisterFatBinaryEnd	-	custom		
+__cudaUnregisterFatBinary	-	custom		
+__cudaRegisterFunction	-	custom		host stub address -> mangled device name
+__cudaRegisterVar	-	custom		recorded only (no error at static init); cudaMemcpyToSymbol/__device__ globals still unsupported
+__cudaPushCallConfiguration	-	custom		thread-local config stack; dim3 passed by value in two registers
+__cudaPopCallConfiguration	-	custom		
+__cudaGetKernel	-	custom		CUDA 13: returns a cudaKernel_t handle (here a pointer to the shim kernel record)
+__cudaLaunchKernel	hipModuleLaunchKernel	custom		CUDA 13 launch ABI: kernel handle + void** args array; hipModuleLaunchKernel packs the args from the code object metadata
+__cudaLaunchKernel_ptsz	hipModuleLaunchKernel	custom		per-thread default stream variant: stream 0 becomes hipStreamPerThread
+cuInit	hipInit	direct		handles are passed through: CUstream/CUevent/CUmodule/CUfunction are the HIP pointers
+cuDriverGetVersion	hipDriverGetVersion	custom		reports 13020 (the CUDA driver ABI implemented), not the HIP number (70226015)
+cuDeviceGetCount	hipGetDeviceCount	direct		
+cuDeviceGet	hipDeviceGet	direct		
+cuDeviceGetName	hipDeviceGetName	direct		
+cuDeviceTotalMem_v2	hipDeviceTotalMem	direct		
+cuDevicePrimaryCtxRetain	hipDevicePrimaryCtxRetain	custom		tracks reset (dead) primary contexts and revives them on retain
+cuCtxSetCurrent	hipCtxSetCurrent	custom		per-thread CUDA current context kept by the shim (HIP makes one current implicitly, CUDA does not)
+cuCtxSynchronize	hipDeviceSynchronize	custom		hipCtxSynchronize returns hipErrorNotSupported on ROCm 7.2 (measured); the device-wide synchronize is the equivalent when one context per device is in use
+cuModuleGetFunction	hipModuleGetFunction	direct		
+cuModuleUnload	hipModuleUnload	direct		
+cuLaunchKernel	hipModuleLaunchKernel	direct		
+cuMemAlloc_v2	hipMalloc	direct		
+cuMemFree_v2	hipFree	direct		
+cuMemcpyHtoD_v2	hipMemcpyHtoD	direct		
+cuMemcpyDtoH_v2	hipMemcpyDtoH	direct		
+cuMemcpyDtoD_v2	hipMemcpyDtoD	direct		
+cuMemcpyHtoDAsync_v2	hipMemcpyHtoDAsync	direct		
+cuMemcpyDtoHAsync_v2	hipMemcpyDtoHAsync	direct		
+cuMemsetD8_v2	hipMemsetD8	direct		
+cuMemsetD32_v2	hipMemsetD32	direct		
+cuMemsetD32Async	hipMemsetD32Async	direct		
+cuMemGetInfo_v2	hipMemGetInfo	direct		
+cuMemFreeHost	hipHostFree	direct		
+cuStreamCreate	hipStreamCreateWithFlags	direct		
+cuStreamDestroy_v2	hipStreamDestroy	direct		
+cuStreamSynchronize	hipStreamSynchronize	direct		
+cuStreamQuery	hipStreamQuery	direct		
+cuStreamWaitEvent	hipStreamWaitEvent	direct		
+cuEventCreate	hipEventCreateWithFlags	direct		
+cuEventRecord	hipEventRecord	direct		
+cuEventSynchronize	hipEventSynchronize	direct		
+cuEventQuery	hipEventQuery	direct		
+cuEventElapsedTime_v2	hipEventElapsedTime	direct		
+cuEventDestroy_v2	hipEventDestroy	direct		
+cuDeviceGetAttribute	hipDeviceGetAttribute	custom		CU_DEVICE_ATTRIBUTE_* has the same numbers as cudaDevAttr*; same translation as the runtime
+cuMemAllocHost_v2	hipHostMalloc	custom		
+cuModuleLoadData	hipModuleLoadData	custom		image = PTX text or fatbin: translated to a gfx1030 code object; cubin (SASS) is rejected with CUDA_ERROR_NOT_SUPPORTED
+cuModuleLoadDataEx	hipModuleLoadDataEx	custom		as cuModuleLoadData, JIT options ignored
+cuGetErrorString	-	custom		
+cuGetErrorName	-	custom		
+cuCtxGetCurrent	hipCtxGetCurrent	custom		
+cuGetProcAddress_v2	-	custom		name -> exported function of this library: highest existing <name>_vN, else <name>. A statically linked cudart (the nvcc default) finds every driver call this way
+cuGetExportTable	-	custom		NOT IMPLEMENTED on purpose: undocumented UUID-keyed internal tables that a statically linked cudart requires at init. Logs the requested UUID and returns CUDA_ERROR_NOT_SUPPORTED
+cudaDeviceGetStreamPriorityRange	hipDeviceGetStreamPriorityRange	direct		HIP range is (low=0, high=-1 on gfx1030); CUDA reports e.g. (0,-5); programs must use the pair, not constants
+cuCtxSynchronize_v2	hipDeviceSynchronize	custom		CUDA 13 form takes a context (NULL = current); ignored. See cuCtxSynchronize
+cudaMemcpyToSymbol	-	custom		registered __device__/__constant__ variables via hipModuleGetGlobal of the module code object
+cudaMemcpyFromSymbol	-	custom		registered __device__/__constant__ variables via hipModuleGetGlobal of the module code object
+cudaGetSymbolAddress	-	custom		registered __device__/__constant__ variables via hipModuleGetGlobal of the module code object
+cudaGetSymbolSize	-	custom		registered __device__/__constant__ variables via hipModuleGetGlobal of the module code object
+cudaDeviceReset	-	custom		drains the device printf ring after the call
+cudaDeviceSynchronize	-	custom		drains the device printf ring after the call
+cudaStreamSynchronize	-	custom		drains the device printf ring after the call
+cudaMemcpy	-	custom		drains the device printf ring after the call
+cudaEventSynchronize	-	custom		drains the device printf ring after the call
+cuModuleGetLoadingMode	-	custom		reports CU_MODULE_LAZY_LOADING (2), like the real driver; kernels are translated at first use. Called by the static cudart at init
+cuDeviceGetUuid_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuDevicePrimaryCtxRelease_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuDevicePrimaryCtxSetFlags_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuDevicePrimaryCtxGetState	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuDevicePrimaryCtxReset_v2	-	custom		runs the context-local-storage destructors the runtime registered (export table c693336e slot 0), then hipDevicePrimaryCtxReset (hipDeviceReset if HIP says not supported)
+cuCtxGetDevice	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuCtxGetDevice_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuCtxGetFlags	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuCtxGetApiVersion	-	custom		reports 13020
+cuCtxGetStreamPriorityRange	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuDeviceCanAccessPeer	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemcpyAsync	-	custom		hipMemcpyAsync with hipMemcpyDefault: CUDA decides the direction from the pointers (UVA)
+cuMemsetD8Async	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemsetD2D8_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemHostAlloc	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemHostGetDevicePointer_v2	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemAllocPitch_v2	-	custom		HIP chooses the pitch (not CUDA 512-byte alignment); element size ignored
+cuMemAllocManaged	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuStreamCreateWithPriority	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuStreamGetFlags	-	custom		hand written in shim/xv_drv_more.inc (needed by the static cudart, found with tools/etrace.cpp)
+cuMemcpy2D_v2	-	custom		host/device only (CUarray rejected with 801); CUDA_MEMCPY2D reduced to hipMemcpy2D
+cuMemcpy2DUnaligned_v2	-	custom		as cuMemcpy2D_v2
+cuMemcpy2DAsync_v2	-	custom		as cuMemcpy2D_v2, on a stream
+cuLibraryLoadData	-	custom		CUDA 12+ module API, used by the CUDA 13.2 static cudart for every kernel image: keeps the PTX of the fatbin; translation is deferred to cuLibraryGetKernel
+cuLibraryGetKernel	-	custom		translates (whole module, else that kernel alone) and returns the hipFunction_t as the CUkernel; cuLaunchKernel accepts it as a CUfunction
+cuKernelGetFunction	-	custom		identity: a CUkernel is the hipFunction_t
+cuLibraryUnload	-	custom		unloads the HIP modules the library created

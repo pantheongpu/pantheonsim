@@ -1,0 +1,21 @@
+sim64 mib=64 rounds=100 wall=.049946201 checksum 15528305684936327168  
+t_alt0_64 mib=64 rounds=100 wall=3.301076946 checksum 15528305684936327168 card=100 sim=100 host_gpu_side: changes=199 moved_mib=12739.1 rule=0 paying=0
+t_alt1_64 mib=64 rounds=100 wall=.290519394 checksum 15528305684936327168 card=2 sim=198 host_gpu_side: changes=3 moved_mib=192.0 rule=1 paying=1
+sim16 mib=16 rounds=500 wall=.152170371 checksum 6422871755717279744  
+t_alt0_16 mib=16 rounds=500 wall=4.497044707 checksum 6422871755717279744 card=500 sim=500 host_gpu_side: changes=999 moved_mib=15999.6 rule=0 paying=0
+t_alt1_16 mib=16 rounds=500 wall=.360030922 checksum 6422871755717279744 card=3 sim=997 host_gpu_side: changes=5 moved_mib=80.1 rule=1 paying=1
+t_fit0_16 mib=16 rounds=500 wall=.154276415 checksum 6422871755717279744 card=0 sim=1000 host_gpu_side: changes=0 moved_mib=0.0 rule=1 paying=0
+sim370 mib=370 rounds=500 wall=.213206988 checksum 6422871755717279744  
+t_alt0_370 mib=370 rounds=500 wall=77.903833237 checksum 6422871755717279744 card=500 sim=500 host_gpu_side: changes=999 moved_mib=369645.6 rule=0 paying=0
+t_alt1_370 mib=370 rounds=500 wall=.688727492 checksum 6422871755717279744 card=2 sim=998 host_gpu_side: changes=3 moved_mib=1110.0 rule=1 paying=1
+t_fit0_370 mib=370 rounds=500 wall=.231278536 checksum 6422871755717279744 card=0 sim=1000 host_gpu_side: changes=0 moved_mib=0.0 rule=1 paying=0
+gram_sim wall=.002612943   
+gram_alt0 wall=.002598823   
+gram_alt1 wall=.002579632   
+gram_t0 wall=.002552572   
+gram_t1 wall=.002592173   
+gram_sim wall=148.018746975 conds: 44.682187 CPU Time in seconds: 103.154359 Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0   
+gram_alt0 wall=146.596884455 conds: 40.251115 CPU Time in seconds: 106.107247 Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0  card=2048 sim=4096 host_gpu_side: changes=4094 moved_mib=196512.0 rule=0 paying=0
+gram_alt1 wall=146.876903856 conds: 40.297839 CPU Time in seconds: 106.329994 Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0  card=2046 sim=4098 host_gpu_side: changes=4090 moved_mib=196320.0 rule=1 paying=1
+gram_t0 wall=105.977948960 econds: 2.828606 CPU Time in seconds: 102.905934 Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0  card=6144 sim=0 host_gpu_side: changes=0 moved_mib=0.0 rule=0 paying=0
+gram_t1 wall=107.120063008 econds: 2.854936 CPU Time in seconds: 104.012809 Non-Matching CPU-GPU Outputs Beyond Error Threshold of 0.05 Percent: 0  card=6144 sim=0 host_gpu_side: changes=0 moved_mib=0.0 rule=1 paying=0

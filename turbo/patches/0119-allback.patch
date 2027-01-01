@@ -1,0 +1,97 @@
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -77,6 +77,7 @@
+ #include "vgpu/host_gpu_r29_verify.hpp"   // (round 29 part B, patch 0092)
+ #include "vgpu/host_gpu_r29_prefill4.hpp"   // (round 29 part B, patch 0092)
+ #include "vgpu/host_gpu_r30_simnames.hpp"   // (round 30 part I, patch 0108: VGPU_HOST_GPU_SIM_NAMES)
++#include "vgpu/host_gpu_r32_allback.hpp"   // (round 32 part C, patch 0119: VGPU_HOST_GPU_ALLBACK)
+ #include "vgpu/host_gpu_r28_passthru_graph.hpp"   // (round 28 part U, patch 0077: pass-through, copy nodes in card graphs)
+ #include "vgpu/host_gpu_r28_launchq.hpp"   // (round 28 part O, patch 0071)
+ #include "vgpu/host_gpu_r28_memtrack.hpp"   // (round 28 part P, patch 0072: lazy pulls, exact reads)
+@@ -1025,6 +1026,7 @@
+ #include "host_gpu_r29_ergo2_members.inc"  // (round 29 part D, patch 0094, docs/ergo2-r29.md)
+ #include "host_gpu_r30_launch_members.inc"  // (round 30 part A, patch 0100, docs/launch-r30.md)
+ #include "host_gpu_r29_multi3_members.inc"  // (round 29 part G, patch 0111, docs/multi3-r29.md)
++#include "host_gpu_r32_allback_members.inc"  // (round 32 part C, patch 0119, docs/allback-r32.md)
+ 
+   // The bytes of an allocation the simulator holds alone (its Where::Host chunks), in O(1), as card_only_len.
+   static uint64_t host_only_len(const Res& a) {
+@@ -2319,6 +2321,7 @@
+     if (turbo) im->r25_summary();   // (round 25)
+     if (turbo && im->r28load_on) im->r28load_summary();   // (round 28 part R)
+     if (turbo) im->r26_all_summary();   // (round 26 part C)
++    if (turbo) im->r32allback_summary();   // (round 32 part C)
+     if (turbo) im->jit_summary();   // (round 27 part H)
+     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
+     if (turbo) im->r28callabs_summary();   // (round 28 part AC)
+@@ -2730,6 +2733,7 @@
+     if (impl_->side.last != SideChanges::Last::None) {   // (nothing is pulled; the launch is the simulator's: the next card launch is a change of side)
+       std::lock_guard<GateLock> g(impl_->mu);
+       impl_->side.on_sim(0);
++      impl_->r32allback_check();   // (round 32 part C)
+     }
+     return;
+   }
+@@ -2753,6 +2757,7 @@
+   const uint64_t pulled_before = impl_->stats.pulled_bytes;
+   impl_->reset_for_simulator();
+   impl_->side.on_sim(impl_->stats.pulled_bytes - pulled_before);
++  impl_->r32allback_check();   // (round 32 part C)
+ }
+ 
+ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, double sim_seconds, const MemoryManager* mem,
+@@ -3208,6 +3213,7 @@
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
+   if (im.r27_launch(fn, cfg, args)) return false;   // (round 27 part J: the router's policy for this unit; true: the CPU side)
++  if (im.r32allback_cpu_launch()) return false;   // (round 32 part C: VGPU_HOST_GPU_ALLBACK=cpu, all-card backed off to the CPU side)
+   // (round 28 part U: a known kernel of a program whose launches all go to the card; the fold: not a launch 0076 gives a copy of its input)
+   if (!im.r28fold_fusion_guarded(fn, cfg, args) && im.r28passthru_try(fn, cfg, args, mem, syms)) return true;
+   im.launch_syms = syms;
+@@ -3806,6 +3812,7 @@
+   im.r28passthru_note(fn, f, queue, dec.printf, dec.trap, dec.host_args);   // (round 28 part U)
+   ++im.stats.card_runs;
+   im.side.on_card(im.stats.pushed_bytes - pushed_before);
++  im.r32allback_check();   // (round 32 part C)
+   // (the seconds of the card path, for the machine-readable summary: whatever way this function is left from here on)
+   struct CardTime {
+     Stats& st;
+--- a/src/runtime/host_gpu_r27_route_members.inc
++++ b/src/runtime/host_gpu_r27_route_members.inc
+@@ -147,7 +147,7 @@
+   // The policy of the unit now running, through the rules' own switches.
+   // `p` is the unit's route; the products and card operations between units follow the window's base policy (r27::Router::base).
+   void r27_apply(r27::Policy p) {
+-    const bool card = p == r27::kCard;
++    const bool card = p == r27::kCard && !r32allback_done;   // (round 32 part C: all-card has backed off for good)
+     if (card != all_on) steady_epoch = ~0ull;   // (0060's steady path starts again from a mark made under this policy)
+     all_on = card;
+     r27_cpu_now = p == r27::kCpu;
+@@ -155,7 +155,7 @@
+     ++(p == r27::kCpu ? r27_cpu_units : p == r27::kCard ? r27_card_units : r27_default_units);
+   }
+   bool r27_cpu_work = false;      // the products and card operations stay on the host
+-  bool r27_cpu() const { return r27 && r27_cpu_work; }
++  bool r27_cpu() const { return (r27 && r27_cpu_work) || r32allback_host; }   // (round 32 part C: VGPU_HOST_GPU_ALLBACK=cpu after it acted)
+   // The window's policy may send a launch to the card that today's rules would keep (keeps_at_once then answers no, and the launch is checked).
+   bool r27_may_card() const { return r27 && (r27->policy() == r27::kCard || r27->policy() == r27::kMix); }
+ 
+@@ -204,6 +204,7 @@
+   }
+   // A graph replay begins (replay_on_card): its unit. False: the CPU side runs it node by node.
+   bool r27_graph_begin(const void* exec) {
++    if (r32allback_host) return false;   // (round 32 part C: the CPU side runs it node by node)
+     if (!r27 || dead) return true;
+     const double r28_now = r27_now();
+     r27::Policy p = r27->begin(r27::graph_key(exec), r28_now, false, false);
+--- a/src/runtime/host_gpu_r28_torchk_members.inc
++++ b/src/runtime/host_gpu_r28_torchk_members.inc
+@@ -37,7 +37,7 @@
+       r27.reset();
+     }
+     r27_cpu_now = r27_cpu_work = false;
+-    all_on = true;
++    all_on = !r32allback_done;   // (round 32 part C: not after all-card backed off)
+     steady_epoch = ~0ull;   // (0060's steady path starts from a mark made under this admission)
+     if (logging()) std::fprintf(stderr, "host_gpu_torchk: a library call ran on the card: the program's launches are admitted card-first from here on (after %llu launches)\n",
+                                 static_cast<unsigned long long>(r28torchk_ks.engaged_at));

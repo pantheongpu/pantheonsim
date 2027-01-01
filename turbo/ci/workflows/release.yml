@@ -1,0 +1,171 @@
+name: release
+# The one deliverable: pantheonsim-turbo-<version>-linux-x86_64.tar.gz, as a release of THIS private repository (docs/release.md).
+# The binaries are the `portability` build (scripts/portability/build-baseline.sh on Rocky Linux 8, glibc 2.28): nothing is compiled a
+# second way. scripts/release/pack.sh adds the installer and licence texts; the packed tarball is then installed and run in two
+# distribution images (simple and turbo mode) before anything is signed or published.
+# Settings, all optional, none of them in the repository (docs/release.md says how to make each):
+#   variable RELEASE_LICENSE_PUBLIC_KEY + secret RELEASE_SMOKE_LICENSE   the production license key; without them the build trusts the
+#                                                                        TEST key and only a dry run is allowed
+#   secret RELEASE_SIGNING_KEY                                           signs SHA256SUMS; without it the release is unsigned, with a notice
+on:
+  push:
+    tags: ['v*']
+  # A change to the release path is checked as a dry run on its pull request (build, pack, install and run in two distributions, sign); nothing is
+  # published from a pull request. Before 2026-12-13 the release path ran only on a tag or by hand, so a broken pack or install script was found at
+  # release time (2 of the 5 runs failed in "Install and run the packed tarball").
+  pull_request:
+    paths: ['.github/workflows/release.yml', 'scripts/release/**', 'scripts/portability/build-baseline.sh']
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: build, pack, check and sign, but publish nothing'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash     # explicit, so every step runs with `set -eo pipefail`
+env:
+  DRY_RUN: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.dry_run) }}
+jobs:
+  build:
+    name: build, pack, check
+    runs-on: [self-hosted, pantheongpu]
+    timeout-minutes: 240
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      key: ${{ steps.v.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version, tag, notes and license key
+        id: v
+        env:
+          LICENSE_PUBLIC_KEY: ${{ vars.RELEASE_LICENSE_PUBLIC_KEY }}
+          SMOKE_LICENSE: ${{ secrets.RELEASE_SMOKE_LICENSE }}
+        run: |
+          die() { echo "::error::$*"; exit 1; }
+          # The version is written once: project(... VERSION x.y.z) in CMakeLists.txt.
+          version=$(sed -nE 's/^project\(.* VERSION ([0-9]+(\.[0-9]+)*).*/\1/p' CMakeLists.txt)
+          [ -n "$version" ] || die "no project version in CMakeLists.txt"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || die "the tag is $GITHUB_REF_NAME but CMakeLists.txt says version $version (expected tag v$version)"
+          elif [ "$DRY_RUN" != true ]; then
+            die "publishing needs a tag: run this workflow from the tag v$version, or tick 'dry run'"
+          fi
+          key=test
+          if [ -n "$LICENSE_PUBLIC_KEY" ] || [ -n "$SMOKE_LICENSE" ]; then
+            [ -n "$LICENSE_PUBLIC_KEY" ] && [ -n "$SMOKE_LICENSE" ] || die "set both the variable RELEASE_LICENSE_PUBLIC_KEY and the secret RELEASE_SMOKE_LICENSE, or neither (docs/release.md)"
+            [[ "$LICENSE_PUBLIC_KEY" =~ ^[0-9a-f]{64}$ ]] || die "RELEASE_LICENSE_PUBLIC_KEY must be 64 lower-case hex digits"
+            [ "$LICENSE_PUBLIC_KEY" != "$(head -1 tests/keys/test-public-key.hex)" ] || die "RELEASE_LICENSE_PUBLIC_KEY is the test key"
+            key=production
+          fi
+          if [ "$DRY_RUN" != true ]; then
+            [ "$key" = production ] || die "this would publish a build that trusts the TEST license key (licenses are forgeable). Set RELEASE_LICENSE_PUBLIC_KEY and RELEASE_SMOKE_LICENSE first (docs/release.md)"
+            [ -s "docs/release-notes/$version.md" ] || die "write docs/release-notes/$version.md first (template in docs/release.md)"
+            [ "${{ github.event.repository.private }}" = true ] || die "this repository is not private; releases are for the private repository only"
+          fi
+          [ "$key" = production ] || echo "::notice title=Test license key::No production license key is configured: this build trusts the TEST key and must not go to a customer."
+          # Not gh: the pool's burst runners do not have it. The publish job needs ssh-keygen and curl; asked here to fail early.
+          for tool in docker tar gzip sha256sum ssh-keygen curl; do command -v "$tool" >/dev/null || die "the runner has no $tool"; done
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "### pantheonsim-turbo $version ($key license key, dry run: $DRY_RUN)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build on Rocky Linux 8 (the portability build) and check the symbol versions
+        env:
+          LICENSE_PUBLIC_KEY: ${{ vars.RELEASE_LICENSE_PUBLIC_KEY }}
+        run: |
+          docker run --rm -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e CUDA=13-0 -e RELEASE=1 -e LICENSE_PUBLIC_KEY -v "$PWD:/w" rockylinux:8 bash /w/scripts/portability/build-baseline.sh
+      # The symbols stripped from the shipped files (RELEASE=1): for us, to read a customer's crash. Not part of the release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-symbols
+          path: portable-debug.tar.gz
+          if-no-files-found: error
+          retention-days: 90
+      - name: Pack the release tarball
+        env:
+          KEY_KIND: ${{ steps.v.outputs.key }}
+        run: |
+          scripts/release/pack.sh portable.tar.gz "${{ steps.v.outputs.version }}" dist | tee pack.txt
+          { echo '```'; cat pack.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Install and run the packed tarball (simple and turbo) on the oldest and a current distribution
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          KEY_KIND: ${{ steps.v.outputs.key }}
+          SMOKE_LICENSE: ${{ secrets.RELEASE_SMOKE_LICENSE }}
+        run: |
+          license=()
+          if [ "$KEY_KIND" = production ]; then
+            (umask 077; printf '%s\n' "$SMOKE_LICENSE" | tr -d '\r' > "$RUNNER_TEMP/smoke-license")
+            license=(-v "$RUNNER_TEMP/smoke-license:/license:ro")
+          fi
+          for image in rockylinux:8 ubuntu:24.04; do
+            docker run --rm -e VERSION -e KEY_KIND -v "$PWD:/src:ro" -v "$PWD/dist:/rel:ro" -v "$PWD/portable.tar.gz:/portable.tar.gz:ro" "${license[@]}" \
+              "$image" bash /src/scripts/release/check-in-distro.sh | tee -a out.txt
+          done
+      - if: always()
+        run: |
+          [ ! -f out.txt ] || { echo '```'; grep -E '^(ok|FAIL|WARN|NO|===)' out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+      # Shared runner: leave nothing behind (the build tree is root-owned files from the container).
+      - if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/smoke-license" out.txt pack.txt
+          docker run --rm -v "$PWD:/w" rockylinux:8 sh -c 'rm -rf /w/build /w/portable /w/portable.tar.gz /w/portable-debug /w/portable-debug.tar.gz /w/dist' || rm -rf build portable portable.tar.gz portable-debug portable-debug.tar.gz dist
+  publish:
+    name: sign and publish
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: [self-hosted, pantheongpu]
+    timeout-minutes: 15
+    permissions:
+      contents: write     # to create the release; a dry run never uses it
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+      - name: Check the tarball against SHA256SUMS
+        run: |
+          # This job may land on another runner of the pool than the build did.
+          for tool in sha256sum ssh-keygen curl; do command -v "$tool" >/dev/null || { echo "::error::the runner has no $tool"; exit 1; }; done
+          cd dist && sha256sum -c SHA256SUMS
+      - name: Sign SHA256SUMS (skipped with a notice when the secret is absent)
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: scripts/release/sign.sh dist/SHA256SUMS
+      - name: Release notes
+        run: |
+          notes=docs/release-notes/$VERSION.md
+          { if [ -s "$notes" ]; then cat "$notes"; else echo "(dry run: docs/release-notes/$VERSION.md is not written yet)"; fi
+            echo; echo '---'
+            echo "Built from commit \`$GITHUB_SHA\`, engine \`$(cat ENGINE_UPSTREAM)\`, on Rocky Linux 8 (glibc 2.28). License key: ${{ needs.build.outputs.key }}."
+            echo; echo '```'; cat dist/SHA256SUMS; echo '```'
+            if [ -f dist/SHA256SUMS.sig ]; then echo "\`SHA256SUMS.sig\` is the signature of \`SHA256SUMS\` (how to verify: \`docs/release.md\`)."
+            else echo "**Not signed:** the repository has no \`RELEASE_SIGNING_KEY\` secret, so there is no \`SHA256SUMS.sig\`."; fi
+            if grep -q '^PLACEHOLDER' scripts/release/tarball/LICENSE.txt; then echo; echo "**The license terms in this tarball (\`LICENSE.txt\`) are a placeholder.** Not for customers until the real terms are in."; fi
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+          if grep -q '^PLACEHOLDER' scripts/release/tarball/LICENSE.txt; then echo "::warning title=Placeholder license terms::scripts/release/tarball/LICENSE.txt is still the placeholder."; fi
+      - name: Create the release in this private repository
+        if: env.DRY_RUN != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/release/publish.sh "$VERSION" notes.md dist/*
+      - if: env.DRY_RUN == 'true'
+        run: echo "Dry run. Nothing was published. The tarball and SHA256SUMS are in the run's 'release' artifact." >> "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        run: rm -rf dist notes.md

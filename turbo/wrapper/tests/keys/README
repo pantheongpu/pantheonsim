@@ -1,0 +1,4 @@
+TEST KEYS ONLY. These Ed25519 keys sign the licenses that the tests make. The
+seeds are public (they are in this repository), so a build whose public key is
+test-public-key.hex accepts licenses anyone can forge. Never ship such a build.
+The real private key is kept off this repository (docs/license.md).

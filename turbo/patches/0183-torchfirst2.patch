@@ -1,0 +1,80 @@
+diff --git a/include/vgpu/host_gpu_r28_route2.hpp b/include/vgpu/host_gpu_r28_route2.hpp
+index 1bd65fb..cd6077d 100644
+--- a/include/vgpu/host_gpu_r28_route2.hpp
++++ b/include/vgpu/host_gpu_r28_route2.hpp
+@@ -722,6 +722,29 @@ class Session {
+     r_->unfix(kDefault);
+     return true;
+   }
++  // (round 36 part T7, patch 0183, VGPU_HOST_GPU_TORCHFIRST) A cold run before its gate goes on under `p` to its end. It stays a cold run, not a price of
++  // `p`, and `p` is what it settled on: the next run is a whole one of `p`.
++  bool go(int p) {
++    if (user_ || has_rec_ || applied_ || plan_.kind != Plan::Cold || r_->is_fixed() || r_->past_gate()) return false;
++    went_ = p;
++    pure_ = false;
++    dirty_ = true;
++    r_->fix(static_cast<r27::Policy>(p));
++    return true;
++  }
++  bool go_back() {
++    if (went_ < 0) return false;
++    went_ = -1;
++    dirty_ = true;
++    r_->unfix(kDefault);
++    return true;
++  }
++  // The card's side changes would cost this program several times its run: no window of it in this run, no trial in a later one.
++  void card_out() {
++    if (user_ || has_rec_ || applied_) return;
++    card_out_ = dirty_ = true;
++    r_->rule_out(r27::kCard);
++  }
+   // (round 35 part A, patch 0145, VGPU_HOST_GPU_COLDROUTE) Before each save: whether the run so far waited on held work (vgpu/host_gpu_r35_coldroute.hpp),
+   // and how many runs of a policy may be held out of its price. A planned run that is held leaves its policy's price as it was (store).
+   void set_held(bool held, unsigned cap) {
+@@ -810,6 +833,8 @@ class Session {
+       if (c_.route3) r.refused3 = 1;
+       else r.p[kCard].lost = kLostRefused;
+     }
++    if (card_out_) r.p[kCard].lost = kLostRefused;   // (round 36 part T7)
++    if (went_ >= 0) r.steady = went_;
+     if (first_left_) {   // (round 36 part L5: priced as the card's at its first checkpoints, then not the card's run after all)
+       if (priced_) r.p[kCard] = rec_.p[kCard];
+       first_left_ = priced_ = false;
+@@ -915,6 +940,8 @@ class Session {
+ 
+   LibFix lib;
+   bool first_left_ = false;   // (round 36 part L5)
++  bool card_out_ = false;     // (round 36 part T7, patch 0183)
++  int went_ = -1;
+   static constexpr double kFirstTrialHard = 0.1;   // (round 36 part L5, patch 0176: the cpu trial after a card first run; every program pays it once)
+   static constexpr uint32_t kMaxDefer = 3;   // (round 36 part Q, patch 0152: the runs one policy's trial is put off, held ones included)
+ 
+diff --git a/src/runtime/host_gpu.cpp b/src/runtime/host_gpu.cpp
+index 1462cc5..5fc367b 100644
+--- a/src/runtime/host_gpu.cpp
++++ b/src/runtime/host_gpu.cpp
+@@ -3509,6 +3510,7 @@ void Runtime::Impl::check_wmap(const std::string& kernel) {
+ 
+ bool Runtime::keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) {
+   std::lock_guard<GateLock> g(impl_->mu);
++  impl_->r36tf_ask();   // (round 36 part T7, patch 0183: the first launch's policy is known before it is asked for)
+   // (round 27 part J: under the router's card or mix window the launch may go to the card, so its checks are made; else such a launch goes to the
+   // card only under today's rules)
+   const bool keep = !impl_->r27_may_card() && impl_->fast_would_keep(fn, cfg, args) != nullptr;
+@@ -3549,6 +3551,7 @@ bool Runtime::try_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
+   Impl::R28LaunchqEntry r28launchq_entry(im);   // (round 28 part O)
+   Impl::R28ErgocardLaunch r28ergocard_entry(im, fn);   // (round 28 part AD: the census of why a launch stayed in the simulator)
+   im.r34ka_seen(fn);   // (round 34 part Q, patch 0137: the module, remembered once for the exit's images ahead)
++  im.r36tf_unit(fn, cfg, args, mem);   // (round 36 part T7, patch 0183)
+   if (im.r36td_route(fn, cfg, args)) return false;   // (round 36 part M5: r27_launch, or the answer the short path already has)
+   // (round 27 part J: the router's policy for this unit; true: the CPU side)
+   if (im.r32allback_cpu_launch()) return false;   // (round 32 part C: VGPU_HOST_GPU_ALLBACK=cpu, all-card backed off to the CPU side)
+@@ -3748,6 +3751,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
+     } else {
+       ++im.stats.refused_launch;
+     }
++    im.r36tf_refused();   // (round 36 part T7, patch 0183)
+     ++im.stats.simulated;
+     if (logging()) {
+       static const char* const kClassName[] = {"exact", "never", "off", "atomics"};
