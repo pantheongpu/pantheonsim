@@ -22,8 +22,8 @@ Install the compilers before you build the simulator: it builds its CUDA and HIP
 
 Install the toolkit packages only, not the driver (`cuda-toolkit-*`, not `cuda` or `cuda-drivers`). Pick the
 version with `CUDA`; 12.4 to 13.5 are the ones checked every night (12.4 is on Ubuntu 22.04 only: NVIDIA's
-24.04 repository starts at 12.5). The check is a small program per toolkit; some functions new in 13.3 to 13.5 are
-not implemented yet ([newer CUDA](../nvidia/docs/newer-cuda.md#still-missing-found-not-fixed)).
+24.04 repository starts at 12.5). The check is a small program per toolkit; some functions new in 13.3 to 13.5 answer
+"not supported" ([newer CUDA](../nvidia/docs/newer-cuda.md#still-missing-found-not-fixed)).
 
 <!-- install-step: cuda -->
 ```bash

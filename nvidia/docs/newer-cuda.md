@@ -14,8 +14,8 @@ therefore "the header says", never "measured". The simulator's own nightly check
 
 **Since 2027-01-01** the version matrix also has 13.3, 13.4 and 13.5, and all three passed it: each toolkit's `nvcc`
 built the simulator's libraries and `tests/version-matrix/cuda_libs.cu` (a kernel, cuBLAS, cuFFT, cuRAND), and the program
-ran on a simulated T4. Nothing else in this page has been run with these toolkits, and the names listed as missing below are
-still missing.
+ran on a simulated T4. Nothing else in this page has been run with these toolkits, and what is listed as missing below is still
+missing.
 
 ## What can be installed
 
@@ -87,9 +87,11 @@ toolkit is.
 
 ## Still missing (found, not fixed)
 
-* cuSOLVER (8 names), cuSPARSE (20), CUPTI (13) and NVML (28): listed in `newer_cuda_exports.txt` as `open`. A program that
-  names one fails to load or to bind, as the nvJitLink programs did. They need the libraries' own refusal conventions, and
-  cuSPARSE's and cuSOLVER's have generated stubs (`nvidia/src/generated/`), which is where they belong.
+* cuSOLVER (12 names), cuSPARSE (20), CUPTI (13) and NVML (28) are exported since 2027-01-01, so a program that names one
+  loads and binds, but **none of them is implemented**: each answers its library's "not supported" code
+  (`nvidia/src/newer_cuda/`). The one exception is `cuptiGetTimestamp_v2`, which answers as `cuptiGetTimestamp` does. A
+  program that needs one of these results still cannot run. `cusolverDnXpolar` and `cusolverDnXstedc` (with their
+  `_bufferSize`) were not in the 2026-12-08 count.
 * `CUdevice_attribute` 149 to 161: still refused with `CUDA_ERROR_INVALID_VALUE` as a 13.0 driver refuses every number it does
   not know. Answering them is a choice of which driver version the simulator presents, and values for the non-boolean ones
   (locality domains, oversized shared memory, tensor-map large-tensor size) are not in the headers beyond a sentence.
