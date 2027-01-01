@@ -12,8 +12,9 @@
 //             (the card's profiler names cublasLt::splitKreduce_kernel with a __half or __nv_bfloat16 partial type), else kept in f32.
 //   * Sliced  each tile of `b` products along K shared by `a` warps (CUTLASS's sliced kernels, `sliced1x2` in the kernel name): warp w sums
 //             products w * b / a .. (w + 1) * b / a - 1 of every tile, in k order, as one chain, and the warps' sums are added in order in f32.
-//   * Tree    a GEMV kernel (gemv2T_kernel_val and the sm_75 one; no tensor core): the products, exact in f32, added two at a time in f32
-//             (round to nearest even) in the binary tree `a` of cublas_recorded_trees.inc, recorded with a summation-tree probe.
+//   * Tree    a kernel without tensor cores: the products, exact in f32, added two at a time in f32 (round to nearest even) in the binary tree `a`
+//             of cublas_recorded_tree_*.inc. The GEMV kernels' trees (gemv2T_kernel_val and the sm_75 one) were recorded with a summation-tree probe;
+//             the Tesla T4's three small trees (its FP16 attention products at 5 and 9 tokens) are layouts fitted to the card's saved outputs, not probed.
 // How each row was found and checked is in nvidia/docs/cublas.md ("Products recorded on the card"); test_cublas_recorded holds the
 // arithmetic of each order, and the profiles that carry each table.
 #pragma once
@@ -64,7 +65,19 @@ inline constexpr TreeNode kTreeSm86[] = {
 inline constexpr TreeNode kTreeSm75[] = {
 #include "cublas_recorded_tree_sm75.inc"
 };
-inline constexpr RecordedTree kTrees[] = {{1024, kTreeSm86}, {1024, kTreeSm75}};
+// The Tesla T4's FP16 attention products (scores: K = 128; context: K = the number of tokens, 5 and 9).
+inline constexpr TreeNode kTreeSm75K128[] = {
+#include "cublas_recorded_tree_sm75_k128.inc"
+};
+inline constexpr TreeNode kTreeSm75K5[] = {
+#include "cublas_recorded_tree_sm75_k5.inc"
+};
+inline constexpr TreeNode kTreeSm75K9[] = {
+#include "cublas_recorded_tree_sm75_k9.inc"
+};
+inline constexpr RecordedTree kTrees[] = {{1024, kTreeSm86}, {1024, kTreeSm75}, {128, kTreeSm75K128}, {5, kTreeSm75K5}, {9, kTreeSm75K9}};
+static_assert(sizeof(kTreeSm75K128) / sizeof(TreeNode) == 127 && sizeof(kTreeSm75K5) / sizeof(TreeNode) == 4 && sizeof(kTreeSm75K9) / sizeof(TreeNode) == 8,
+              "a tree over K products has K - 1 nodes");
 static_assert(sizeof(kTreeSm86) / sizeof(TreeNode) == 1023 && sizeof(kTreeSm75) / sizeof(TreeNode) == 1023, "a tree over 1024 products has 1023 nodes");
 
 // The products of one transformer's layers (hidden size 1024, 2048 query features, 3072 MLP features, 151,936 outputs of the tied head), each
@@ -75,8 +88,13 @@ inline const std::vector<RecordedRow>& rows(RecordedTable t) {
       {1, 1, 0, 1024, 48, 3072, S, 1536, 0, 1}, {1, 1, 0, 151936, 1, 1024, T, 0, 0, 0},
       {3, 1, 0, 1024, 48, 3072, S, 1536, 0, 1}, {3, 1, 0, 151936, 1, 1024, T, 0, 0, 0},
   };
-  // Tesla T4 (sm_75, 40): the head is its GEMV kernel's tree.
+  // Tesla T4 (sm_75, 40): the head is its GEMV kernel's tree. FP16 only, at 5 and 9 tokens, the batched attention products (one GemmEx per head):
+  // the context (128 x n x n, op(A) and op(B) not transposed) and the scores (n x n x 128, op(A) transposed), whose kernels use no tensor core.
   static const std::vector<RecordedRow> t4 = {
+      {1, 0, 0, 128, 5, 5, T, 3, 0, 0},
+      {1, 0, 0, 128, 9, 9, T, 4, 0, 0},
+      {1, 1, 0, 5, 5, 128, T, 2, 0, 0},
+      {1, 1, 0, 9, 9, 128, T, 2, 0, 0},
       {1, 1, 0, 151936, 1, 1024, T, 1, 0, 0},
       {3, 1, 0, 151936, 1, 1024, T, 1, 0, 0},
   };

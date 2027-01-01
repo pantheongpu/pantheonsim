@@ -215,9 +215,10 @@ VTEST(sliced_is_one_chain_per_warp_added_in_order) {
 
 VTEST(tree_is_the_f32_sums_of_the_recorded_nodes) {
   const Model md = model_of(0);
-  const Case c = make_case(6, 1, 1024, 31);
   for (int t = 0; recorded_tree(t); ++t) {
     const RecordedTree& tr = *recorded_tree(t);
+    // A short tree needs more rows for one of them to differ from the sequential sum.
+    const Case c = make_case(tr.k >= 1024 ? 6 : 512, 1, tr.k, 31);
     const auto got = run(md, row_of(Order::Tree, static_cast<uint16_t>(t), 0, 0), c);
     size_t shows = 0;
     for (int i = 0; i < c.m; ++i) {
@@ -236,6 +237,36 @@ VTEST(tree_is_the_f32_sums_of_the_recorded_nodes) {
       (void)seq;
     }
     if (!shows) throw vtest::Failure("tree " + std::to_string(t) + ": the inputs do not tell the tree from the sequential sum");
+  }
+}
+
+// The T4's FP16 attention trees are layouts: scores, 16 interleaved lanes added in order; context, 3 ranges of ceil(K/3) added in order.
+VTEST(t4_attention_trees_are_their_layouts) {
+  const Model md = model_of(0);
+  struct Want { int m, n, k; bool lanes; };
+  for (const Want w : {Want{5, 5, 128, true}, Want{9, 9, 128, true}, Want{128, 5, 5, false}, Want{128, 9, 9, false}}) {
+    const RecordedRow* r = recorded_of(RecordedTable::T4, Format::F16, true, w.lanes, false, w.m, w.n, w.k);
+    if (!r || r->order != Order::Tree) throw vtest::Failure("the T4 table has no tree for an attention product");
+    if (recorded_of(RecordedTable::T4, Format::Bf16, true, w.lanes, false, w.m, w.n, w.k)) throw vtest::Failure("a BF16 attention product has a row");
+    Case c = make_case(w.m, w.n, w.k, 41);
+    const int groups = w.lanes ? 16 : 3, per = (w.k + groups - 1) / groups;
+    std::vector<float> got;
+    recorded_product(md, *r, Format::F16, w.lanes, false, w.m, w.n, w.k, c.A.data(), w.lanes ? w.k : w.m, c.B.data(), w.k, got);
+    for (int i = 0; i < w.m; ++i)
+      for (int j = 0; j < w.n; ++j) {
+        float total = 0;
+        for (int g = 0; g < groups; ++g) {
+          float part = 0;
+          for (int q = 0; q < per; ++q) {
+            const int p = w.lanes ? g + q * groups : g * per + q;
+            if (p >= w.k) continue;
+            const float a = w.lanes ? c.A[static_cast<size_t>(p) + static_cast<size_t>(i) * w.k] : c.A[static_cast<size_t>(i) + static_cast<size_t>(p) * w.m];
+            part += a * c.B[static_cast<size_t>(p) + static_cast<size_t>(j) * w.k];
+          }
+          total += part;
+        }
+        if (bits(got[static_cast<size_t>(i) + static_cast<size_t>(j) * w.m]) != bits(total)) throw vtest::Failure("an attention tree is not its layout");
+      }
   }
 }
 
