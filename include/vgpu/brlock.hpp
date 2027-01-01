@@ -55,6 +55,16 @@ class BigReaderLock {
   // reader remembered wrong. An allocation is one (a new entry in the table touches no other); a
   // free is one only if it says so with note_free() before it takes the allocation apart.
   void lock_quiet() { acquire(false); }
+  // (round 37 part J, patch 0204) Keeps writers out and nothing else: for a holder that changes nothing a reader or an epoch() stands for, and that takes
+  // this lock in no other way meanwhile. False: this thread holds it already.
+  bool lock_alone() {
+    if (written_by_me()) return false;
+    mu_.lock();
+    return true;
+  }
+  // 1: held as by lock_alone. -1: this thread holds the lock already. 0: another has it.
+  int try_alone() { return written_by_me() ? -1 : mu_.try_lock(); }
+  void unlock_alone() { mu_.unlock(); }
   void unlock() {
     if (--depth_) return;
     if (bumped_) {

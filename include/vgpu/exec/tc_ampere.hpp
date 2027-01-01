@@ -45,6 +45,7 @@
 #include "vgpu/profile.hpp"
 #include "vgpu/simd/fp16.hpp"
 #include "vgpu/simd/simd.hpp"
+#include "vgpu/simd/turbo.hpp"
 
 #if defined(__x86_64__) && defined(__GNUC__)
 #include <immintrin.h>
@@ -83,10 +84,30 @@ inline std::atomic<int>& mode_flag() {
   static std::atomic<int> f{parse_mode(std::getenv("VGPU_TC_EXACT"))};
   return f;
 }
-inline void refresh_exact(const char* v) { mode_flag().store(parse_mode(v), std::memory_order_relaxed); }
+// Whether the user set VGPU_TC_EXACT to something other than 0: under CPU turbo (below) that keeps the device's model, as docs/modes.md promises.
+inline bool parse_keep(const char* v) { return v && v[0] && v[0] != '0'; }
+inline std::atomic<bool>& keep_flag() {
+  static std::atomic<bool> f{parse_keep(std::getenv("VGPU_TC_EXACT"))};
+  return f;
+}
+inline void refresh_exact(const char* v) {
+  mode_flag().store(parse_mode(v), std::memory_order_relaxed);
+  keep_flag().store(parse_keep(v), std::memory_order_relaxed);
+}
+inline bool user_keeps_model() { return keep_flag().load(std::memory_order_relaxed); }
 inline void refresh_exact() { refresh_exact(std::getenv("VGPU_TC_EXACT")); }
 inline int exact_mode() { return mode_flag().load(std::memory_order_relaxed); }
 inline bool exact_enabled() { return exact_mode() != kModeOff; }
+
+// CPU turbo (docs/turbo-cpu.md; on only under `vgpu-enterprise --mode turbo`, simd::turbo::cpu_turbo_enabled): the sequential sum on the host's fused
+// multiply-add, whatever the device's model says, unless the user set VGPU_TC_EXACT to keep a model (1, force, published: user_keeps_model).
+// Bit 6 of `kind` asks the turbo kernel (turbo/files/src/simd/lanes_turbo_tensor.cpp) for it; a table without that kernel treats the bit as the
+// sequential sum, which is what it is.
+inline constexpr unsigned kKindTurbo = 64;
+inline bool turbo_cpu() {
+  static const bool on = vgpu::simd::turbo::cpu_turbo_enabled();   // (decided once, as the kernel table is)
+  return on && !user_keeps_model();
+}
 
 // ---- Which sum a device's tensor core makes: one named property, decided in one place ------------------------------------------
 //
@@ -135,7 +156,7 @@ inline SumModel published_sum_model(const vgpu::DeviceProfile& p) { return p.num
 // `published`, the published one if there is one.
 inline SumModel sum_model(const vgpu::DeviceProfile& p) {
   const int mode = exact_mode();
-  if (mode == kModeOff) return SumModel::Sequential;
+  if (mode == kModeOff || turbo_cpu()) return SumModel::Sequential;
   const SumModel m = device_sum_model(p);
   if (m != SumModel::Sequential) return m;
   return mode == kModeForce ? SumModel::Ampere : mode == kModePublished ? published_sum_model(p) : m;
@@ -147,6 +168,7 @@ inline bool applies(const vgpu::DeviceProfile& p) { return sum_model(p) != SumMo
 // The bits simd::Kernels::hmma's `kind` carries for the model: 16 Ampere, 32 Hopper, 64 Volta, 0 the sequential sum.
 inline constexpr unsigned kKindAmpere = 16, kKindHopper = 32, kKindVolta = 64;
 inline unsigned kernel_kind_bits(const vgpu::DeviceProfile& p) {
+  if (turbo_cpu()) return kKindTurbo;
   const SumModel m = sum_model(p);
   return m == SumModel::Ampere ? kKindAmpere : m == SumModel::Hopper ? kKindHopper : m == SumModel::Volta ? kKindVolta : 0u;
 }

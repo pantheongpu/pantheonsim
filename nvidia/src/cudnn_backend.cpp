@@ -64,6 +64,20 @@
 #include "host_gemm.hpp"
 #include "host_parallel.hpp"
 #include "vgpu/exec/tc_fp8.hpp"
+#include "vgpu/simd/turbo.hpp"
+#include "vgpu/simd/turbo_sdpa.hpp"
+#include "vgpu/simd/turbo_sdpa_exact.hpp"   // patch 0037
+#include "vgpu/simd/turbo_gemv_mt.hpp"
+#include "vgpu/simd/turbo_fp4_gemv.hpp"     // patch 0052: Rows
+#include "vgpu/runtime/turbo_view.hpp"      // patch 0052
+#include "r28_libs2_try.inc"                // patch 0073 (round 28 part Q)
+#include "vgpu/host_gpu_cardops.hpp"
+#include "vgpu/host_gpu_r29_ergo2.hpp"   // (round 29 part D, patch 0094)
+#include <unistd.h>
+#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
 #include "vgpu/runtime/capture.hpp"
 #include "vgpu/telemetry.hpp"
 
@@ -101,6 +115,22 @@ struct Attr {
   std::vector<uint8_t> bytes;
 };
 
+struct R36Conv;   // round 36 part R (patch 0153, cudnn_r28_libs2.inc)
+struct R36Card {   // round 36 part N6 (patch 0178, cudnn_r36_convplan.inc): the card's engine configuration a program was given
+  int64_t id = 0;       // the runtime's name for it, the device + 1 in the bits from 48 on
+  bool tf32 = false;    // its engine notes TENSOR_CORE
+  R36Card() = default;
+  R36Card(const R36Card&) = delete;
+  R36Card& operator=(const R36Card&) = delete;
+  ~R36Card() {   // (patch 0190: the program destroyed the last descriptor that names it)
+    if (id) vgpu_turbo_lib2_engines_drop_v1(static_cast<int>(id >> 48) - 1, id & ((1ll << 48) - 1));
+  }
+};
+struct R37GraphPlan {   // round 37 part G (patch 0201): a plan's kept convolution, for its replays in a CUDA graph
+  std::mutex mu;
+  bool tried = false;
+  std::shared_ptr<const R36Conv> conv;
+};
 struct Desc {
   cudnnBackendDescriptorType_t type;
   bool finalized = false;
@@ -108,6 +138,10 @@ struct Desc {
   // Descriptors this one made itself and hands out by copy (an engine
   // configuration's engine): kept for as long as this one lives.
   std::vector<std::unique_ptr<Desc>> owned;
+  std::shared_ptr<const R36Conv> r36_conv;   // (a plan's kept convolution, VGPU_HOST_GPU_CONVHOT; under g_mu; not copied with the descriptor)
+  bool r36_tried = false;
+  std::shared_ptr<R37GraphPlan> r37_graph;   // (what the graphs this plan is recorded in share, patch 0201; under g_mu; not copied with the descriptor)
+  std::shared_ptr<const R36Card> r36_card;   // (an engine or a configuration that stands for one of the card's, VGPU_HOST_GPU_CONVPLAN; copied with the descriptor)
 
   const Attr* get(cudnnBackendAttributeName_t n) const {
     auto it = attrs.find(n);
@@ -154,6 +188,8 @@ void assign(Desc* dst, const Desc* src) {
   dst->type = src->type;
   dst->finalized = src->finalized;
   dst->attrs.clear();
+  dst->r36_conv.reset(), dst->r36_tried = false, dst->r37_graph.reset();
+  dst->r36_card = src->r36_card;
   std::vector<std::unique_ptr<Desc>> keep;
   keep.swap(dst->owned);  // src may be one of dst's own children
   for (const auto& [name, a] : src->attrs) {
@@ -417,6 +453,7 @@ struct Op {
   vc::Accum acc = vc::Accum::Exact;
   // Convolutions: the plan's engine reads FP32 inputs as TF32 (engine global index 1, numerical note TF32).
   bool tf32 = false;
+  int64_t r36_cfg = 0;   // (round 36 part N6, patch 0178: R36Card's id when the plan was made from one of the card's configurations)
   // Pointwise: the mode and its parameters; in = {x}, {x, b}, {x, b, t} or,
   // for a backward mode, {dy, x}.
   cudnnPointwiseMode_t pw = CUDNN_POINTWISE_ADD;
@@ -2848,7 +2885,55 @@ void run_rope(const Op& op, const std::vector<const std::vector<double>*>& in, s
     }
 }
 
+// Enterprise patch 0022: whether the windowed attention path below is on. Only under `vgpu-enterprise --mode turbo` (VGPU_ENTERPRISE_MODE=turbo, the
+// gate the CPU turbo kernels use); VGPU_TURBO_SWA=0 is a debugging opt-out (it exists to time the patch against the unpatched path in one build).
+bool swa_enabled() {
+  static const bool on = [] {
+    const char* m = std::getenv("VGPU_ENTERPRISE_MODE");
+    const char* o = std::getenv("VGPU_TURBO_SWA");
+    return m && std::strcmp(m, "turbo") == 0 && !(o && std::strcmp(o, "0") == 0);
+  }();
+  return on;
+}
+
+// Enterprise patch 0026 (docs/ergo-gattn.md): whether the single-precision attention path (Runner::try_gattn) is on. Only with CPU turbo
+// (`vgpu-enterprise --mode turbo`; VGPU_TURBO_CPU=0 turns it off with the rest of CPU turbo); VGPU_TURBO_GATTN=0 is a debugging opt-out, which
+// scripts/ergo-swa/same_bits.sh uses to hold patch 0022 to the exact path's bits.
+bool gattn_enabled() {
+  static const bool on = [] {
+    const char* o = std::getenv("VGPU_TURBO_GATTN");
+    return vgpu::simd::turbo::cpu_turbo_enabled() && !(o && std::strcmp(o, "0") == 0);
+  }();
+  return on;
+}
+// The smallest operation the path takes, in scores (batch x query heads x query rows x keys kept). Under it the exact path (or patch 0022's windowed
+// form of it) costs a few milliseconds and keeps the exact bits: an Ergo local layer's decode step (64 heads x 512 keys) stays there.
+int64_t gattn_min_scores() {
+  static const int64_t n = [] {
+    const char* o = std::getenv("VGPU_TURBO_GATTN_MIN");
+    return o && *o ? static_cast<int64_t>(std::atoll(o)) : int64_t{1} << 16;
+  }();
+  return n;
+}
+
+// The keys an attention operation's masks keep: keys [c0, c1) are the only ones any query row keeps, and row i keeps keys lo[i] to hi[i] (lo > hi: none).
+struct SdpaWindow {
+  int64_t c0 = 0, c1 = 0;
+  std::vector<int64_t> lo, hi;
+};
+
 /* ---- running a graph ---- */
+
+// Round 36 part R (patch 0153, docs/resnet-r36.md): VGPU_HOST_GPU_CONVHOT. What a finalized plan of one convolution keeps: its operation, and the call
+// offered to the runtime with every field but the addresses. Made at the plan's first execute whose call could be built; the plan's descriptors are
+// read-only and its own copies, so nothing in it can change. `tf32_engine`: the plan's engine is the TF32 one, whose use also depends on the device
+// (vc::conv_tf32_available), so that answer is asked again at each execute and must be `tf32_device`.
+struct R36Conv {
+  std::vector<Op> order;
+  vgpu::hostgpu::Lib2Call call;
+  int64_t uid[3] = {};   // the tensors of call.t in the variant pack
+  bool tf32_engine = false, tf32_device = false;
+};
 
 // Runs a scheduled graph: inputs from the variant pack (device memory, or
 // host memory for a by-value scalar), intermediates on the host rounded to
@@ -2973,7 +3058,243 @@ struct Runner {
     return CUDNN_STATUS_SUCCESS;
   }
 
-  cudnnStatus_t run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs);
+  // Turbo (enterprise patch 0022, docs/ergo-swa.md): the keys that an attention operation's score subgraph keeps, when that subgraph is nothing but
+  // diagonal band masks that fill with minus infinity (cuDNN's causal and sliding-window masks, the way cudnn-frontend emits them: a right bound, and a
+  // left bound for a window) and every number they read is one by-value scalar. Then a key outside every row's band is not read, multiplied or summed:
+  // it would only be masked to minus infinity, which the softmax turns into a probability of exactly 0, and a zero term adds no bit to either sum
+  // (docs/turbo-cpu.md, "same bits"). Anything else (a bias, padding, a sink, dropout, paged or ragged keys, a mask that is not -inf) returns false
+  // and the operation runs as before. Each row's range is computed in closed form and checked against the mask's own predicate at its edges.
+  // (Patch 0026: with `rows_ok`, the row ranges are also computed when the windowed path is off or the band is the whole context; *rows_ok says that
+  // w->lo, w->hi, w->c0 and w->c1 are the masks' own. The return value is still whether patch 0022's windowed path applies.)
+  bool plan_sdpa_window(const Op& op, SdpaWindow* w, bool* rows_ok = nullptr) {
+    if (!(swa_enabled() || rows_ok) || op.kind != Kind::SdpaFwd || !op.sub || op.sub->empty() || op.dropout != 0.0) return false;
+    for (int r : {kSeqQ, kSeqKV, kCuQ, kCuKV, kPageK, kPageV, kSink, kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
+      if (op.role[r] >= 0) return false;
+    if (op.role[kQ] < 0 || op.role[kK] < 0 || op.role[kV] < 0) return false;
+    const GTensor &tq = op.in[op.role[kQ]], &tk = op.in[op.role[kK]], &tv = op.in[op.role[kV]];
+    for (const GTensor* t : {&tk, &tv})
+      if (t->ragged || t->vdim >= 0 || t->by_value || t->l.rank != 4 || t->l.strides[0] < 0 || t->l.strides[1] < 0 || t->l.strides[2] < 0 || !ptr_of(t->uid)) return false;
+    const int64_t Sq = tq.l.dims[2], Skv = tk.l.dims[2];
+    if (tq.l.rank != 4 || tv.l.dims[2] != Skv || Sq < 1 || Skv < 2) return false;
+    struct Band {
+      bool left_mode, have_sq, have_skv;
+      cudnnPointwiseMode_t cmp;
+      double bound, sq, skv;
+    };
+    std::vector<Band> bands;
+    auto scalar_of = [&](const Op& so, int role, double* out) {
+      if (so.role[role] < 0) return true;
+      const GTensor& t = so.in[so.role[role]];
+      const std::vector<double>* v = nullptr;
+      if (t.l.count() != 1 || input(t, &v) != CUDNN_STATUS_SUCCESS || !v || v->size() != 1) return false;
+      *out = (*v)[0];
+      return true;
+    };
+    int64_t chain = op.sub_in;
+    for (const Op& so : *op.sub) {
+      if (so.kind != Kind::BandMask || so.role[kX] < 0 || so.in[so.role[kX]].uid != chain) return false;
+      const vc::Layout& X = so.in[so.role[kX]].l;
+      const cudnnDataType_t tx = X.type, ty = so.out.l.type;
+      if (X.rank != 4 || X.dims[2] != Sq || X.dims[3] != Skv || (tx != CUDNN_DATA_FLOAT && tx != CUDNN_DATA_DOUBLE) ||
+          (ty != CUDNN_DATA_FLOAT && ty != CUDNN_DATA_DOUBLE) || so.alpha != 1.0)
+        return false;
+      switch (so.cmp) {
+        case CUDNN_POINTWISE_CMP_GE: case CUDNN_POINTWISE_CMP_GT: case CUDNN_POINTWISE_CMP_LE: case CUDNN_POINTWISE_CMP_LT: break;
+        default: return false;
+      }
+      Band b{so.role[kLeft] >= 0, so.role[kSeqQ] >= 0, so.role[kSeqKV] >= 0, so.cmp, 0.0, 0.0, 0.0};
+      double fill = 0.0;
+      if (so.role[kFill] < 0 || !scalar_of(so, kFill, &fill) || fill != -INFINITY) return false;
+      if (!scalar_of(so, b.left_mode ? kLeft : kShift, &b.bound) || !scalar_of(so, kSeqQ, &b.sq) || !scalar_of(so, kSeqKV, &b.skv)) return false;
+      bands.push_back(b);
+      chain = so.out.uid;
+    }
+    if (chain != op.sub_out) return false;
+    w->lo.assign(static_cast<size_t>(Sq), 0);
+    w->hi.assign(static_cast<size_t>(Sq), Skv - 1);
+    const double big = 1e15;
+    for (int64_t i = 0; i < Sq; ++i) {
+      int64_t lo = 0, hi = Skv - 1;
+      for (const Band& b : bands) {
+        const double row = static_cast<double>(i);
+        // the threshold t that col is compared with: right mode  col ? a  with a = row + bound + skv - sq; left mode  col + c ? row  i.e.  col ? row - c.
+        const double a = b.left_mode ? row - (b.bound - (b.have_skv ? b.skv : 0.0) + (b.have_sq ? b.sq : 0.0))
+                                     : row + b.bound + (b.have_skv ? b.skv : 0.0) - (b.have_sq ? b.sq : 0.0);
+        if (!(std::fabs(a) < big)) return false;
+        // upper: col <= a or col < a. lower: col >= a or col > a. Which one depends on the mode and the comparison (in_band's own forms).
+        int64_t blo = 0, bhi = Skv - 1;
+        const bool upper = b.left_mode ? (b.cmp == CUDNN_POINTWISE_CMP_LE || b.cmp == CUDNN_POINTWISE_CMP_LT)
+                                       : (b.cmp == CUDNN_POINTWISE_CMP_GE || b.cmp == CUDNN_POINTWISE_CMP_GT);
+        const bool strict = b.cmp == CUDNN_POINTWISE_CMP_GT || b.cmp == CUDNN_POINTWISE_CMP_LT;
+        if (upper) bhi = static_cast<int64_t>(strict ? std::ceil(a) - 1.0 : std::floor(a));
+        else blo = static_cast<int64_t>(strict ? std::floor(a) + 1.0 : std::ceil(a));
+        lo = std::max(lo, blo), hi = std::min(hi, bhi);
+      }
+      // the closed form against the mask's own predicate, at both edges of the range (and one key outside each)
+      auto kept = [&](int64_t col) {
+        for (const Band& b : bands)
+          if (!in_band(b.left_mode, b.cmp, static_cast<double>(i), static_cast<double>(col), b.bound, b.sq, b.skv, b.have_sq, b.have_skv)) return false;
+        return true;
+      };
+      if (lo <= hi) {
+        if (!kept(lo) || !kept(hi) || (lo > 0 && kept(lo - 1)) || (hi + 1 < Skv && kept(hi + 1))) return false;
+      } else {
+        lo = 1, hi = 0;  // nothing kept in this row (any key checked below)
+        if (kept(0) || kept(Skv - 1) || kept(Skv / 2)) return false;
+      }
+      w->lo[static_cast<size_t>(i)] = lo, w->hi[static_cast<size_t>(i)] = hi;
+    }
+    w->c0 = Skv, w->c1 = 0;
+    for (int64_t i = 0; i < Sq; ++i)
+      if (w->lo[static_cast<size_t>(i)] <= w->hi[static_cast<size_t>(i)]) {
+        w->c0 = std::min(w->c0, w->lo[static_cast<size_t>(i)]);
+        w->c1 = std::max(w->c1, w->hi[static_cast<size_t>(i)] + 1);
+      }
+    if (rows_ok) *rows_ok = true;
+    return swa_enabled() && w->c1 > w->c0 && w->c1 - w->c0 < Skv;
+  }
+
+  // Turbo (enterprise patch 0026, docs/ergo-gattn.md): a forward attention operation over half or bfloat16 Q, K and V, large enough to matter, runs
+  // in vgpu::turbo_sdpa (single-precision 16-lane products over blocks of 256 keys, K and V streamed off the device and never held as doubles, the
+  // host's threads). Taken when the operation is plain attention (no padding or sequence lengths, pages, sink, dropout, FP8, ragged or strided K/V)
+  // and its score subgraph is absent or nothing but minus-infinity band masks (plan_sdpa_window's row ranges: causal, sliding window). Returns
+  // false with nothing written when it does not apply, a copy fails or an operand is not finite: run_op then goes on as before. Results can
+  // differ from the exact path in the last bit of an output element; they do not depend on the thread count or the instruction set.
+  bool try_gattn(const Op& op, cudnnStatus_t* status) {
+    namespace ts = vgpu::turbo_sdpa;
+    if (op.kind != Kind::SdpaFwd || !gattn_enabled() || op.dropout != 0.0) return false;
+    for (int r : {kSeqQ, kSeqKV, kCuQ, kCuKV, kPageK, kPageV, kSink, kDescQ, kDescK, kDescV, kDescS, kScaleS, kScaleO})
+      if (op.role[r] >= 0) return false;
+    if (op.role[kRngDump] > 0 || op.role[kAmaxS] > 0 || op.role[kAmaxO] > 0) return false;
+    if (op.role[kQ] < 0 || op.role[kK] < 0 || op.role[kV] < 0) return false;
+    const GTensor &tq = op.in[op.role[kQ]], &tk = op.in[op.role[kK]], &tv = op.in[op.role[kV]];
+    const cudnnDataType_t io = tq.l.type;
+    if ((io != CUDNN_DATA_HALF && io != CUDNN_DATA_BFLOAT16) || tk.l.type != io || tv.l.type != io || tq.l.rank != 4) return false;
+    for (const GTensor* t : {&tk, &tv})
+      if (t->ragged || t->vdim >= 0 || t->by_value || t->l.rank != 4 || t->l.strides[0] < 0 || t->l.strides[1] < 0 || t->l.strides[2] != t->l.dims[3] ||
+          t->l.strides[3] != 1 || !ptr_of(t->uid))
+        return false;
+    ts::Shape s;
+    s.fmt = io == CUDNN_DATA_HALF ? ts::Fmt::F16 : ts::Fmt::Bf16;
+    s.B = tq.l.dims[0], s.Hq = tq.l.dims[1], s.Sq = tq.l.dims[2], s.D = tq.l.dims[3];
+    s.Hk = tk.l.dims[1], s.Hv = tv.l.dims[1], s.Skv = tk.l.dims[2], s.Dv = tv.l.dims[3];
+    if (s.B < 1 || s.Hq < 1 || s.Sq < 1 || s.D < 1 || s.Dv < 1 || s.Hk < 1 || s.Hv < 1 || s.Skv < 1 || tk.l.dims[0] != s.B || tv.l.dims[0] != s.B ||
+        tk.l.dims[3] != s.D || tv.l.dims[2] != s.Skv || s.Hq % s.Hk || s.Hq % s.Hv ||
+        op.out.l.count() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.Dv))
+      return false;
+    SdpaWindow w;
+    s.c0 = 0, s.c1 = s.Skv;
+    if (op.sub && !op.sub->empty()) {
+      bool rows_ok = false;
+      plan_sdpa_window(op, &w, &rows_ok);
+      if (!rows_ok || w.c1 <= w.c0) return false;
+      s.c0 = w.c0, s.c1 = w.c1, s.lo = w.lo.data(), s.hi = w.hi.data();
+    }
+    // (patch 0034: an operation under the threshold is still asked of the host GPU when turbo has one; without it, or when the card declines, it is the exact path's)
+    static const bool card_mode = [] {
+      const char* v = std::getenv("VGPU_HOST_GPU");
+      return v && std::strcmp(v, "turbo") == 0;
+    }();
+    const bool below_min = s.B * s.Hq * s.Sq * (s.c1 - s.c0) < gattn_min_scores();
+    if (below_min && !card_mode) return false;
+    if (card_mode && r29_ergo2_sdpa(op, s, tq, tk, tv)) {   // (round 29 part D, patch 0094: on the card in place, nothing read or stored here)
+      *status = CUDNN_STATUS_SUCCESS;
+      return true;
+    }
+    if (!ts::pick(s.fmt, vgpu::simd::turbo::detect())) return false;
+    const std::vector<double>* qv = nullptr;
+    if (input(tq, &qv) != CUDNN_STATUS_SUCCESS || !qv || qv->size() != static_cast<size_t>(s.B * s.Hq * s.Sq * s.D)) return false;
+    if (op.role[kScale] >= 0) {
+      const std::vector<double>* sv = nullptr;
+      if (input(op.in[op.role[kScale]], &sv) != CUDNN_STATUS_SUCCESS || !sv || sv->empty()) return false;
+      s.scale = (*sv)[0];
+    }
+    const std::vector<float> qf(qv->begin(), qv->end());   // exact: the values are the I/O type's
+    s.width = vgpu::hostpar::thread_cap();
+    auto copier = [&](const GTensor& t) {
+      const uint8_t* base = static_cast<const uint8_t*>(ptr_of(t.uid));
+      const vc::Layout& l = t.l;
+      return [base, &l](uint16_t* dst, int64_t b, int64_t h, int64_t key0, int64_t n) {
+        const uint8_t* from = base + static_cast<size_t>(b * l.strides[0] + h * l.strides[1] + key0 * l.strides[2]) * 2;
+        return cudaMemcpy(dst, from, static_cast<size_t>(n * l.dims[3]) * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+      };
+    };
+    auto par = [](int64_t items, uint64_t work, const std::function<void(int64_t)>& f) {
+      vgpu::hostpar::parallel_for(vgpu::hostpar::plan(work, items), items, f);
+    };
+    ts::Result res;
+    // Turbo with a host GPU (patch 0034, docs/ergo-cardops.md): the operation runs on the card, on the key/value cache the card keeps, when the runtime finds
+    // that it pays; 0 means nothing was touched and the host path below computes it. (Not when the row statistics are asked for: the card returns none.)
+    bool on_card = false;
+    int offered_dev = -1;   // (round 18: offered and declined; patch 0026's path is timed for the card rule below)
+    if (op.role[kStats] <= 0 && op.role[kMax] <= 0 && op.role[kSumExp] <= 0) {
+      vgpu::hostgpu::CardOp c;
+      c.kind = vgpu::hostgpu::CardOp::kSdpa;
+      c.bf16 = io == CUDNN_DATA_BFLOAT16;
+      c.B = s.B, c.Hq = s.Hq, c.Sq = s.Sq, c.D = s.D, c.Hk = s.Hk, c.Hv = s.Hv, c.Skv = s.Skv, c.Dv = s.Dv, c.c0 = s.c0, c.c1 = s.c1;
+      c.lo = s.lo, c.hi = s.hi, c.scale = s.scale, c.q = qf.data(), c.host_exact = below_min;
+      c.k = reinterpret_cast<uintptr_t>(ptr_of(tk.uid)), c.v = reinterpret_cast<uintptr_t>(ptr_of(tv.uid));
+      for (int d = 0; d < 3; ++d) c.ks[d] = tk.l.strides[d], c.vs[d] = tv.l.strides[d];
+      std::vector<float> of(static_cast<size_t>(s.B * s.Hq * s.Sq * s.Dv));
+      c.out = of.data();
+      int dev = 0;
+      cudaGetDevice(&dev);
+      if (vgpu_turbo_card_op_v1(dev, &c) == 1) {
+        res.out.assign(of.begin(), of.end());
+        res.target = "the host GPU";
+        on_card = true;
+      } else {
+        offered_dev = dev;
+      }
+    }
+    const auto host_t0 = std::chrono::steady_clock::now();
+    if (!on_card && (below_min || !gattn_host(s, qf, tk, tv, par, &res, copier))) return false;   // patch 0052: in place
+    if (!on_card && offered_dev >= 0)
+      vgpu_turbo_note_host_v1(offered_dev, 3, static_cast<long long>(s.Sq), static_cast<double>(s.B * s.Hq * s.Sq) * static_cast<double>(s.c1 - s.c0) * static_cast<double>(s.D + s.Dv),
+                              std::chrono::duration<double>(std::chrono::steady_clock::now() - host_t0).count());
+    if (std::getenv("VGPU_TURBO_GATTN_TRACE"))   // for tests (scripts/ergo-swa/gattn_check.sh): the path says that it ran
+      std::fprintf(stderr, "[gattn] attention on %s: %lld query rows, keys %lld to %lld of %lld\n", res.target, static_cast<long long>(s.B * s.Hq * s.Sq),
+                   static_cast<long long>(s.c0), static_cast<long long>(s.c1), static_cast<long long>(s.Skv));
+    // The outputs, as run_op stores them: every output after the first, then the first.
+    std::vector<std::vector<double>> outs(1 + op.more.size());
+    if (op.role[kStats] > 0) outs[static_cast<size_t>(op.role[kStats])] = std::move(res.stats);
+    if (op.role[kMax] > 0) outs[static_cast<size_t>(op.role[kMax])] = std::move(res.max);
+    if (op.role[kSumExp] > 0) outs[static_cast<size_t>(op.role[kSumExp])] = std::move(res.sum);
+    *status = CUDNN_STATUS_SUCCESS;
+    for (size_t k = 0; k < op.more.size(); ++k) {
+      if (outs[k + 1].empty()) continue;
+      *status = store(op.more[k], std::move(outs[k + 1]), 1.0, 0.0);
+      if (*status != CUDNN_STATUS_SUCCESS) return true;
+    }
+    *status = store(op.out, std::move(res.out), 1.0, 0.0);
+    return true;
+  }
+
+#include "cudnn_sdpa_exact.inc"   // turbo, patch 0037: Runner::try_sdpa_exact
+#include "cudnn_gattn_view.inc"   // turbo, patch 0052: Runner::gattn_host
+#include "cudnn_r28_libs2.inc"    // turbo with a host GPU, patch 0073: r28_conv
+#include "cudnn_r29_ergo2.inc"    // turbo with a host GPU, patch 0094: r29_ergo2_sdpa
+
+  // The keys [c0, c1) of K or V as doubles, [batch, head, key, dim] in logical order: one (batch, head) at a time, from the first kept key's address, so that
+  // only the band is copied off the device (read() copies the span of the layout it is given, which for a whole tensor reaches across every head).
+  cudnnStatus_t read_key_window(const GTensor& t, const SdpaWindow& w, std::vector<double>* out) {
+    const vc::Layout& l = t.l;
+    vc::Layout piece = l;
+    piece.dims[0] = 1, piece.dims[1] = 1, piece.dims[2] = w.c1 - w.c0;
+    const size_t eb = vc::type_bytes(l.type), per = piece.count();
+    out->assign(static_cast<size_t>(l.dims[0] * l.dims[1]) * per, 0.0);
+    std::vector<double> one;
+    for (int64_t b = 0; b < l.dims[0]; ++b)
+      for (int64_t h = 0; h < l.dims[1]; ++h) {
+        const uint8_t* base = static_cast<const uint8_t*>(ptr_of(t.uid)) + static_cast<size_t>(b * l.strides[0] + h * l.strides[1] + w.c0 * l.strides[2]) * eb;
+        if (!vc::read(piece, base, &one) || one.size() != per) return CUDNN_STATUS_EXECUTION_FAILED;
+        std::copy(one.begin(), one.end(), out->begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(b * l.dims[1] + h) * per));
+      }
+    return CUDNN_STATUS_SUCCESS;
+  }
+
+  cudnnStatus_t run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<std::vector<double>>* outs,
+                         const SdpaWindow* win = nullptr);
   cudnnStatus_t run_moe(const Op& op, const std::vector<const std::vector<double>*>& in, std::vector<double>* y);
   cudnnStatus_t run_op(const Op& op);
 };
@@ -3049,7 +3370,7 @@ void sdpa_dropout_mask(uint64_t seed, int64_t offset, int64_t B, int64_t H, int6
 //   dQ = scale dS K, dK = scale dS^T Q,
 // grouped K/V heads summing their query heads' gradients.
 cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector<double>*>& in,
-                               std::vector<std::vector<double>>* outs) {
+                               std::vector<std::vector<double>>* outs, const SdpaWindow* win) {
   const bool fwd = op.kind == Kind::SdpaFwd;
   const vc::Layout &QL = op.in[op.role[kQ]].l, &KL = op.in[op.role[kK]].l, &VL = op.in[op.role[kV]].l;
   const int64_t B = QL.dims[0], Hq = QL.dims[1], Sq = QL.dims[2], D = QL.dims[3], Dv = VL.dims[3];
@@ -3057,6 +3378,8 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
   const std::vector<double>& Q = *in[op.role[kQ]];
   std::vector<double> K = *in[op.role[kK]], V = *in[op.role[kV]];
   int64_t Skv = KL.dims[2];
+  // Turbo (plan_sdpa_window): K and V hold only the keys [win->c0, win->c1); the masks are applied from the plan below, not run.
+  if (win) Skv = win->c1 - win->c0;
   // Each batch's sequence lengths: given directly, or as the differences of
   // cumulative ones (cu[b + 1] - cu[b]; measured on an RTX 3060: the same
   // result as the lengths themselves, padded or ragged); the full extent
@@ -3127,7 +3450,19 @@ cudnnStatus_t Runner::run_sdpa(const Op& op, const std::vector<const std::vector
         vgpu::hostgemm::gemm<double, double>(true, false, Sq, Skv, D, q, D, k, D,
                                              [=](int64_t i, int64_t j, double acc) { s[i * Skv + j] = static_cast<float>(acc * scale); });
     }
-  cudnnStatus_t st = modify_scores(op, &S);
+  cudnnStatus_t st = CUDNN_STATUS_SUCCESS;
+  if (win) {
+    // What the band masks leave of the scores: a key outside its row's range is minus infinity, the rest unchanged.
+    for (int64_t bh = 0; bh < B * Hq; ++bh)
+      for (int64_t i = 0; i < Sq; ++i) {
+        const int64_t lo = win->lo[static_cast<size_t>(i)] - win->c0, hi = win->hi[static_cast<size_t>(i)] - win->c0;
+        double* s = S.data() + static_cast<size_t>(bh * Sq + i) * static_cast<size_t>(Skv);
+        for (int64_t j = 0; j < Skv; ++j)
+          if (j < lo || j > hi) s[j] = -INFINITY;
+      }
+  } else {
+    st = modify_scores(op, &S);
+  }
   if (st != CUDNN_STATUS_SUCCESS) return st;
   std::vector<bool> row_live(static_cast<size_t>(B * Hq * Sq), true);
   if (padded)
@@ -3345,8 +3680,25 @@ cudnnStatus_t Runner::run_moe(const Op& op, const std::vector<const std::vector<
 
 cudnnStatus_t Runner::run_op(const Op& op) {
   if (op.kind == Kind::NoEngine || !op.gap.empty()) return refuse(fn, "no engine for this operation: " + op.gap);
+  if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_gattn(op, &fast)) return fast;  // turbo, patch 0026: large 16-bit attention in single precision
+  if (cudnnStatus_t fast = CUDNN_STATUS_SUCCESS; try_sdpa_exact(op, &fast)) return fast;  // turbo, patch 0037: the rest, exact bits, threaded
+  R28Try r28;   // (round 28 part Q, patch 0073: a convolution on the card's own cuDNN)
+  if (r28_conv(r28, *this, op)) return CUDNN_STATUS_SUCCESS;
   std::vector<const std::vector<double>*> in(op.in.size());
+  SdpaWindow window;  // turbo: an attention whose masks keep a band of the keys reads only that band of K and V (plan_sdpa_window)
+  const bool windowed = plan_sdpa_window(op, &window);
+  if (windowed && std::getenv("VGPU_TURBO_SWA_TRACE"))  // for tests (scripts/ergo-swa/same_bits.sh): the path says that it ran
+    std::fprintf(stderr, "[swa] windowed attention: keys %lld to %lld of %lld\n", static_cast<long long>(window.c0), static_cast<long long>(window.c1),
+                 static_cast<long long>(op.in[op.role[kK]].l.dims[2]));
+  std::vector<std::vector<double>> kv_band(windowed ? 2 : 0);
   for (size_t i = 0; i < op.in.size(); ++i) {
+    if (windowed && (static_cast<int>(i) == op.role[kK] || static_cast<int>(i) == op.role[kV])) {
+      std::vector<double>& band = kv_band[static_cast<int>(i) == op.role[kK] ? 0 : 1];
+      cudnnStatus_t s = read_key_window(op.in[i], window, &band);
+      if (s != CUDNN_STATUS_SUCCESS) return s;
+      in[i] = &band;
+      continue;
+    }
     cudnnStatus_t s = input(op.in[i], &in[i]);
     if (s != CUDNN_STATUS_SUCCESS) return s;
   }
@@ -3443,7 +3795,7 @@ cudnnStatus_t Runner::run_op(const Op& op) {
     case Kind::NoEngine: break;
     case Kind::SdpaFwd:
     case Kind::SdpaBwd: {
-      cudnnStatus_t s = run_sdpa(op, in, &outs);
+      cudnnStatus_t s = run_sdpa(op, in, &outs, windowed ? &window : nullptr);
       if (s != CUDNN_STATUS_SUCCESS) return s;
       break;
     }
@@ -3526,6 +3878,9 @@ Desc* make_engine(Desc* owner, const Desc* graph, int64_t index = 0) {
   owner->owned.push_back(std::move(e));
   return raw;
 }
+
+#include "cudnn_r36_convplan.inc"   // turbo with a host GPU, patch 0178 (round 36 part N6)
+#include "cudnn_r36_frameworks.inc"   // patch 0192 (round 36 part C7)
 
 // Copies a descriptor into one the caller made, as GetAttribute does for an
 // attribute that is a descriptor.
@@ -3798,6 +4153,8 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendInitialize(cudnnBackendDescriptor_t desc) 
   auto* d = reinterpret_cast<Desc*>(desc);
   d->finalized = false;
   d->attrs.clear();
+  d->r36_conv.reset(), d->r36_tried = false, d->r37_graph.reset();
+  d->r36_card.reset();
   return CUDNN_STATUS_SUCCESS;
 }
 
@@ -3885,6 +4242,7 @@ cudnnStatus_t finalize(Desc* d) {
       if (!eng || !eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)) return CUDNN_STATUS_BAD_PARAM;
       if (const std::string gap = plan_gap(eng->desc(CUDNN_ATTR_ENGINE_OPERATION_GRAPH)); !gap.empty())
         return refuse("cudnnBackendFinalize(execution plan)", "no plan can be built for this graph: " + gap);
+      if (const int r = r36_plan(eng)) return static_cast<cudnnStatus_t>(r);   // (round 36 part N6, patch 0178)
       break;
     }
     case CUDNN_BACKEND_OPERATION_CONVOLUTION_FORWARD_DESCRIPTOR:
@@ -4046,6 +4404,23 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
         vgpu_cudnn::set_last_error("Warning: No viable engine configs among (0) heuristics result(s). \nWarning: " + gap);
         return give_none();
       }
+      // (round 36 part N6, patch 0178: VGPU_HOST_GPU_CONVPLAN) The card's own configurations, when the card is to compute the convolution.
+      if (vgpu::hostgpu::r36cp::Query q; r36_query(d, graph, requested, values != nullptr, &q)) {
+        if (count) *count = q.given;
+        for (size_t i = 0; i < q.engines.size() && values; ++i) {
+          Desc* cfg = nullptr;
+          std::memcpy(&cfg, static_cast<char*>(values) + i * sizeof(void*), sizeof(void*));
+          if (!live(cfg)) {
+            r36_unused(q, i);   // (patch 0190)
+            return CUDNN_STATUS_BAD_PARAM;
+          }
+          cfg->type = CUDNN_BACKEND_ENGINECFG_DESCRIPTOR;
+          cfg->attrs.clear();
+          cfg->owned.clear();
+          r36_fill(cfg, graph, q.engines[i]);
+        }
+        return CUDNN_STATUS_SUCCESS;
+      }
       // The TF32 engine first (as the card's heuristics rank it), then the plain one; one configuration where the graph has no TF32 convolution.
       std::vector<int64_t> indices;
       if (graph_has_tf32_conv(graph)) indices.push_back(kTf32Engine);
@@ -4060,6 +4435,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
         cfg->type = CUDNN_BACKEND_ENGINECFG_DESCRIPTOR;
         cfg->attrs.clear();
         cfg->owned.clear();
+        cfg->r36_card.reset();
         Desc* engine = make_engine(cfg, graph, indices[static_cast<size_t>(i)]);
         cfg->set(CUDNN_ATTR_ENGINECFG_ENGINE, CUDNN_TYPE_BACKEND_DESCRIPTOR, 1, &engine);
         cfg->finalized = true;
@@ -4099,7 +4475,7 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendGetAttribute(cudnnBackendDescriptor_t cons
     // Engine 0 has no knobs, numerical notes or behaviour notes to report,
     // and a plan computes no intermediates.
     case CUDNN_ATTR_ENGINE_NUMERICAL_NOTE:
-      if (d->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine) {
+      if (!d->r36_card && d->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine) {
         // The TF32 engine says so (as the A10G's do: note 0, TENSOR_CORE), and PyTorch's allow_tf32 = False filters on it.
         if (count) *count = 1;
         if (requested >= 1 && values) {
@@ -4170,7 +4546,12 @@ cudnnStatus_t prepare_plan(const Desc* p, const Desc* v, std::vector<Op>* order,
   if (!graph) return CUDNN_STATUS_BAD_PARAM;
   std::string why;
   if (!schedule(graph, order, &why)) return refuse("cudnnBackendExecute", why);
-  if (eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine && vc::conv_tf32_available())
+  if (eng->r36_card)   // (round 36 part N6, patch 0178)
+    for (Op& o : *order) {
+      o.r36_cfg = eng->r36_card->id;
+      o.tf32 = eng->r36_card->tf32 && o.in.size() >= 2 && o.in[0].l.type == CUDNN_DATA_FLOAT && o.in[1].l.type == CUDNN_DATA_FLOAT;
+    }
+  else if (eng->i64(CUDNN_ATTR_ENGINE_GLOBAL_INDEX, -1) == kTf32Engine && vc::conv_tf32_available())
     for (Op& o : *order)
       if (o.kind == Kind::ConvFwd || o.kind == Kind::ConvData || o.kind == Kind::ConvFilter) o.tf32 = vc::conv_tf32_eligible(o.geom);
   if (const std::string gap = engine_gap(graph); !gap.empty()) return refuse("cudnnBackendExecute", "no engine for this graph: " + gap);
@@ -4186,6 +4567,36 @@ cudnnStatus_t prepare_plan(const Desc* p, const Desc* v, std::vector<Op>* order,
   return CUDNN_STATUS_SUCCESS;
 }
 
+// Round 36 part R (patch 0153, VGPU_HOST_GPU_CONVHOT): a kept convolution at the pack's addresses. False: not this way (a pack that is not the plain one,
+// a stream that is being captured, another TF32 answer): the caller goes the whole way, nothing was done.
+bool r36_execute(cudnnHandle_t handle, const R36Conv& k, const Desc* v, cudnnStatus_t* st) {
+  const Attr* ids = v->get(CUDNN_ATTR_VARIANT_PACK_UNIQUE_IDS);
+  const Attr* pts = v->get(CUDNN_ATTR_VARIANT_PACK_DATA_POINTERS);
+  if (!ids || !pts || ids->type != CUDNN_TYPE_INT64 || ids->count != pts->count) return false;
+  void* at[3] = {};
+  for (int64_t i = 0; i < ids->count; ++i) {
+    int64_t uid = 0;
+    std::memcpy(&uid, ids->bytes.data() + i * 8, 8);
+    for (int j = 0; j < 3; ++j)
+      if (uid == k.uid[j]) std::memcpy(&at[j], pts->bytes.data() + i * static_cast<int64_t>(sizeof(void*)), sizeof(void*));   // (the last of a repeated id, as the map)
+  }
+  if (!at[0] || !at[1] || !at[2]) return false;
+  if (k.tf32_engine && vc::conv_tf32_available() != k.tf32_device) return false;
+  cudaStream_t stream = nullptr;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudnnGetStream(handle, &stream) == CUDNN_STATUS_SUCCESS && stream && cudaStreamIsCapturing(stream, &cap) == cudaSuccess &&
+      cap != cudaStreamCaptureStatusNone)
+    return false;
+  vc::sync_handle(handle);
+  R28Try r28;
+  if (Runner::r36_conv_offer(r28, k, at)) return true;   // (*st: success)
+  std::map<int64_t, void*> ptrs;   // (the host path, timed or compared by r28 as Runner::run_op's; the call is not offered twice)
+  for (int j = 0; j < 3; ++j) ptrs[k.uid[j]] = at[j];
+  Runner runner(handle, ptrs);
+  *st = runner.run(k.order);
+  return true;
+}
+
 }  // namespace
 
 VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackendDescriptor_t plan,
@@ -4193,6 +4604,19 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackend
   if (!live(plan) || !live(pack)) return CUDNN_STATUS_BAD_PARAM;
   const auto* p = reinterpret_cast<const Desc*>(plan);
   const auto* v = reinterpret_cast<const Desc*>(pack);
+  // Round 36 part R (patch 0153): a plan of one convolution that has been executed before.
+  const bool r36_on = vgpu::hostgpu::r36ch::process_on() && r28_wanted(vgpu::hostgpu::kL2Conv);
+  bool r36_make = false;
+  if (r36_on && p->finalized && v->finalized) {
+    std::shared_ptr<const R36Conv> kept;
+    {
+      std::lock_guard<std::mutex> l(g_mu);
+      kept = p->r36_conv;
+      r36_make = !p->r36_tried;
+    }
+    cudnnStatus_t st = CUDNN_STATUS_SUCCESS;
+    if (kept && r36_execute(handle, *kept, v, &st)) return st;
+  }
   std::vector<Op> order;
   std::map<int64_t, void*> ptrs;
   if (const cudnnStatus_t st = prepare_plan(p, v, &order, &ptrs); st != CUDNN_STATUS_SUCCESS) return st;
@@ -4207,15 +4631,54 @@ VGPU_EXPORT cudnnStatus_t cudnnBackendExecute(cudnnHandle_t handle, cudnnBackend
   if (cudnnGetStream(handle, &stream) == CUDNN_STATUS_SUCCESS && stream &&
       cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusActive) {
     std::shared_ptr<Desc> plan_copy = clone(p), pack_copy = clone(v);
-    if (vgpu_record_host_op_if_capturing(stream, [plan_copy, pack_copy, stream] {
+    // (Round 37 part G, patch 0201, docs/fwspeed-r37.md: a replay waits for the simulator's work only, as sync_handle does outside a graph, and a plan
+    // of one convolution is prepared at its first replay.)
+    std::shared_ptr<R37GraphPlan> shared;
+    if (vgpu::hostgpu::r37fw::parts().graph && r28_wanted(vgpu::hostgpu::kL2Conv)) {
+      std::lock_guard<std::mutex> l(g_mu);
+      auto* mine = reinterpret_cast<Desc*>(plan);
+      if (!mine->r37_graph) mine->r37_graph = std::make_shared<R37GraphPlan>();
+      shared = mine->r37_graph;
+    }
+    if (vgpu_record_host_op_if_capturing(stream, [plan_copy, pack_copy, stream, shared, r36_on] {
+          if (shared && r36_on) {
+            std::shared_ptr<const R36Conv> conv;
+            {
+              std::lock_guard<std::mutex> l(shared->mu);
+              conv = shared->conv;
+            }
+            cudnnStatus_t st = CUDNN_STATUS_SUCCESS;
+            if (conv) {
+              vgpu_cudnn::sync_stream(stream);
+              if (r36_execute(nullptr, *conv, pack_copy.get(), &st)) return;
+            }
+          }
           std::vector<Op> ops;
           std::map<int64_t, void*> device_ptrs;
           if (prepare_plan(plan_copy.get(), pack_copy.get(), &ops, &device_ptrs) != CUDNN_STATUS_SUCCESS) return;
-          cudaStreamSynchronize(stream);
+          if (shared) vgpu_cudnn::sync_stream(stream);
+          else cudaStreamSynchronize(stream);
+          if (shared && r36_on) {
+            std::lock_guard<std::mutex> l(shared->mu);
+            if (!shared->tried) {
+              const Desc* cfg = plan_copy->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
+              const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
+              shared->conv = Runner::r36_conv_make(ops, device_ptrs, eng && r36_engine_tf32(eng));
+              shared->tried = true;
+            }
+          }
           Runner runner(nullptr, device_ptrs);
           runner.run(ops);
         }))
       return CUDNN_STATUS_SUCCESS;
+  }
+  if (r36_make) {
+    const Desc* cfg = p->desc(CUDNN_ATTR_EXECUTION_PLAN_ENGINE_CONFIG);
+    const Desc* eng = cfg ? cfg->desc(CUDNN_ATTR_ENGINECFG_ENGINE) : nullptr;
+    auto made = Runner::r36_conv_make(order, ptrs, eng && r36_engine_tf32(eng));
+    std::lock_guard<std::mutex> l(g_mu);
+    auto* mine = reinterpret_cast<Desc*>(plan);
+    if (!mine->r36_tried) mine->r36_conv = std::move(made), mine->r36_tried = true;
   }
   return execute_graph(handle, order, ptrs);
 }

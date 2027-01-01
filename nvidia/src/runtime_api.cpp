@@ -55,10 +55,25 @@
 #include <vector>
 
 #include "platform.hpp"
+#include "vgpu/host_gpu_r28_load.hpp"   // (round 28 part R, patch 0074)
+#include "vgpu/host_gpu_r28_prefill.hpp"   // (round 28 part AA, patch 0083)
+#include "vgpu/host_gpu_r38_prefill.hpp"   // (round 38 part C, patch 0219)
+#include "vgpu/host_gpu_r37_lane.hpp"   // (round 37 part J, patch 0204)
+#include "vgpu/host_gpu_track.hpp"
+#include "vgpu/host_gpu_r29_thin.hpp"   // (round 29 part C, patch 0093)
+#include "vgpu/host_gpu_r30_load.hpp"   // (round 30 part E, patch 0104)
+#include "vgpu/host_gpu_r30_firstfwd.hpp"   // (round 30 part H, patch 0107)
+#include "vgpu/host_gpu_rt.hpp"
+#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+#include "vgpu/host_gpu_r28_multi2.hpp"   // (round 28 part Z, patch 0082)
 #include "enum_value.hpp"
 #include "func_attrs.hpp"
 #include "device_limits.hpp"
 #include "kept_args.hpp"
+#include "vgpu/host_gpu_r28_lean.hpp"   // (round 28 part Y, patch 0081)
+#include "vgpu/host_gpu_r38_smallbig.hpp"   // (round 38 part S, patch 0229)
+#include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_LAUNCHREP)
+#include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF, VGPU_HOST_GPU_LAUNCHCOST)
 #include "error_names.hpp"
 #include "texture_formats.hpp"
 #include "fatbin.hpp"
@@ -98,6 +113,9 @@ static_assert(sizeof(cudaDeviceProp) == 1032,
 #include "vgpu/runtime/runtime.hpp"
 #include "vgpu/runtime/shim_memory.hpp"
 #include "vgpu/topology.hpp"
+#include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+#include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
+#include "vgpu/host_gpu_r36_eventtime.hpp"   // (round 36 part U, patch 0157: VGPU_HOST_GPU_EVENTTIME)
 
 static void late_start();   // VGPU_ASYNC_LAUNCH=late: held kernels start before a call that uses the device
 namespace {
@@ -175,8 +193,19 @@ struct RegisteredModule {
   std::string ptx;                // the PTX, while it is being loaded
   std::string cubin;              // the SASS this device runs, when the fatbin has it
   std::string unusable;           // when it has nothing this device runs: what it holds instead
+  std::shared_ptr<const vgpu::hostgpu::CardSource> card;   // turbo mode: every image of the fatbin the host GPU could run (null otherwise)
+  bool card_looked = false;
+  uint64_t r36_digest = 0;                               // (round 36 part R6, patch 0181, VGPU_HOST_GPU_PARSEKEEP: the fatbin's, for the record)
+  std::shared_ptr<vgpu::hostgpu::r36nl::Prep<vgpu::runtime::Device::PreparedModule>> r36_prep;   // being made ready on a worker, not yet taken
+  std::shared_ptr<vgpu::runtime::Device::PreparedModule> r36_ready;                              // taken, to be loaded on the first device that asks
   std::unordered_map<int, uint64_t> module_per_device;  // device -> runtime module id
   std::unordered_map<int, uint32_t> prof_id;            // device -> the id a profiler knows it by
+  // Round 30 part H (patch 0107, VGPU_HOST_GPU_FIRSTFWD): the module loaded one launched kernel at a time (vgpu/host_gpu_r30_firstfwd.hpp).
+  int r30ff_state = 0;                                   // 0: not looked at; 1: split; 2: loaded whole
+  vgpu::hostgpu::r30ff::Plan r30ff_plan;
+  std::unordered_map<std::string, std::string> r30ff_cut;                  // kernel -> its cut (the simulator borrows the bytes)
+  std::unordered_map<std::string, vgpu::cuda::CutCardCtx> r30ff_card;     // kernel -> what the card's images are read from
+  std::unordered_map<int, std::unordered_map<std::string, uint64_t>> r30ff_mid;   // device -> kernel -> runtime module id
 };
 
 struct KernelInfo {
@@ -198,6 +227,7 @@ struct KernelInfo {
     const vgpu::ptx::EntryFn* fn = nullptr;
   };
   Resolved resolved[4]{};
+  vgpu::hostgpu::r34lc::ModuleNote r34lc_mid[4]{};   // (round 34 part T, patch 0140, VGPU_HOST_GPU_LAUNCHCOST: module_on_current's answer per device)
 };
 
 // A __device__ or __constant__ variable. The host handle nvcc passes to
@@ -737,7 +767,15 @@ vgpu::MemoryManager& owner_memory(State& s, const void* p) {
 // The PTX a registered fatbin holds for this machine's devices: the image the
 // driver would JIT (pick_ptx), or, for a separately compiled (-rdc) build,
 // its relocatable pieces put together. Empty where there is none.
-std::string extract_registered_ptx(State& s, const void* fatCubin) {
+std::string extract_registered_ptx_r33(State& s, const void* fatCubin);
+std::string extract_registered_ptx(State& s, const void* fatCubin) {   // (round 33 part B, patch 0122: timed under VGPU_HOST_GPU_PARSEAHEAD_STATS)
+  vgpu::hostgpu::r33pa::Timer t(vgpu::hostgpu::r33pa::kExtract);
+  vgpu::hostgpu::r36nl::Span r36_s("extract");   // (round 36 part R6, patch 0181)
+  std::string out = extract_registered_ptx_r33(s, fatCubin);
+  t.bytes = out.size();
+  return out;
+}
+std::string extract_registered_ptx_r33(State& s, const void* fatCubin) {
   std::string out;
   // fatCubin is a __fatBinC_Wrapper_t*; extract the best PTX image.
   // Drops the leading .version/.target/.address_size directives from a
@@ -772,8 +810,24 @@ std::string extract_registered_ptx(State& s, const void* fatCubin) {
     if (!vgpu::cuda::ptx_runs_on(best, cc)) return {};
     return std::move(best.text);
   };
-  auto ptxs = vgpu::cuda::extract_ptx(fatCubin);
-  out = pick_best(ptxs);
+  // (round 28 part AE, VGPU_HOST_GPU_PARSE1: the images the card's fill decompressed when it came first, or these kept for the fill)
+  std::vector<vgpu::cuda::FatbinPtx> ptxs;
+  const bool p1 = vgpu::cuda::parse1_keeping();
+  bool picked = false;   // (round 33 part B, patch 0122)
+  if (!p1 || !vgpu::cuda::parse1_take_ptx_for_sim(fatCubin, cc, &ptxs)) {
+    // (round 33 part B, patch 0122, VGPU_HOST_GPU_PARSEAHEAD in turbo mode: only the image pick_ptx picks is decompressed, the rest read to their
+    // .target line; nothing is kept for the card's fill, which LOAD/LOADALL's workers have made ahead or which decompresses for itself)
+    vgpu::cuda::FatbinPtx best;
+    if (vgpu::hostgpu::r33pa::pick_on() && vgpu::hostgpu::turbo_selected() && vgpu::cuda::extract_ptx_picked(fatCubin, cc, &best)) {
+      picked = true;
+      ++vgpu::hostgpu::r33pa::stats().picked;
+      if (vgpu::cuda::ptx_runs_on(best, cc)) out = std::move(best.text);
+    } else {
+      ptxs = vgpu::cuda::extract_ptx(fatCubin);
+      if (p1 && !ptxs.empty()) vgpu::cuda::parse1_keep_ptx(fatCubin, ptxs);
+    }
+  }
+  if (!picked) out = pick_best(ptxs);
   if (out.empty()) {
     // A separately compiled build (-rdc=true) leaves the primary fatbin
     // empty -- 16 bytes, just a header -- and puts the real device code in a
@@ -871,8 +925,12 @@ bool registered_ptx(State& s, RegisteredModule& m) {
       cc = static_cast<uint32_t>(p.cc_major * 10 + p.cc_minor);
     }
     m.cubin = vgpu::cuda::pick_cubin(m.fatbin, cc);
-    if (m.cubin.empty()) m.ptx = extract_registered_ptx(s, m.fatbin);
-    m.has_ptx = !m.cubin.empty() || !m.ptx.empty();
+    if (m.cubin.empty() && m.r36_prep) {   // (round 36 part R6, patch 0181)
+      if (::getpid() == vgpu::hostgpu::r33pa::Pool::get().pid()) m.r36_ready = m.r36_prep->take();
+      m.r36_prep.reset();
+    }
+    if (m.cubin.empty() && !m.r36_ready) m.ptx = extract_registered_ptx(s, m.fatbin);
+    m.has_ptx = !m.cubin.empty() || !m.ptx.empty() || m.r36_ready;
     m.resolved = true;
     if (!m.has_ptx) m.unusable = describe_fatbin_code(m.fatbin, cc);
   }
@@ -992,21 +1050,124 @@ void announce_module_loaded(State& s, RegisteredModule& m, int dev, uint64_t mid
   }
 }
 
-// Loads (once) the runtime module for a registered fatbin on the current device.
-uint64_t module_on_current(State& s, RegisteredModule& m) {
+// Round 30 part H (patch 0107, VGPU_HOST_GPU_FIRSTFWD, vgpu/host_gpu_r30_firstfwd.hpp): the module of `kernel` alone, a cut of the registered
+// module's cubin, loaded (once per device and kernel) on device `dev`; 0 when the module is to be loaded whole.
+uint64_t r30ff_module_on_current(State& s, RegisteredModule& m, int dev, const std::string& kernel) {
+  namespace ff = vgpu::hostgpu::r30ff;
+  if (m.r30ff_state == 2 || !ff::switch_on() || !vgpu::hostgpu::turbo_selected()) return 0;
+  if (const auto d = m.r30ff_mid.find(dev); d != m.r30ff_mid.end())
+    if (const auto it = d->second.find(kernel); it != d->second.end()) return it->second;
+  ff::Stats& st = ff::stats();
+  if (m.r30ff_state == 0) {
+    if (!registered_ptx(s, m)) return 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string why;
+    if (m.cubin.empty()) why = "PTX";
+    else if (ff::cuts_refused().load(std::memory_order_relaxed)) why = "the driver refused a cut";   // (round 36, patch 0155)
+    else if (vgpu::profiling::enabled() || vgpu::profiling::hooked()) why = "a profiler";
+    else if (std::any_of(s.managed_vars.begin(), s.managed_vars.end(), [&](const State::ManagedVar& v) { return v.mod == &m; })) why = "a __managed__ variable";
+    else {
+      const auto& prof = s.rt->device(dev).profile();   // (patch 0182: whether an sm_100+ image is cut depends on the architecture and the driver)
+      m.r30ff_plan = ff::plan(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size(), ff::merc_on(static_cast<int>(prof.cc_major * 10 + prof.cc_minor)));
+      if (!m.r30ff_plan.ok) why = m.r30ff_plan.why;
+    }
+    ++st.planned;
+    st.plan_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (!why.empty()) {
+      m.r30ff_state = 2;
+      m.r30ff_plan = ff::Plan();
+      ++st.whole;
+      if (!st.first_why[0])
+        for (size_t i = 0; i < why.size() && i + 1 < sizeof st.first_why; ++i) st.first_why[i] = why[i] == ' ' ? '_' : why[i];
+      return 0;
+    }
+    m.r30ff_state = 1;
+    ++st.split;
+    st.whole_bytes += m.cubin.size();
+  }
+  if (!m.r30ff_plan.kernel_ix.count(kernel)) return 0;
+  if (ff::cuts_refused().load(std::memory_order_relaxed)) return 0;   // (round 36, patch 0155: this module's other kernels come from the whole one)
+  auto ci = m.r30ff_cut.find(kernel);
+  if (ci == m.r30ff_cut.end()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    ci = m.r30ff_cut.emplace(kernel, ff::cut(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size(), m.r30ff_plan, kernel)).first;
+    st.cut_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    ++st.cuts;
+    st.cut_bytes += ci->second.size();
+  }
+  if (ci->second.empty()) return 0;
+  vgpu::runtime::Device& d = s.rt->device(dev);
+  vgpu::sass::borrow_next_image(true);   // (the cut lives as long as the process, as m.cubin does)
+  const uint64_t mid = d.load_cubin(reinterpret_cast<const uint8_t*>(ci->second.data()), ci->second.size());
+  vgpu::sass::borrow_next_image(false);
+  vgpu::cuda::CutCardCtx& cc = m.r30ff_card[kernel];
+  cc.fatbin = m.fatbin;
+  cc.image = &ci->second;
+  cc.sim_cc = static_cast<uint32_t>(d.profile().cc_major * 10 + d.profile().cc_minor);
+  if (auto card = vgpu::cuda::card_source_for_cut(&cc)) d.set_card_source(mid, card);
+  m.r30ff_mid[dev][kernel] = mid;
+  return mid;
+}
+
+// Round 36 part R6 (patch 0181, docs/newlen-r36.md, VGPU_HOST_GPU_PARSEKEEP): a fatbin the program used kernels of the last time: its PTX is decompressed and
+// its module made ready on a worker, which then parses those kernels. Only for the image extract_ptx_picked reads; anything else is loaded as before.
+void r36nl_registered(State& s, RegisteredModule& m) {
+  namespace nl = vgpu::hostgpu::r36nl;
+  if (!nl::keep_on() || !vgpu::hostgpu::r33pa::pick_on() || !vgpu::hostgpu::turbo_selected() || !s.rt || s.rt->device_count() < 1) return;
+  if (!vgpu::hostgpu::r28load::fatbin_digest(m.fatbin, &m.r36_digest)) return;
+  if (!nl::keep().on() || nl::keep().names(m.r36_digest).empty()) return;
+  auto prep = std::make_shared<nl::Prep<vgpu::runtime::Device::PreparedModule>>();
+  const vgpu::runtime::Device* dev = &s.rt->device(0);
+  const uint32_t cc = static_cast<uint32_t>(dev->profile().cc_major * 10 + dev->profile().cc_minor);
+  const void* const fatbin = m.fatbin;
+  const uint64_t digest = m.r36_digest;
+  const bool queued = vgpu::hostgpu::r33pa::Pool::get().submit(0, [prep, dev, cc, fatbin, digest] {
+    if (!prep->begin()) return;
+    std::shared_ptr<vgpu::runtime::Device::PreparedModule> out;
+    try {
+      vgpu::cuda::FatbinPtx best;
+      if (vgpu::cuda::extract_ptx_picked(fatbin, cc, &best) && vgpu::cuda::ptx_runs_on(best, cc) && !best.text.empty()) out = dev->prepare_module(best.text, digest);
+    } catch (...) {   // (the launching thread loads it and meets the error itself)
+    }
+    ++(out ? nl::ahead_stats().prepared : nl::ahead_stats().prepared_failed);
+    prep->done(std::move(out));
+  });
+  if (queued) m.r36_prep = std::move(prep);
+}
+
+// Loads (once) the runtime module for a registered fatbin on the current device. `kernel`: the kernel the caller wants of it (round 30 part H,
+// patch 0107: with VGPU_HOST_GPU_FIRSTFWD that kernel's cut of the module may be loaded instead of the whole module).
+uint64_t module_on_current(State& s, RegisteredModule& m, const std::string* kernel = nullptr) {
   int dev = t_current_device;
+  if (kernel)
+    if (const uint64_t cut = r30ff_module_on_current(s, m, dev, *kernel)) return cut;
   auto it = m.module_per_device.find(dev);
   if (it != m.module_per_device.end()) return it->second;
   if (!registered_ptx(s, m)) throw vgpu::Error::make(vgpu::Err::UnsupportedPtx, "no SASS or PTX in this fatbin");
+  if (!m.card_looked) {
+    m.card_looked = true;
+    m.card = vgpu::cuda::card_source_from_registered_fatbin(m.fatbin);   // (round 18: read when the card first needs it)
+  }
   if (!m.cubin.empty()) {
+    vgpu::sass::borrow_next_image(true);   // (round 18: m.cubin lives as long as the process; unregistering a fatbin keeps it)
     const uint64_t mid = s.rt->device(dev).load_cubin(reinterpret_cast<const uint8_t*>(m.cubin.data()), m.cubin.size());
+    vgpu::sass::borrow_next_image(false);
+    if (m.card) s.rt->device(dev).set_card_source(mid, m.card);
     m.module_per_device[dev] = mid;
     bind_managed_vars(s, m, dev, mid);
     announce_module_loaded(s, m, dev, mid);
     return mid;
   }
+  uint64_t mid = 0;
+  if (m.r36_ready) {   // (round 36 part R6, patch 0181)
+    mid = s.rt->device(dev).load_prepared(std::move(m.r36_ready));
+    m.r36_ready.reset();
+  } else {
   if (m.ptx.empty()) m.ptx = extract_registered_ptx(s, m.fatbin);
-  uint64_t mid = s.rt->device(dev).load_module(m.ptx);
+  mid = s.rt->device(dev).load_module(m.ptx);
+  s.rt->device(dev).note_module_digest(mid, m.r36_digest);
+  }
+  if (m.card) s.rt->device(dev).set_card_source(mid, m.card);
   m.module_per_device[dev] = mid;
   std::string().swap(m.ptx);
   bind_managed_vars(s, m, dev, mid);
@@ -1265,6 +1426,7 @@ cudaError_t traced_call(const char* api, Body body, A... a) {
     kept.make(a...);
     note_kept(*kept);
   }
+  vgpu::hostgpu::r36nl::Span r36_s(api);   // (round 36 part R6, patch 0181)
   vgpu::profiling::ApiCall call(api);
   // A block, not a lambda: a lambda capturing `a` by reference reloads each argument through the reference, and
   // UBSan's enum check then refuses the out-of-range enum values the bodies are there to refuse.
@@ -1365,11 +1527,18 @@ VGPU_EXPORT void** __cudaRegisterFatBinary(void* fatCubin) {
   State& s = st();
   std::lock_guard<std::recursive_mutex> lock(s.mu);
   try {
+    // (before ensure_init: the simulated device, and with it the driver's start, may be created there; the program's identity for the history is the fatbins registered by then)
+    vgpu::hostgpu::note_program_image(fatCubin);
     ensure_init(s);
     auto rm = std::make_unique<RegisteredModule>();
     rm->fatbin = fatCubin;
     RegisteredModule* raw = rm.get();
     s.modules.push_back(std::move(rm));
+    if (vgpu::hostgpu::r28load_wants(fatCubin)) {   // (round 28 part R: the program gave the card this fatbin's PTX last time; its text is prepared ahead)
+      raw->card_looked = true;
+      vgpu::hostgpu::r28load_ahead(raw->card = vgpu::cuda::card_source_from_registered_fatbin(fatCubin));
+    }
+    r36nl_registered(s, *raw);   // (round 36 part R6, patch 0181)
     if (trace()) {
       // What the wrapper says it is (magic, version; version 2 carries the relocatable fatbins of a -rdc build), so a
       // trace shows which registration belongs to which binary.
@@ -1400,7 +1569,7 @@ VGPU_EXPORT void __cudaRegisterFatBinaryEnd(void** fatCubinHandle) {
   std::fprintf(stderr, "[vgpu][trace] __cudaRegisterFatBinaryEnd: %p holds %zu registered kernel stubs\n",
                (void*)fatCubinHandle, kernels);
 }
-VGPU_EXPORT void __cudaUnregisterFatBinary(void**) {}
+VGPU_EXPORT void __cudaUnregisterFatBinary(void**) { vgpu::hostgpu::r28load_drain(); }   // (round 28 part R: no worker is left reading the fatbin)
 // nvcc's host code calls this before its first use of a __managed__ variable
 // (through __nv_init_managed_rt): the module has to be loaded for the variable
 // to have its one address, which the host pointer is then set to.
@@ -1429,6 +1598,7 @@ VGPU_EXPORT void __cudaRegisterManagedVar(void** fatCubinHandle, void** hostVarP
                  (void*)hostVarPtrAddress, deviceName ? deviceName : "?", size);
 }
 
+static std::atomic<uint64_t> g_r36lp_regs{0};   // __cudaRegisterFunction calls (a stub registered again names another kernel)
 VGPU_EXPORT void __cudaRegisterFunction(void** fatCubinHandle, const char* hostFun, char* deviceFun,
                                         const char* deviceName, int thread_limit, void* tid,
                                         void* bid, void* bDim, void* gDim, int* wSize) {
@@ -1442,6 +1612,7 @@ VGPU_EXPORT void __cudaRegisterFunction(void** fatCubinHandle, const char* hostF
   State& s = st();
   std::lock_guard<std::recursive_mutex> lock(s.mu);
   auto* mod = reinterpret_cast<RegisteredModule*>(fatCubinHandle);
+  ++g_r36lp_regs;   // (patch 0184)
   KernelInfo& slot = s.kernels[reinterpret_cast<const void*>(hostFun)];
   if (slot.mod && slot.mod != mod) {
     // The same stub registered by a second translation unit: keep the first as a candidate (see KernelInfo::alts).
@@ -1484,6 +1655,12 @@ cudaError_t symbol_address(State& s, const void* symbol, uint64_t* addr, size_t*
   }
   VarInfo& v = it->second;
   if (!v.mod || !registered_ptx(s, *v.mod)) return cudaErrorInvalidSymbol;
+  if (v.mod->r30ff_state == 1) {   // (round 30 part H, patch 0107: a variable the program reaches is the whole module's; from now on its kernels run from it)
+    v.mod->r30ff_state = 2;
+    v.mod->r30ff_mid.clear();
+    vgpu::hostgpu::r34lc::module_answers_changed();   // (round 34 part T, patch 0140: the kernels' kept modules are found again)
+    ++vgpu::hostgpu::r30ff::stats().sym_whole;
+  }
   const uint64_t mid = module_on_current(s, *v.mod);
   const vgpu::exec::SymbolTable* syms = current(s).symbols(mid);
   if (!syms) return cudaErrorInvalidSymbol;
@@ -1800,15 +1977,20 @@ VGPU_EXPORT cudaError_t __cudaGetKernel(vgpu_cudaKernel_t* kernel, const void* h
 
 extern "C" cudaError_t cudaLaunchKernel(const void*, dim3, dim3, void**, size_t, cudaStream_t);
 
+// (round 37 part J, patch 0204, VGPU_HOST_GPU_LAUNCHLANE: with the launch lane, before anything else of the call; true: sent, `rc` its result)
+static bool r37lane_quick(const void* func, const dim3& grid, const dim3& block, void** args, size_t shared, cudaStream_t stream, cudaError_t* rc);
+static cudaError_t cudaLaunchKernel_ordinary(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream);
 VGPU_EXPORT cudaError_t __cudaLaunchKernel(vgpu_cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
                                           void** args, size_t sharedMem, cudaStream_t stream) {
+  if (cudaError_t rc; r37lane_quick(kernel, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
   VGPU_NOTE_CALLER();
-  return cudaLaunchKernel(kernel, gridDim, blockDim, args, sharedMem, stream);
+  return cudaLaunchKernel_ordinary(kernel, gridDim, blockDim, args, sharedMem, stream);
 }
 VGPU_EXPORT cudaError_t __cudaLaunchKernel_ptsz(vgpu_cudaKernel_t kernel, dim3 gridDim, dim3 blockDim,
                                                void** args, size_t sharedMem, cudaStream_t stream) {
+  if (cudaError_t rc; r37lane_quick(kernel, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
   VGPU_NOTE_CALLER();
-  return cudaLaunchKernel(kernel, gridDim, blockDim, args, sharedMem, stream);
+  return cudaLaunchKernel_ordinary(kernel, gridDim, blockDim, args, sharedMem, stream);
 }
 
 // Defined with the CUDA Graph machinery below: records this launch instead of
@@ -1940,6 +2122,11 @@ struct PendingKernel {
 static bool async_launch_stream_ok(cudaStream_t stream);
 static int async_launch_mode();   // VGPU_ASYNC_LAUNCH: 0 off, 1 non-blocking streams, 2 all, 3 late
 static bool async_libraries_loaded();
+// (round 34 part T, patch 0140: set with async_libraries_loaded's own flag, when it has found a library shim loaded; read without a pass of the loader)
+static std::atomic<bool>& r34lc_libraries_found() {
+  static std::atomic<bool> f{false};
+  return f;
+}
 static void async_enqueue_kernel(cudaStream_t stream, std::shared_ptr<PendingKernel> pk);
 static void async_enqueue_kernel_behind(cudaStream_t stream, std::shared_ptr<PendingKernel> pk);
 static bool async_would_wait(cudaStream_t stream);
@@ -1955,9 +2142,23 @@ static bool async_launch_eligible(State& s, const char* api, cudaStream_t stream
   for (const auto& pd : fn.params)
     if (pd.local_mem) return false;
   if (!s.managed_allocs.empty() || !s.managed_vars.empty()) return false;
+  // (round 34 part T, patch 0140, VGPU_HOST_GPU_LAUNCHCOST=1: the answers that make it no whatever the probes below say are asked first: a launch on
+  // the default stream (async_launch_stream_ok's no; `behind` asks async_runtime_stream instead), and a library shim found loaded before (once loaded it
+  // stays loaded). Neither the loader's pass for the driver's probe nor the stream table's lookup is then made a launch.)
+  if (vgpu::hostgpu::r34lc::cut_on() && ((!behind && (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread)) ||
+                                         r34lc_libraries_found().load(std::memory_order_relaxed))) {
+    vgpu::hostgpu::r34lc::g_cut_counts.async_kept.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   using Probe = int (*)();
   // Looked up each time: the driver shim may be loaded after the first launch.
-  const Probe driver_managed = reinterpret_cast<Probe>(driver_dlsym("vgpu_driver_has_managed_v1"));
+  // (round 28 part Y, patch 0081, VGPU_HOST_GPU_LEAN: the answer is kept while the loader has loaded and unloaded nothing since)
+  static vgpu::hostgpu::r28lean::SymbolMemo r28lean_managed;
+  bool r28lean_kept = false;
+  const Probe driver_managed = reinterpret_cast<Probe>(
+      vgpu::hostgpu::r28lean::lean_env_on() ? r28lean_managed.get(vgpu::hostgpu::r28lean::dl_stamp, [] { return driver_dlsym("vgpu_driver_has_managed_v1"); }, &r28lean_kept)
+                                            : driver_dlsym("vgpu_driver_has_managed_v1"));
+  ++(r28lean_kept ? vgpu::hostgpu::r28lean::counts().sym_kept : vgpu::hostgpu::r28lean::counts().sym_lookups);
   if (driver_managed && driver_managed()) return false;
   if (!(behind ? async_runtime_stream(stream) : async_launch_stream_ok(stream))) return false;
   return !async_libraries_loaded();
@@ -1966,10 +2167,177 @@ static bool async_launch_eligible(State& s, const char* api, cudaStream_t stream
 // The body of both launch entry points. `cooperative` is the only difference,
 // and it changes one thing: whether the blocks are resident together and may
 // wait on each other. See the scheduler note in interpreter.cpp.
+// Round 34 part T (patch 0140, vgpu/host_gpu_r34_launchcost.hpp, VGPU_HOST_GPU_LAUNCHCOST=1): module_on_current's answer for a launch of this kernel,
+// kept per device with the module it was found for, the device's unload epoch and the generation of the maps' answers (API lock held).
+static uint64_t r34lc_module_on_current(State& s, KernelInfo& ki) {
+  namespace lc = vgpu::hostgpu::r34lc;
+  const int dev = t_current_device;
+  if (!lc::cut_on() || dev < 0 || static_cast<size_t>(dev) >= std::size(ki.r34lc_mid)) return module_on_current(s, *ki.mod, &ki.entry_name);
+  const uint64_t gen = lc::g_module_gen.load(std::memory_order_acquire), epoch = current(s).unload_epoch();
+  lc::ModuleNote& n = ki.r34lc_mid[dev];
+  if (n.holds(ki.mod, gen, epoch)) {
+    lc::g_cut_counts.module_kept.fetch_add(1, std::memory_order_relaxed);
+    return n.mid;
+  }
+  const uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
+  n = lc::ModuleNote{ki.mod, gen, epoch, mid};   // (read before the call: a change made during it is a mismatch next time)
+  lc::g_cut_counts.module_made.fetch_add(1, std::memory_order_relaxed);
+  return mid;
+}
+static vgpu::hostgpu::r34lc::Exit r34lc_exit{&quiet};   // (patch 0140's exit lines)
+
+// Round 36 part M5 (patch 0177, vgpu/host_gpu_r36_torchdec.hpp, VGPU_HOST_GPU_LAUNCHREP): the launch sites prepared before (API lock held).
+using R36tdNote = vgpu::hostgpu::r36td::Note<KernelInfo, vgpu::ptx::EntryFn, vgpu::exec::SymbolTable>;
+static vgpu::hostgpu::r36td::Notes<R36tdNote>& r36td_notes() {
+  static auto* n = new vgpu::hostgpu::r36td::Notes<R36tdNote>;   // (never destroyed: a launch may come from a static destructor)
+  return *n;
+}
+static bool r36td_capturing();   // (any stream capture going on; with the captures, below)
+static bool r36td_plain(const char* api, cudaStream_t stream, bool behind, bool cooperative, const std::array<uint32_t, 3>& cluster, size_t shared,
+                        const vgpu::exec::LaunchEnv& env) {
+  vgpu::hostgpu::r36td::Plain p;
+  p.default_stream = (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread) && std::strcmp(api, "cudaLaunchKernel") == 0;
+  p.in_api = t_api_depth != 1;
+  p.behind = behind;
+  p.cooperative = cooperative;
+  p.cluster = cluster[0] || cluster[1] || cluster[2];
+  p.profiling = vgpu::profiling::enabled() || vgpu::profiling::hooked();
+  p.capturing = r36td_capturing();
+  p.faults = vgpu::faults::enabled() || env.fail_alloc || env.fail_launch || env.fail_memcpy;
+  p.env = env.trace || env.race || env.race_continue || env.max_steps || env.strict || env.sass_trace;
+  p.dynamic_shared = shared;
+  return vgpu::hostgpu::r36td::plain(p);
+}
+static vgpu::hostgpu::r36td::Site r36td_site(State& s, const void* func, const KernelInfo& ki) {
+  return {func, ki.mod, t_current_device, vgpu::hostgpu::r34lc::g_module_gen.load(std::memory_order_acquire), current(s).unload_epoch()};
+}
+// True: the launch was sent. False: nothing was done.
+static bool r36td_send(State& s, const void* func, const dim3& grid, const dim3& block, void** args, const vgpu::exec::LaunchEnv& env) {
+  R36tdNote* const n = r36td_notes().find(func);
+  if (!n || !n->info->alts.empty() || !(n->site == r36td_site(s, func, *n->info)) || !n->fill(args)) return false;
+  vgpu::exec::LaunchConfig cfg;
+  cfg.grid = {grid.x, grid.y, grid.z};
+  cfg.block = {block.x, block.y, block.z};
+  cfg.devrt = &runtime_devrt_services();
+  cfg.env = &env;
+  vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kArgs);
+  return current(s).launch_repeat(*n->fn, cfg, n->args, n->syms);
+}
+// After an ordinary launch of a plain kernel: what the next one needs.
+static void r36td_keep(State& s, const void* func, KernelInfo& ki, const vgpu::ptx::EntryFn& fn, const vgpu::exec::SymbolTable* syms) {
+  const auto kc = s.kernel_calls.find(&fn);
+  if (kc == s.kernel_calls.end() || kc->second.heap || kc->second.printf || kc->second.graph_launch || !ki.alts.empty()) return;
+  if (fn.req_cluster != std::array<uint32_t, 3>{0, 0, 0}) return;
+  if (fn.name.size() >= 18 && fn.name[2] == '1' && fn.name[3] == '3') return;   // (r28fold_fusion_guarded's names: ggml's fused kernels keep the ordinary path)
+  for (const auto& pd : fn.params)
+    if (pd.local_mem) return;
+  R36tdNote& n = r36td_notes().slot(func);
+  const vgpu::hostgpu::r36td::Site now = r36td_site(s, func, ki);
+  if (n.site == now && n.fn == &fn) return;
+  n.site = now;
+  n.info = &ki;
+  n.fn = &fn;
+  n.syms = syms;
+  n.args.resize(fn.params.size());
+  for (size_t i = 0; i < fn.params.size(); ++i) n.args[i].assign(fn.params[i].size, 0);
+  vgpu::hostgpu::r36td::g_counts.kept.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Round 36 part U7 (patch 0184, vgpu/host_gpu_r36_launchpath.hpp, VGPU_HOST_GPU_LAUNCHPATH): the launch sites (API lock held).
+#include "runtime_r37_lane.inc"   // (round 37 part J, patch 0204, VGPU_HOST_GPU_LAUNCHLANE)
+static vgpu::hostgpu::r36lp::Sites& r36lp_sites() {
+  static auto* n = new vgpu::hostgpu::r36lp::Sites;   // (never destroyed: a launch may come from a static destructor)
+  return *n;
+}
+static bool r36lp_names_site(const vgpu::hostgpu::r36lp::Site& n) {
+  return n.device == t_current_device && n.gen == vgpu::hostgpu::r34lc::g_module_gen.load(std::memory_order_acquire) && n.regs == g_r36lp_regs;
+}
+// The environment holds none of the variables r36td_plain asks a launch for. (Kept while the calling thread's environment is the same.)
+static bool r36lp_env_plain() {
+  static thread_local uint64_t gen = 0;   // (patch 0207)
+  static thread_local bool plain = false;
+  const uint64_t now = vgpu::r37env::generation();
+  if (now == gen) [[likely]] return plain;
+  const vgpu::exec::LaunchEnv env = vgpu::exec::read_launch_env();
+  gen = now;
+  return plain = !(env.fail_alloc || env.fail_launch || env.fail_memcpy || env.trace || env.race || env.race_continue || env.max_steps || env.strict || env.sass_trace);
+}
+// The program's own cudaLaunchKernel, before anything else of it. True: `rc` is the call's result. False: nothing was done (or the router has answered
+// for this launch, which the ordinary way takes over).
+static bool r36lp_launch(const void* func, const dim3& grid, const dim3& block, void** args, size_t shared, cudaStream_t stream, cudaError_t* rc) {
+  namespace lp = vgpu::hostgpu::r36lp;
+  if (!lp::Sites::any.load(std::memory_order_relaxed)) return false;
+  if (shared > lp::kMaxShared || !(stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread) || t_api_depth != 0 || t_traced_depth != 0) return false;
+  if (vgpu::profiling::enabled() || vgpu::profiling::hooked() || r36td_capturing() || vgpu::faults::enabled()) return false;
+  vgpu::hostgpu::r34lc::Scope r34lc_scope;
+  async_order(stream);
+  vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimEntry);
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLock);
+  const lp::Shape shape{grid.x, grid.y, grid.z, block.x, block.y, block.z, static_cast<uint32_t>(shared)};
+  lp::Sites& sites = r36lp_sites();
+  const uint64_t hash = lp::Sites::hash(func, shape);
+  sites.ahead(hash);   // (read further down)
+  if (!s.initialized.load(std::memory_order_relaxed) || !r36lp_env_plain()) return false;
+  lp::Site* const n = sites.find(func, shape, hash);
+  if (!n || !r36lp_names_site(*n) || (n->nargs && !args)) return false;
+  lp::ahead(n->card.key, lp::kKeyLines);
+  take_deferred_launch_errors();
+  if (s.rt->visibility_error() || s.rt->context_fault()) return false;
+  if (bind_driver_context() != cudaSuccess) return false;   // (asked again by the ordinary way, which reports it)
+  vgpu::profiling::note_context_made();
+  struct Depth {
+    Depth() { ++t_api_depth; }
+    ~Depth() { --t_api_depth; }
+  } depth;
+  try {
+    vgpu::runtime::Device& dev = current(s);
+    if (n->epoch != dev.unload_epoch()) return false;
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLookup);
+    if (dev.launch_site(*n, args) != lp::Sent::Yes) return false;
+    if (vgpu::hostgpu::r37lane::on()) r37lane_open(dev, *n);   // (patch 0204)
+    *rc = cudaSuccess;
+  } catch (const vgpu::Error& e) {
+    *rc = set_error(s, e, "cudaLaunchKernel");
+  } catch (const std::exception& e) {
+    if (!quiet()) std::fprintf(stderr, "[vgpu] cudaLaunchKernel: %s\n", e.what());
+    *rc = g_last_error = cudaErrorUnknown;
+  }
+  return true;
+}
+// After an ordinary launch that was plain (r36td_plain): its site, when the card's side knows the kernel.
+static void r36lp_keep(State& s, const void* func, KernelInfo& ki, const vgpu::ptx::EntryFn& fn, const vgpu::exec::LaunchConfig& cfg,
+                       const std::vector<std::vector<uint8_t>>& args) {
+  namespace lp = vgpu::hostgpu::r36lp;
+  if (!ki.alts.empty() || args.size() > lp::kMaxArgs || args.size() != fn.params.size()) return;
+  const auto kc = s.kernel_calls.find(&fn);
+  if (kc == s.kernel_calls.end() || kc->second.heap || kc->second.printf || kc->second.graph_launch) return;
+  if (fn.req_cluster != std::array<uint32_t, 3>{0, 0, 0}) return;
+  for (const auto& pd : fn.params)
+    if (pd.local_mem) return;
+  lp::CardSite card;
+  if (!current(s).learn_site(fn, cfg, args, &card)) return;
+  const lp::Shape shape{cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], static_cast<uint32_t>(cfg.shared_bytes)};
+  lp::Site& n = r36lp_sites().slot(func, shape);
+  n = lp::Site{};
+  n.stub = func;
+  n.shape = shape;
+  n.device = t_current_device;
+  n.nargs = static_cast<uint32_t>(args.size());
+  n.gen = vgpu::hostgpu::r34lc::g_module_gen.load(std::memory_order_acquire);
+  n.epoch = current(s).unload_epoch();
+  n.regs = g_r36lp_regs;
+  n.card = card;
+  for (size_t i = 0; i < args.size(); ++i) n.size[i] = static_cast<uint16_t>(args[i].size());
+  ++lp::g_counts.learned;
+}
+
 static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gridDim,
                                       dim3 blockDim, void** args, size_t sharedMem,
                                       cudaStream_t stream, bool cooperative,
                                       std::array<uint32_t, 3> cluster = {0, 0, 0}) {
+  vgpu::hostgpu::r34lc::Scope r34lc_scope;   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF's record of this launch)
   if ((stream == nullptr || stream == cudaStreamLegacy) && std::strcmp(api, "cudaGraphLaunch") != 0)
     if (const cudaError_t legacy_ = legacy_capture_gate(stream)) return legacy_;
   // One pass over the environment for everything this launch reads (vgpu/exec/launch_env.hpp), handed on in the LaunchConfig.
@@ -1982,7 +2350,14 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
   if (!behind) async_order(stream);
   bool must_wait = false;   // `behind`, but the kernel cannot be left pending: wait, and launch again
   std::shared_ptr<PendingKernel> pending;   // the kernel, when this launch runs it later
+  vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimEntry);
   const auto body = [&](State& s) -> cudaError_t {
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLock);
+    // (round 36 part M5, patch 0177, VGPU_HOST_GPU_LAUNCHREP: a launch site prepared before goes to pass-through from here)
+    // (part U7, patch 0184, VGPU_HOST_GPU_LAUNCHPATH: its sites instead, tried before this call, kept after it)
+    const bool r36lp_on = vgpu::hostgpu::r36lp::on();
+    const bool r36td_ok = (r36lp_on || vgpu::hostgpu::r36td::launchrep_on()) && vgpu::hostgpu::r34lc::cut_on() && r36td_plain(api, stream, behind, cooperative, cluster, r36lp_on && sharedMem <= vgpu::hostgpu::r36lp::kMaxShared ? 0 : sharedMem, env);
+    if (r36td_ok && !r36lp_on && r36td_send(s, func, gridDim, blockDim, args, env)) return cudaSuccess;
     auto it = find_kernel(s, func);
     if (it == s.kernels.end()) {
       if (!quiet()) {
@@ -2007,8 +2382,9 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
                      ki.entry_name.c_str(), ki.mod ? ki.mod->unusable.c_str() : "no module");
       return cudaErrorNoKernelImageForDevice;
     }
+    vgpu::hostgpu::r36nl::Span r36_s("shim_launch", &ki.entry_name);   // (round 36 part R6, patch 0181)
     const uint64_t load_start = profiling ? vgpu::profiling::host_ns() : 0;
-    uint64_t mid = module_on_current(s, *ki.mod);
+    uint64_t mid = r34lc_module_on_current(s, ki);   // (round 34 part T, patch 0140: module_on_current, kept under VGPU_HOST_GPU_LAUNCHCOST)
     vgpu::runtime::Device& dev = current(s);
     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
     if (behind && !async_launch_eligible(s, api, stream, cooperative, cluster, *fn, env, profiling, true)) {
@@ -2080,11 +2456,16 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
       return cudaErrorLaunchFailure;
     }
 
-    std::vector<std::vector<uint8_t>> kargs(fn->params.size());
+    // (round 28 part Y, patch 0081, VGPU_HOST_GPU_LEAN: the copy is made in a buffer the thread keeps, when no launch on this thread holds it)
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimLookup);
+    vgpu::hostgpu::r28lean::ArgsLease r28lean_args;
+    std::vector<std::vector<uint8_t>>& kargs = r28lean_args.get(fn->params.size(), vgpu::hostgpu::r28lean::lean_env_on());
+    ++(r28lean_args.leased() ? vgpu::hostgpu::r28lean::counts().arg_leases : vgpu::hostgpu::r28lean::counts().arg_own);
     for (size_t i = 0; i < fn->params.size(); ++i) {
       kargs[i].resize(fn->params[i].size);
       std::memcpy(kargs[i].data(), args[i], fn->params[i].size);
     }
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kArgs);
     vgpu::exec::LaunchConfig cfg;
     cfg.grid = {gridDim.x, gridDim.y, gridDim.z};
     cfg.block = {blockDim.x, blockDim.y, blockDim.z};
@@ -2187,7 +2568,11 @@ static cudaError_t launch_kernel_impl(const char* api, const void* func, dim3 gr
       pending = std::move(pk);
       return cudaSuccess;
     }
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kShimCfg);
     dev.launch(*fn, cfg, kargs, dev.symbols(mid));
+    vgpu::hostgpu::r34lc::stamp(vgpu::hostgpu::r34lc::kAfterTry);
+    if (r36td_ok && r36lp_on) r36lp_keep(s, func, ki, *fn, cfg, kargs);
+    else if (r36td_ok) r36td_keep(s, func, ki, *fn, dev.symbols(mid));
     if (profiling) {
       vgpu::profiling::Event ev;
       ev.kind = vgpu::profiling::EventKind::Kernel;
@@ -2236,11 +2621,20 @@ static cudaError_t cudaLaunchKernel_body(const void* func, dim3 gridDim, dim3 bl
                             /*cooperative=*/false);
 }
 
-VGPU_EXPORT cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
-                                         size_t sharedMem, cudaStream_t stream) {
-  VGPU_NOTE_CALLER();
+static bool r37lane_quick(const void* func, const dim3& grid, const dim3& block, void** args, size_t shared, cudaStream_t stream, cudaError_t* rc) {
+  return r37lane_launch(func, grid, block, args, shared, stream, rc);
+}
+static cudaError_t cudaLaunchKernel_ordinary(const void* func, dim3 gridDim, dim3 blockDim, void** args, size_t sharedMem, cudaStream_t stream) {
+  if (vgpu::hostgpu::r36lp::on())   // (round 36 part U7, patch 0184)
+    if (cudaError_t rc; r36lp_launch(func, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;
   if (vgpu::profiling::hooked()) vgpu::profiling::note_symbol(launch_symbol(func));
   return traced_call("cudaLaunchKernel", cudaLaunchKernel_body, func, gridDim, blockDim, args, sharedMem, stream);
+}
+VGPU_EXPORT cudaError_t cudaLaunchKernel(const void* func, dim3 gridDim, dim3 blockDim, void** args,
+                                         size_t sharedMem, cudaStream_t stream) {
+  if (cudaError_t rc; r37lane_quick(func, gridDim, blockDim, args, sharedMem, stream, &rc)) return rc;   // (patch 0204)
+  VGPU_NOTE_CALLER();
+  return cudaLaunchKernel_ordinary(func, gridDim, blockDim, args, sharedMem, stream);
 }
 
 // cg::this_grid().sync() is only defined for a kernel launched this way, and
@@ -2321,8 +2715,21 @@ static cudaError_t cudaGetDevice_body(int* device) {
     return cudaSuccess;
   });
 }
+// (round 36 part U7, patch 0184, VGPU_HOST_GPU_LAUNCHPATH: PyTorch asks this many times a launch. Once the guarded call has answered this thread, the
+// answer is the thread's own number, unless a launch of some thread failed since, which the guarded call takes over.)
+static cudaError_t r36lp_get_device(int* device) {
+  static thread_local bool t_answered = false;
+  if (t_answered && device && g_deferred_count.load(std::memory_order_relaxed) == 0) {
+    *device = t_current_device;
+    return cudaSuccess;
+  }
+  const cudaError_t rc = cudaGetDevice_body(device);
+  t_answered = rc == cudaSuccess;
+  return rc;
+}
 
 VGPU_EXPORT cudaError_t cudaGetDevice(int* device) {
+  if (vgpu::hostgpu::r36lp::on() && !vgpu::profiling::enabled() && !vgpu::profiling::hooked()) return r36lp_get_device(device);   // (patch 0184)
   return traced_call("cudaGetDevice", cudaGetDevice_body, device);
 }
 
@@ -2468,6 +2875,27 @@ static bool async_defer(cudaStream_t stream, const std::function<bool(State&)>& 
 static void async_wait_deferred();   // the copies, fills and kernels queued behind host functions have run
 
 static cudaError_t cudaDeviceSynchronize_impl(void);
+// Round 26 (enterprise turbo, patch 0064, docs/card-home-r26.md): launches turbo queued on the host GPU end at the program's wait for the device; a kernel
+// that failed there is reported as a kernel's fault is (sticky, from this call on), as it is on a card.
+// Round 30 part F (patch 0105, docs/torchk-r30.md): set while vgpu_turbo_stream_wait_sim_v1 waits: the simulator's own work on the stream ends, the
+// launches queued on the host GPU go on (the cuDNN shim's wait before each call, with VGPU_HOST_GPU_LIBQ: the call's own path waits if it must).
+thread_local bool t_r30_no_card_settle = false;
+static void card_settle_current() {
+  if (t_r30_no_card_settle) return;
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted) return;
+  State& s = st();
+  if (!s.initialized.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    current(s).card_settle();
+  } catch (const vgpu::Error& e) {
+    (void)set_error(s, e, "cudaLaunchKernel (queued on the host GPU)");
+  }
+}
 static cudaError_t cudaDeviceSynchronize_body(void) {
   // Measured on an RTX 3060: with any capture going on, in any mode and from any thread, the
   // call is cudaErrorStreamCaptureUnsupported and the capture is invalidated.
@@ -2499,6 +2927,7 @@ static cudaError_t cudaDeviceSynchronize_impl(void) {
   // it does on the card, and this is the call that finds the context dead. It
   // becomes the last error, as every failed call's result does.
   SyncScope waited(vgpu::profiling::SyncKind::Context, nullptr);
+  card_settle_current();   // (round 26; also cudaStreamSynchronize's wait)
   take_deferred_launch_errors();
   if (!t_waiting_on_one_stream) pool_waited_for(t_current_device, nullptr, true);
   if (const cudaError_t sticky = dead_context(); sticky != cudaSuccess) return sticky;
@@ -2565,7 +2994,7 @@ static cudaError_t cudaDeviceReset_body(void) {
         continue;
       }
       unmap_host_everywhere(s, it->first);
-      if (ours) std::free(it->first);  // registered memory belongs to the caller
+      if (ours) vgpu::hostgpu::r38sb::host_freeing(it->first), std::free(it->first);  // registered memory belongs to the caller
       it = m.erase(it);
     }
   };
@@ -2579,7 +3008,11 @@ static cudaError_t cudaDeviceReset_body(void) {
   });
   // Registered fatbins load again on the next launch, as they would into a
   // freshly created context.
-  for (auto& m : s.modules) m->module_per_device.erase(dev);
+  for (auto& m : s.modules) {
+    m->module_per_device.erase(dev);
+    m->r30ff_mid.erase(dev);   // (round 30 part H, patch 0107: the kernels' cuts too)
+  }
+  vgpu::hostgpu::r34lc::module_answers_changed();   // (round 34 part T, patch 0140)
   forget_arrays_on(dev);
   s.limits.erase(dev);   // a fresh context starts from the default limits
   s.kernel_calls.clear();   // known by the kernels' addresses, which the reloaded modules' kernels can take
@@ -2826,6 +3259,19 @@ VGPU_EXPORT cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, 
 // thousands) until this was switched to the real type.
 static_assert(sizeof(cudaFuncAttributes) > 0, "cudaFuncAttributes must come from the toolkit");
 
+// (round 36 part U7, patch 0184, VGPU_HOST_GPU_LAUNCHPATH: a kernel's constants are looked up among all loaded modules; PyTorch's reductions ask before
+// each launch. An id is never reused, so the answer holds while no module was unloaded. API lock held.)
+static uint64_t r36lp_const_bytes(vgpu::runtime::Device& dev, const KernelInfo& ki, uint64_t mid) {
+  if (!vgpu::hostgpu::r36lp::on()) return dev.module_const_bytes(mid, ki.entry_name);
+  struct Kept {
+    const vgpu::runtime::Device* dev = nullptr;
+    uint64_t mid = 0, epoch = 0, bytes = 0;
+  };
+  static auto* kept = new std::unordered_map<const KernelInfo*, Kept>;
+  Kept& k = (*kept)[&ki];
+  if (k.dev != &dev || k.mid != mid || k.epoch != dev.unload_epoch()) k = Kept{&dev, mid, dev.unload_epoch(), dev.module_const_bytes(mid, ki.entry_name)};
+  return k.bytes;
+}
 static cudaError_t cudaFuncGetAttributes_body(cudaFuncAttributes* attr, const void* func) {
   return guard("cudaFuncGetAttributes", [&](State& s) -> cudaError_t {
     cudaFuncAttributes* a = attr;
@@ -2849,7 +3295,7 @@ static cudaError_t cudaFuncGetAttributes_body(cudaFuncAttributes* attr, const vo
                      ki.entry_name.c_str());
       return cudaErrorInvalidDeviceFunction;
     }
-    uint64_t mid = module_on_current(s, *ki.mod);
+    uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
     vgpu::runtime::Device& dev = current(s);
     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
     const vgpu::DeviceProfile& p = dev.profile();
@@ -2860,7 +3306,7 @@ static cudaError_t cudaFuncGetAttributes_body(cudaFuncAttributes* attr, const vo
     a->numRegs = static_cast<int>(res.usage.regs_per_thread);
     a->localSizeBytes = res.usage.local_bytes;
     a->sharedSizeBytes = fn->static_shared_size;
-    a->constSizeBytes = static_cast<size_t>(dev.module_const_bytes(mid, ki.entry_name));
+    a->constSizeBytes = static_cast<size_t>(r36lp_const_bytes(dev, ki, mid));
     a->maxThreadsPerBlock = vgpu_funcattr::max_threads(*fn, p, res.usage.regs_per_thread);
     // ptxVersion is the *virtual architecture* the function was compiled for,
     // not the PTX ISA version -- CUB multiplies it by ten and dispatches on the
@@ -2910,7 +3356,7 @@ static cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor_traced(int* num
                      ki.entry_name.c_str());
       return cudaErrorInvalidDeviceFunction;
     }
-    uint64_t mid = module_on_current(s, *ki.mod);
+    uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
     vgpu::runtime::Device& dev = current(s);
     const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
     // More dynamic shared memory than the kernel may ask for is a launch that cannot happen: 0 blocks, with
@@ -2924,6 +3370,7 @@ static cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor_traced(int* num
         return cudaSuccess;
       }
     }
+    vgpu::hostgpu::Runtime::card_registers(dev.profile(), dev.ordinal(), dev.physical(), *fn);   // (round 36, patch 0179)
     auto res = vgpu::exec::kernel_resources(*fn, dev.profile(),
                                             static_cast<uint32_t>(blockSize),
                                             static_cast<uint32_t>(dynamicSMemSize));
@@ -2988,11 +3435,12 @@ static cudaError_t cluster_occupancy_query(const char* api, bool active, int* ou
     uint32_t blocks_per_sm = 0;
     if (vgpu::exec::supports_clusters(p)) {
       if (!ki.mod || !registered_ptx(s, *ki.mod)) return cudaErrorInvalidDeviceFunction;
-      const uint64_t mid = module_on_current(s, *ki.mod);
+      const uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
       const vgpu::ptx::EntryFn* fn = resolved_function(dev, ki, mid);
       required = fn->req_cluster;
       const uint64_t threads = uint64_t{config->blockDim.x} * config->blockDim.y * config->blockDim.z;
       if (threads == 0 || threads > p.limits.max_threads_per_block) return cudaErrorInvalidValue;
+      vgpu::hostgpu::Runtime::card_registers(p, dev.ordinal(), dev.physical(), *fn);   // (round 36, patch 0179)
       blocks_per_sm = vgpu::exec::kernel_resources(*fn, p, static_cast<uint32_t>(threads),
                                                    static_cast<uint32_t>(config->dynamicSmemBytes))
                           .occupancy.blocks_per_sm;
@@ -3045,7 +3493,7 @@ cudaError_t kernel_function(State& s, const void* func, const char* api, const v
     return cudaErrorInvalidDeviceFunction;
   }
   vgpu::runtime::Device& dev = current(s);
-  *fn = resolved_function(dev, ki, module_on_current(s, *ki.mod));
+  *fn = resolved_function(dev, ki, module_on_current(s, *ki.mod, &ki.entry_name));
   return cudaSuccess;
 }
 }  // namespace
@@ -3261,7 +3709,10 @@ static cudaError_t cudaMemcpyPeer_body(void* dst, int dstDevice, const void* src
       return cudaErrorInvalidDevice;
     if (count == 0) return cudaSuccess;
     const uint64_t t0 = vgpu::profiling::enabled() ? vgpu::profiling::now_ns() : 0;
-    if (!s.rt->device(srcDevice).memory().copy_to(s.rt->device(dstDevice).memory(), reinterpret_cast<uint64_t>(dst),
+    // (round 28 part Z, patch 0082: VGPU_HOST_GPU_MULTI2=1 makes a copy between two devices' cards card to card when the source is on its card)
+    if (!vgpu::hostgpu::r28multi2_copy(s.rt->device(srcDevice).memory(), s.rt->device(dstDevice).memory(), reinterpret_cast<uint64_t>(dst),
+                                       reinterpret_cast<uint64_t>(src), count) &&
+        !s.rt->device(srcDevice).memory().copy_to(s.rt->device(dstDevice).memory(), reinterpret_cast<uint64_t>(dst),
                                                   reinterpret_cast<uint64_t>(src), count)) {
       std::vector<uint8_t> tmp(count);
       s.rt->device(srcDevice).memory().read(reinterpret_cast<uint64_t>(src), tmp.data(), count);
@@ -3493,12 +3944,33 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
       return cudaErrorInvalidValue;
     switch (kind) {
       case cudaMemcpyHostToDevice:
+        if (vgpu::hostgpu::r29thin::write_direct(&dmm, reinterpret_cast<uint64_t>(dst), src, count)) break;   // (round 29 part C: on the card, in its order)
+        if (vgpu::hostgpu::r30load::write(&dmm, reinterpret_cast<uint64_t>(dst), src, count)) break;   // (round 30 part E: a large copy straight to the card, or by several threads)
         dmm.write(reinterpret_cast<uint64_t>(dst), src, count);
         break;
       case cudaMemcpyDeviceToHost:
+        if (vgpu::hostgpu::r28pf::read_direct(&smm, reinterpret_cast<uint64_t>(src), dst, count)) break;   // (round 28 part AA: the card's own bytes, one copy)
         smm.read(reinterpret_cast<uint64_t>(src), dst, count);
         break;
       case cudaMemcpyDeviceToDevice: {
+        // (round 28 part Z, patch 0082: two devices' memory, VGPU_HOST_GPU_MULTI2=1: card to card when the source is on its card)
+        if (&smm != &dmm && vgpu::hostgpu::r28multi2_copy(smm, dmm, reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), count)) break;
+        if (&smm == &dmm && vgpu::hostgpu::r29thin::copy_direct(&dmm, reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), count)) break;   // (round 29 part C)
+        if (vgpu::hostgpu::r36sk::process_on() && &smm == &dmm && &dmm == &current(s).memory() &&   // (round 36 part W7, patch 0186)
+            vgpu::hostgpu::r36sk::copy_wanted(reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), count)) {
+          vgpu::hostgpu::Lib2Call c;
+          c.family = vgpu::hostgpu::kL2Sparse;
+          c.op = vgpu::hostgpu::kL2SpKeep;
+          c.sk.step = vgpu::hostgpu::r36sk::kCopy;
+          c.must = true;   // (asked only while the card holds the source)
+          c.regions.resize(2);
+          c.regions[0].addr = reinterpret_cast<uint64_t>(src);
+          c.regions[1].addr = reinterpret_cast<uint64_t>(dst);
+          c.regions[0].col_bytes = c.regions[1].col_bytes = count;
+          c.regions[1].read = false;
+          c.regions[1].write = true;
+          if (current(s).lib2_call(c) == 1) break;
+        }
         // A large copy between ordinary allocations goes chunk to chunk (MemoryManager::copy_to), with no buffer.
         // Otherwise through a buffer, so an overlapping copy reads all of the source first. Small copies use the frame
         // (no allocation, no zero-fill: the read fills every byte); a large one allocates uninitialised.
@@ -3555,6 +4027,27 @@ static cudaError_t cudaMemcpy_body(void* dst, const void* src, size_t count, cud
     }
     return cudaSuccess;
   });
+}
+
+// CPU turbo (patch 0024, docs/ergo-mt.md): a host-computed library call reads an operand where it lies in device memory instead of copying
+// it out with cudaMemcpy. `use` is called once, with the pieces of [src, src + len) (MemoryManager::view_run), under the API lock a
+// cudaMemcpy of the range would hold while it copied, so the allocation cannot be freed under the reader; it may read the pieces from
+// other threads of its own but must not call the runtime. Returns false, `use` not called, wherever the view is declined (view_run) or
+// the call would not have been served; the caller then makes the cudaMemcpy it would have made, and meets any error there. It stands in
+// for a copy the caller makes silenced (vgpu::profiling::Silence), and like the copy it waits for the work queued before it.
+bool vgpu_turbo_with_device_view_v1(const void* src, size_t len, void (*use)(void* ctx, const vgpu::MemoryManager::ViewPiece* pieces, size_t count), void* ctx) {
+  if (!src || !len || !use || !is_device_ptr(src)) return false;
+  async_order(t_stream_ctx.async ? t_stream_ctx.stream : nullptr);
+  bool used = false;
+  const cudaError_t rc = guard("cudaMemcpy", [&](State& s) {
+    std::vector<vgpu::MemoryManager::ViewPiece> pieces;
+    if (owner_memory(s, src).view_run(reinterpret_cast<uint64_t>(src), len, &pieces)) {
+      use(ctx, pieces.data(), pieces.size());
+      used = true;
+    }
+    return cudaSuccess;
+  });
+  return rc == cudaSuccess && used;
 }
 
 VGPU_EXPORT cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind) {
@@ -3750,7 +4243,9 @@ static cudaError_t cudaMemset_body(void* dst, int value, size_t count) {
       }
     }
     const uint8_t byte = static_cast<uint8_t>(value);
-    owner_memory(s, dst).fill(reinterpret_cast<uint64_t>(dst), &byte, 1, count);
+    vgpu::MemoryManager& mm = owner_memory(s, dst);
+    if (!vgpu::hostgpu::r36cm::fill_direct(&mm, reinterpret_cast<uint64_t>(dst), &byte, 1, count))   // (round 36 part V7, patch 0185: on the card, in its order)
+      mm.fill(reinterpret_cast<uint64_t>(dst), &byte, 1, count);
     recorded();
     return cudaSuccess;
   });
@@ -3903,6 +4398,7 @@ static cudaError_t cudaMallocHost_body(void** ptr, size_t size) {
     // host address; see cudaHostGetDevicePointer.
     map_host_everywhere(s, p, n);
     *ptr = p;
+    vgpu::hostgpu::r38sb::host_made(p, n);   // (round 38 part S, patch 0229: VGPU_HOST_GPU_PINREAD)
     profile_memory(1, p, n, vgpu::profiling::MemKind::Pinned, t_current_device);
     return cudaSuccess;
   });
@@ -3950,6 +4446,7 @@ static cudaError_t cudaFreeHost_body(void* ptr) {
     profile_memory(2, ptr, it->second.size, vgpu::profiling::MemKind::Pinned, t_current_device);
     unmap_host_everywhere(s, ptr);
     pinned(s).erase(it);
+    vgpu::hostgpu::r38sb::host_freeing(ptr);   // (round 38 part S, patch 0229)
     std::free(ptr);
     return cudaSuccess;
   });
@@ -5071,6 +5568,7 @@ static cudaError_t cudaHostRegister_body(void* p, size_t size, unsigned int flag
       return cudaErrorHostMemoryAlreadyRegistered;
     registered(s)[p] = HostRange{size, t_current_device, flags};
     map_host_everywhere(s, p, size, (flags & cudaHostRegisterReadOnly) != 0);
+    vgpu::hostgpu::r38pf::registered(p, size, (flags & cudaHostRegisterReadOnly) != 0);   // (round 38 part C, patch 0219)
     return cudaSuccess;
   });
 }
@@ -5086,6 +5584,7 @@ static cudaError_t cudaHostUnregister_body(void* p) {
     if (it == registered(s).end()) return cudaErrorHostMemoryNotRegistered;
     unmap_host_everywhere(s, p);
     registered(s).erase(it);
+    vgpu::hostgpu::r38pf::unregistered(p);   // (round 38 part C, patch 0219)
     return cudaSuccess;
   });
 }
@@ -5307,7 +5806,7 @@ static cudaError_t cudaFuncSetAttribute_traced(const void* func, int attr, int v
     KernelInfo& ki = it->second;
     // The limits depend on the kernel's static shared memory and the part: its code has to be there.
     if (!ki.mod || !registered_ptx(s, *ki.mod)) return cudaErrorInvalidDeviceFunction;
-    const vgpu::ptx::EntryFn* fn = current(s).get_function(module_on_current(s, *ki.mod), ki.entry_name);
+    const vgpu::ptx::EntryFn* fn = current(s).get_function(module_on_current(s, *ki.mod, &ki.entry_name), ki.entry_name);
     if (!vgpu_funcattr::set(ki.attrs[t_current_device], current(s).profile(), fn->static_shared_size, attr, value,
                             /*driver=*/false))
       return cudaErrorInvalidValue;
@@ -7086,6 +7585,15 @@ VGPU_EXPORT cudaError_t cudaStreamSynchronize(cudaStream_t stream) {
   async_wait_stream(stream);
   return traced_call("cudaStreamSynchronize", cudaStreamSynchronize_body, stream);
 }
+
+// Round 30 part F (patch 0105): cudaStreamSynchronize without the wait for the launches turbo queued on the host GPU. A library shim's wait before its
+// own host path (cuDNN's sync_handle) needs the simulator's work done; what the card holds comes back through the gate, which waits for the card itself.
+extern "C" __attribute__((visibility("default"))) int vgpu_turbo_stream_wait_sim_v1(void* stream) {
+  t_r30_no_card_settle = true;
+  const cudaError_t e = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+  t_r30_no_card_settle = false;
+  return static_cast<int>(e);
+}
 static cudaError_t cudaStreamQuery_body(cudaStream_t stream) {
   if (const cudaError_t dead = dead_context()) return dead;
   if (const cudaError_t legacy_ = legacy_capture_gate(stream)) return legacy_;
@@ -7626,7 +8134,10 @@ static bool async_libraries_loaded() {
         return p->hit ? 1 : 0;
       },
       &probe);
-  if (probe.hit) found.store(true, std::memory_order_relaxed);
+  if (probe.hit) {
+    found.store(true, std::memory_order_relaxed);
+    r34lc_libraries_found().store(true, std::memory_order_relaxed);   // (round 34 part T, patch 0140)
+  }
   return probe.hit;
 }
 
@@ -7698,6 +8209,7 @@ static void async_wait_event(cudaEvent_t e) {
     return !r || r->outstanding == 0;
   });
 }
+static bool r37lane_async_used() { return g_async_used.load(std::memory_order_relaxed); }   // (patch 0204)
 static void async_order(cudaStream_t stream) {
   if (!g_async_used.load(std::memory_order_relaxed) || t_ordered) return;
   const bool blocking = stream_is_blocking(stream);
@@ -7736,6 +8248,95 @@ extern "C" __attribute__((visibility("default"))) int vgpu_tensor_sum_v1(int dev
     return 0;
   }
 }
+
+// Round 15 (enterprise turbo, docs/ergo-card.md): the cuBLAS shim asks whether the host GPU takes a 16-bit product. 1: done, C is written. 0: the shim computes it.
+extern "C" __attribute__((visibility("default"))) int vgpu_turbo_card_gemm_v1(int device, int ta, int tb, int bf16, int m, int n, int k, const void* a, long long lda, const void* b,
+                                                                              long long ldb, void* c, long long ldc, float alpha, float beta) {
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted) return 0;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    return s.rt->device(device).card_gemm(ta != 0, tb != 0, bf16 != 0, m, n, k, reinterpret_cast<uintptr_t>(a), lda, reinterpret_cast<uintptr_t>(b), ldb, reinterpret_cast<uintptr_t>(c), ldc,
+                                          alpha, beta) ? 1 : 0;
+  } catch (const std::exception&) {
+    return 0;
+  }
+}
+
+// Round 18 (enterprise turbo, docs/card-rule.md): a shim says how long its host path took for work it offered the host GPU, which did not take it (the card
+// rule measures both sides on this machine, vgpu/host_gpu_rates.hpp). path: 0 cuBLAS matrix-vector, 1 cuBLAS wider, 2 cuBLASLt sums, 3 attention, 4 MXFP4.
+extern "C" __attribute__((visibility("default"))) void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds) {
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted) return;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    s.rt->device(device).note_host(path, rows, work, seconds);
+  } catch (const std::exception&) {
+  }
+}
+
+// Round 17 (enterprise turbo, docs/ergo-cardops.md): the cuDNN and cuBLASLt shims ask whether the host GPU takes an attention operation or the sums of a 16-bit
+// product (`op` is a vgpu::hostgpu::CardOp). 1: done, op->out is written. 0: the shim computes it.
+extern "C" __attribute__((visibility("default"))) int vgpu_turbo_card_op_v1(int device, const void* op) {
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted || !op) return 0;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    return s.rt->device(device).card_op(*static_cast<const vgpu::hostgpu::CardOp*>(op)) ? 1 : 0;
+  } catch (const std::exception&) {
+    return 0;
+  }
+}
+
+// Round 26 part D (enterprise turbo, docs/card-libs-r26.md): a library shim's call (`call` is a vgpu::hostgpu::LibCall) on the host GPU's own cuBLAS /
+// cuBLASLt. 1: done. 0: the host computes it and then reports its time (vgpu_turbo_lib_done_v1). 2: verify, the host computes it and then has the two compared.
+// -1: the host computes it, nothing to report.
+extern "C" __attribute__((visibility("default"))) int vgpu_turbo_lib_call_v1(int device, const void* call) {
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted || !call) return -1;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    return s.rt->device(device).lib_call(*static_cast<const vgpu::hostgpu::LibCall*>(call));
+  } catch (const std::exception&) {
+    return -1;
+  }
+}
+extern "C" __attribute__((visibility("default"))) void vgpu_turbo_lib_done_v1(int device, int code, int path, long long rows, double work, double seconds) {
+  static const bool wanted = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    return v && std::string(v) == "turbo";
+  }();
+  if (!wanted) return;
+  State& s = st();
+  std::lock_guard<std::recursive_mutex> lock(s.mu);
+  try {
+    ensure_init(s);
+    s.rt->device(device).lib_done(code, path, rows, work, seconds);
+  } catch (const std::exception&) {
+  }
+}
+
+#include "runtime_r28_libs2.inc"   // (round 28 part Q, docs/libs2-r28.md: vgpu_turbo_lib2_call_v1, vgpu_turbo_lib2_done_v1)
 
 // The same and the cuBLAS split-K table the profile carries (numerics.cublas_splitk: 0 none, 1 t4, 2 a10g). It is only in force when the model is
 // the Ampere rule (VGPU_TC_EXACT=0 turns the tensor-core sums and the slices off together).
@@ -7926,10 +8527,26 @@ static cudaError_t cudaEventCreate_body(cudaEvent_t* e) {
 VGPU_EXPORT cudaError_t cudaEventCreate(cudaEvent_t* e) {
   return traced_call("cudaEventCreate", cudaEventCreate_body, e);
 }
+// Round 36 part U (patch 0157, VGPU_HOST_GPU_EVENTTIME=1, vgpu/host_gpu_r36_eventtime.hpp): before an event that can be timed is stamped, the launches
+// queued on the host GPU end, so that the time between two events holds the work between them. Called with no lock held (the wait takes the API lock).
+static void event_card_wait(cudaEvent_t e, cudaStream_t stream) {
+  if (!vgpu::hostgpu::r36et::on()) return;
+  bool timing = false;
+  {
+    std::lock_guard<std::mutex> lock(g_event_mu);
+    const RtEvent* r = find_event(e);
+    timing = r && r->timing;
+  }
+  if (!timing) return;
+  unsigned long long id = 0;
+  std::vector<void*> deps;
+  if (vgpu::hostgpu::r36et::waits(true, timing, capture_position(stream, &id, &deps))) vgpu::hostgpu::r36et::wait([] { card_settle_current(); });
+}
 static cudaError_t cudaEventRecord_body(cudaEvent_t e, cudaStream_t stream) {
   if (const cudaError_t dead = dead_context()) return dead;
   if (const cudaError_t legacy_ = legacy_capture_gate(stream)) return legacy_;
   if (capture_invalidated(stream)) return cudaErrorStreamCaptureInvalidated;
+  event_card_wait(e, stream);   // (patch 0157)
   const bool blocking = g_async_used.load(std::memory_order_relaxed) && stream_is_blocking(stream);
   std::lock_guard<std::mutex> lock(g_event_mu);
   RtEvent* r = find_event(e);
@@ -8133,6 +8750,7 @@ static bool event_capture_invalidated(cudaEvent_t e) {
 }
 
 static cudaError_t cudaEventSynchronize_body(cudaEvent_t e) {
+  card_settle_current();   // (round 26)
   if (const cudaError_t dead = dead_context()) return dead;
   const bool was_invalidated = event_capture_invalidated(e);
   const cudaError_t unsafe_ = capture_unsafe_gate("cudaEventSynchronize");
@@ -8889,7 +9507,8 @@ void forget_graph_tree(const GraphRec& g) {
   std::erase_if(g_borrowed_graphs, [&](const auto& kv) { return &g != kv.second && tree.count(kv.second); });
   std::erase_if(g_cond_handles, [&](const auto& kv) { return tree.count(kv.second.owner) != 0; });
 }
-std::unordered_map<void*, std::unique_ptr<GraphRec>> g_graph_execs; // instantiated graphs
+// Instantiated graphs. (round 38 part S, patch 0229: with a number that grows at every use that could change one, vgpu/host_gpu_r38_smallbig.hpp; peek does not count.)
+vgpu::hostgpu::r38sb::ExecTable<std::unordered_map<void*, std::unique_ptr<GraphRec>>> g_graph_execs;
 // Executable graphs instantiated for device launch, and the copy of each that
 // was last uploaded (cudaGraphUpload, cudaGraphInstantiateFlagUpload, or a
 // host launch): that copy is what a kernel's cudaGraphLaunch runs. On an RTX
@@ -9031,6 +9650,7 @@ bool vgpu_record_fill_if_capturing(const cudaMemsetParams& p, cudaStream_t strea
 }
 
 bool capture_active(cudaStream_t stream) { return capture_target(stream) != nullptr; }
+static bool r36td_capturing() { return g_captures_active.load(std::memory_order_acquire); }   // (round 36 part M5, patch 0177)
 
 bool capture_invalidated(cudaStream_t stream) {
   if (!g_captures_active.load(std::memory_order_acquire)) return false;
@@ -9468,7 +10088,7 @@ bool kernel_launches_kernels(const void* func) {
   if (!s.rt) return false;
   auto it = find_kernel(s, func);
   if (it == s.kernels.end() || !it->second.mod || !registered_ptx(s, *it->second.mod)) return false;
-  const uint64_t mid = module_on_current(s, *it->second.mod);
+  const uint64_t mid = module_on_current(s, *it->second.mod, &it->second.entry_name);
   const vgpu::ptx::EntryFn* fn = current(s).get_function(mid, it->second.entry_name);
   if (!fn) return false;
   const auto launches = [](const std::string& callee) {
@@ -10149,17 +10769,25 @@ static void run_launched_now(DeviceGraphEnv& env, cudaStream_t stream) {
   }
 }
 
+#include "runtime_r26_graph.inc"   // (round 26, patch 0062: CUDA graphs built on the card in turbo mode)
+#include "runtime_r38_graphseg.inc"   // (round 38 part C, patch 0219: a graph with library calls in it, in segments)
+
 static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t stream) {
   if (const cudaError_t dead = dead_context()) return dead;
+  r26g_rt::Learning r26_learn;   // (round 26)
   if (const cudaError_t legacy_ = legacy_capture_gate(stream)) return legacy_;
   async_order(stream);
+  // Round 26 (patch 0062): a plain graph's replay may be one graph launch on the card (under the API lock, as a launch is); if not, it runs node by node
+  // below and the card notes what it ran.
+  if (r26g_rt::offer(exec, stream, &r26_learn)) return cudaSuccess;
+  if (const cudaError_t e = r26_learn.failed) return e;
   std::unique_ptr<GraphRec> replay;
-  bool auto_free = false;
+  bool auto_free = false, r38_segments = false;
   void* source = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_graph_mu);
-    auto it = g_graph_execs.find(static_cast<void*>(exec));
-    if (it == g_graph_execs.end()) return cudaErrorInvalidValue;
+    auto it = g_graph_execs.peek(static_cast<void*>(exec));
+    if (it == g_graph_execs.peek_end()) return cudaErrorInvalidValue;
     // Launched on a capturing stream, a graph is captured as a child-graph node:
     // it runs when the graph being captured runs, not now. A graph that owns
     // memory cannot be a child, as documented, so that one refuses.
@@ -10181,6 +10809,7 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
     replay = clone_graph(*it->second, nullptr);   // run without holding the lock
     assign_condition_defaults(*replay);
     auto_free = g_exec_auto_free.count(static_cast<void*>(exec)) != 0;
+    r38_segments = !r26_learn.on && r38seg::wanted(exec, *replay, auto_free);   // (round 38 part C, patch 0219)
     if (const auto src = g_exec_source.find(static_cast<void*>(exec)); src != g_exec_source.end())
       source = src->second;
   }
@@ -10209,7 +10838,7 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
     std::lock_guard<std::mutex> lock(g_graph_mu);
     if (const auto dev = g_device_graphs.find(static_cast<void*>(exec)); dev != g_device_graphs.end()) {
       device_graph = true;
-      if (const auto it = g_graph_execs.find(static_cast<void*>(exec)); it != g_graph_execs.end())
+      if (const auto it = g_graph_execs.peek(static_cast<void*>(exec)); it != g_graph_execs.peek_end())
         dev->second = clone_graph(*it->second, nullptr);
     }
   }
@@ -10230,7 +10859,8 @@ static cudaError_t cudaGraphLaunch_body(cudaGraphExec_t exec, cudaStream_t strea
   const uint64_t launch_start = vgpu::profiling::enabled() ? vgpu::profiling::now_ns() : 0;
   const GraphLaunch saved_launch = t_graph_launch;
   t_graph_launch = GraphLaunch{replay.get(), exec_id};
-  const cudaError_t rc = run_graph(*replay, stream);
+  const cudaError_t rc = r38_segments ? r38seg::run(exec, *replay, stream) : run_graph(*replay, stream);
+  r26_learn.end(replay.get());   // (round 26)
   t_graph_launch = saved_launch;
   if (exec_id && vgpu::profiling::enabled()) {
     vgpu::profiling::Event ev;
@@ -10288,7 +10918,7 @@ bool kernel_param_sizes(const void* func, std::vector<uint32_t>* out) {
   if (!s.rt) return false;
   auto it = find_kernel(s, func);
   if (it == s.kernels.end() || !it->second.mod || !registered_ptx(s, *it->second.mod)) return false;
-  const uint64_t mid = module_on_current(s, *it->second.mod);
+  const uint64_t mid = module_on_current(s, *it->second.mod, &it->second.entry_name);
   const vgpu::ptx::EntryFn* fn = current(s).get_function(mid, it->second.entry_name);
   if (!fn) return false;
   out->resize(fn->params.size());
@@ -13269,6 +13899,7 @@ static cudaError_t cudaGraphExecDestroy_traced(cudaGraphExec_t exec) {
   g_exec_flags.erase(static_cast<void*>(exec));
   g_device_graphs.erase(static_cast<void*>(exec));
   lock.unlock();
+  r38seg::gone(static_cast<const void*>(exec));   // (round 38 part C, patch 0219)
   user_objects_release_all(std::move(held));
   return cudaSuccess;
 }

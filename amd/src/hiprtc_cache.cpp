@@ -31,7 +31,7 @@
 // VGPU_HIPRTC_CACHE_STATS=1 prints what the cache did when the process ends. VGPU_HIPRTC_REAL names the real library where the
 // search does not find it. docs/cli.md has the table; docs/perf-design/rounds (Round sp71) the measurements.
 //
-// Standalone on purpose: no simulator code is linked in, only libc, libdl and the C++ library.
+// Standalone on purpose: no simulator code is linked in, only libc, libdl and the C++ library (and the environment's reader, src/core/env_r37.cpp).
 #include <dirent.h>
 #include <dlfcn.h>
 #include <elf.h>
@@ -56,7 +56,8 @@
 #include <unordered_map>
 #include <vector>
 
-extern char** environ;
+#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+
 
 #define VGPU_API extern "C" __attribute__((visibility("default")))
 
@@ -592,7 +593,8 @@ std::string compile_environment() {
   static const char* const kNames[] = {"CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH",
                                        "COMPILER_PATH", "LIBRARY_PATH", "SOURCE_DATE_EPOCH", "SDKROOT", "TMPDIR"};
   std::vector<std::string> vars;
-  for (char** e = environ; e && *e; ++e) {
+  const vgpu::r37env::Walk walk;
+  for (char** e = vgpu::r37env::entries(); *e; ++e) {
     const char* eq = std::strchr(*e, '=');
     if (!eq) continue;
     const std::string name(*e, static_cast<size_t>(eq - *e));

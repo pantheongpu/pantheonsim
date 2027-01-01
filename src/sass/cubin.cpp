@@ -225,6 +225,7 @@ Cubin parse_cubin(const uint8_t* data, size_t size) {
   // .nv.info.<name> section (device functions have code but no info).
   for (const CubinSection& s : c.sections) {
     if (s.name.rfind(".nv.info.", 0) != 0) continue;
+    if (s.bytes.empty()) continue;   // (round 30 part H, patch 0107: a kernel cut out of the image keeps its sections with no bytes, vgpu/host_gpu_r30_firstfwd.hpp)
     CubinKernel k;
     k.name = s.name.substr(9);
     k.text_section = ".text." + k.name;

@@ -59,6 +59,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection")
 #include "vgpu/exec/mem_counters.hpp"
 #include "vgpu/exec/f32x2.hpp"
 #include "vgpu/exec/numerics.hpp"
+#include "vgpu/exec/fp4_turbo.hpp"
 #include "vgpu/exec/sass_atomics.hpp"
 #include "vgpu/exec/tc_ampere.hpp"
 #include "vgpu/exec/tc_fp8.hpp"
@@ -71,17 +72,28 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection")
 #include "vgpu/exec/texture_grad.hpp"
 #include "vgpu/error.hpp"
 #include "vgpu/faults.hpp"
+#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
 #include "vgpu/host_cpus.hpp"
 #include "vgpu/exec/devrt.hpp"
 #include "vgpu/exec/worker_pool.hpp"
 #include "vgpu/exec/launch.hpp"
+#include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
+#include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
 #include "vgpu/exec/launch_env.hpp"
 #include "vgpu/exec/weak_memory.hpp"
 #include "vgpu/exec/lockstep.hpp"
+#include "vgpu/ptx/parser.hpp"
 #include "vgpu/ptx/regalloc.hpp"
 #include "vgpu/simd/simd.hpp"
+#include "vgpu/exec/ptx_hybrid_sys.hpp"   // (turbo patch 0051)
+#include "vgpu/host_gpu_r26_all.hpp"     // (turbo patch 0060: the launch split's count of host paths)
 
 namespace vgpu::exec {
+namespace ptxk { struct Engine; }   // (turbo patch 0039: ptx_host_kernels_dec.inc calls the interpreter's float helpers)
+namespace ptxf8 { struct Engine; }   // (turbo patch 0046: ptx_host_kernels_fp8.inc calls div.full and max)
+namespace ptxhyb { struct Engine; inline std::atomic<bool> g_on{false}; }   // (turbo patch 0051, docs/ptx-hybrid.md: ptx_hybrid.inc)
+namespace ptxol { struct Engine; }   // (turbo patch 0057: ptx_host_kernels_oll.inc calls lg2, sin, cos, rcp.approx and min)
+namespace ptxo40 { struct Engine; }   // (turbo patch 0228: ptx_host_kernels_oll40.inc calls tanh.approx, min and 0039's helpers)
 namespace {
 
 using namespace vgpu::ptx;
@@ -2882,7 +2894,17 @@ unsigned ptx_kernel_poll_kinds(const EntryFn& fn) {
   return kinds;
 }
 
+// Turbo (patch 0051, docs/ptx-hybrid.md): the warp loop asks the PTX hybrid (ptx_hybrid.inc) before run_micro_batch.
+class Interpreter;
+uint64_t ptxhyb_enter(Interpreter& I, Warp& w, size_t idx, const BlockCtx& ctx, uint64_t slice, uint64_t& issued);
+
 class Interpreter {
+  friend struct vgpu::exec::ptxk::Engine;
+  friend struct vgpu::exec::ptxf8::Engine;
+  friend struct vgpu::exec::ptxhyb::Engine;
+  friend struct vgpu::exec::ptxol::Engine;
+  friend struct vgpu::exec::ptxo40::Engine;
+
  public:
   Interpreter(const EntryFn& fn, const LaunchConfig& cfg, const ParamBuffer& params, MemoryManager& mem,
               const DeviceProfile& profile, const SymbolTable* symbols, LaunchStats& stats,
@@ -3689,6 +3711,7 @@ class Interpreter {
       }
       // A warp at a run of such instructions: run them together (all of one path's, while it stays the one select_path
       // would pick).
+      if (ptxhyb::g_on.load(std::memory_order_relaxed) && (hyb_ || hyb_owner_ != cur_) && ptxhyb_enter(*this, w, idx, ctx, slice, issued) != 0) continue;   // (turbo patch 0051)
       if (micro_ && fast_enabled_ && run_micro_batch(w, idx, ctx, slice, issued) != 0)
         continue;
       const Instr& ins = cur_->body[w.paths[idx].pc];
@@ -3928,6 +3951,10 @@ class Interpreter {
       case MicroOp::Unpack64: return micro_unpack64(w, u, fm);
       case MicroOp::Pack64: return micro_pack64(w, u, fm);
       case MicroOp::Vote: return micro_vote(w, u, fm);
+      case MicroOp::Dp4a: return micro_dp4a(w, u, fm);
+      case MicroOp::Pack32: return micro_pack32(w, u, fm);
+      case MicroOp::Unpack32: return micro_unpack32(w, u, fm);
+      case MicroOp::CvtF16: return micro_cvt_f16(w, u, fm);
       case MicroOp::Bra: return false;   // moves the pc: run_micro_batch's, or step()'s
       case MicroOp::None: break;
     }
@@ -4609,6 +4636,70 @@ class Interpreter {
     w.written64[u.dst] = 1;
     return true;
   }
+  // ---- turbo (patch 0028, docs/ergo-ptx.md): decoded only under `vgpu-enterprise --mode turbo` (ptx/ast.cpp, turbo_micro). Each gives the
+  // bits dispatch() gives for the instruction, and writes the registers it writes. ----
+  // dp4a: c plus the four products of a's and b's bytes, each byte sign- or zero-extended by its operand's type. The general path sums in
+  // 64 bits and keeps the low 32; summed in 32 bits here, which is the same low 32 bits.
+  [[gnu::noinline]] bool micro_dp4a(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* a = micro_src(w, u, 0);
+    const uint32_t* b = micro_src(w, u, 1);
+    const uint32_t* c = micro_src(w, u, 2);
+    uint32_t r[kMaxWarpSize];   // (the destination may be one of the sources)
+    const bool as = u.sub & 1, bs = u.sub & 2;
+    for (uint32_t l = 0; l < W_; ++l) {
+      uint32_t acc = c[l];
+      for (int byte = 0; byte < 4; ++byte) {
+        const uint8_t ab = static_cast<uint8_t>(a[l] >> (byte * 8)), bb = static_cast<uint8_t>(b[l] >> (byte * 8));
+        const int32_t ax = as ? static_cast<int8_t>(ab) : static_cast<int32_t>(ab);
+        const int32_t bx = bs ? static_cast<int8_t>(bb) : static_cast<int32_t>(bb);
+        acc += static_cast<uint32_t>(ax * bx);
+      }
+      r[l] = acc;
+    }
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // mov.b32 %r, {lo, hi}: the low 16 bits of each source.
+  [[gnu::noinline]] bool micro_pack32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* lo = micro_src(w, u, 0);
+    const uint32_t* hi = micro_src(w, u, 1);
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = (lo[l] & 0xFFFFu) | (hi[l] << 16); });
+    w.written32[u.dst] = 1;
+    return true;
+  }
+  // mov.b32 {lo, hi}, %r: both halves are taken before either is written (a half may be the source register), lo written first.
+  [[gnu::noinline]] bool micro_unpack32(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_cvt_src32(w, u);
+    uint32_t lo[kMaxWarpSize], hi[kMaxWarpSize];
+    for (uint32_t l = 0; l < W_; ++l) lo[l] = v[l] & 0xFFFFu, hi[l] = v[l] >> 16;
+    if (u.dst != kNoReg) {
+      uint32_t* d = dst32(w, u.dst, fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = lo[l]; });
+      w.written32[u.dst] = 1;
+    }
+    if (u.src[1] != kNoReg) {
+      uint32_t* d = dst32(w, u.src[1], fm);
+      for_active(fm, W_, [&](uint32_t l) { d[l] = hi[l]; });
+      w.written32[u.src[1]] = 1;
+    }
+    return true;
+  }
+  // cvt.f32.f16: convert()'s answer for it -- the half's value as an f32 (exact), and 0x7FFFFFFF for every NaN.
+  [[gnu::noinline]] bool micro_cvt_f16(Warp& w, const MicroOp& u, Mask fm) {
+    const uint32_t* v = micro_cvt_src32(w, u);
+    uint32_t r[kMaxWarpSize];
+    for (uint32_t l = 0; l < W_; ++l) {
+      const uint32_t h = v[l] & 0xFFFFu;
+      r[l] = (h & 0x7C00u) == 0x7C00u && (h & 0x3FFu) ? 0x7FFF'FFFFu : std::bit_cast<uint32_t>(kF16ToFloat[h]);
+    }
+    uint32_t* d = dst32(w, u.dst, fm);
+    for_active(fm, W_, [&](uint32_t l) { d[l] = r[l]; });
+    w.written32[u.dst] = 1;
+    return true;
+  }
   [[gnu::noinline]] bool micro_mov_imm64(Warp& w, const MicroOp& u, Mask fm) {
     const uint64_t v = micro_consts_[u.src[0]];
     uint64_t* d = dst64(w, u.dst, fm);
@@ -4882,7 +4973,7 @@ class Interpreter {
         std::holds_alternative<OpF16x2Fma>(ins.op) ||
         std::holds_alternative<OpF16x2Neg>(ins.op))
       return InstClass::Fp16;
-    if (std::holds_alternative<OpF32x2>(ins.op)) return InstClass::Fp32;
+    if (std::holds_alternative<OpF32x2>(ins.op) || std::holds_alternative<OpMixedF32>(ins.op)) return InstClass::Fp32;
     for (const Type* t : {std::get_if<OpNeg>(&ins.op) ? &std::get_if<OpNeg>(&ins.op)->ty : nullptr,
                           std::get_if<OpAbs>(&ins.op) ? &std::get_if<OpAbs>(&ins.op)->ty : nullptr})
       if (t) return t->is_real() ? by_width(*t) : InstClass::Integer;
@@ -8338,6 +8429,16 @@ class Interpreter {
         }
         return 0.0;
       };
+      if (!op->to_fp8 && fmt == NarrowFmt::E2M1 && !sfl && vgpu::simd::turbo::cpu_turbo_enabled()) {
+        // Turbo: cvt.rn.f16x2.e2m1x2 and its bf16x2 form (the MXFP4 dequantisation's conversion, as the SASS F2FP.UNPACK_B) as a table of the 256 bytes, built with
+        // the functions of the general rule below (vgpu/exec/fp4_turbo.hpp): the same bits. (An infinity cannot come out of an E2M1, so .satfinite changes nothing.)
+        const uint32_t* const t = vgpu::exec::fp4_unpack_table(op->bf16, op->relu);
+        Lanes r;
+        for (uint32_t lane = 0; lane < W_; ++lane)
+          if (m & (Mask{1} << lane)) r[lane] = t[a[lane] & 0xFF];
+        write_reg(w, op->dst, m, r, 32);
+        return;
+      }
       Lanes r;
       for (uint32_t lane = 0; lane < W_; ++lane) {
         if (!(m & (Mask{1} << lane))) continue;
@@ -9235,6 +9336,44 @@ class Interpreter {
         g_directed_rounding.fetch_sub(1, std::memory_order_relaxed);
       }
       write_reg(w, op->dst, m, r, 64);
+      return;
+    }
+    if (const auto* op = std::get_if<OpMixedF32>(&ins.op)) {
+      Lanes _s_a;
+      const Lanes& a = read_operand(w, ctx, ins, op->a, _s_a);
+      Lanes _s_b;
+      const Lanes& b = op->fma ? read_operand(w, ctx, ins, op->b, _s_b) : a;
+      Lanes _s_c;
+      const Lanes& c = read_operand(w, ctx, ins, op->c, _s_c);
+      Lanes r;  // written for every active lane below
+      // f16 and bf16 widen to f32 exactly (bf16 is f32's top half; every f16 is an f32), so the instruction is one f32 operation on
+      // the widened values: the host's fmaf, + or -, rounded once in the requested mode. Subnormals are kept (no .ftz).
+      const bool bf = op->bf16;
+      auto widen = [bf](uint64_t h) -> float {
+        h &= 0xFFFF;
+        return bf ? f32(h << 16) : static_cast<float>(f16_to_double(h));
+      };
+      const int prev_round = op->round == FRound::Nearest ? 0 : std::fegetround();
+      if (op->round != FRound::Nearest) g_directed_rounding.fetch_add(1, std::memory_order_relaxed);
+      switch (op->round) {
+        case FRound::Zero: std::fesetround(FE_TOWARDZERO); break;
+        case FRound::MinusInf: std::fesetround(FE_DOWNWARD); break;
+        case FRound::PlusInf: std::fesetround(FE_UPWARD); break;
+        case FRound::Nearest: break;
+      }
+      if (op->fma)
+        for_active(m, W_, [&](uint32_t l) { r[l] = canon32(std::fma(widen(a[l]), widen(b[l]), f32(c[l]))); });
+      else if (op->op == FloatBinOp::Sub)
+        for_active(m, W_, [&](uint32_t l) { r[l] = canon32(widen(a[l]) - f32(c[l])); });
+      else
+        for_active(m, W_, [&](uint32_t l) { r[l] = canon32(widen(a[l]) + f32(c[l])); });
+      if (op->round != FRound::Nearest) {
+        std::fesetround(prev_round);
+        g_directed_rounding.fetch_sub(1, std::memory_order_relaxed);
+      }
+      if (op->sat) for_active(m, W_, [&](uint32_t l) { r[l] = float_sat(Type{Type::Kind::F, 32}, r[l]); });
+      alu_fault(r, m, 32);
+      write_reg(w, op->dst, m, r, 32);
       return;
     }
     if (const auto* op = std::get_if<OpF16x2Fma>(&ins.op)) {
@@ -13413,6 +13552,15 @@ class Interpreter {
     }
   }
 
+  // A run of a warp's lanes between a register's row and a buffer (B bytes a lane). A whole warp of 32 lanes, which is what a run nearly always is,
+  // is a copy of a size the compiler knows (a few vector moves); the copy of a length it does not know was `rep movsq`, a quarter of the time of
+  // exec_ld and of exec_st on a stencil. The same bytes either way.
+  template <unsigned B>
+  [[gnu::always_inline]] static inline void copy_run_rows(void* dst, const void* src, uint32_t lanes) {
+    if (lanes == 32) __builtin_memcpy(dst, src, 32 * B);
+    else std::memcpy(dst, src, size_t{lanes} * B);
+  }
+
   void exec_ld(Warp& w, const BlockCtx& ctx, const Instr& ins, const OpLd& op, Mask m) {
     uint32_t size = op.ty.bytes();
     size_t n = op.dsts.size();
@@ -13490,11 +13638,11 @@ class Interpreter {
       alignas(16) uint8_t buf[kMaxWarpSize * 32];
       if (mem_.load_run(at[run_lo], buf, uint64_t{run_cnt} * va, size)) {
         if (n == 1 && size == 4 && op.ty.bits == 32 && !op.dsts[0].wide) {
-          std::memcpy(dst32(w, op.dsts[0].id, m) + run_lo, buf, size_t{run_cnt} * 4);
+          copy_run_rows<4>(dst32(w, op.dsts[0].id, m) + run_lo, buf, run_cnt);
           return;
         }
         if (n == 1 && size == 8 && op.ty.bits == 64 && op.dsts[0].wide) {
-          std::memcpy(dst64(w, op.dsts[0].id, m) + run_lo, buf, size_t{run_cnt} * 8);
+          copy_run_rows<8>(dst64(w, op.dsts[0].id, m) + run_lo, buf, run_cnt);
           return;
         }
         LaneSet got(n);
@@ -13521,11 +13669,11 @@ class Interpreter {
           addresses_run(at, run_lo, run_cnt, va) && shared_run_inside(ctx, at, run_lo, run_cnt, va, &off0)) {
         const uint8_t* sh = ctx.shared->data() + off0;
         if (n == 1 && size == 4 && op.ty.bits == 32 && !op.dsts[0].wide) {
-          std::memcpy(dst32(w, op.dsts[0].id, m) + run_lo, sh, size_t{run_cnt} * 4);
+          copy_run_rows<4>(dst32(w, op.dsts[0].id, m) + run_lo, sh, run_cnt);
           return;
         }
         if (n == 1 && size == 8 && op.ty.bits == 64 && op.dsts[0].wide) {
-          std::memcpy(dst64(w, op.dsts[0].id, m) + run_lo, sh, size_t{run_cnt} * 8);
+          copy_run_rows<8>(dst64(w, op.dsts[0].id, m) + run_lo, sh, run_cnt);
           return;
         }
         LaneSet got(n);
@@ -13751,11 +13899,11 @@ class Interpreter {
         if (pending) {
           const Reg& r = std::get<RegOperand>(op.srcs[0]).reg;
           if (size == 4 && op.ty.bits == 32 && !r.wide && r.id < w.regs32.size() && w.written32[r.id]) {
-            std::memcpy(sh, w.regs32[r.id].data() + run_lo, size_t{run_cnt} * 4);
+            copy_run_rows<4>(sh, w.regs32[r.id].data() + run_lo, run_cnt);
             return;
           }
           if (size == 8 && op.ty.bits == 64 && r.wide && r.id < w.regs64.size() && w.written64[r.id]) {
-            std::memcpy(sh, w.regs64[r.id].data() + run_lo, size_t{run_cnt} * 8);
+            copy_run_rows<8>(sh, w.regs64[r.id].data() + run_lo, run_cnt);
             return;
           }
         }
@@ -15530,6 +15678,8 @@ class Interpreter {
   size_t step_idx_ = 0;
   // The step count at which the running warp's turn began (see exec_bra).
   uint64_t turn_start_ = 0;
+  const void* hyb_owner_ = nullptr;   // (turbo patch 0051: the kernel whose translated code hyb_ holds, ptxhyb::Engine::bind)
+  std::shared_ptr<void> hyb_;
   static constexpr uint64_t kLongTurn = uint64_t{1} << 16;
 
   // ---- the device heap: malloc() and free() called from a kernel ----
@@ -17585,7 +17735,11 @@ KernelResources kernel_resources(const EntryFn& fn, const DeviceProfile& profile
     usage.peak_live = fn.cached_peak_live;
     usage.local_bytes = fn.local_frame_size;
   } else {
-    usage = ptx::analyze_registers(fn);
+    {
+      hostgpu::r33pa::Timer r33_t(hostgpu::r33pa::kRegs);   // (round 33 part B, patch 0122)
+      hostgpu::r36nl::Span r36_s("regs", &fn.name);   // (round 36 part R6, patch 0181)
+      usage = ptx::analyze_registers(fn);
+    }
     fn.cached_regs_per_thread = usage.regs_per_thread;
     fn.cached_pred_regs = usage.pred_regs;
     fn.cached_peak_live = usage.peak_live;
@@ -17887,6 +18041,22 @@ uint64_t effective_max_steps(uint64_t configured, const char* e) {
 
 }  // namespace
 
+// Turbo (patch 0031, docs/ergo-ptxjit.md): the PTX kernels that run whole as host code.
+#include "vgpu/exec/ptx_host_kernels.inc"
+#include "vgpu/exec/ptx_host_kernels_prefill.inc"   // (turbo patch 0040, docs/ergo-ptxpre.md: llama.cpp's prefill kernels)
+#include "vgpu/exec/ptx_host_kernels_fp8.inc"       // (turbo patch 0046, docs/qwen4-fp8.md: the Triton FP8 grouped expert matmul)
+#include "vgpu/exec/ptx_host_kernels_fp8b.inc"      // (turbo patch 0047, docs/qwen4-fp8b.md: the Triton FP8 batched expert matmul)
+#include "vgpu/exec/ptx_host_kernels_flash.inc"     // (turbo patch 0049, docs/ergo-flash.md: llama.cpp's one-column flash attention)
+#include "vgpu/exec/ptx_host_kernels_oll.inc"       // (turbo patch 0057, docs/ollama-dec.md: more of Ollama's decode kernels)
+#include "vgpu/exec/ptx_host_kernels_oll40.inc"     // (turbo patch 0228, docs/cpuollama-r38.md: the K-quant kernels of Ollama)
+#include "vgpu/exec/ptx_hybrid.inc"                 // (turbo patch 0051, docs/ptx-hybrid.md: translated code for the long tail)
+
+// Round 18 (patch 0036, docs/card-rule.md): whether patch 0031 would run this kernel as host code (asked by the host-GPU mode's order switch,
+// VGPU_HOST_GPU_PTXK_ORDER). The name, CPU turbo on and the fingerprint: what try_launch asks before it looks at the launch itself.
+bool ptx_host_kernel_known(const ptx::EntryFn& fn) {
+  return fn.name.size() == sizeof ptxk::kMmvqName - 1 && vgpu::simd::turbo::cpu_turbo_enabled() && ptxk::mode() != 0 && ptxk::classify(fn) >= 0;
+}
+
 namespace {
 
 // ---- VGPU_PTX_EXACT: the blocks of a launch on several host threads, with the bits of running them in order ----
@@ -17960,6 +18130,17 @@ PtxExactCounts ptx_exact_counts() {
 }
 
 namespace {
+
+// Turbo (patch 0028, docs/ergo-ptx.md): how far apart the host threads' counters stand in the vector a launch keeps them in. Side by
+// side (1, simple mode: as it was) the last words of one thread's LaunchStats, which it reads at every instruction (the per-opcode
+// vector's pointers), share a cache line with the first words of the next thread's, which that thread writes at every instruction
+// (instructions, thread_instructions): on 16 host threads about a tenth of a PTX-only decode went to waiting for that line. Under
+// turbo each thread uses every stats_stride()-th entry, so at least two cache lines of entries nobody touches lie between two that
+// are in use. The unused entries stay zero and add nothing to the launch's totals: same counters.
+size_t stats_stride() {
+  static const size_t stride = vgpu::simd::turbo::cpu_turbo_enabled() ? 1 + (128 + sizeof(LaunchStats) - 1) / sizeof(LaunchStats) : 1;
+  return stride;
+}
 
 // One grid, without the child grids it launches: those are left in `dl`.
 LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
@@ -18046,6 +18227,25 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
     return std::min(worker_count(blocks, env.threads), cap);
   }();
 
+  // Turbo (patch 0031, docs/ergo-ptxjit.md): a kernel this build knows whole (ggml-cuda's mul_mat_vec_q over Q8_0 weights) is run as host
+  // code, with the bits the interpreter gives; anything but the ordinary case of such a launch falls through to the interpreter.
+  {
+    LaunchStats host_stats;
+    const bool plain = !eff.cooperative && !ordered && eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1;
+    if (ptxk::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats) ||
+        ptxkp::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, grid_id, dl, host_stats) ||   // (patch 0040)
+        ptxf8::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0046)
+        ptxf8b::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0047)
+        ptxfa::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0049)
+        ptxol::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats) ||   // (patch 0057)
+        ptxo40::try_launch(fn, eff, args, mem, profile, env, plain, nthreads, host_stats)) {   // (patch 0228)
+      hostgpu::r26_note_host_path();   // (patch 0060: the launch split's count)
+      return host_stats;
+    }
+  }
+  // Turbo (patch 0051, docs/ptx-hybrid.md): whether this launch's warps may run the kernel's translated code (until launch_grid returns).
+  const ptxhyb::Scope hyb_scope(fn, eff, env, mem, profile, !eff.cooperative && !ordered && eff.cluster[0] <= 1 && eff.cluster[1] <= 1 && eff.cluster[2] <= 1);
+
   // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls global
   // memory runs the blocks the device holds at once together, taking turns. Not under a non-default
   // scheduler (it is the order the person asked to explore), with clusters (their blocks already take
@@ -18083,14 +18283,15 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
       const LockstepShape shape = lockstep_shape(blocks, eff.resident_blocks ? eff.resident_blocks : blocks, threads, /*ranges=*/false,
                                                  /*small_grid_spreads=*/lockstep_loads_only(mode, kinds));
       lockstep_note(fn.name.c_str(), blocks, shape);
-      std::vector<LaunchStats> per_thread(shape.workers);
+      const size_t stats_step = stats_stride();
+      std::vector<LaunchStats> per_thread(shape.workers * stats_step);
       std::atomic<uint64_t> ticket{0}, beat{0};
       std::atomic<bool> failed{false};
       std::mutex err_mu;
       std::exception_ptr first_error;
       const auto resident = [&](unsigned t) {
         try {
-          Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t], t == 0 ? progress : ProgressFn{});
+          Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t * stats_step], t == 0 ? progress : ProgressFn{});
           if (env.race) {
             std::set<const ptx::EntryFn*> alloc_seen;
             if (allocates_while_running(fn, alloc_seen)) interp.no_global_races();
@@ -18243,7 +18444,8 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   // they share is device memory, whose chunk table is lock-free for exactly
   // this. Progress reporting stays on one worker so the callback is never
   // re-entered.
-  std::vector<LaunchStats> per_thread(width_threads);
+  const size_t stats_step = stats_stride();
+  std::vector<LaunchStats> per_thread(width_threads * stats_step);
   std::mutex err_mu;
   std::exception_ptr first_error;
   // Divided by clusters when the launch has them, since a cluster's blocks
@@ -18265,7 +18467,7 @@ LaunchStats launch_grid(const EntryFn& fn, const LaunchConfig& cfg,
   // parked between launches, where each launch used to create and join its own.
   run_parallel(width_threads, [&](unsigned t) {
     try {
-      Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t],
+      Interpreter interp(fn, eff, pb, mem, profile, symbols, per_thread[t * stats_step],
                          t == 0 ? progress : ProgressFn{});
       interp.set_concurrent(true);
       interp.set_worker(t);
@@ -18361,6 +18563,14 @@ LaunchStats launch(const EntryFn& fn, const LaunchConfig& in_cfg,
   DeviceLaunches dl;
   dl.mem = &mem;
   LaunchStats stats = launch_grid(fn, *c, args, mem, profile, symbols, progress, &dl);
+  ptxk::verify_pending(mem);   // (turbo patch 0031, VGPU_TURBO_PTX_KERNELS=check only: the host code's result against the interpreter's)
+  ptxkp::verify_pending(mem);   // (turbo patch 0040, the same for the prefill kernels)
+  ptxf8::verify_pending(mem);   // (turbo patch 0046: a checked launch of the FP8 expert kernel, the host's bytes against these)
+  ptxf8b::verify_pending(mem);   // (turbo patch 0047: the same for the batched FP8 expert kernel)
+  ptxfa::verify_pending(mem);   // (turbo patch 0049: the same for the flash attention kernels)
+  ptxol::verify_pending(mem);   // (turbo patch 0057: the same for its Ollama decode kernels)
+  ptxo40::verify_pending(mem);   // (turbo patch 0228: the same for the K-quant kernels)
+  ptxhyb::launch_done(fn, stats);   // (turbo patch 0051: VGPU_TURBO_PTXHYB_LOG / _TRACE)
   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
     ChildRunner runner{*c, mem, profile, progress, &stats};
     devrt::complete_children(dl, mem, runner);

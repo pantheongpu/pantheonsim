@@ -9,6 +9,7 @@
 #include <atomic>
 #include <thread>
 #include <mutex>
+#include <condition_variable>
 #include <algorithm>
 #include <utility>
 #include "vgpu/runtime/runtime.hpp"
@@ -25,11 +26,26 @@
 #include <cctype>
 
 #include "vgpu/ptx/parser.hpp"
+#include "vgpu/ptx/regalloc.hpp"   // (round 33 part B, patch 0122)
 #include "vgpu/sass/exec.hpp"
+#include "vgpu/host_gpu_rt.hpp"
+#include "vgpu/host_gpu_source.hpp"   // (patch 0193)
+#include "vgpu/host_gpu_r26_all.hpp"   // (turbo patch 0060)
+#include "vgpu/runtime/turbo_copy.hpp"
+#include "vgpu/runtime/turbo_route.hpp"
+#include "vgpu/runtime/turbo_cat.hpp"
+#include "vgpu/runtime/host_gpu_r28_fusion_cpu.hpp"
+#include "vgpu/simd/turbo.hpp"
 #include "vgpu/exec/launch_env.hpp"
 #include "vgpu/host_stats.hpp"
 #include "vgpu/memory_backing.hpp"
 #include "vgpu/exec/lockstep.hpp"
+#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
+#include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
+#include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
+#include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140)
+#include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161)
+#include <sys/stat.h>
 
 #include <map>
 #include <set>
@@ -238,17 +254,66 @@ void digest_launch(const MemoryManager& mem, const std::string& name, const std:
 }
 
 
+// VGPU_HOSTGPU_CAPTURE=<dir> (host-gpu spike, M2): for the first VGPU_HOSTGPU_CAPTURE_MAX launches of each kernel (default 2),
+// write what a replay on a real card needs into <dir>/<seq>.*: the launch (kernel name, grid, block, shared bytes, argument
+// bytes) in .meta, the whole device memory before the launch in .pre (records of base, size, bytes) and after it in .post. The
+// card replay tool (docs/perf-design/data/round13/m2_replay.cu) loads the program's own cubin, pushes .pre to the same
+// virtual addresses, runs the kernel and compares the result with .post. Throwaway instrumentation, never on by default.
+struct HostGpuCapture {
+  const char* dir = std::getenv("VGPU_HOSTGPU_CAPTURE");
+  uint64_t per_kernel = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_MAX"); return e ? std::strtoull(e, nullptr, 10) : 2ull; }();
+  uint64_t max_bytes = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_MAXBYTES"); return e ? std::strtoull(e, nullptr, 10) : (768ull << 20); }();
+  std::mutex mu;
+  std::map<std::string, uint64_t> seen;
+  uint64_t seq = 0;
+};
+HostGpuCapture& hostgpu_capture() { static HostGpuCapture c; return c; }
+
+bool dump_memory(const MemoryManager& mem, const char* path, uint64_t max_bytes) {
+  const auto ranges = mem.live_ranges();
+  uint64_t total = 0;
+  for (const auto& r : ranges) total += r.second;
+  if (total > max_bytes) return false;
+  FILE* f = std::fopen(path, "wb");
+  if (!f) return false;
+  std::vector<uint8_t> buf;
+  for (const auto& [base, size] : ranges) {
+    const uint64_t hdr[2] = {base, size};
+    std::fwrite(hdr, 8, 2, f);
+    for (uint64_t at = 0; at < size;) {
+      const uint64_t n = std::min<uint64_t>(size - at, uint64_t{1} << 24);
+      buf.resize(n);
+      mem.read(base + at, buf.data(), n);
+      std::fwrite(buf.data(), 1, n, f);
+      at += n;
+    }
+  }
+  std::fclose(f);
+  return true;
+}
+
 }  // namespace
 
 struct Device::LazyModule {
   std::string text;
   std::vector<Piece> pieces;
   std::string decls;                                    // header and declarations, in order
+  std::string slim;                                     // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT: decls without number lists; empty: not made)
   std::vector<std::string> func_order, entry_order;     // definitions, in the module's order
   std::unordered_map<std::string, size_t> func_piece, entry_piece;   // name -> index into pieces
   std::vector<std::string> global_func_refs;            // functions global initialisers name
   std::map<std::string, std::shared_ptr<ptx::Module>> parsed;   // kernel -> the module it was parsed in
   std::recursive_mutex mu;   // recursive: parsing a kernel parses the kernels it launches
+  // (round 33 part B, patch 0122, VGPU_HOST_GPU_PARSEAHEAD: kernels the workers parse ahead, by name; under ahead_mu, never under mu by a worker)
+  struct Ahead {
+    int state = 0;   // 0 queued, 1 a worker has it, 2 parsed (part null: the parse failed), 3 taken or left to the launching thread
+    std::shared_ptr<ptx::Module> part;
+    std::vector<std::string> children;   // (round 36 part R6, patch 0181: the kernels it names, looked for with the parse)
+  };
+  std::mutex ahead_mu;
+  std::condition_variable ahead_cv;
+  std::unordered_map<std::string, Ahead> ahead;
+  uint64_t digest = 0;   // (round 36 part R6, patch 0181: the fatbin the module came from, for VGPU_HOST_GPU_PARSEKEEP)
 };
 
 namespace {
@@ -268,9 +333,145 @@ void functions_named(const std::string& text, size_t b, size_t e,
   }
 }
 
+// (round 33 part B, patch 0122) A lazy module's kernel: the device functions it can reach (and those a global's initialiser names), and the text
+// lazy_function parses for it. Templates on the module's bookkeeping (Device::LazyModule), so that the workers make the same text.
+template <class Lazy, class PieceT>
+std::set<size_t> lazy_want(const Lazy& lz, const PieceT& entry) {
+  std::set<size_t> want;
+  std::vector<std::string> todo = lz.global_func_refs;
+  functions_named(lz.text, entry.begin, entry.end, lz.func_piece, &todo);
+  while (!todo.empty()) {
+    const std::string f = std::move(todo.back());
+    todo.pop_back();
+    const size_t at = lz.func_piece.at(f);
+    if (!want.insert(at).second) continue;
+    functions_named(lz.text, lz.pieces[at].begin, lz.pieces[at].end, lz.func_piece, &todo);
+  }
+  return want;
+}
+template <class Lazy, class PieceT>
+std::string lazy_source(const Lazy& lz, const std::set<size_t>& want, const PieceT& entry) {
+  std::string src = lz.slim.empty() ? lz.decls : lz.slim;
+  for (size_t at : want)   // in the module's order, as the whole module has them
+    src.append(lz.text, lz.pieces[at].begin, lz.pieces[at].end - lz.pieces[at].begin).push_back('\n');
+  src.append(lz.text, entry.begin, entry.end - entry.begin).push_back('\n');
+  return src;
+}
+// (round 36 part R6, patch 0181: from lazy_function) The module's kernels that `entry` or a function it reaches names.
+template <class Lazy, class PieceT>
+std::vector<std::string> lazy_children(const Lazy& lz, const std::set<size_t>& want, const PieceT& entry) {
+  std::vector<std::string> children;
+  functions_named(lz.text, entry.begin, entry.end, lz.entry_piece, &children);
+  for (size_t at : want) functions_named(lz.text, lz.pieces[at].begin, lz.pieces[at].end, lz.entry_piece, &children);
+  return children;
+}
+// A worker's job: kernel `name` of `lz` parsed and its register estimate made (what kernel_resources memoizes on the kernel: the same function of
+// the same kernel), kept in lz.ahead for lazy_function.
+template <class Lazy>
+void parse_ahead_job(const std::shared_ptr<Lazy>& lzp, const std::string& name) {
+  Lazy& lz = *lzp;
+  {
+    std::lock_guard<std::mutex> g(lz.ahead_mu);
+    auto it = lz.ahead.find(name);
+    if (it == lz.ahead.end() || it->second.state != 0) return;   // (the launching thread got there first)
+    it->second.state = 1;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::shared_ptr<ptx::Module> part;
+  std::vector<std::string> children;
+  try {
+    const auto& entry = lz.pieces[lz.entry_piece.at(name)];
+    const std::set<size_t> want = lazy_want(lz, entry);
+    children = lazy_children(lz, want, entry);
+    part = std::make_shared<ptx::Module>(ptx::parse(lazy_source(lz, want, entry)));
+    if (part->entries.size() == 1) {
+      const ptx::EntryFn& fn = part->entries.front();
+      const ptx::RegisterUsage usage = ptx::analyze_registers(fn);
+      fn.cached_regs_per_thread = usage.regs_per_thread;
+      fn.cached_pred_regs = usage.pred_regs;
+      fn.cached_peak_live = usage.peak_live;
+      fn.regs_analyzed = true;
+    }
+  } catch (...) {
+    part.reset();   // (the launching thread parses it and meets the error itself)
+  }
+  hostgpu::r33pa::Pool::get().note(part != nullptr, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  {
+    std::lock_guard<std::mutex> g(lz.ahead_mu);
+    typename Lazy::Ahead& a = lz.ahead[name];
+    a.part = std::move(part);
+    a.children = std::move(children);
+    a.state = 2;
+  }
+  lz.ahead_cv.notify_all();
+}
+
+// (round 36 part R6, patch 0181, docs/newlen-r36.md) Kernel `name` of `lz` offered to the workers (rank < 0: with their other work, in order; else after it,
+// the lowest rank first). Nothing when it was offered or parsed before.
+template <class Lazy>
+bool offer_parse(const std::shared_ptr<Lazy>& lzp, const std::string& name, int rank) {
+  Lazy& lz = *lzp;
+  const auto ep = lz.entry_piece.find(name);
+  if (ep == lz.entry_piece.end()) return false;
+  {
+    std::lock_guard<std::mutex> g(lz.ahead_mu);
+    if (!lz.ahead.emplace(name, typename Lazy::Ahead()).second) return false;
+  }
+  const uint64_t bytes = lz.pieces[ep->second].end - lz.pieces[ep->second].begin;
+  hostgpu::r33pa::Pool& pool = hostgpu::r33pa::Pool::get();
+  const auto job = [lzp, name] { parse_ahead_job(lzp, name); };
+  if (rank < 0 ? pool.submit(bytes, job) : pool.submit_later(bytes, rank, job)) return true;
+  std::lock_guard<std::mutex> g(lz.ahead_mu);
+  lz.ahead.erase(name);
+  return false;
+}
+bool parse_ahead_ok() {   // (the launching thread takes the workers' results only with 0122's switch, and a forked copy of the process has no workers)
+  return hostgpu::r33pa::switch_on() && (hostgpu::r33pa::test_turbo() || hostgpu::turbo_selected()) && ::getpid() == hostgpu::r33pa::Pool::get().pid();
+}
+// VGPU_HOST_GPU_PARSENEXT: `name` was used for the first time, so its siblings may be next.
+template <class Lazy>
+void offer_siblings(const std::shared_ptr<Lazy>& lzp, const std::string& name) {
+  if (!hostgpu::r36nl::next_on() || !parse_ahead_ok()) return;
+  int rank = 0;
+  for (const std::string& o : hostgpu::r36nl::siblings(name, lzp->entry_order))
+    if (offer_parse(lzp, o, rank++)) ++hostgpu::r36nl::ahead_stats().siblings;
+}
+// VGPU_HOST_GPU_PARSEKEEP: the kernels the program used of this module the last time.
+template <class Lazy>
+void offer_kept(const std::shared_ptr<Lazy>& lzp, uint64_t digest) {
+  if (!hostgpu::r36nl::keep_on() || !parse_ahead_ok()) return;
+  for (const std::string& o : hostgpu::r36nl::keep().names(digest))
+    if (offer_parse(lzp, o, -1)) ++hostgpu::r36nl::ahead_stats().kept;
+}
+
 }  // namespace
 
+struct Device::PreparedModule {   // (round 36 part R6, patch 0181)
+  std::shared_ptr<ptx::Module> mod;
+  std::shared_ptr<LazyModule> lazy;
+  memo::Hash128 code;
+};
+
 uint64_t Device::load_module(const std::string& ptx_src) {
+  hostgpu::r33pa::Timer r33_t(hostgpu::r33pa::kLoad);   // (round 33 part B, patch 0122)
+  r33_t.bytes = ptx_src.size();
+  hostgpu::r36nl::Span r36_s("load_module");   // (round 36 part R6, patch 0181)
+  const hostgpu::r33pa::Meeting r36_m(hostgpu::r36nl::next_on());
+  return load_prepared(prepare_module(ptx_src));
+}
+uint64_t Device::load_prepared(std::shared_ptr<PreparedModule> p) { return install_module(std::move(p->mod), std::move(p->lazy), &p->code); }
+void Device::note_module_digest(uint64_t module_id, uint64_t digest) {
+  const LoadedModule* lm = find_module(module_id);
+  if (!lm || !lm->lazy || !digest) return;
+  {
+    std::lock_guard<std::recursive_mutex> lock(lm->lazy->mu);
+    if (lm->lazy->digest) return;
+    lm->lazy->digest = digest;
+  }
+  offer_kept(lm->lazy, digest);
+}
+
+std::shared_ptr<Device::PreparedModule> Device::prepare_module(const std::string& ptx_src, uint64_t digest) const {   // (round 36 part R6, patch 0181: load_module's body)
   try {
     std::shared_ptr<LazyModule> lazy;
     std::vector<Piece> pieces;
@@ -293,6 +494,7 @@ uint64_t Device::load_module(const std::string& ptx_src) {
           lazy->entry_order.push_back(pc.name);
         } else {
           lazy->decls.append(ptx_src, pc.begin, pc.end - pc.begin).push_back('\n');
+          if (hostgpu::r36pf::front_on()) hostgpu::r36pf::slim_declaration(ptx_src, pc.begin, pc.end, &lazy->slim), lazy->slim.push_back('\n');   // (round 36 part K5, patch 0175)
         }
       }
     }
@@ -334,7 +536,32 @@ uint64_t Device::load_module(const std::string& ptx_src) {
                                       : std::to_string(want / 10) + ".x",
                         ", and this device is ", profile_.cc_major, ".", profile_.cc_minor);
     const memo::Hash128 code = memo::hash_bytes(ptx_src.data(), ptx_src.size());
-    return install_module(std::move(mod), std::move(lazy), &code);
+    // (round 33 part B, patch 0122) VGPU_HOST_GPU_PARSEAHEAD, turbo mode: every kernel of a lazily parsed module is offered to the workers, in the
+    // module's order, while the budget lasts.
+    if (lazy && hostgpu::r33pa::pool_on() && (hostgpu::r33pa::test_turbo() || hostgpu::turbo_selected())) {
+      hostgpu::r33pa::Pool& pool = hostgpu::r33pa::Pool::get();
+      std::shared_ptr<LazyModule> lzp = lazy;
+      for (const std::string& name : lazy->entry_order) {
+        const Piece& pc = lazy->pieces[lazy->entry_piece.at(name)];
+        {
+          std::lock_guard<std::mutex> g(lazy->ahead_mu);
+          if (!lazy->ahead.emplace(name, LazyModule::Ahead()).second) continue;   // (a name twice: the first piece is the one lazy_function parses)
+        }
+        if (!pool.submit(lazy->decls.size() + (pc.end - pc.begin), [lzp, name] { parse_ahead_job(lzp, name); })) {
+          std::lock_guard<std::mutex> g(lazy->ahead_mu);
+          lazy->ahead.erase(name);
+          break;   // (past the budget)
+        }
+      }
+    }
+    if (hostgpu::r33pa::stats_on()) {   // (round 33 part B, patch 0122)
+      if (lazy) ++hostgpu::r33pa::stats().lazy_modules, hostgpu::r33pa::stats().lazy_entries += lazy->entry_order.size();
+      else ++hostgpu::r33pa::stats().whole_modules;
+    }
+    auto out = std::make_shared<PreparedModule>();   // (round 36 part R6, patch 0181)
+    out->mod = std::move(mod), out->lazy = std::move(lazy), out->code = code;
+    if (out->lazy && digest) out->lazy->digest = digest, offer_kept(out->lazy, digest);
+    return out;
   } catch (const Error& e) {
     if (e.code() == Err::UnsupportedPtx)
       throw Error::make(e.code(), e.message(), "\n  GPU profile: ", profile_.id);
@@ -560,6 +787,108 @@ uint64_t Device::module_const_bytes(uint64_t module_id, const std::string& kerne
   return 0;
 }
 
+bool Device::card_gemm(bool ta, bool tb, bool bf16, int m, int n, int k, uint64_t a, int64_t lda, uint64_t b, int64_t ldb, uint64_t c, int64_t ldc, float alpha, float beta) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return false;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (!hg || !hg->turbo()) return false;
+  hostgpu::GemmCall g;
+  g.ta = ta; g.tb = tb; g.bf16 = bf16;
+  g.m = m; g.n = n; g.k = k;
+  g.lda = lda; g.ldb = ldb; g.ldc = ldc;
+  g.alpha = alpha; g.beta = beta;
+  g.a = a; g.b = b; g.c = c;
+  return hg->card_gemm(mem_, g);
+}
+
+void Device::note_host(int path, int64_t rows, double work, double seconds) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (hg && hg->turbo()) hg->note_host(path, rows, work, seconds);
+}
+
+void Device::card_settle() {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  struct Flush {   // (patch 0184: nothing waits there without the switch; patch 0204: after the wait, whose lock has the launch lane's launches counted)
+    telemetry::Publisher* t;
+    uint32_t d;
+    ~Flush() { if (t) t->flush_kernels(d); }
+  } flush{telemetry_, static_cast<uint32_t>(physical_)};
+  if (hg && hg->turbo()) hg->settle_queue();
+}
+
+int64_t Device::card_stamp(int64_t ticket, bool* spinning) {   // (round 37 part G, patch 0201)
+  *spinning = false;
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return 0;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->turbo() ? hg->card_stamp(ticket, spinning) : 0;
+}
+void Device::card_unstamp(int64_t ticket) {
+  if (hostgpu::Runtime* const hg = ticket ? hostgpu::Runtime::for_device(profile_, ordinal_, physical_) : nullptr) hg->card_unstamp(ticket);
+}
+bool Device::card_elapsed(int64_t a, int64_t b, float* ms) {
+  hostgpu::Runtime* const hg = a && b ? hostgpu::Runtime::for_device(profile_, ordinal_, physical_) : nullptr;
+  return hg && hg->card_elapsed(a, b, ms);
+}
+
+void Device::card_module_unloaded(uint64_t module_id) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+  const LoadedModule* const lm = find_module(module_id);
+  if (!lm || (!lm->card && !lm->sass)) return;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (hg) hg->module_unloaded(lm->card ? lm->card->uid.key() : nullptr, lm->sass ? lm->sass->uid.key() : nullptr);
+}
+
+bool Device::card_op(const hostgpu::CardOp& op) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return false;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->turbo() && hg->card_op(mem_, op);
+}
+
+int Device::lib_call(const hostgpu::LibCall& c) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return -2;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->turbo() ? hg->lib_call(mem_, c) : -2;   // (-2: never for this device, the shim stops asking)
+}
+
+void Device::lib_done(int code, int path, int64_t rows, double work, double seconds) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (hg && hg->turbo()) hg->lib_done(mem_, code, path, rows, work, seconds);
+}
+
+int Device::lib2_call(const hostgpu::Lib2Call& c) {   // (round 28 part Q)
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return -2;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->turbo() ? hg->lib2_call(mem_, c) : -2;
+}
+
+int Device::lib2_engines(hostgpu::r36cp::Query* q, int64_t plan) {   // (round 36 part N6, patch 0178)
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return q ? 0 : -1;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->turbo() ? hg->lib2_engines(mem_, q, plan) : q ? 0 : -1;
+}
+
+void Device::lib2_done(int code, int family, int64_t rows, double work, double seconds) {
+  if (profile_.vendor != "nvidia" || !std::getenv("VGPU_HOST_GPU")) return;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (hg && hg->turbo()) hg->lib2_done(mem_, code, family, rows, work, seconds);
+}
+
+void Device::set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source) {
+  LoadedModule* found = find_module(module_id);
+  if (!found) return;
+  LoadedModule& lm = *found;
+  lm.card = source;
+  if (lm.mod)
+    for (ptx::EntryFn& e : lm.mod->entries) e.card = source;
+  if (lm.lazy) {   // (the kernels parsed so far; the others take it when they are parsed, in lazy_function)
+    std::lock_guard<std::recursive_mutex> lock(lm.lazy->mu);
+    for (auto& [name, part] : lm.lazy->parsed)
+      for (ptx::EntryFn& e : part->entries) e.card = source;
+  }
+}
+
 const ptx::EntryFn* Device::get_function(uint64_t module_id, const std::string& name) const {
   if (LoadedModule* found = find_module(module_id)) {
     LoadedModule& lm = *found;
@@ -592,30 +921,50 @@ const ptx::EntryFn* Device::lazy_function(LoadedModule& lm, const std::string& n
     for (const auto& e : lz.entry_order) names += "\n  " + e;
     throw Error::make(Err::NotFound, "no kernel named '", name, "' in module. Kernels present:", names);
   }
+  hostgpu::r36nl::Span r36_s("lazy_function", &name);   // (round 36 part R6, patch 0181)
+  const hostgpu::r33pa::Meeting r36_m(hostgpu::r36nl::next_on());
+  hostgpu::r33pa::Timer r33_t(hostgpu::r33pa::kParse);   // (round 33 part B, patch 0122: the children parsed below are inside this one)
   // The functions reachable from the kernel, and any a global's initialiser
   // names (a table of function pointers).
-  std::set<size_t> want;
-  std::vector<std::string> todo = lz.global_func_refs;
   const Piece& entry = lz.pieces[ep->second];
-  functions_named(lz.text, entry.begin, entry.end, lz.func_piece, &todo);
-  while (!todo.empty()) {
-    const std::string f = std::move(todo.back());
-    todo.pop_back();
-    const size_t at = lz.func_piece.at(f);
-    if (!want.insert(at).second) continue;
-    functions_named(lz.text, lz.pieces[at].begin, lz.pieces[at].end, lz.func_piece, &todo);
-  }
-  std::string src = lz.decls;
-  for (size_t at : want)   // in the module's order, as the whole module has them
-    src.append(lz.text, lz.pieces[at].begin, lz.pieces[at].end - lz.pieces[at].begin).push_back('\n');
-  src.append(lz.text, entry.begin, entry.end - entry.begin).push_back('\n');
+  std::set<size_t> want;
+  std::vector<std::string> children;
   std::shared_ptr<ptx::Module> part;
+  // (round 33 part B, patch 0122) VGPU_HOST_GPU_PARSEAHEAD: a worker's parse of the same text, when there is one; the launching thread waits for a
+  // worker that has the kernel in hand and parses it itself when it is still queued (or in a forked copy of the process, which has no workers).
+  if (hostgpu::r33pa::switch_on() && ::getpid() == hostgpu::r33pa::Pool::get().pid()) {
+    std::unique_lock<std::mutex> g(lz.ahead_mu);
+    if (const auto a = lz.ahead.find(name); a != lz.ahead.end()) {
+      if (a->second.state == 1) {
+        const uint64_t w0 = hostgpu::r33pa::now_ns();
+        lz.ahead_cv.wait(g, [&] { return a->second.state != 1; });
+        ++hostgpu::r33pa::stats().waited;
+        hostgpu::r33pa::stats().wait_ns += hostgpu::r33pa::now_ns() - w0;
+      }
+      if (a->second.state == 2 && a->second.part) {
+        part = std::move(a->second.part);
+        children = std::move(a->second.children);
+        ++hostgpu::r33pa::stats().taken;
+      } else {
+        ++hostgpu::r33pa::stats().self;
+      }
+      a->second.part.reset();
+      a->second.state = 3;
+    }
+  }
+  if (!part) {
+  want = lazy_want(lz, entry);
+  children = lazy_children(lz, want, entry);
+  const std::string src = lazy_source(lz, want, entry);
+  r33_t.bytes = src.size();
   try {
+    hostgpu::r36nl::Span r36_p("parse", &name);   // (round 36 part R6, patch 0181)
     part = std::make_shared<ptx::Module>(ptx::parse(src));
   } catch (const Error& e) {
     if (e.code() == Err::UnsupportedPtx)
       throw Error::make(e.code(), e.message(), "\n  GPU profile: ", profile_.id);
     throw;
+  }
   }
   if (part->entries.size() != 1) throw Error::make(Err::Internal, "kernel '", name, "' parsed to ", part->entries.size(), " entries");
   // Function pointers are indexes into the whole module's functions (see
@@ -628,17 +977,17 @@ const ptx::EntryFn* Device::lazy_function(LoadedModule& lm, const std::string& n
   for (size_t i = 0; i < lz.func_order.size(); ++i)
     if (auto it = by_name.find(lz.func_order[i]); it != by_name.end()) fn.module_funcs[i] = it->second;
   fn.module_entry_names = lz.entry_order;
+  fn.card = lm.card;
   for (auto& [va, k] : lm.kernels)
     if (!k && va == lm.symbols.at(name)) k = &fn;
   forget_kernel_table();
   lz.parsed.emplace(name, part);
   // The kernels this one launches from the device (dynamic parallelism) have
   // to be in the launch's kernel table, so they are parsed now too.
-  std::vector<std::string> children;
-  functions_named(lz.text, entry.begin, entry.end, lz.entry_piece, &children);
-  for (size_t at : want) functions_named(lz.text, lz.pieces[at].begin, lz.pieces[at].end, lz.entry_piece, &children);
   for (const std::string& child : children)
     if (!lz.parsed.count(child)) lazy_function(lm, child);
+  if (lz.digest && hostgpu::r36nl::keep_on() && hostgpu::turbo_selected()) hostgpu::r36nl::keep().used(lz.digest, name);   // (round 36 part R6, patch 0181)
+  offer_siblings(lm.lazy, name);
   return &fn;
 }
 
@@ -654,6 +1003,7 @@ void Device::rebind_global(uint64_t module_id, const std::string& name, uint64_t
     if (it == lm.symbols.end() || !lm.mod)
       throw Error::make(Err::NotFound, "module ", module_id, " has no global '", name, "'");
     it->second = addr;
+    if (hostgpu::r36lp::on()) unload_epoch_.fetch_add(1, std::memory_order_release);   // (patch 0184: a launch site keeps what it found of the module's table)
     if (memo_) memo_->on_poison("rebind_global");   // the module's variable now lives somewhere the history does not describe
     {
       std::lock_guard<std::mutex> g(memo_modules_mu_);
@@ -1136,7 +1486,21 @@ Device::Device(DeviceProfile profile, int ordinal, telemetry::Publisher* telemet
   install_fault_hook();
   if (const char* fh = std::getenv("VGPU_MEMO_FINAL_HASH"); fh && *fh) memo::final_hash_register(&mem_);
   // VGPU_MEMO=1: launch-level result caching (vgpu/runtime/memo.hpp). Not with a real GPU in the loop.
-  if (const memo::Config mc = memo::Config::from_env(); mc.enabled) enable_memo(mc);
+  if (const memo::Config mc = memo::Config::from_env(); mc.enabled && !std::getenv("VGPU_HOST_GPU") && !std::getenv("VGPU_HOSTGPU_CAPTURE")) enable_memo(mc);
+  if (profile_.vendor == "nvidia" && std::getenv("VGPU_HOST_GPU")) hostgpu::Runtime::prestart(profile_, ordinal_, physical_);   // (turbo with FIT=1: the card's driver starts while the program sets up)
+  // Round 36 part L (patch 0161, docs/router-r36.md), VGPU_HOST_GPU_HOSTMEMO: a run the router planned on the CPU side alone caches its launches as a
+  // run without a card does, until something starts the driver (launch below).
+  if (profile_.vendor == "nvidia" && std::getenv("VGPU_HOST_GPU") && !std::getenv("VGPU_HOSTGPU_CAPTURE") && hostgpu::r36rt::hostmemo_on([](const char* n) -> const char* { return std::getenv(n); })) {
+    hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+    if (hg && hg->r36_host_only()) {
+      memo::Config mc = memo::Config::from_env();
+      mc.enabled = true;
+      mc.dir = hostgpu::r36rt::memo_dir(std::getenv("VGPU_MEMO_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME"));
+      if (const size_t cut = mc.dir.rfind('/'); cut != std::string::npos && cut > 0) ::mkdir(mc.dir.substr(0, cut).c_str(), 0777);   // (the cache makes the last part)
+      enable_memo(mc);
+      r36_hostmemo_ = memo_ != nullptr;
+    }
+  }
 }
 
 Device::~Device() {
@@ -1202,10 +1566,141 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
     fault_->maybe_hang(fn.name, telemetry_, static_cast<uint32_t>(physical_));
   }
   try {
+    HostGpuCapture& cap = hostgpu_capture();
+    uint64_t cap_seq = ~0ull;
+    if (cap.dir && *cap.dir) {
+      std::lock_guard<std::mutex> g(cap.mu);
+      if (cap.seen[fn.name]++ < cap.per_kernel) {
+        cap_seq = cap.seq++;
+        char p[600];
+        std::snprintf(p, sizeof p, "%s/%06llu.pre", cap.dir, static_cast<unsigned long long>(cap_seq));
+        if (!dump_memory(mem_, p, cap.max_bytes)) cap_seq = ~0ull;
+        else {
+          std::snprintf(p, sizeof p, "%s/%06llu.meta", cap.dir, static_cast<unsigned long long>(cap_seq));
+          if (FILE* m = std::fopen(p, "w")) {
+            std::fprintf(m, "kernel %s\ngrid %u %u %u\nblock %u %u %u\nshared %u\nnargs %zu\n", fn.name.c_str(), cfg.grid[0], cfg.grid[1],
+                         cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, args.size());
+            for (const auto& a : args) {
+              std::fprintf(m, "arg %zu ", a.size());
+              for (uint8_t b : a) std::fprintf(m, "%02x", b);
+              std::fprintf(m, "\n");
+            }
+            std::fclose(m);
+          }
+        }
+      }
+    }
+    const auto cap_t0 = std::chrono::steady_clock::now();
+    // VGPU_HOST_GPU=exact: the launch may run on the machine's real GPU (vgpu/host_gpu_rt.hpp); null when the mode is off.
+    hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+    // Turbo mode's fit check knows the CARD's limits, not the simulated profile's: a launch the simulated profile refuses (more shared memory, threads, registers or grid than
+    // it allows, a cluster it lacks) is refused as the plain simulator refuses it, with the same error, before the card is asked. (Exact mode's card is the profile.)
+    // (a grid or block with a zero dimension is the mode's own to refuse, with its own log line, and the simulator then gives its error)
+    if (hg && hg->turbo() && !hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data()) && !hg->keeps_at_once(fn, cfg, args)) check_launch(fn, cfg);   // (round 23)
+    // Round 28 part T (patch 0076, docs/fusion-r28.md), turbo mode with VGPU_HOST_GPU_FUSION=1: a ggml-cuda fused kernel launched with its output on its
+    // input runs on a private copy of that input (vgpu/runtime/host_gpu_r28_fusion_cpu.hpp). Here for a verify run (the copy before either side runs);
+    // below for a launch the card left to the CPU side (the card makes its own copy for a launch it runs). Not while launches are captured.
+    const bool r28f_turbo = (hg ? hg->turbo() : simd::turbo::cpu_turbo_enabled()) && !(cap.dir && *cap.dir);
+    const auto r28f_again = [&](const std::vector<std::vector<uint8_t>>& with_copy) { launch(fn, in_cfg, with_copy, syms); };
+    if (r28fusion::cpu_take(fn.name, cfg.grid.data(), args, mem_, r28f_turbo, true, r28f_again)) return;
+    hostgpu::r34lc::stamp(hostgpu::r34lc::kDevice);
+    if (hg && !r28fusion::skip_card() && hg->try_launch(fn, cfg, args, mem_, syms)) {
+      if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+      return;
+    }
+    // Host-GPU mode: the first blocks of a launch nothing is known of are timed in a forked copy of the process, and what they say may send the
+    // launch to the card (vgpu/host_gpu.hpp "The first blocks of a launch, timed"). Nothing of the sample exists in this process afterwards.
+    if (hostgpu::Runtime::SamplePlan plan; hg && !r28fusion::skip_card() && hg->sample_plan(fn, &plan)) {
+      hostgpu::Runtime::SampleRun run;
+      run.driver_started_at_fork = hg->driver_start_begun();
+      run.part.block_limit_s = plan.block_limit_s;   // (bounded blocks, Round sp75: the copy's LaunchPart takes these three from here)
+      run.part.block_cap_s = plan.block_cap_s;
+      run.part.need_s = plan.need_s;
+      run.answered = sample_in_copy(fn, cfg, args, syms, plan.limit, plan.stride, plan.budget_s, plan.timeout_s, plan.probe, &run.part, &run.wall_s, &run.fork_s,
+                                    run.driver_started_at_fork ? hg : nullptr);
+      if (hg->sample_decide(fn, cfg, args, mem_, run)) {
+        if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+        digest_launch(mem_, fn.name, args);
+        return;
+      }
+    }
+    if (r28fusion::cpu_take(fn.name, cfg.grid.data(), args, mem_, r28f_turbo, false, r28f_again)) return;   // (patch 0076: the CPU side has the launch)
+    // (patch 0060: an empty grid touches no memory; with VGPU_HOST_GPU_ALL the host paths below go first, through the gate, host_gpu_rt.hpp host_paths_gated)
+    const bool hg_gated = hg && hg->host_paths_gated(), hg_empty = hostgpu::launch_shape_empty(cfg.grid.data(), cfg.block.data());
+    if (hg && !hg_gated && !hg_empty) hg->before_simulated(mem_);
+    // CPU turbo, patch 0033 (docs/ergo-ri.md): a launch of one of PyTorch's pure copy kernels is a host memory operation, with the bytes the
+    // kernel would leave (vgpu/runtime/turbo_copy.hpp). The launch checks come first, so a launch the simulator refuses is refused the same.
+    // Not while launches are captured. Round 18 (patch 0036, docs/card-rule.md section 2): also with a card in turbo mode, for a launch the card did not
+    // take: the copy is then the simulator's side of the launch, reported to the host-GPU runtime as a simulated launch is (note_simulated: what was
+    // written is the simulator's from here on). Until round 18 a visible card turned this off, and PyTorch's copy kernels ran in the simulator: 15 % of
+    // mini-Ergo's decode on the RTX PRO 6000. Exact mode keeps it off.
+    turbo_copy::Plan copy_plan;
+    turbo_copy::Outcome copy = turbo_copy::Outcome::No;
+    static const bool copy_with_card = [] {
+      const char* v = std::getenv("VGPU_HOST_GPU_TURBO_COPY");
+      return !(v && v[0] == '0' && !v[1]);
+    }();
+    if ((!hg || (hg->turbo() && copy_with_card)) && !(cap.dir && *cap.dir) && simd::turbo::cpu_turbo_enabled()) {
+      copy = turbo_copy::consider(fn.name, fn.sass ? fn.sass->uid.key() : fn.uid.key(), cfg.grid.data(), cfg.block.data(), args,
+                                  &copy_plan);
+      if (copy == turbo_copy::Outcome::Host) {
+        check_launch(fn, cfg);
+        const auto copy_t0 = std::chrono::steady_clock::now();
+        if (turbo_copy::run(fn.name, copy_plan, mem_)) {
+          hostgpu::r26_note_host_path();   // (patch 0060)
+          if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - copy_t0).count(), &mem_, &args);
+          if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+          digest_launch(mem_, fn.name, args);
+          return;
+        }
+      }
+    }
+    // CPU turbo, patch 0041 (docs/ergo-moe-route.md): the routing kernels of a PyTorch MoE expert loop (nonzero's cub kernels and
+    // write_indices, index_add_'s scatter add) as host operations with the simulator's bytes (vgpu/runtime/turbo_route.hpp). As 0033.
+    turbo_route::Result route_plan;
+    turbo_route::Outcome route = turbo_route::Outcome::No;
+    // (round 23, patch 0050, docs/card-rows.md: also with a card in turbo mode, as 0033's copies since round 18; VGPU_HOST_GPU_TURBO_ROUTE=0 turns that off)
+    static const bool route_with_card = [] { const char* v = std::getenv("VGPU_HOST_GPU_TURBO_ROUTE"); return !(v && v[0] == '0' && !v[1]); }();
+    if (copy == turbo_copy::Outcome::No && (!hg || (hg->turbo() && route_with_card)) && !(cap.dir && *cap.dir) && simd::turbo::cpu_turbo_enabled()) {
+      route = turbo_route::consider(fn.name, fn.sass ? fn.sass->uid.key() : fn.uid.key(), cfg.grid.data(), cfg.block.data(),
+                                    args, mem_, &route_plan);
+      if (route == turbo_route::Outcome::Host) {
+        check_launch(fn, cfg);
+        const auto route_t0 = std::chrono::steady_clock::now();
+        turbo_route::apply(fn.name, route_plan, mem_);
+        hostgpu::r26_note_host_path();   // (patch 0060)
+        if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count(), &mem_, &args);
+        if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+        digest_launch(mem_, fn.name, args);
+        return;
+      }
+    }
+    // CPU turbo, patch 0053 (docs/qwen4-cat.md): torch.cat's other three kernels (CatArrayBatchedCopy, _contig, _alignedK_contig; 0033
+    // has the vectorized one) as host memory operations with the simulator's bytes (vgpu/runtime/turbo_cat.hpp). As 0033.
+    turbo_cat::Plan cat_plan;
+    turbo_cat::Outcome cat = turbo_cat::Outcome::No;
+    if (copy == turbo_copy::Outcome::No && route == turbo_route::Outcome::No && !hg && !(cap.dir && *cap.dir) && simd::turbo::cpu_turbo_enabled()) {
+      cat = turbo_cat::consider(fn.name, fn.sass ? fn.sass->uid.key() : fn.uid.key(), cfg.grid.data(), cfg.block.data(), args,
+                                &cat_plan);
+      if (cat == turbo_cat::Outcome::Host) {
+        check_launch(fn, cfg);
+        if (turbo_cat::run(fn.name, cat_plan, mem_)) {
+          hostgpu::r26_note_host_path();   // (patch 0060)
+          if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+          digest_launch(mem_, fn.name, args);
+          return;
+        }
+      }
+    }
+    if (hg_gated && !hg_empty) hg->before_simulated(mem_);   // (patch 0060: the interpreter reads without the gate)
     // Launch-level result caching (vgpu/runtime/memo.hpp): a stored result is applied instead of running the kernel.
     memo::Ticket mt;
     exec::LaunchStats mstats;
-    if (memo_) {
+    if (r36_hostmemo_ && !(hg && hg->r36_host_only())) {   // (round 36 part L: the driver was started; the card's writes are not in the cache's history)
+      r36_hostmemo_ = false;
+      memo_->on_poison("card-started");
+    }
+    if (memo_ && (!hg || r36_hostmemo_) && !(cap.dir && *cap.dir)) {
       memo::KernelRef kr;
       const exec::LaunchEnv* env = cfg.env;
       exec::LaunchEnv own_env;
@@ -1238,14 +1733,19 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
       kr.args = &args;
       kr.env = env;
       kr.device_count = device_count_;
-      if (memo_->begin(kr, mt, &mstats)) {
+      const bool r36_replayed = memo_->begin(kr, mt, &mstats);
+      if (r36_hostmemo_) {   // (round 36 part L)
+        ++hostgpu::r36rt::memo_counts().asked;
+        hostgpu::r36rt::memo_counts().replayed += r36_replayed;
+      }
+      if (r36_replayed) {
         report_counters(ordinal_, fn.name, cfg, mstats);
         if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
         digest_launch(mem_, fn.name, args);
         return;
       }
     }
-    const auto sim_t0 = std::chrono::steady_clock::now();
+    const auto sim_t0 = std::chrono::steady_clock::now();   // after the card path: a verify run does both, and the simulator's time is this alone
     if (mt.active) {
       exec::LaunchStats rstats;
       try {
@@ -1260,8 +1760,24 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
     } else {
       run_kernel(fn, cfg, args, syms);
     }
+    if (hg) hg->note_simulated(fn, cfg, std::chrono::duration<double>(std::chrono::steady_clock::now() - sim_t0).count(), &mem_, &args);
+    if (copy == turbo_copy::Outcome::Verify) turbo_copy::check(fn.name, copy_plan, mem_);
+    if (route == turbo_route::Outcome::Verify) turbo_route::check(fn.name, route_plan, mem_);
+    if (cat == turbo_cat::Outcome::Verify) turbo_cat::check(fn.name, cat_plan, mem_);
+    if (cap_seq != ~0ull) {
+      char p[600];
+      const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - cap_t0).count();
+      std::snprintf(p, sizeof p, "%s/%06llu.time", cap.dir, static_cast<unsigned long long>(cap_seq));
+      if (FILE* t = std::fopen(p, "w")) { std::fprintf(t, "%.9f\n", secs); std::fclose(t); }
+      std::snprintf(p, sizeof p, "%s/%06llu.post", cap.dir, static_cast<unsigned long long>(cap_seq));
+      dump_memory(mem_, p, cap.max_bytes);
+      // VGPU_HOSTGPU_CAPTURE_STOP=<n>: the capture is the point; end the program once n launches are on disk.
+      static const uint64_t stop = [] { const char* e = std::getenv("VGPU_HOSTGPU_CAPTURE_STOP"); return e ? std::strtoull(e, nullptr, 10) : 0ull; }();
+      if (stop && cap_seq + 1 >= stop) std::_Exit(0);
+    }
     digest_launch(mem_, fn.name, args);
   } catch (const Error& e) {
+    hostgpu::note_launch_error(e);   // (round 37 part I, patch 0211)
     if (fault_) {
       try {
         fault_->report_kernel_fault(e);
@@ -1273,11 +1789,227 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
   }
 }
 
+// Runs the launch's first blocks in a forked copy of the process and returns what the copy measured. The copy has this thread alone (fork), runs the
+// blocks on it, writes the part's times to a pipe and ends with _exit: no handler, destructor or buffered output of the program runs in it, and what
+// it wrote to memory was its own (copy-on-write). A copy that does not answer within `timeout_s` (a lock another thread held when the process was
+// forked, a first block that is longer than that) is ended, and the caller has no estimate.
+namespace {
+std::mutex g_copies_mu;
+std::vector<pid_t> g_copies;   // sampled copies that answered and had not ended when last asked
+
+// Reaps the sampled copies that have ended; with `wait`, waits for the others too (they have answered and are on their way out). Returns how
+// many were still running when it was called.
+size_t reap_sample_copies(bool wait) {
+  std::lock_guard<std::mutex> g(g_copies_mu);
+  size_t running = 0;
+  for (size_t i = 0; i < g_copies.size();) {
+    pid_t r = waitpid(g_copies[i], nullptr, WNOHANG);
+    if (r == 0) {
+      ++running;
+      if (wait) {
+        while ((r = waitpid(g_copies[i], nullptr, 0)) < 0 && errno == EINTR) {}
+      }
+    }
+    if (r != 0) g_copies.erase(g_copies.begin() + static_cast<std::ptrdiff_t>(i));
+    else ++i;
+  }
+  return running;
+}
+}  // namespace
+
+bool Device::sample_in_copy(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                            const exec::SymbolTable* syms, uint64_t limit, uint64_t stride, double budget_s, double timeout_s, const exec::BlockProbe* probe,
+                            exec::LaunchPart* out, double* wall_s, double* fork_s, hostgpu::Runtime* driver_up) {
+  *wall_s = *fork_s = 0;
+  // Copies that answered are not waited for (a process takes a millisecond to be torn down): they are reaped at the next sample, and the mode's
+  // exit handler waits for the ones still there (reap_sample_copies), so the process leaves no child behind.
+  reap_sample_copies(false);
+  struct Message {
+    uint64_t next, total;
+    uint32_t threads;
+    double first_block_s, run_s, timed_s;
+    // progress inside the blocks (Round sp61): what LaunchPart::probe's run read
+    exec::BlockReading readings[exec::LaunchPart::kReadings];
+    exec::TurnMeasure measure;
+    uint64_t warps_followed, warps_unfollowed;
+    // bounded blocks (Round sp75): the last block counted was stopped at the limit, and the limit used
+    uint32_t unfinished;
+    double block_limit_used_s;
+  } msg{};
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+  int fds[2];
+  if (pipe2(fds, O_CLOEXEC) != 0) return false;
+  std::fflush(nullptr);   // (nothing buffered is in the copy to be written twice, whatever it does)
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]);
+    close(fds[1]);
+    return false;
+  }
+  if (pid == 0) {
+    exec::g_sample_copy.store(true, std::memory_order_relaxed);
+    // The driver is up in the process this is a copy of (Round sp76): the copy takes every chunk as its own before it runs a block, and ends
+    // here, with no answer, if it cannot (vgpu/host_gpu_rt.hpp sample_copy_begin). It never calls the driver.
+    if (driver_up && !driver_up->sample_copy_begin()) _exit(5);
+    int status = 3;
+    try {
+      exec::LaunchPart part;
+      part.limit = limit;
+      part.stride = stride;
+      part.budget_s = budget_s;
+      part.probe = probe;
+      part.block_limit_s = out->block_limit_s;   // In fields the caller set on `out` (bounded blocks, Round sp75)
+      part.block_cap_s = out->block_cap_s;
+      part.need_s = out->need_s;
+      exec::LaunchConfig part_cfg = cfg;
+      part_cfg.part = &part;
+      run_kernel(fn, part_cfg, args, syms);
+      msg.next = part.next;
+      msg.total = part.total;
+      msg.threads = part.threads;
+      msg.first_block_s = part.first_block_s;
+      msg.run_s = part.run_s;
+      msg.timed_s = part.timed_s;
+      std::copy(std::begin(part.readings), std::end(part.readings), std::begin(msg.readings));
+      msg.measure = part.measure;
+      msg.warps_followed = part.warps_followed;
+      msg.warps_unfollowed = part.warps_unfollowed;
+      msg.unfinished = part.unfinished ? 1 : 0;
+      msg.block_limit_used_s = part.block_limit_used_s;
+      status = write(fds[1], &msg, sizeof msg) == static_cast<ssize_t>(sizeof msg) ? 0 : 4;
+    } catch (const std::exception& e) {
+      // (a launch that faults says so when the simulator runs it for the program; here only under VGPU_HOST_GPU_LOG=2)
+      if (const char* v = std::getenv("VGPU_HOST_GPU_LOG"); v && v[0] == '2') {
+        const std::string text = std::string("host_gpu: the sampled blocks of ") + fn.name + " threw: " + e.what() + "\n";
+        if (write(2, text.data(), text.size()) < 0) status = 3;
+      }
+    } catch (...) {
+    }
+    _exit(status);
+  }
+  *fork_s = since();
+  close(fds[1]);
+  size_t got = 0;
+  for (;;) {
+    const double left = timeout_s - since();
+    if (left <= 0) break;
+    pollfd p{fds[0], POLLIN, 0};
+    const int r = poll(&p, 1, std::max(1, static_cast<int>(left * 1000)));
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) break;
+    const ssize_t n = read(fds[0], reinterpret_cast<char*>(&msg) + got, sizeof msg - got);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;   // (the copy ended without a whole answer)
+    got += static_cast<size_t>(n);
+    if (got == sizeof msg) break;
+  }
+  close(fds[0]);
+  if (got != sizeof msg) {
+    kill(pid, SIGKILL);
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    // (what became of it, for the log: 3 is a launch that threw in the copy, 9 a copy that was ended for not answering, 5 a copy of a process
+    // with the driver up that found a chunk only the card held)
+    out->next = WIFEXITED(st) ? static_cast<uint64_t>(WEXITSTATUS(st)) : WIFSIGNALED(st) ? static_cast<uint64_t>(WTERMSIG(st)) : 0;
+  } else if (waitpid(pid, nullptr, WNOHANG) == 0) {
+    std::lock_guard<std::mutex> g(g_copies_mu);
+    g_copies.push_back(pid);
+  }
+  if (got == sizeof msg) {
+    out->next = msg.next;
+    out->total = msg.total;
+    out->threads = msg.threads;
+    out->first_block_s = msg.first_block_s;
+    out->run_s = msg.run_s;
+    out->timed_s = msg.timed_s;
+    std::copy(std::begin(msg.readings), std::end(msg.readings), std::begin(out->readings));
+    out->measure = msg.measure;
+    out->warps_followed = msg.warps_followed;
+    out->warps_unfollowed = msg.warps_unfollowed;
+    out->unfinished = msg.unfinished != 0;
+    out->block_limit_used_s = msg.block_limit_used_s;
+  }
+  *wall_s = since();
+  return got == sizeof msg;
+}
+
+bool Device::launch_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms) {
+  if (!textures_.empty() || (hostgpu_capture().dir && *hostgpu_capture().dir)) return false;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (!hg || r28fusion::skip_card()) return false;
+  if (fault_) {   // (as launch(): a lost or hung device answers every launch)
+    fault_->check_lost(fn.name);
+    fault_->maybe_hang(fn.name, telemetry_, static_cast<uint32_t>(physical_));
+  }
+  hostgpu::r34lc::stamp(hostgpu::r34lc::kDevice);
+  try {
+    if (!hg->try_repeat(fn, cfg, args, mem_, syms)) return false;
+  } catch (const Error& e) {   // (as launch())
+    hostgpu::note_launch_error(e);
+    if (fault_) try { fault_->report_kernel_fault(e); } catch (const std::exception&) {}
+    throw;
+  }
+  if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
+  return true;
+}
+
+// Round 36 part U7, patch 0184 (VGPU_HOST_GPU_LAUNCHPATH).
+bool Device::learn_site(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, hostgpu::r36lp::CardSite* c) {
+  if (!textures_.empty() || (hostgpu_capture().dir && *hostgpu_capture().dir)) return false;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  return hg && hg->learn_site(fn, cfg, args, c);
+}
+hostgpu::r36lp::Sent Device::launch_site(hostgpu::r36lp::Site& s, void** args) {
+  if (!textures_.empty()) return hostgpu::r36lp::Sent::No;
+  hostgpu::Runtime* const hg = hostgpu::Runtime::for_device(profile_, ordinal_, physical_);
+  if (!hg || r28fusion::skip_card()) return hostgpu::r36lp::Sent::No;
+  if (fault_) {   // (as launch())
+    fault_->check_lost(*s.card.name);
+    fault_->maybe_hang(*s.card.name, telemetry_, static_cast<uint32_t>(physical_));
+  }
+  hostgpu::r34lc::stamp(hostgpu::r34lc::kDevice);
+  try {
+    const hostgpu::r36lp::Sent r = hg->try_site(s, args, mem_);
+    if (r == hostgpu::r36lp::Sent::Yes && telemetry_) telemetry_->note_kernel_later(static_cast<uint32_t>(physical_), hostgpu::r36lp::kTelemetryBatch);
+    return r;
+  } catch (const Error& e) {   // (as launch())
+    hostgpu::note_launch_error(e);
+    if (fault_) try { fault_->report_kernel_fault(e); } catch (const std::exception&) {}
+    throw;
+  }
+}
+
 void Device::check_launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg) const {
+  // Round 34 part T (patch 0140, VGPU_HOST_GPU_LAUNCHCOST=1): a configuration this thread has seen pass for this function on this device, with no module
+  // unloaded since, passes again (validate_launch reads only these fields, the function's own and the profile's). A refusal is never kept.
+  hostgpu::r34lc::CheckKey r34k;
+  const bool r34 = hostgpu::r34lc::cut_on();
+  if (r34) {
+    r34k.dev = this;
+    r34k.fn = &fn;
+    r34k.epoch = unload_epoch();
+    r34k.grid = in_cfg.grid;
+    r34k.block = in_cfg.block;
+    r34k.cluster = in_cfg.cluster == std::array<uint32_t, 3>{0, 0, 0} ? fn.req_cluster : in_cfg.cluster;
+    r34k.shared = in_cfg.shared_bytes;
+    r34k.warp = in_cfg.warp_size;
+    r34k.nonportable = in_cfg.nonportable_cluster;
+    if (hostgpu::r34lc::check_memo().passed(r34k)) {
+      hostgpu::r34lc::g_cut_counts.check_kept.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+  hostgpu::r36nl::Span r36_s("check_launch", &fn.name);   // (round 36 part R6, patch 0181)
+  hostgpu::r33pa::Timer r33_t(hostgpu::r33pa::kCheck);   // (round 33 part B, patch 0122)
   // Both engines apply the kernel's __cluster_dims__ when the launch names no cluster, then validate.
   exec::LaunchConfig c = in_cfg;
   if (c.cluster == std::array<uint32_t, 3>{0, 0, 0}) c.cluster = fn.req_cluster;
   exec::validate_launch(fn, c, profile_);
+  if (r34) {
+    hostgpu::r34lc::check_memo().pass(r34k);
+    hostgpu::r34lc::g_cut_counts.check_made.fetch_add(1, std::memory_order_relaxed);
+  }
 }
 
 void Device::run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
@@ -1375,3 +2107,4 @@ Device& Runtime::device(int ordinal) {
 
 }  // namespace vgpu::runtime
 
+size_t vgpu::hostgpu::sample_copies_reap(bool wait) { return vgpu::runtime::reap_sample_copies(wait); }

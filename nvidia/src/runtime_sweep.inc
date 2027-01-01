@@ -132,7 +132,7 @@ static cudaError_t cudaOccupancyAvailableDynamicSMemPerBlock_traced(size_t* dyna
     if (numBlocks <= 0 || blockSize <= 0) return cudaErrorInvalidValue;
     vgpu::runtime::Device& dev = current(s);
     const vgpu::DeviceProfile& p = dev.profile();
-    const vgpu::ptx::EntryFn* fn = dev.get_function(module_on_current(s, *ki.mod), ki.entry_name);
+    const vgpu::ptx::EntryFn* fn = dev.get_function(module_on_current(s, *ki.mod, &ki.entry_name), ki.entry_name);
     if (static_cast<uint32_t>(blockSize) > p.limits.max_threads_per_block) return cudaErrorInvalidValue;
     // Resident, with no dynamic shared memory: the occupancy rules of the launch path.
     const auto res = vgpu::exec::kernel_resources(*fn, p, static_cast<uint32_t>(blockSize), 0);
@@ -205,7 +205,7 @@ static cudaError_t cudaGetFuncBySymbol_traced(cudaFunction_t* functionPtr, const
     if (!fn) return refuse("cudaGetFuncBySymbol", "the driver shim (libcuda) is not loaded, and a CUfunction is its handle");
     void* function = nullptr;
     void* module = nullptr;
-    const uint64_t mid = module_on_current(s, *ki.mod);
+    const uint64_t mid = module_on_current(s, *ki.mod, &ki.entry_name);
     if (const int rc = fn(t_current_device, mid, ki.entry_name.c_str(), &function, &module); rc != 0)
       return static_cast<cudaError_t>(rc);
     *functionPtr = reinterpret_cast<cudaFunction_t>(function);

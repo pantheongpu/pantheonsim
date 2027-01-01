@@ -361,6 +361,15 @@ extern WarpRunFn g_warp_run __attribute__((visibility("hidden")));
 }
 inline WarpRunFn warp_run_kernel() { return detail::g_warp_run; }
 
+// Whether the 32 lanes' base registers are a fragment tile's, judged on the rows alone and storing nothing: lane 4g + t's pair (lo | hi << 32, `hi` null: lo) is lane 0's plus
+// g * pitch + 4 t modulo 2^64, where pitch is lane 4's low word less lane 0's (written to `pitch`) and lies in [64, 2^20]. The added offset is the same in every lane and cancels,
+// so the caller adds it to lane 0's pair for the tile's address. `lo` is not null. Null below AVX2, like the row kernel.
+using WarpTileFn = bool (*)(const uint32_t* lo, const uint32_t* hi, uint32_t& pitch);
+namespace detail {
+extern WarpTileFn g_warp_tile __attribute__((visibility("hidden")));
+}
+inline WarpTileFn warp_tile_kernel() { return detail::g_warp_tile; }
+
 // The AVX2 forms of the PTX engine's f64 lane loops (32 lanes; `m` the active ones; null/absent below AVX2, see
 // avx2_f64_available): fma d = a * b + c with the contracted-subtract negations in `sub` (bit 0 the product, bit 1 the
 // addend), and add (op 0), sub (1), mul (2) or div (3) into a row of 32 results, returning whether any is a NaN.

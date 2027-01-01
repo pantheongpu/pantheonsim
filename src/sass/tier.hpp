@@ -140,6 +140,13 @@ enum class Form : uint8_t {
   St,        // ST (generic address): as Ld
   Cvt64,     // F2F between f32 and f64, I2F from a 32-bit integer to f64: the SIMD kernels of fast_float (a pair of rows on one side)
   FltInterp, // F2F, I2F and MUFU.RCP64H/RSQ64H that Cvt64 and the f32 forms leave: fast_float, then exec_float, as the interpreter runs them
+  Movm,      // MOVM.16.MT88 (movmatrix): ends a run, has a handler (the 4-bit M832 form is the interpreter's)
+  Ldcu,      // LDCU (sm_100 and later): a constant-bank word, narrow field, two words or four, at a uniform register + offset, into UR(s); like Uldc it only
+             // reads the warp's uniform registers and writes its own, so the loop goes on past it
+  Iadd64,    // IADD.64 (sm_100 and later): a 64-bit sum of two sources, with .X and a carry out; not a straight op (class Misc), so the loop goes on past it
+  Isetp64,   // ISETP.<cmp>.S64 / .U64: a 64-bit compare into two predicates
+  Mov64,     // MOV.64 (sm_120): a register pair from a pair, a uniform pair, a constant or a 64-bit value
+  S2ur,      // S2UR: a special register, the lowest executing lane's, into a uniform register; not a straight op, so the loop goes on past it
   Count_,
 };
 const char* form_name(Form f);
@@ -196,7 +203,7 @@ struct MOp {
   mutable uint8_t way = 0;
   // A global access of a full warp: the shape the last such warp's lanes had (h_global tries the cheap test for this one first; only ever a place to
   // start, read and written relaxed by whichever thread runs the op).
-  static constexpr uint8_t kShapeRun = 0, kShapeOne = 1, kShapeOther = 2;
+  static constexpr uint8_t kShapeRun = 0, kShapeOne = 1, kShapeOther = 2, kShapeTile = 3;   // (a fragment tile: h_global asks simd::warp_tile_kernel first)
   mutable uint8_t shape = kShapeRun;
 };
 static_assert(sizeof(MOp) == 96, "an op is 96 bytes: a cache line and a half, which the run loop reads one after the other");
@@ -226,6 +233,41 @@ struct ShflShape {
 bool shfl_shape(unsigned mode, uint32_t b, uint32_t cc, ShflShape& out);
 // The shuffle `sh` of the 32 words at `src` into `out` (a full warp).
 void shfl_move(const ShflShape& sh, const uint32_t* src, uint32_t* out);
+// MOVM.16.MT88 for a whole warp: the 8x8 matrix of 16-bit elements whose row g is the words 4g..4g+3 of `src` (lane 4g+t holds row g, columns 2t, 2t+1),
+// transposed into `out` the same way (out lane 4g+t = column g, rows 2t and 2t+1). `src` and `out` may not overlap.
+void movm_mt88(const uint32_t* src, uint32_t* out);
+
+// Whether a full warp's 32 addresses are a fragment tile's: lane 4g + t at a0 + g * stride + 4 t (the 8 rows of 16 bytes of an 8 x 8 tile of halves, what a
+// wmma load of a row-major operand makes of each of its registers), with a stride of 64 bytes to 1 MiB (rows more than a sector apart, so that a row's
+// sectors are its own). `a0` and `stride` are then the tile's.
+[[gnu::always_inline]] inline bool tile_rows(const uint64_t* a, uint64_t& stride) {
+  stride = a[4] - a[0];
+  uint64_t bad = 0;
+  for (unsigned g = 0; g < 8; ++g)
+    for (unsigned t = 0; t < 4; ++t) bad |= a[4 * g + t] ^ (a[0] + g * stride + 4 * t);
+  return bad == 0 && stride >= 64 && stride <= (uint64_t{1} << 20) && !((a[0] | stride) & 3);
+}
+// Whether the tile at `a0` with row pitch `pitch` (both as simd::warp_tile_kernel and the first lane's address give them) is what tile_rows accepts and lies wholly outside the
+// constant window [window, window + 2^32): the tile_rows conditions on a0 and the stride, and the window test on the span of the tile, which is the lanes' test or stricter.
+[[gnu::always_inline]] inline bool tile_ok(uint64_t a0, uint64_t pitch, uint64_t window) {
+  return !((a0 | pitch) & 3) && pitch >= 64 && pitch <= (uint64_t{1} << 20) && a0 < (uint64_t{1} << 62) &&
+         (a0 + 7 * pitch + 16 <= window || a0 >= window + (uint64_t{1} << 32));
+}
+// The sectors of such a tile: each row of 16 bytes is one sector or two (and no two rows share one), which count_global's `distinct` is.
+[[gnu::always_inline]] inline uint64_t tile_sectors(const uint64_t* a) {
+  uint64_t n = 0;
+  for (unsigned g = 0; g < 8; ++g) n += ((a[4 * g] + 15) >> 5) - (a[4 * g] >> 5) + 1;
+  return n;
+}
+// The same from the first address and the pitch (row g at a0 + g * pitch).
+[[gnu::always_inline]] inline uint64_t tile_sectors_at(uint64_t a0, uint64_t pitch) {
+  uint64_t n = 0;
+  for (unsigned g = 0; g < 8; ++g) {
+    const uint64_t a = a0 + g * pitch;
+    n += ((a + 15) >> 5) - (a >> 5) + 1;
+  }
+  return n;
+}
 
 // The analysis half. Fills in everything of `op` but `fn` (the executor binds handlers by `form`).
 // `sm` is the architecture the code was decoded for. Never throws on an instruction it does not take: Form::None.

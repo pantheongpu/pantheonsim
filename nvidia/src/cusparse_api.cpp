@@ -40,6 +40,8 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
+#include "common_r36_flat.inc"   // (round 36 part J5, patch 0174)
 
 #include "capture_defer.hpp"
 #include "host_parallel.hpp"
@@ -109,6 +111,8 @@ struct DnMat {
 struct Handle {
   cudaStream_t stream = nullptr;
   cusparsePointerMode_t mode = CUSPARSE_POINTER_MODE_HOST;
+  const int* geam_off = nullptr;   // (round 36 part W7, patch 0186) the last cusparseXcsrgeam2Nnz of the card's: its offsets, rows and count, for the csrgeam2 after it
+  int geam_m = 0, geam_nnz = 0;
 };
 
 // The live-descriptor registry is never destroyed: a graph a program leaks
@@ -1230,6 +1234,11 @@ size_t spmv_buffer_bytes(cusparseOperation_t op, const SpMat& A, const DnVec& X,
   const size_t chunks = up(1536);
   return A.row_type == CUSPARSE_INDEX_64I || A.col_type == CUSPARSE_INDEX_64I ? 15 + 8 * chunks : 7 + 4 * chunks;
 }
+#include "cusparse_r28_libs2.inc"   // (round 28 part Q, patch 0073: r28_spmv, r28_spmm)
+struct MatDescr;
+MatDescr* descr(cusparseMatDescr_t d);
+int base_of(cusparseMatDescr_t d);
+#include "cusparse_r36_spkeep.inc"   // (round 36 part W7, patch 0186)
 }  // namespace
 
 VGPU_EXPORT cusparseStatus_t cusparseSpMV_bufferSize(cusparseHandle_t h, cusparseOperation_t op,
@@ -1278,6 +1287,9 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMV(cusparseHandle_t h, cusparseOperation_
   if (const cusparseStatus_t st = spmv_check(api, op, A, X, Y, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
   // The card refuses a null buffer where cusparseSpMV_bufferSize asks for one (A has entries).
   if (!buffer && spmv_buffer_bytes(op, A, X, Y, ct, alg)) return sp_illegal(api, 10, "externalBuffer", "NULL pointer");
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_spmv(r28, h, op, alpha, A, X, beta, Y, ct, alg)) return CUSPARSE_STATUS_SUCCESS;
+  if (r36sk_spmv(r28, h, op, alpha, A, X, beta, Y, ct, alg)) return CUSPARSE_STATUS_SUCCESS;   // (round 36 part W7, patch 0186)
   return any_complex({A.value_type, X.type, Y.type, ct}) ? spmv<cd>(h, op, alpha, A, X, beta, Y, ct)
                                                          : spmv<double>(h, op, alpha, A, X, beta, Y, ct);
 }
@@ -1510,6 +1522,9 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMM(cusparseHandle_t h, cusparseOperation_
   const auto& B = *reinterpret_cast<const DnMat*>(matB);
   const auto& C = *reinterpret_cast<const DnMat*>(matC);
   if (const cusparseStatus_t st = spmm_check(opA, opB, A, B, C, ct, alg); st != CUSPARSE_STATUS_SUCCESS) return st;
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_spmm(r28, h, opA, opB, alpha, A, B, beta, C, ct, alg)) return CUSPARSE_STATUS_SUCCESS;
+  if (r36sk_spmm(r28, h, opA, opB, alpha, A, B, beta, C, ct, alg)) return CUSPARSE_STATUS_SUCCESS;   // (round 36 part W7, patch 0186)
   return any_complex({A.value_type, B.type, C.type, ct}) ? spmm<cd>(h, opA, opB, alpha, A, B, beta, C, ct)
                                                          : spmm<double>(h, opA, opB, alpha, A, B, beta, C, ct);
 }
@@ -1658,6 +1673,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSparseToDense(cusparseHandle_t h,
   const auto& A = *reinterpret_cast<const SpMat*>(matA);
   auto& B = *reinterpret_cast<DnMat*>(matB);
   if (const cusparseStatus_t st = convert_check(A, false); st != CUSPARSE_STATUS_SUCCESS) return st;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_to_dense(r28, h, A, B, alg)) return CUSPARSE_STATUS_SUCCESS;
   return any_complex({A.value_type, B.type}) ? sparse_to_dense<cd>(A, B) : sparse_to_dense<double>(A, B);
 }
 
@@ -1682,6 +1699,8 @@ VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_analysis(cusparseHandle_t h,
   auto& B = *reinterpret_cast<SpMat*>(matB);
   if (const cusparseStatus_t st = convert_check(B, true); st != CUSPARSE_STATUS_SUCCESS) return st;
   if (B.format == kFormatBlockedEll) return CUSPARSE_STATUS_SUCCESS;  // the structure is the caller's
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_to_sparse(r28, h, A, B, unused3, false, &B.nnz)) return CUSPARSE_STATUS_SUCCESS;
   return is_complex(A.type) ? dense_nnz<cd>(A, &B.nnz) : dense_nnz<double>(A, &B.nnz);
 }
 
@@ -1698,6 +1717,8 @@ VGPU_EXPORT cusparseStatus_t cusparseDenseToSparse_convert(cusparseHandle_t h,
     return any_complex({A.type, B.value_type}) ? dense_to_bell<cd>(A, B) : dense_to_bell<double>(A, B);
   if (B.format != CUSPARSE_FORMAT_CSR && B.format != CUSPARSE_FORMAT_CSC && B.format != CUSPARSE_FORMAT_COO)
     return CUSPARSE_STATUS_NOT_SUPPORTED;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_to_sparse(r28, h, A, B, unused3, true, nullptr)) return CUSPARSE_STATUS_SUCCESS;
   return any_complex({A.type, B.value_type}) ? dense_to_sparse<cd>(A, B) : dense_to_sparse<double>(A, B);
 }
 
@@ -1766,6 +1787,8 @@ VGPU_EXPORT cusparseStatus_t cusparseCsr2cscEx2(
   if (alg != CUSPARSE_CSR2CSC_ALG1 || !buffer) return CUSPARSE_STATUS_INVALID_VALUE;
   if (n == 0) return CUSPARSE_STATUS_SUCCESS;
   if (!cscColPtr) return CUSPARSE_STATUS_INVALID_VALUE;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_csr2csc(r28, h, m, n, nnz, csrVal, csrRowPtr, csrColInd, cscVal, cscColPtr, cscRowInd, valType, vb, copyValues, idxBase, alg)) return CUSPARSE_STATUS_SUCCESS;
   const int base = idxBase == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
   std::vector<int> colptr((size_t)n + 1, base);
   if (m > 0 && nnz > 0) {
@@ -1918,6 +1941,13 @@ int base_of(cusparseMatDescr_t d) {
   const MatDescr* m = descr(d);
   return m && m->base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
 }
+// (round 36 part W7, patch 0186)
+vgpu::hostgpu::r36lm::FlatArg r36sk_descr(cusparseMatDescr_t d) {
+  const MatDescr* m = descr(d);
+  vgpu::hostgpu::r36lm::FlatArg a = vgpu::hostgpu::r36lm::fk(vgpu::hostgpu::r36lm::kMatDescr);
+  if (m) a.v = static_cast<int64_t>(m->type) | static_cast<int64_t>(m->fill) << 4 | static_cast<int64_t>(m->diag) << 8 | static_cast<int64_t>(m->base) << 12;
+  return a;
+}
 }  // namespace
 
 VGPU_EXPORT cusparseStatus_t cusparseCreateMatDescr(cusparseMatDescr_t* d) {
@@ -1984,6 +2014,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXcoo2csr(cusparseHandle_t h, const int* row
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (nnz < 0 || m < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   const int b = base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_index_conversion(r28, h, "cusparseXcoo2csr", rows, nnz, nnz, m, offsets, static_cast<int64_t>(m) + 1, base)) return CUSPARSE_STATUS_SUCCESS;
   const std::vector<int> r = ints(rows, (size_t)nnz);
   std::vector<int> off((size_t)m + 1, 0);
   for (int v : r) {
@@ -2000,6 +2032,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXcsr2coo(cusparseHandle_t h, const int* off
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (nnz < 0 || m < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   const int b = base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_index_conversion(r28, h, "cusparseXcsr2coo", offsets, static_cast<int64_t>(m) + 1, nnz, m, rows, nnz, base)) return CUSPARSE_STATUS_SUCCESS;
   const std::vector<int> off = ints(offsets, (size_t)m + 1);
   std::vector<int> r((size_t)nnz);
   for (int i = 0; i < m; ++i)
@@ -2023,9 +2057,11 @@ VGPU_EXPORT cusparseStatus_t cusparseXcoosort_bufferSizeExt(cusparseHandle_t h, 
   if (bytes) *bytes = 16;
   return CUSPARSE_STATUS_SUCCESS;
 }
-static cusparseStatus_t coosort(cusparseHandle_t h, int nnz, int* rows, int* cols, int* P, bool by_row) {
+static cusparseStatus_t coosort(cusparseHandle_t h, int m, int n, int nnz, int* rows, int* cols, int* P, bool by_row) {
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (nnz < 0) return CUSPARSE_STATUS_INVALID_VALUE;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_sort(r28, h, by_row ? "cusparseXcoosortByRow" : "cusparseXcoosortByColumn", m, n, nnz, nullptr, nullptr, rows, cols, P)) return CUSPARSE_STATUS_SUCCESS;
   std::vector<int> r = ints(rows, (size_t)nnz), c = ints(cols, (size_t)nnz);
   const std::vector<int>& first = by_row ? r : c;
   const std::vector<int>& second = by_row ? c : r;
@@ -2043,12 +2079,12 @@ static cusparseStatus_t coosort(cusparseHandle_t h, int nnz, int* rows, int* col
 VGPU_EXPORT cusparseStatus_t cusparseXcoosortByRow(cusparseHandle_t h, int unused1, int unused2, int nnz, int* rows, int* cols,
                                                    int* P, void* unused7) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcoosortByRow, h, unused1, unused2, nnz, rows, cols, P, unused7);
-  return coosort(h, nnz, rows, cols, P, true);
+  return coosort(h, unused1, unused2, nnz, rows, cols, P, true);
 }
 VGPU_EXPORT cusparseStatus_t cusparseXcoosortByColumn(cusparseHandle_t h, int unused1, int unused2, int nnz, int* rows, int* cols,
                                                       int* P, void* unused7) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcoosortByColumn, h, unused1, unused2, nnz, rows, cols, P, unused7);
-  return coosort(h, nnz, rows, cols, P, false);
+  return coosort(h, unused1, unused2, nnz, rows, cols, P, false);
 }
 VGPU_EXPORT cusparseStatus_t cusparseXcsrsort_bufferSizeExt(cusparseHandle_t h, int, int, int, const int*,
                                                             const int*, size_t* bytes) {
@@ -2062,6 +2098,8 @@ VGPU_EXPORT cusparseStatus_t cusparseXcsrsort(cusparseHandle_t h, int m, int unu
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsrsort, h, m, unused2, nnz, d, offsets, cols, P, unused8);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || nnz < 0) return CUSPARSE_STATUS_INVALID_VALUE;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (offsets && r36sk_sort(r28, h, "cusparseXcsrsort", m, unused2, nnz, d, offsets, nullptr, cols, P)) return CUSPARSE_STATUS_SUCCESS;
   const int b = base_of(d);
   const std::vector<int> off = ints(offsets, (size_t)m + 1);
   std::vector<int> c = ints(cols, (size_t)nnz), row((size_t)nnz, 0);
@@ -2134,6 +2172,16 @@ cusparseStatus_t csrgeam2(cusparseHandle_t h, int m, int n, const T* alpha, cusp
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || n < 0 || nnzA < 0 || nnzB < 0) return CUSPARSE_STATUS_INVALID_VALUE;
   constexpr cudaDataType t = Legacy<T>::type;
+  if (r36sk_flat_wanted(h) && m > 0 && offC) {   // (round 36 part W7, patch 0186)
+    auto& H = *reinterpret_cast<Handle*>(h);
+    int total = 0;
+    if (H.geam_off == offC && H.geam_m == m) total = H.geam_nnz;
+    else if (cudaMemcpy(&total, offC + m, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) total -= base_of(dC);
+    else total = 0;
+    H.geam_off = nullptr;
+    R28Try r28;
+    if (r36sk_geam<T>(r28, h, false, m, n, alpha, dA, nnzA, valA, offA, colA, beta, dB, nnzB, valB, offB, colB, dC, total, valC, offC, colC, nullptr)) return CUSPARSE_STATUS_SUCCESS;
+  }
   Csr<V> a, b;
   if (!read_csr(m, nnzA, dA, offA, colA, valA, t, &a) || !read_csr(m, nnzB, dB, offB, colB, valB, t, &b))
     return CUSPARSE_STATUS_INVALID_VALUE;
@@ -2162,6 +2210,17 @@ VGPU_EXPORT cusparseStatus_t cusparseXcsrgeam2Nnz(cusparseHandle_t h, int m, int
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseXcsrgeam2Nnz, h, m, unused2, dA, nnzA, offA, colA, dB, nnzB, offB, colB, dC, offC, nnz_total, unused14);
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (m < 0 || nnzA < 0 || nnzB < 0) return CUSPARSE_STATUS_INVALID_VALUE;
+  {   // (round 36 part W7, patch 0186)
+    R28Try r28;
+    const float* const v = nullptr;
+    if (r36sk_geam<float>(r28, h, true, m, unused2, v, dA, nnzA, v, offA, colA, v, dB, nnzB, v, offB, colB, dC, 0, static_cast<float*>(nullptr), offC, nullptr, nnz_total)) {
+      auto& H = *reinterpret_cast<Handle*>(h);
+      H.geam_off = offC;
+      H.geam_m = m;
+      H.geam_nnz = *nnz_total;
+      return CUSPARSE_STATUS_SUCCESS;
+    }
+  }
   Csr<> a, b;
   if (!read_csr(m, nnzA, dA, offA, colA, nullptr, CUDA_R_32F, &a) ||
       !read_csr(m, nnzB, dB, offB, colB, nullptr, CUDA_R_32F, &b))
@@ -2214,6 +2273,9 @@ struct SpGEMMDescr {
   std::vector<cd> val;
   int64_t products = 0;     // cusparseSpGEMM_getNumProducts, once workEstimation has seen a buffer
   bool structured = false;  // SpGEMMreuse: off and col hold C's structure
+  // (round 36 part W7, patch 0186) The product on the card, and the operands of a workEstimation whose products have not been counted.
+  R36SkTicket card;
+  std::unique_ptr<std::pair<SpMat, SpMat>> uncounted;
 };
 int64_t count_products(const SpMat& A, const SpMat& B);
 bool put_index_array(void* dev, const std::vector<int64_t>& v, cusparseIndexType_t t, int64_t base) {
@@ -2226,6 +2288,28 @@ bool put_index_array(void* dev, const std::vector<int64_t>& v, cusparseIndexType
   std::vector<int64_t> tmp(v);
   for (auto& x : tmp) x += base;
   return cudaMemcpy(dev, tmp.data(), tmp.size() * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+}
+// (round 36 part J5) The card's product into the descriptor.
+void r36_spgemm_take(const vgpu::hostgpu::r36lm::SpGemmOut& o, const SpMat& A, cudaDataType ct, SpGEMMDescr* g) {
+  const auto ints_of = [](const std::vector<uint8_t>& b, cusparseIndexType_t t) {
+    std::vector<int64_t> v(b.size() / (t == CUSPARSE_INDEX_32I ? 4 : 8));
+    if (t != CUSPARSE_INDEX_32I) std::memcpy(v.data(), b.data(), b.size());
+    else
+      for (size_t k = 0; k < v.size(); ++k) { int32_t x; std::memcpy(&x, b.data() + 4 * k, 4); v[k] = x; }
+    return v;
+  };
+  g->off = ints_of(o.offsets, A.row_type);
+  g->col = ints_of(o.columns, A.col_type);
+  g->val.resize(static_cast<size_t>(o.nnz));
+  const bool dbl = ct == CUDA_R_64F || ct == CUDA_C_64F;
+  const size_t nc = static_cast<size_t>(r36_sp_comps(ct));
+  const auto part = [&](size_t k) -> double {
+    if (dbl) { double v; std::memcpy(&v, o.values.data() + 8 * k, 8); return v; }
+    float v;
+    std::memcpy(&v, o.values.data() + 4 * k, 4);
+    return v;
+  };
+  for (size_t k = 0; k < g->val.size(); ++k) g->val[k] = cd(part(nc * k), nc == 2 ? part(nc * k + 1) : 0.0);
 }
 // C = alpha A B (+ beta C over C's own pattern), into the descriptor until _copy.
 template <class V>
@@ -2285,7 +2369,9 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_workEstimation(cusparseHandle_t h, c
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpGEMM_workEstimation, h, unused1, unused2, unused3, matA, matB, unused6, unused7, unused8, unused9, d, bytes, buffer);
   if (!known(h) || !known(d)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (!buffer && bytes) *bytes = 16;
-  if (buffer && known(matA) && known(matB))
+  if (buffer && known(matA) && known(matB) && r36sk_wanted(h))   // (round 36 part W7, patch 0186)
+    reinterpret_cast<SpGEMMDescr*>(d)->uncounted = std::make_unique<std::pair<SpMat, SpMat>>(*reinterpret_cast<const SpMat*>(matA), *reinterpret_cast<const SpMat*>(matB));
+  else if (buffer && known(matA) && known(matB))
     reinterpret_cast<SpGEMMDescr*>(d)->products =
         count_products(*reinterpret_cast<const SpMat*>(matA), *reinterpret_cast<const SpMat*>(matB));
   return CUSPARSE_STATUS_SUCCESS;
@@ -2314,6 +2400,24 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_compute(cusparseHandle_t h, cusparse
       is_ell(B.format))
     return CUSPARSE_STATUS_NOT_SUPPORTED;
   auto& g = *reinterpret_cast<SpGEMMDescr*>(d);
+  {   // (round 36 part W7, patch 0186)
+    R28Try r28;
+    int64_t nnz = 0;
+    if (r36sk_gemm_keep(r28, h, alpha, A, B, beta && C.nnz > 0, C, ct, unused9, &g.card, &nnz)) {
+      g.off.clear();
+      C.nnz = nnz;
+      return CUSPARSE_STATUS_SUCCESS;
+    }
+  }
+  {
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    vgpu::hostgpu::r36lm::SpGemmOut o;
+    if (r36_spgemm(r28, h, alpha, A, B, beta && C.nnz > 0, C, ct, unused9, &o)) {   // (a C with entries of its own takes part when beta is not zero: the host's)
+      r36_spgemm_take(o, A, ct, &g);
+      C.nnz = o.nnz;
+      return CUSPARSE_STATUS_SUCCESS;
+    }
+  }
   return any_complex({A.value_type, B.value_type, C.value_type, ct})
              ? spgemm<cd>(h, alpha, A, B, beta, C, ct, &g)
              : spgemm<double>(h, alpha, A, B, beta, C, ct, &g);
@@ -2325,7 +2429,20 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_copy(cusparseHandle_t h, cusparseOpe
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpGEMM_copy, h, unused1, unused2, unused3, unused4, unused5, unused6, matC, unused8, unused9, d);
   if (!known(h) || !known(d) || !known(matC)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   auto& C = *reinterpret_cast<SpMat*>(matC);
-  const auto& g = *reinterpret_cast<const SpGEMMDescr*>(d);
+  auto& g = *reinterpret_cast<SpGEMMDescr*>(d);
+  if (g.card.id) {   // (round 36 part W7, patch 0186)
+    R28Try r28;
+    if (r36sk_gemm_copy(r28, h, unused3, C, unused8, unused9, g.card)) return CUSPARSE_STATUS_SUCCESS;
+    // The card did not write it: the product again, on the host, from the operands the program passes here too.
+    if (!known(unused4) || !known(unused5) || !unused3) return CUSPARSE_STATUS_INTERNAL_ERROR;
+    const auto &A = *reinterpret_cast<const SpMat*>(unused4), &B = *reinterpret_cast<const SpMat*>(unused5);
+    SpMat c = C;
+    c.nnz = 0;
+    const cusparseStatus_t st = any_complex({A.value_type, B.value_type, C.value_type, unused8}) ? spgemm<cd>(h, unused3, A, B, nullptr, c, unused8, &g)
+                                                                                                : spgemm<double>(h, unused3, A, B, nullptr, c, unused8, &g);
+    if (st != CUSPARSE_STATUS_SUCCESS) return st;
+    if (c.nnz != C.nnz) return CUSPARSE_STATUS_INTERNAL_ERROR;   // (the operands are not what they were)
+  }
   if (g.off.empty()) return CUSPARSE_STATUS_INVALID_VALUE;  // _compute never ran
   const int64_t base = C.base == CUSPARSE_INDEX_BASE_ONE ? 1 : 0;
   const bool ok = put_index_array(C.rows_ptr, g.off, C.row_type, base) &&
@@ -2426,6 +2543,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSDDMM(cusparseHandle_t h, cusparseOperation
   const auto& B = *reinterpret_cast<const DnMat*>(matB);
   const auto& C = *reinterpret_cast<const SpMat*>(matC);
   if (const cusparseStatus_t st = sddmm_check(opA, opB, A, B, C, ct); st != CUSPARSE_STATUS_SUCCESS) return st;
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_sddmm(r28, h, opA, opB, alpha, A, B, beta, C, ct, alg)) return CUSPARSE_STATUS_SUCCESS;
   return any_complex({A.type, B.type, C.value_type, ct}) ? sddmm<cd>(h, opA, opB, alpha, A, B, beta, C, ct)
                                                          : sddmm<double>(h, opA, opB, alpha, A, B, beta, C, ct);
 }
@@ -2443,6 +2562,7 @@ struct TriDescr {
   bool analysed = false;
   void* values = nullptr;  // owned device copies
   void* diag = nullptr;
+  R36SkTicket card;   // (round 36 part W7, patch 0186): the card's analysis
   ~TriDescr() {
     if (values) cudaFree(values);
     if (diag) cudaFree(diag);
@@ -2603,9 +2723,17 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSV_analysis(cusparseHandle_t h, cusparseO
     reinterpret_cast<TriDescr*>(d)->mat = *reinterpret_cast<const SpMat*>(matA);
     reinterpret_cast<TriDescr*>(d)->analysed = true;
   }
-  if (known(matA) && known(vecX) && known(vecY))
-    return spsv_check(op, *reinterpret_cast<const SpMat*>(matA), reinterpret_cast<const DnVec*>(vecX)->type,
-                      reinterpret_cast<const DnVec*>(vecY)->type, ct);
+  if (known(matA) && known(vecX) && known(vecY)) {
+    const auto &A = *reinterpret_cast<const SpMat*>(matA);
+    const auto &X = *reinterpret_cast<const DnVec*>(vecX), &Y = *reinterpret_cast<const DnVec*>(vecY);
+    const cusparseStatus_t st = spsv_check(op, A, X.type, Y.type, ct);
+    R28Try r28;   // (round 36 part W7, patch 0186)
+    reinterpret_cast<TriDescr*>(d)->card.drop();
+    if (st == CUSPARSE_STATUS_SUCCESS && A.rows == A.cols && X.size == A.rows && Y.size == A.rows)
+      r36sk_tri_keep(r28, h, {false, op, op, static_cast<int>(unused7)}, unused2, A, &X, &Y, nullptr, nullptr, ct, &reinterpret_cast<TriDescr*>(d)->card);
+    r28.code = -1;   // (there is no host analysis to time)
+    return st;
+  }
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpSV_solve(cusparseHandle_t h, cusparseOperation_t op, const void* alpha,
@@ -2630,6 +2758,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSV_solve(cusparseHandle_t h, cusparseOper
   const auto& Y = *reinterpret_cast<const DnVec*>(vecY);
   if (const cusparseStatus_t st = spsv_check(op, A, X.type, Y.type, ct); st != CUSPARSE_STATUS_SUCCESS) return st;
   const auto* td = reinterpret_cast<const TriDescr*>(d);
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_tri_solve(r28, h, {false, op, op, static_cast<int>(alg)}, alpha, A, &X, &Y, nullptr, nullptr, ct, td->card)) return CUSPARSE_STATUS_SUCCESS;
   return any_complex({A.value_type, X.type, Y.type, ct}) ? spsv<cd>(h, op, alpha, A, X, Y, ct, td)
                                                          : spsv<double>(h, op, alpha, A, X, Y, ct, td);
 }
@@ -2657,9 +2787,17 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSM_analysis(cusparseHandle_t h, cusparseO
     reinterpret_cast<TriDescr*>(d)->mat = *reinterpret_cast<const SpMat*>(matA);
     reinterpret_cast<TriDescr*>(d)->analysed = true;
   }
-  if (known(matA) && known(matB) && known(matC))
-    return spsm_check(opA, opB, *reinterpret_cast<const SpMat*>(matA), *reinterpret_cast<const DnMat*>(matB),
-                      *reinterpret_cast<const DnMat*>(matC), ct);
+  if (known(matA) && known(matB) && known(matC)) {
+    const auto &A = *reinterpret_cast<const SpMat*>(matA);
+    const auto &B = *reinterpret_cast<const DnMat*>(matB), &C = *reinterpret_cast<const DnMat*>(matC);
+    const cusparseStatus_t st = spsm_check(opA, opB, A, B, C, ct);
+    R28Try r28;   // (round 36 part W7, patch 0186)
+    reinterpret_cast<TriDescr*>(d)->card.drop();
+    if (st == CUSPARSE_STATUS_SUCCESS && A.rows == A.cols)
+      r36sk_tri_keep(r28, h, {true, opA, opB, static_cast<int>(unused8)}, unused3, A, nullptr, nullptr, &B, &C, ct, &reinterpret_cast<TriDescr*>(d)->card);
+    r28.code = -1;
+    return st;
+  }
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpSM_solve(cusparseHandle_t h, cusparseOperation_t opA, cusparseOperation_t opB,
@@ -2682,6 +2820,8 @@ VGPU_EXPORT cusparseStatus_t cusparseSpSM_solve(cusparseHandle_t h, cusparseOper
   const auto& C = *reinterpret_cast<const DnMat*>(matC);
   if (const cusparseStatus_t st = spsm_check(opA, opB, A, B, C, ct); st != CUSPARSE_STATUS_SUCCESS) return st;
   const auto* td = reinterpret_cast<const TriDescr*>(d);
+  R28Try r28;   // (round 36 part W7, patch 0186)
+  if (r36sk_tri_solve(r28, h, {true, opA, opB, static_cast<int>(alg)}, alpha, A, nullptr, nullptr, &B, &C, ct, td->card)) return CUSPARSE_STATUS_SUCCESS;
   return any_complex({A.value_type, B.type, C.type, ct}) ? spsm<cd>(h, opA, opB, alpha, A, B, C, ct, td)
                                                          : spsm<double>(h, opA, opB, alpha, A, B, C, ct, td);
 }

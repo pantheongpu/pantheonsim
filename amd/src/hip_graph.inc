@@ -841,6 +841,7 @@ hipError_t run_step(const Step& st, const Queue* self) {
         try {
           if (op->operation == 2 || op->operation == 5) {
             const uint64_t v = bytes == 8 ? op->value64 : op->value;
+            const amdcard_r30::HostOp host_op;   // (patch 0214)
             mem->write(at, &v, bytes);
           } else if (op->operation == 1 || op->operation == 4) {
             const uint64_t want = bytes == 8 ? op->value64 : op->value;

@@ -26,6 +26,7 @@
 // `vgpu smi` labels the synthetic columns; see docs/telemetry.md.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -164,6 +165,16 @@ class Publisher {
   // Called by the runtime as work happens.
   void note_memory(uint32_t ordinal, uint64_t used_bytes);
   void note_kernel(uint32_t ordinal, double seconds_busy);
+  // (round 36 part U7, patch 0184) A launch counted now and written to the segment later: with the next note_* or refresh of this device, or once `batch` launches wait.
+  void note_kernel_later(uint32_t ordinal, uint32_t batch) {
+    if (!shared_ || ordinal >= kMaxDevices) return;
+    if (later_[ordinal].fetch_add(1, std::memory_order_relaxed) + 1 >= batch) flush_kernels(ordinal);
+  }
+  void flush_kernels(uint32_t ordinal);
+  void note_kernels_later(uint32_t ordinal, uint32_t n, uint32_t batch) {   // (patch 0204: `n` at once)
+    if (!shared_ || ordinal >= kMaxDevices) return;
+    if (later_[ordinal].fetch_add(n, std::memory_order_relaxed) + n >= batch) flush_kernels(ordinal);
+  }
   // `now_ns`, when the caller has just read the steady clock (the one now_ns() in telemetry.cpp reads, in
   // nanoseconds since its epoch), saves reading it again here.
   void note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now_ns = -1);
@@ -201,6 +212,7 @@ class Publisher {
   size_t size_ = 0;
   std::string path_;
   Accum accum_[kMaxDevices];
+  std::atomic<uint32_t> later_[kMaxDevices] = {};   // note_kernel_later's launches not yet in the segment (patch 0184)
 };
 
 // Merges every live publisher in `dir` into one view of the machine, the way

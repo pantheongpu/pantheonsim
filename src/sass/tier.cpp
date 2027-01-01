@@ -4,6 +4,7 @@
 // on the Instr alone -- and resolves the operands once. A form fast_alu would decline is Form::None, and the
 // interpreter runs it. The handlers (tier_ops.inc) compute what fast_alu computes.
 #include "tier.hpp"
+#include "vgpu/exec/fp4_turbo.hpp"   // (cpu_turbo_enabled)
 
 #include <algorithm>
 #include <cstdlib>
@@ -277,7 +278,7 @@ const char* form_name(Form f) {
                                       "stl",   "lop3",  "lea",    "shf",    "isetp", "fsetp",  "fsel",     "ffma",
                                       "fadd",  "fmul",  "dop",    "bra",   "bssy",  "nop",    "plop3", "s2r",   "cs2r", "sel",   "prmt",  "imnmx",
                                       "fmnmx", "mufu",  "f2i",   "i2f",    "f2fp",  "dsetp", "hop2",    "unary", "iabs", "ldc",
-                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp"};
+                                      "bsync", "yield", "bar", "exit", "shfl",  "vote",  "umov",  "uldc", "uiadd3", "uimad", "uisetp", "ulea", "ulop3", "ushf", "uunary", "usel", "hmma", "match", "ldsm", "imma", "atom", "fchk", "call", "ret", "warpsync", "ldgsts", "ld", "st", "cvt64", "fltinterp", "movm", "ldcu", "iadd64", "isetp64", "mov64", "s2ur"};
   const unsigned i = static_cast<unsigned>(f);
   return i < sizeof names / sizeof names[0] ? names[i] : "?";
 }
@@ -361,6 +362,12 @@ const FormImpl& form_impl(Form f) {
       {Impl::Own, "ST: as LD"},
       {Impl::Kernel, "f2f_widen, f2f_narrow, i2d (the kernels Runner::fast_float calls; a directed rounding mode is the host's around f2f_narrow)"},
       {Impl::Interp, "F2F, I2F and MUFU.RCP64H/RSQ64H that cvt64 and the f32 forms leave: fast_float, then exec_float (Interp)"},
+      {Impl::Own, "MOVM.16.MT88: a transpose of an 8x8 matrix of 16-bit elements across the lanes, no number format"},
+      {Impl::Own, "LDCU: uniform datapath, a constant-bank word (or a narrow field, or two or four words) at a uniform register + offset (Runner::cbank32)"},
+      {Impl::Own, "IADD.64: 64-bit integer sum with carries, no format"},
+      {Impl::Own, "ISETP.S64 / .U64: 64-bit integer comparison"},
+      {Impl::Own, "MOV.64: a copy of a pair of rows"},
+      {Impl::Own, "S2UR: uniform datapath, a special register of the first executing lane"},
   };
   static_assert(sizeof table / sizeof table[0] == static_cast<size_t>(Form::Count_), "form_impl: one entry per Form");
   const unsigned i = static_cast<unsigned>(f);
@@ -396,6 +403,33 @@ bool shfl_shape(unsigned mode, uint32_t b, uint32_t cc, ShflShape& s) {
 }
 
 // The shuffle `sh` of the 32 words at vp into out, for the whole warp.
+void movm_mt88(const uint32_t* src, uint32_t* out) {
+#if defined(__SSE2__)
+  __m128i r[8];
+  for (unsigned g = 0; g < 8; ++g) r[g] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src) + g);
+  const __m128i a0 = _mm_unpacklo_epi16(r[0], r[1]), a1 = _mm_unpackhi_epi16(r[0], r[1]), a2 = _mm_unpacklo_epi16(r[2], r[3]),
+                a3 = _mm_unpackhi_epi16(r[2], r[3]), a4 = _mm_unpacklo_epi16(r[4], r[5]), a5 = _mm_unpackhi_epi16(r[4], r[5]),
+                a6 = _mm_unpacklo_epi16(r[6], r[7]), a7 = _mm_unpackhi_epi16(r[6], r[7]);
+  const __m128i b0 = _mm_unpacklo_epi32(a0, a2), b1 = _mm_unpackhi_epi32(a0, a2), b2 = _mm_unpacklo_epi32(a1, a3),
+                b3 = _mm_unpackhi_epi32(a1, a3), b4 = _mm_unpacklo_epi32(a4, a6), b5 = _mm_unpackhi_epi32(a4, a6),
+                b6 = _mm_unpacklo_epi32(a5, a7), b7 = _mm_unpackhi_epi32(a5, a7);
+  __m128i* o = reinterpret_cast<__m128i*>(out);
+  _mm_storeu_si128(o + 0, _mm_unpacklo_epi64(b0, b4));
+  _mm_storeu_si128(o + 1, _mm_unpackhi_epi64(b0, b4));
+  _mm_storeu_si128(o + 2, _mm_unpacklo_epi64(b1, b5));
+  _mm_storeu_si128(o + 3, _mm_unpackhi_epi64(b1, b5));
+  _mm_storeu_si128(o + 4, _mm_unpacklo_epi64(b2, b6));
+  _mm_storeu_si128(o + 5, _mm_unpackhi_epi64(b2, b6));
+  _mm_storeu_si128(o + 6, _mm_unpacklo_epi64(b3, b7));
+  _mm_storeu_si128(o + 7, _mm_unpackhi_epi64(b3, b7));
+#else
+  for (unsigned l = 0; l < 32; ++l) {
+    const unsigned g = l / 4, t = l % 4, sh = 16 * (g & 1);
+    out[l] = ((src[8 * t + g / 2] >> sh) & 0xffffu) | (((src[8 * t + 4 + g / 2] >> sh) & 0xffffu) << 16);
+  }
+#endif
+}
+
 void shfl_move(const ShflShape& sh, const uint32_t* vp, uint32_t* out) {
   switch (sh.kind) {
     case ShflShape::None:
@@ -454,6 +488,7 @@ bool pure_register_form(Form f) {
     case Form::Imnmx: case Form::Fmnmx: case Form::Mufu: case Form::F2i: case Form::I2f: case Form::F2fp: case Form::Dsetp:
     case Form::Hop2: case Form::Unary: case Form::Iabs: case Form::Umov: case Form::Uldc: case Form::Uiadd3: case Form::Uimad:
     case Form::Uisetp: case Form::Ulea: case Form::Ulop3: case Form::Ushf: case Form::Uunary: case Form::Usel:
+    case Form::Ldcu: case Form::Iadd64: case Form::Isetp64: case Form::Mov64:
       return true;
     default:
       return false;
@@ -571,6 +606,18 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
       m.c = ra;
       m.imm = ins.w.sfield(38, 16);
       accept(Form::Ldc);
+      return;
+    }
+    case Op::MOVM: {   // movmatrix: the 16-bit form of one register (the 4-bit M832 form is the interpreter's)
+      if (ins.f[0] || ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || ins.src.empty() || ins.src[0].kind != Kind::Reg) return;
+      const unsigned ra = ins.src[0].reg, d = ins.dst[0].reg;
+      if (ra != kRZ) {
+        maxreg = static_cast<uint16_t>(ra + 1);
+        m.s[0].kind = SrcKind::Row;
+        m.s[0].off = ra * 32u;
+      }
+      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
+      accept(Form::Movm);
       return;
     }
     case Op::LDSM: {   // ldmatrix of 16-bit elements (the packed 4-, 6- and 8-bit forms are the interpreter's): matrix i's rows are at the addresses of lanes 8i..8i+7
@@ -701,6 +748,9 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
     case Op::FCHK:        // whether a / b needs the division's slow path: always (exec_float), so the predicate is set on the executing lanes
       if (ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Pred) return;
       m.dst = static_cast<uint16_t>(ins.dst[0].reg);
+      // The sources, for turbo's FCHK (h_fchk); without them (m.a clear) it leaves the instruction to exec_float.
+      m.a = ins.src.size() >= 2 && plain_kind(ins.src[0]) && plain_kind(ins.src[1]) && src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) &&
+            src32(b, ins.src[1], Dom::Plain, m.s[1], maxreg);
       accept(Form::Fchk);
       return;
     case Op::CALL:        // a call to a fixed address in this section (exec_control; the run loop leaves the functions VirtualGPU provides to it)
@@ -862,6 +912,24 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
       accept(Form::S2r);
       return;
     }
+    case Op::S2UR: {   // S2UR (not CS2UR, whose 64-bit form is the interpreter's): a special register into a uniform register
+      if (ins.mnemonic != "S2UR" || ins.dst.empty() || ins.dst[0].kind != Kind::UReg || (ins.f[0] >= 0x64 && ins.f[0] <= 0x73)) return;
+      m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
+      m.a = ins.f[0];
+      accept(Form::S2ur);
+      return;
+    }
+    case Op::VIMNMX: {   // the plain 32-bit form is IMNMX: the predicate chooses the minimum (not .S16x2, not .RELU, no modifier on b)
+      if (ins.mnemonic != "VIMNMX" || ins.guard_uniform || ins.f[1] || ins.f[2] || ins.src.size() < 3 || ins.dst.empty() || ins.dst[0].kind != Kind::Reg) return;
+      if (!plain_kind(ins.src[0]) || !plain_kind(ins.src[1]) || ins.src[1].neg || ins.src[1].bnot) return;
+      if (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred) return;
+      if (!src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) || !src32(b, ins.src[1], Dom::Plain, m.s[1], maxreg)) return;
+      m.p = pred_src(ins.src[2]);
+      m.c = ins.f[0] ? 1 : 0;   // signed
+      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
+      accept(Form::Imnmx);
+      return;
+    }
     case Op::CS2R: {   // a special register (not a performance-monitor counter: refused), or SRZ (0), into a register or a pair
       if (ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || (ins.f[0] >= 0x64 && ins.f[0] <= 0x73)) return;
       const bool pair = ins.dst[0].width == 2;
@@ -879,6 +947,20 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
   switch (ins.op) {
     case Op::ISETP: {
       const unsigned cmp = ins.f[0];
+      if (ins.f[4]) {   // sm_100 and later: a 64-bit compare (S64 or U64) of two register pairs, values, constants or uniform pairs
+        if (ins.dst.size() < 2 || !pred_dst(ins.dst[0]) || !pred_dst(ins.dst[1]) || ins.src.size() < 3 || cmp < 1 || cmp > 6 || ins.f[3]) return;
+        if (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred) return;
+        for (int i = 0; i < 2; ++i)
+          if (!src64i(b, ins.src[i], 0, m.s[i], maxreg)) return;
+        m.p = pred_src(ins.src[2]);
+        m.a = cmp;
+        m.b = ins.f[2];
+        m.c = ins.f[1] ? 1 : 0;   // signed
+        m.dst = static_cast<uint16_t>(ins.dst[0].reg);
+        m.dst2 = static_cast<uint16_t>(ins.dst[1].reg);
+        accept(Form::Isetp64);
+        return;
+      }
       if (ins.f[4] || ins.dst.size() < 2 || !pred_dst(ins.dst[0]) || !pred_dst(ins.dst[1]) || ins.src.size() < 3)
         return;
       if (cmp < 1 || cmp > 6) return;   // false and true: the interpreter's loop
@@ -933,7 +1015,37 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
       accept(Form::Umov);
       return;
     }
+    case Op::IADD: {   // the 64-bit form: a + b (each complemented, or negated as its complement plus one), + the carry in, into a pair, and the carry out
+      if (!ins.f[0] || ins.guard_uniform || ins.src.size() < 2 || ins.dst.empty() || ins.dst.size() > 2) return;
+      const bool x = ins.f[1];
+      if (x && (ins.src.size() < 3 || (ins.src[2].kind != Kind::Pred && ins.src[2].kind != Kind::UPred))) return;
+      if (ins.dst.size() == 2 && !pred_dst(ins.dst[1])) return;
+      if (ins.dst[0].kind != Kind::Reg) return;
+      unsigned aux = x ? 1u : 0u;
+      for (int i = 0; i < 2; ++i) {   // (the modifiers are applied when the instruction runs: a folded -x would lose the carry's meaning)
+        if (!src64i(b, ins.src[i], 0, m.s[i], maxreg)) return;
+        aux |= (ins.src[i].neg ? 2u : 0u) << (2 * i) | (ins.src[i].bnot ? 4u : 0u) << (2 * i);
+      }
+      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
+      if (ins.dst[0].reg != kRZ) maxreg = std::max<uint16_t>(maxreg, static_cast<uint16_t>(ins.dst[0].reg + (ins.dst[0].reg + 1 == kRZ ? 1 : 2)));
+      if (x) m.p = pred_src(ins.src[2]);
+      m.dst2 = ins.dst.size() == 2 ? static_cast<uint16_t>(ins.dst[1].reg) : kNoReg;
+      m.aux = static_cast<uint8_t>(aux);
+      accept(Form::Iadd64);
+      return;
+    }
     case Op::ULDC: {   // the plain forms: a word, a narrow field of one, or two words, of a constant bank
+      if (ins.f[1] == 2) {   // LDCU: c[bank][URa + offset] into one to four URs (exec_int's indexed form, which does not wrap in the bank)
+        if (ins.dst[0].kind != Kind::UReg || ins.src.empty() || ins.f[0] > 6 || ins.f[0] == 7) return;
+        m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
+        m.dst2 = ins.src[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.src[0].reg);   // the index register (URZ: none)
+        m.a = ins.f[2];   // the bank
+        m.imm = ins.src[0].imm;
+        m.b = ins.f[0];   // the size
+        m.c = b.urz();
+        accept(Form::Ldcu);
+        return;
+      }
       if (ins.f[1] || ins.dst[0].kind != Kind::UReg || ins.src.empty() || ins.src[0].kind != Kind::CBank) return;
       const unsigned size = ins.f[0];
       m.dst = ins.dst[0].reg >= b.urz() ? kNoReg : static_cast<uint16_t>(ins.dst[0].reg);
@@ -1111,9 +1223,27 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
 
   switch (ins.op) {
     case Op::MOV: {
+      if (ins.mnemonic == "MOV" && ins.f[1] && ins.src.size() == 1 && ins.dst[0].kind == Kind::Reg) {   // MOV.64 (sm_120)
+        if (!src64i(b, ins.src[0], 0, m.s[0], maxreg) || !reg_dst(ins.dst[0], m.dst, maxreg)) return;
+        if (ins.dst[0].reg != kRZ) maxreg = std::max<uint16_t>(maxreg, static_cast<uint16_t>(ins.dst[0].reg + (ins.dst[0].reg + 1 == kRZ ? 1 : 2)));
+        accept(Form::Mov64);
+        return;
+      }
       if (ins.mnemonic != "MOV" || ins.f[1] || ins.f[0] != 0xf || ins.src.empty() || !plain_kind(ins.src[0])) return;
       if (!src32(b, ins.src[0], Dom::Plain, m.s[0], maxreg) || !reg_dst(ins.dst[0], m.dst, maxreg)) return;
       accept(Form::Mov);
+      return;
+    }
+    case Op::VIADD: {   // the plain 32-bit add (sm_90's integer add with an immediate; U32 or S32, not saturating): IADD3 with a zero third addend
+      if (ins.src.size() < 2 || ins.f[1] || (ins.f[2] != 0 && ins.f[2] != 2)) return;
+      for (unsigned i = 0; i < 2; ++i) {
+        if (!plain_kind(ins.src[i]) || ins.src[i].bnot) return;   // (exec_ops' VIADD does not read a ~ on a source)
+        if (!src32(b, ins.src[i], Dom::IntCompl, m.s[i], maxreg)) return;
+      }
+      m.s[2] = b.constant(0);
+      if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
+      m.a = (ins.src[0].neg ? 1u : 0u) + (ins.src[1].neg ? 1u : 0u);
+      accept(Form::Iadd3);
       return;
     }
     case Op::IADD3: {
@@ -1350,9 +1480,9 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
         return;
       }
       const Operand& o = ins.src[0];
-      const bool simd_fn = fn == 4 || fn == 5 || fn == 8;
-      // The SIMD kernels take |x| and -x applied; the libm ones flush first, so the source keeps its raw bits.
-      if (!src32(b, o, simd_fn ? Dom::Flt : Dom::Plain, m.s[0], maxreg)) return;
+      // The SIMD kernels take |x| and -x applied (RCP, RSQ, SQRT, and with turbo every function: h_mufu); the others compute from the
+      // instruction itself (tier_float_op), which does not read the source slot.
+      if (!src32(b, o, Dom::Flt, m.s[0], maxreg)) return;
       if (!reg_dst(ins.dst[0], m.dst, maxreg)) return;
       m.a = fn;
       m.aux = static_cast<uint8_t>((o.abs ? 1 : 0) | (o.neg ? 2 : 0));
@@ -1415,6 +1545,14 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
       return;
     }
     case Op::F2FP: {   // two f32 into f16 or bf16 halves
+      // Turbo: the MXFP4 unpack (F2FP.<F16|BF16>.E2M1.UNPACK_B) is Runner::fast_float's table (vgpu/exec/fp4_turbo.hpp); a form of the tier, so that it does not end the
+      // straight run it sits in (a dequantising kernel has sixteen of them to a block of 32 weights).
+      if (ins.f[5] == 4 && ins.f[4] == 14 && vgpu::simd::turbo::cpu_turbo_enabled()) {
+        if (ins.guard_uniform || ins.src.empty() || ins.dst[0].kind != Kind::Reg) return;
+        interp_regs();
+        accept(Form::FltInterp);
+        return;
+      }
       if (ins.guard_uniform || ins.src.size() < 2 || ins.f[5] == 4 || ins.f[5] == 2 || ins.f[1] != 0 || ins.f[6] != 0 || ins.f[3] >= 6 || !plain_kind(ins.src[0]) ||
           !plain_kind(ins.src[1]) || ins.src[0].bnot || ins.src[1].bnot)
         return;

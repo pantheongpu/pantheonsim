@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -51,7 +52,22 @@
 #include "cublas_splitk.hpp"
 #include "cublas_recorded.hpp"
 #include "host_gemm.hpp"
+#include "vgpu/simd/turbo.hpp"
+#include "vgpu/simd/turbo_gemv.hpp"
+#include "vgpu/simd/turbo_gemv_mt.hpp"
+#include "vgpu/runtime/turbo_view.hpp"
+#include "vgpu/simd/turbo_gemm16.hpp"
+extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
+#include "vgpu/simd/turbo_gemm16_view.hpp"
+#include "vgpu/simd/turbo_amx.hpp"   // (patch 0109)
+#include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+#include "vgpu/host_gpu_cardops.hpp"   // (round 29 part D)
+#include "vgpu/host_gpu_r29_ergo2.hpp"
+extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);   // round 29 part D (runtime_api.cpp)
+extern "C" int vgpu_turbo_card_gemm_v1(int device, int ta, int tb, int bf16, int m, int n, int k, const void* a, long long lda, const void* b, long long ldb, void* c, long long ldc,
+                                       float alpha, float beta);
 #include "host_trsm.hpp"
+#include "cublas_card_verify.inc"   // (round 26, part big: VGPU_HOST_GPU_GEMM_VERIFY)
 
 // Operands are read from and written to the same virtual device memory the
 // kernels see, through the runtime shim's own copy path (declared by the CUDA
@@ -74,6 +90,7 @@ struct Handle {
   cudaStream_t stream = nullptr;
   cublasPointerMode_t pointer_mode = CUBLAS_POINTER_MODE_HOST;
   cublasMath_t math_mode = CUBLAS_DEFAULT_MATH;
+  int64_t workspace = -1;   // the size cublasSetWorkspace gave, -1: never called (round 36, patch 0189: the card's library picks its algorithm by it)
   // Settings the host-computed routines have no use for, kept so that what
   // a program sets it reads back (see "handle settings" below).
   cublasAtomicsMode_t atomics = CUBLAS_ATOMICS_NOT_ALLOWED;
@@ -440,6 +457,12 @@ void c_put(uint8_t* raw, size_t i, cudaDataType t, float v) {
   }
 }
 
+// Round 26 part C: VGPU_HOST_GPU_SMALL_GEMM=0 stops offering products under 2^20 multiply-adds to the card (see below).
+static bool small_gemm_offered() {
+  static const bool on = [] { const char* v = std::getenv("VGPU_HOST_GPU_SMALL_GEMM"); return !(v && v[0] == '0' && v[1] == 0); }();
+  return on;
+}
+
 // C = alpha * op(A) * op(B) + beta * C for those types (A and B of one type, as GemmEx takes them); false (nothing
 // read or written) for any others.
 bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n, int k, float alpha, const void* A,
@@ -447,6 +470,225 @@ bool gemm_mixed(cublasOperation_t transa, cublasOperation_t transb, int m, int n
                 cudaDataType Ctype, int ldc) {
   if (Atype != Btype || !mixed_operand(Atype) || !mixed_output(Ctype)) return false;
   const bool ta = transa != CUBLAS_OP_N, tb = transb != CUBLAS_OP_N;
+  // Turbo with a host GPU (patch 0029, docs/ergo-card.md): a half or bfloat16 product large enough to repay the card runs there, on the weights the card keeps.
+  // The runtime decides (size, what has to move, whether the machine can keep the card's copy valid); 0 means nothing was touched.
+  // Round 18 (patch 0036, docs/card-rule.md): when the card does not take it, the host path below is timed and the time given to the runtime, whose rule
+  // compares the two sides as measured on this machine (t_host_timing: the call below is this function again, for the host path alone).
+  static thread_local bool t_host_timing = false;
+  // Round 26 part C (patch 0060, docs/card-all-r26.md): a smaller product is offered too, and the runtime takes it only while the card holds the program's
+  // memory (VGPU_HOST_GPU_ALL; Runtime::card_gemm's own size floor otherwise): on the host it would pull its operands back first. Not timed for the rule.
+  if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == Atype && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C && transb != CUBLAS_OP_C &&
+      static_cast<double>(m) * n * k < 1048576.0 && std::getenv("VGPU_HOST_GPU") && small_gemm_offered()) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (vgpu_turbo_card_gemm_v1(dev, ta ? 1 : 0, tb ? 1 : 0, Atype == CUDA_R_16BF ? 1 : 0, m, n, k, A, lda, B, ldb, C, ldc, alpha, beta) == 1) return true;
+  }
+  if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == Atype && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C && transb != CUBLAS_OP_C &&
+      static_cast<double>(m) * n * k >= 1048576.0) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (vgpu_turbo_card_gemm_v1(dev, ta ? 1 : 0, tb ? 1 : 0, Atype == CUDA_R_16BF ? 1 : 0, m, n, k, A, lda, B, ldb, C, ldc, alpha, beta) == 1) {
+      if (r26v::on())   // (round 26: the host path again, compared with the card's result)
+        r26v::check(m, n, ldc, Atype == CUDA_R_16BF, beta, C, [&] {
+          t_host_timing = true;
+          const bool d = gemm_mixed(transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc);
+          t_host_timing = false;
+          return d;
+        });
+      return true;
+    }
+    t_host_timing = true;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool done = gemm_mixed(transa, transb, m, n, k, alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc);
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    t_host_timing = false;
+    if (done) vgpu_turbo_note_host_v1(dev, n == 1 ? 0 : 1, n, static_cast<double>(m) * n * k, s);
+    return done;
+  }
+  // Round 29 part D (patch 0094, docs/ergo2-r29.md, VGPU_HOST_GPU_ERGO2): 16-bit operands with a float result, which patch 0060's held product does not
+  // take: offered to the runtime as the same product with a float C while the card holds the memory card-first (Ergo's router GEMV). 0: nothing touched.
+  if (!t_host_timing && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && Ctype == CUDA_R_32F && m > 0 && n > 0 && k > 0 && transa != CUBLAS_OP_C &&
+      transb != CUBLAS_OP_C && vgpu::hostgpu::r29ergo2_asked() && std::getenv("VGPU_HOST_GPU")) {
+    vgpu::hostgpu::R29GemmC32 g32;
+    g32.ta = ta, g32.tb = tb, g32.bf16 = Atype == CUDA_R_16BF, g32.m = m, g32.n = n, g32.k = k, g32.lda = lda, g32.ldb = ldb, g32.ldc = ldc, g32.alpha = alpha, g32.beta = beta;
+    g32.a = reinterpret_cast<uintptr_t>(A), g32.b = reinterpret_cast<uintptr_t>(B), g32.c = reinterpret_cast<uintptr_t>(C);
+    vgpu::hostgpu::CardOp op32;
+    op32.kind = vgpu::hostgpu::kR29GemmC32Kind;
+    op32.out = reinterpret_cast<float*>(&g32);   // (the runtime reads it as the R29GemmC32 it is)
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (vgpu_turbo_card_op_v1(dev, &op32) == 1) return true;
+  }
+  // CPU turbo (patch 0021, docs/ergo-moe.md): a matrix-vector product with half or bfloat16 operands (n = 1, op(A) = A^T so a row of op(A) is
+  // contiguous, C overwritten and densely packed) is one streamed pass over the rows, never a copy of the whole matrix. Last-bit differences
+  // from the strict chain below are allowed in turbo (docs/modes.md); anything else, or a failed copy, takes the path below.
+  if (n == 1 && ta && !tb && beta == 0.0f && ldc == m && m > 0 && k > 0 && (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) &&
+      vgpu::simd::turbo::cpu_turbo_enabled()) {
+    vgpu::profiling::Silence silent;
+    std::vector<uint16_t> xv(static_cast<size_t>(k));
+    if (cudaMemcpy(xv.data(), B, static_cast<size_t>(k) * 2, kD2H) == cudaSuccess) {
+      std::vector<float> acc(static_cast<size_t>(m));
+      const auto copy = [&](uint16_t* dst, int64_t r0, int64_t nr) {
+        if (lda == k) return cudaMemcpy(dst, static_cast<const uint16_t*>(A) + static_cast<size_t>(r0) * static_cast<size_t>(k), static_cast<size_t>(nr) * static_cast<size_t>(k) * 2, kD2H) == cudaSuccess;
+        for (int64_t r = 0; r < nr; ++r)
+          if (cudaMemcpy(dst + static_cast<size_t>(r) * static_cast<size_t>(k), static_cast<const uint16_t*>(A) + static_cast<size_t>(r0 + r) * static_cast<size_t>(lda), static_cast<size_t>(k) * 2, kD2H) != cudaSuccess) return false;
+        return true;
+      };
+      // Patch 0024 (docs/ergo-mt.md): the matrix read where it lies in device memory and its rows shared out between host threads (as many
+      // as the work warrants, never more than VGPU_THREADS); the same bits as the copying pass, which stays for every case the view
+      // declines (MemoryManager::view_run) and under VGPU_TURBO_GEMV_VIEW=0 (debugging, measurements).
+      const auto gfmt = Atype == CUDA_R_16F ? vgpu::turbo_gemv::Fmt::F16 : vgpu::turbo_gemv::Fmt::Bf16;
+      static const bool view_on = [] {
+        const char* v = std::getenv("VGPU_TURBO_GEMV_VIEW");
+        return !(v && v[0] == '0' && !v[1]);
+      }();
+      // VGPU_TURBO_GEMV_TRACE=1 (debugging, measurements): one line on stderr when the process ends, with how many products were read in
+      // place, their bytes and the seconds inside the pass, and how many took the copying pass instead.
+      struct Trace {
+        std::atomic<uint64_t> viewed{0}, bytes{0}, ns{0}, copied{0};
+        bool on = false;
+        Trace() {
+          const char* v = std::getenv("VGPU_TURBO_GEMV_TRACE");
+          on = v && v[0] == '1' && !v[1];
+          if (on) std::atexit([] {
+            const Trace& t = trace();
+            std::fprintf(stderr, "[vgpu] turbo_gemv: %llu products read in place (%llu bytes, %.6f s in the pass), %llu copied\n",
+                         static_cast<unsigned long long>(t.viewed.load()), static_cast<unsigned long long>(t.bytes.load()),
+                         static_cast<double>(t.ns.load()) * 1e-9, static_cast<unsigned long long>(t.copied.load()));
+          });
+        }
+        static Trace& trace() {
+          static Trace t;
+          return t;
+        }
+      };
+      Trace& trace = Trace::trace();
+      const auto trace_t0 = trace.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      struct ViewCall {
+        vgpu::turbo_gemv::Fmt fmt;
+        int64_t m, k, lda;
+        const uint16_t* x;
+        float* acc;
+        bool ok;
+      } vc{gfmt, m, k, lda, xv.data(), acc.data(), false};
+      const bool viewed =
+          view_on && vgpu::turbo_gemv::pick(gfmt, vgpu::simd::turbo::detect()) &&
+          vgpu_turbo_with_device_view_v1(
+              A, (static_cast<size_t>(m - 1) * static_cast<size_t>(lda) + static_cast<size_t>(k)) * 2,
+              [](void* ctx, const vgpu::MemoryManager::ViewPiece* pieces, size_t count) {
+                ViewCall& c = *static_cast<ViewCall*>(ctx);
+                static_assert(sizeof(vgpu::turbo_gemv::Piece) == sizeof(vgpu::MemoryManager::ViewPiece));
+                std::vector<vgpu::turbo_gemv::Piece> ps(count);
+                for (size_t i = 0; i < count; ++i) ps[i] = {pieces[i].host, pieces[i].len, pieces[i].fill};
+                // Threads pay from about 1.5 MB of matrix, and each needs half a megabyte of it (measured, docs/ergo-mt.md: a 1 MB product, 30
+                // microseconds on one thread from cache, gains nothing from more; a 2 MB one is 1.6 times faster on four).
+                const uint64_t work = static_cast<uint64_t>(c.m) * static_cast<uint64_t>(c.k);
+                const unsigned threads = static_cast<unsigned>(std::min<uint64_t>(vgpu::hostpar::plan(work, c.m, 3u << 18), std::max<uint64_t>(1, work >> 18)));
+                if (threads > 1) vgpu::hostpar::busy_threads().fetch_add(threads, std::memory_order_relaxed);
+                c.ok = vgpu::turbo_gemv::gemv_view(c.fmt, c.m, c.k, c.lda, c.x, ps.data(), ps.size(), c.acc, vgpu::simd::turbo::detect(), threads);
+                if (threads > 1) vgpu::hostpar::busy_threads().fetch_sub(threads, std::memory_order_relaxed);
+              },
+              &vc) &&
+          vc.ok;
+      if (trace.on) {
+        if (viewed) {
+          trace.viewed.fetch_add(1, std::memory_order_relaxed);
+          trace.bytes.fetch_add((static_cast<uint64_t>(m - 1) * static_cast<uint64_t>(lda) + static_cast<uint64_t>(k)) * 2, std::memory_order_relaxed);
+          trace.ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - trace_t0).count()),
+                             std::memory_order_relaxed);
+        } else {
+          trace.copied.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+      if (viewed || vgpu::turbo_gemv::gemv_rows(gfmt, m, k, xv.data(), copy, acc.data(), vgpu::simd::turbo::detect())) {
+        const size_t cbytes = type_bytes(Ctype);
+        std::vector<uint8_t> cb(static_cast<size_t>(m) * cbytes);
+        for (int i = 0; i < m; ++i) c_put(cb.data(), static_cast<size_t>(i), Ctype, alpha * acc[static_cast<size_t>(i)]);
+        if (cudaMemcpy(C, cb.data(), cb.size(), kH2D) == cudaSuccess) return true;
+      }
+    }
+  }
+  // CPU turbo (patch 0027, docs/ergo-lt.md): every other product of half or bfloat16 operands (a batch of n token columns, beta != 0 as
+  // PyTorch's one-row addmm makes it, an operator stored with its columns contiguous, a padded C) streams the operator in pieces that stay
+  // in cache and runs the dot or axpy kernels of turbo_gemm16.hpp, on up to VGPU_THREADS threads when the product is large. This replaces
+  // the tensor-core sum model and the strict chain below; last-bit differences are allowed in turbo (docs/modes.md). A failed copy or a
+  // host without AVX2, FMA and F16C takes the path below.
+  // Which products take it is measured (docs/ergo-lt.md, "Where the path stops"): the path below converts the whole operator first and then
+  // multiplies fast, on every host thread, so it wins once a token batch is wide and the operator fits in cache. The dot kernels (rows
+  // contiguous) take up to 8 columns always, up to 32 when a row has 256 elements or more, any number over an operator of 2^22 elements;
+  // the axpy kernels (columns contiguous) take 1 or 2 columns always, up to 8 when a column has 256 elements or more, up to 64 over an
+  // operator of 2^22 elements.
+  const bool lt_big = static_cast<uint64_t>(m > 0 ? m : 0) * static_cast<uint64_t>(k > 0 ? k : 0) >= (1u << 22);
+  const bool lt_take = ta ? (n <= 8 || (k >= 256 && (n <= 32 || lt_big))) : (n <= 2 || (m >= 256 && (n <= 8 || (lt_big && n <= 64))));
+  // (patch 0109, docs/cpuamx-r30.md, VGPU_TURBO_AMX=1) a product with at least 16 rows and 16 columns runs on the tile unit, the declined
+  // wide ones included; an infinity or a NaN in an operand, or a host without AMX, keeps the paths it had.
+  const bool amx_take = (Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && m >= vgpu::turbo_amx::kMinCols && n >= vgpu::turbo_amx::kMinCols &&
+                        k > 0 && vgpu::simd::turbo::cpu_turbo_enabled() && vgpu::turbo_amx::usable(vgpu::simd::turbo::detect());
+  if ((Atype == CUDA_R_16F || Atype == CUDA_R_16BF) && m > 0 && n > 0 && k > 0 && (lt_take || amx_take) && vgpu::simd::turbo::cpu_turbo_enabled() &&
+      vgpu::turbo_gemm16::available(vgpu::simd::turbo::detect())) {
+    vgpu::profiling::Silence silent;
+    namespace tg = vgpu::turbo_gemm16;
+    const tg::Fmt fmt = Atype == CUDA_R_16F ? tg::Fmt::F16 : tg::Fmt::Bf16;
+    const size_t sk = static_cast<size_t>(k), sm = static_cast<size_t>(m), sn = static_cast<size_t>(n);
+    // op(B) as n contiguous columns of k elements.
+    std::vector<uint16_t> bn(sn * sk);
+    bool ok = true;
+    if (!tb && ldb == k) {
+      ok = cudaMemcpy(bn.data(), B, bn.size() * 2, kD2H) == cudaSuccess;
+    } else {
+      const auto rawBt = fetch<uint16_t>(B, tb ? extent(ldb, k, n) : extent(ldb, n, k));
+      for (size_t j = 0; j < sn; ++j)
+        for (size_t p = 0; p < sk; ++p) bn[j * sk + p] = rawBt[tb ? j + p * static_cast<size_t>(ldb) : p + j * static_cast<size_t>(ldb)];
+    }
+    std::vector<float> acc(sm * sn);
+    const uint16_t* const a16 = static_cast<const uint16_t*>(A);
+    // Rows (op(A) = A^T) or columns (op(A) = A) of the operator: `lines` of `len` elements, `lda` apart.
+    const auto copy = [&](uint16_t* dst, int64_t first, int64_t lines, size_t len) {
+      if (static_cast<size_t>(lda) == len)
+        return cudaMemcpy(dst, a16 + static_cast<size_t>(first) * len, static_cast<size_t>(lines) * len * 2, kD2H) == cudaSuccess;
+      for (int64_t r = 0; r < lines; ++r)
+        if (cudaMemcpy(dst + static_cast<size_t>(r) * len, a16 + static_cast<size_t>(first + r) * static_cast<size_t>(lda), len * 2, kD2H) != cudaSuccess) return false;
+      return true;
+    };
+    // (patch 0109, VGPU_TURBO_NN_ROWS=1) a product with columns contiguous and fewer than 4 output columns shares its rows out (same bits).
+    const unsigned threads = n >= 4                     ? vgpu::hostpar::plan(static_cast<uint64_t>(sm) * sk * sn, std::numeric_limits<int64_t>::max(), 1u << 25)
+                             : !ta && tg::nn_rows_on() ? vgpu::hostpar::thread_cap()
+                                                       : 1u;
+    const auto pfor = [](unsigned nt, int64_t items, const auto& fn) { vgpu::hostpar::parallel_for(nt, items, fn); };
+    // (patch 0109) AMX: the whole operator to the host once (rows when op(A)'s rows are contiguous, else columns), then the tile product.
+    bool amx_done = false;
+    if (ok && amx_take) {
+      std::vector<uint16_t> ah(sm * sk);
+      amx_done = (ta ? copy(ah.data(), 0, m, sk) : copy(ah.data(), 0, k, sm)) &&
+                 vgpu::turbo_amx::gemm16(fmt, ta, m, n, k, ah.data(), ta ? k : m, bn.data(), acc.data(), m, vgpu::simd::turbo::detect(),
+                                         vgpu::hostpar::thread_cap());
+      if (!amx_done && !lt_take) ok = false;   // (the exact path below, as before)
+    }
+    // Patch 0042 (docs/ergo-moe-route.md): the operator read where it lies (0024's view), the same bits as the copying pass below.
+    if (ok && !amx_done && !tg::view_products(ta, fmt, m, n, k, lda, A, bn.data(), acc.data(), threads, pfor))
+      ok = ta ? tg::gemm_tn(fmt, m, n, k, bn.data(), [&](uint16_t* d, int64_t r0, int64_t nr) { return copy(d, r0, nr, sk); }, acc.data(), m,
+                            vgpu::simd::turbo::detect(), threads, pfor)
+              : tg::gemm_nn(fmt, m, n, k, bn.data(), [&](uint16_t* d, int64_t p0, int64_t np) { return copy(d, p0, np, sm); }, acc.data(), m,
+                            vgpu::simd::turbo::detect(), threads, pfor);
+    if (ok) {
+      const size_t cbytes = type_bytes(Ctype);
+      std::vector<uint8_t> cb(sm * cbytes);
+      for (size_t j = 0; j < sn && ok; ++j) {
+        uint8_t* const cdev = static_cast<uint8_t*>(C) + j * static_cast<size_t>(ldc) * cbytes;
+        // beta == 0 means C is write-only (the rule of the path below); otherwise the column is read first.
+        if (beta != 0.0f) ok = cudaMemcpy(cb.data(), cdev, cb.size(), kD2H) == cudaSuccess;
+        const float* const a = acc.data() + j * sm;
+        if (beta == 0.0f)
+          for (size_t i = 0; i < sm; ++i) c_put(cb.data(), i, Ctype, alpha * a[i]);
+        else
+          for (size_t i = 0; i < sm; ++i) c_put(cb.data(), i, Ctype, alpha * a[i] + beta * c_get(cb.data(), i, Ctype));
+        // A failure after the first column leaves C part written; the exact path below then rewrites all of it (it reads C only when
+        // beta != 0, and a device copy that failed here fails there too).
+        ok = ok && cudaMemcpy(cdev, cb.data(), cb.size(), kH2D) == cudaSuccess;
+      }
+      if (ok) return true;
+    }
+  }
   const auto rawA = fetch<uint8_t>(A, (ta ? extent(lda, m, k) : extent(lda, k, m)) * type_bytes(Atype));
   const auto rawB = fetch<uint8_t>(B, (tb ? extent(ldb, k, n) : extent(ldb, n, k)) * type_bytes(Btype));
   const size_t cbytes = type_bytes(Ctype), cn = extent(ldc, n, m);
@@ -875,6 +1117,8 @@ cublasStatus_t do_gemm(cublasHandle_t handle, cublasOperation_t transa, cublasOp
 
 }  // namespace
 
+#include "cublas_r36_flat.inc"   // (round 36 part J5, patch 0174)
+
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
 
 /* ---- handles and configuration ---- */
@@ -1253,6 +1497,9 @@ VGPU_EXPORT cublasStatus_t cublasUint8gemmBias(cublasHandle_t h, cublasOperation
   return CUBLAS_STATUS_SUCCESS;
 }
 
+#include "cublas_r26_libs.inc"   // (round 26 part D, docs/card-libs-r26.md: the products on the card's own cuBLAS in turbo mode)
+#include "cublas_r29_prefill4.inc"   // (round 29 part B, patch 0092: the triangular solves on the card's cuBLAS, VGPU_HOST_GPU_PREFILL4)
+
 VGPU_EXPORT cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta,
                                           cublasOperation_t tb, int m, int n, int k,
                                           const float* alpha, const float* A, int lda,
@@ -1260,11 +1507,17 @@ VGPU_EXPORT cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta
                                           int ldc) {
   if (valid(h))
     if (const int bad = gemm_bad_arg(ta, tb, m, n, k, lda, ldb, ldc)) return illegal_arg('S', "GEMM ", bad);
+  if (vgpu::hostgpu::r37lane::on() && valid(h) &&   // (patch 0204)
+      r37_lane_product(h, ta, tb, m, n, k, alpha, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb, beta, C, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F))
+    return CUBLAS_STATUS_SUCCESS;
   if (deferred_to_graph(h, [=, a = hold(h, alpha, sizeof(float)),
                             b = hold(h, beta, sizeof(float))] {
         cublasSgemm_v2(h, ta, tb, m, n, k, static_cast<const float*>(a.get()), A, lda, B, ldb,
                        static_cast<const float*>(b.get()), C, ldc);
       }))
+    return CUBLAS_STATUS_SUCCESS;
+  R26Try r26;   // (round 26)
+  if (r26_gemm(r26, h, ta, tb, m, n, k, alpha, A, CUDA_R_32F, lda, 0, B, CUDA_R_32F, ldb, 0, beta, C, CUDA_R_32F, ldc, 0, 1, CUBLAS_COMPUTE_32F, -1))
     return CUBLAS_STATUS_SUCCESS;
   return do_gemm<float, float>(h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
@@ -1282,6 +1535,8 @@ VGPU_EXPORT cublasStatus_t cublasDgemm_v2(cublasHandle_t h, cublasOperation_t ta
                        static_cast<const double*>(b.get()), C, ldc);
       }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (!fixed_point_active(reinterpret_cast<const Handle*>(h)) && r36_gemm<double>(r28, h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc)) return CUBLAS_STATUS_SUCCESS;
   return do_gemm<double, double>(h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 
@@ -1343,6 +1598,10 @@ VGPU_EXPORT cublasStatus_t cublasSgemmStridedBatched(
     const float* alpha, const float* A, int lda, long long strideA, const float* B, int ldb,
     long long strideB, const float* beta, float* C, int ldc, long long strideC, int batchCount) {
   VGPU_XERBLA('S', "gemmStridedBatched", gemm_batch_bad_arg(ta, tb, m, n, k, lda, ldb, ldc, batchCount));
+  R26Try r26;   // (round 26)
+  if (r26_gemm(r26, h, ta, tb, m, n, k, alpha, A, CUDA_R_32F, lda, strideA, B, CUDA_R_32F, ldb, strideB, beta, C, CUDA_R_32F, ldc, strideC, batchCount,
+               CUBLAS_COMPUTE_32F, -1))
+    return CUBLAS_STATUS_SUCCESS;
   return gemm_strided<float>(h, ta, tb, m, n, k, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC,
                              batchCount);
 }
@@ -1351,6 +1610,9 @@ VGPU_EXPORT cublasStatus_t cublasDgemmStridedBatched(
     const double* alpha, const double* A, int lda, long long strideA, const double* B, int ldb,
     long long strideB, const double* beta, double* C, int ldc, long long strideC, int batchCount) {
   VGPU_XERBLA('D', "gemmStridedBatched", gemm_batch_bad_arg(ta, tb, m, n, k, lda, ldb, ldc, batchCount));
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (!fixed_point_active(reinterpret_cast<const Handle*>(h)) && r36_gemm_strided<double>(r28, h, ta, tb, m, n, k, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC, batchCount))
+    return CUBLAS_STATUS_SUCCESS;
   return gemm_strided<double>(h, ta, tb, m, n, k, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC,
                               batchCount);
 }
@@ -1435,6 +1697,8 @@ cublasStatus_t getrf_batched(cublasHandle_t h, int n, T* const Aarray[], int lda
   if (n < 0 || lda < std::max(1, n) || batch < 0) return CUBLAS_STATUS_INVALID_VALUE;
   if (deferred_to_graph(h, [=] { getrf_batched<T>(h, n, Aarray, lda, pivots, infos, batch); }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_getrf_batched<T>(r28, h, n, Aarray, lda, pivots, infos, batch)) return CUBLAS_STATUS_SUCCESS;
   const auto ptrs = fetch<T*>(Aarray, (size_t)batch);
   std::vector<int> all_info(batch, 0);
   for (int b = 0; b < batch; ++b) {
@@ -1461,6 +1725,8 @@ cublasStatus_t getrs_batched(cublasHandle_t h, cublasOperation_t trans, int n, i
   if (trans == CUBLAS_OP_C) return CUBLAS_STATUS_NOT_SUPPORTED;  // real types: C is T
   if (deferred_to_graph(h, [=] { int ignored; getrs_batched<T>(h, trans, n, nrhs, Aarray, lda, pivots, Barray, ldb, &ignored, batch); }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_getrs_batched<T>(r28, h, trans, n, nrhs, Aarray, lda, pivots, Barray, ldb, info, batch)) return CUBLAS_STATUS_SUCCESS;
   const auto pa = fetch<const T*>(Aarray, (size_t)batch);
   const auto pb = fetch<T*>(Barray, (size_t)batch);
   for (int b = 0; b < batch; ++b) {
@@ -1544,6 +1810,8 @@ cublasStatus_t trsm_batched(cublasHandle_t h, cublasSideMode_t side, cublasFillM
     return CUBLAS_STATUS_SUCCESS;
   const auto pa = fetch<const T*>(Aarray, (size_t)batch);
   const auto pb = fetch<T*>(Barray, (size_t)batch);
+  R26Try r29;   // (round 29 part B, patch 0092)
+  if (batch > 0 && r29p4_trsm<T>(r29, h, side, uplo, trans, diag, m, n, al, nullptr, lda, nullptr, ldb, &pa, &pb)) return CUBLAS_STATUS_SUCCESS;
   for (int b = 0; b < batch; ++b) trsm_one<T>(side, uplo, trans, diag, m, n, al, pa[b], lda, pb[b], ldb);
   return CUBLAS_STATUS_SUCCESS;
 }
@@ -1557,6 +1825,8 @@ cublasStatus_t trsm(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t up
   const T al = scalar(h, alpha);
   if (deferred_to_graph(h, [=] { trsm_one<T>(side, uplo, trans, diag, m, n, al, A, lda, B, ldb); }))
     return CUBLAS_STATUS_SUCCESS;
+  R26Try r29;   // (round 29 part B, patch 0092)
+  if (r29p4_trsm<T>(r29, h, side, uplo, trans, diag, m, n, al, A, lda, B, ldb)) return CUBLAS_STATUS_SUCCESS;
   return trsm_one<T>(side, uplo, trans, diag, m, n, al, A, lda, B, ldb);
 }
 
@@ -1592,8 +1862,10 @@ VGPU_EXPORT cublasStatus_t cublasDtrsmBatched(cublasHandle_t h, cublasSideMode_t
 // A workspace is a scratch buffer the library would use for its own tiling.
 // Nothing here needs one, so accepting it is honest: the caller's buffer simply
 // goes unused, and refusing would stop a program that is doing nothing wrong.
-VGPU_EXPORT cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t h, void*, size_t) {
-  return valid(h) ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_NOT_INITIALIZED;
+VGPU_EXPORT cublasStatus_t cublasSetWorkspace_v2(cublasHandle_t h, void*, size_t size) {
+  if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;
+  reinterpret_cast<Handle*>(h)->workspace = static_cast<int64_t>(size);
+  return CUBLAS_STATUS_SUCCESS;
 }
 
 /* ---- level 2 and level 1 ---- */
@@ -1627,6 +1899,8 @@ cublasStatus_t gemv(cublasHandle_t h, cublasOperation_t trans, int m, int n, con
                 static_cast<const T*>(be.get()), y, incy);
       }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_gemv<T>(r28, h, trans, m, n, alpha, A, lda, x, incx, beta, y, incy)) return CUBLAS_STATUS_SUCCESS;
   const T a = scalar(h, alpha), b = scalar(h, beta);
   const int xlen = trans == CUBLAS_OP_N ? n : m;
   const int ylen = trans == CUBLAS_OP_N ? m : n;
@@ -1706,6 +1980,8 @@ cublasStatus_t dot(cublasHandle_t h, int n, const T* x, int incx, const T* y, in
   if (n <= 0 && device_result_in_host_mode(h, result)) return refuse_device_result("?dot");
   if (deferred_to_graph(h, [=] { dot<T>(h, n, x, incx, y, incy, result); }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_dot<T>(r28, h, "dot_v2", n, x, incx, y, incy, result)) return CUBLAS_STATUS_SUCCESS;
   long double acc = 0.0L;
   if (n > 0) {
     auto hx = fetch<T>(x, span(n, incx));
@@ -2082,12 +2358,15 @@ VGPU_EXPORT cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta,
       (lda % 4 || ldb % 4 || reinterpret_cast<uintptr_t>(A) % 4 || reinterpret_cast<uintptr_t>(B) % 4 ||
        tb != CUBLAS_OP_N))
     return CUBLAS_STATUS_NOT_SUPPORTED;
+  if (r26_types(at, bt, ct, compute) && r37_lane_product(h, ta, tb, m, n, k, alpha, A, at, lda, B, bt, ldb, beta, C, ct, ldc, compute)) return CUBLAS_STATUS_SUCCESS;   // (patch 0204)
   if (deferred_to_graph(h, [=, al = hold(h, alpha, gemm_scalar_bytes(computeType, Ctype)),
                             be = hold(h, beta, gemm_scalar_bytes(computeType, Ctype))] {
         cublasGemmEx(h, ta, tb, m, n, k, al.get(), A, Atype, lda, B, Btype, ldb, be.get(), C,
                      Ctype, ldc, computeType, algo);
       }))
     return CUBLAS_STATUS_SUCCESS;
+  R26Try r26;   // (round 26)
+  if (r26_gemm(r26, h, ta, tb, m, n, k, alpha, A, Atype, lda, 0, B, Btype, ldb, 0, beta, C, Ctype, ldc, 0, 1, computeType, algo)) return CUBLAS_STATUS_SUCCESS;
   const FixedPointRequest emulation((int)computeType == kCompute64fEmulated);
   const GemmRoundScope input_rounding(computeType);
   if (Atype == CUDA_R_32F)
@@ -2168,6 +2447,9 @@ VGPU_EXPORT cublasStatus_t cublasGemmStridedBatchedEx(
   const auto computeType = static_cast<cublasComputeType_t>(compute);
   const size_t ea = type_bytes(Atype), eb = type_bytes(Btype), ec = type_bytes(Ctype);
   if (!ea || !eb || !ec) return CUBLAS_STATUS_NOT_SUPPORTED;
+  R26Try r26;   // (round 26)
+  if (r26_gemm(r26, h, ta, tb, m, n, k, alpha, A, Atype, lda, strideA, B, Btype, ldb, strideB, beta, C, Ctype, ldc, strideC, batchCount, computeType, algo))
+    return CUBLAS_STATUS_SUCCESS;
   const GemmExFieldScope field(kGemmStridedBatchedExField);
   for (int i = 0; i < batchCount; ++i) {
     const cublasStatus_t s = cublasGemmEx(
@@ -2217,6 +2499,9 @@ VGPU_EXPORT cublasStatus_t cublasGemmBatchedEx(
   const auto a = fetch<const void*>(Aarray, static_cast<size_t>(batchCount));
   const auto b = fetch<const void*>(Barray, static_cast<size_t>(batchCount));
   const auto c = fetch<void*>(Carray, static_cast<size_t>(batchCount));
+  R26Try r26;   // (round 26)
+  if (r26_gemm(r26, h, ta, tb, m, n, k, alpha, nullptr, Atype, lda, 0, nullptr, Btype, ldb, 0, beta, nullptr, Ctype, ldc, 0, batchCount, computeType, algo, &a, &b, &c))
+    return CUBLAS_STATUS_SUCCESS;
   const GemmExFieldScope field(kGemmBatchedExField);
   for (int i = 0; i < batchCount; ++i) {
     const cublasStatus_t st = cublasGemmEx(h, ta, tb, m, n, k, alpha, a[i], Atype, lda, b[i], Btype,
@@ -2664,6 +2949,8 @@ cublasStatus_t gemm_grouped(cublasHandle_t h, const cublasOperation_t* ta, const
   const auto a = fetch<const void*>(Aarray, static_cast<size_t>(total));
   const auto b = fetch<const void*>(Barray, static_cast<size_t>(total));
   const auto c = fetch<void*>(Carray, static_cast<size_t>(total));
+  R26Try r26;   // (round 26)
+  if (r26_grouped<I>(r26, h, ta, tb, m, n, k, alpha, at, lda, bt, ldb, beta, ct, ldc, group_count, group_size, cp, a, b, c)) return CUBLAS_STATUS_SUCCESS;
   size_t idx = 0;
   for (I g = 0; g < group_count; ++g) {
     const void* al = static_cast<const uint8_t*>(alpha) + static_cast<size_t>(g) * sb;

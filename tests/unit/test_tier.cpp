@@ -13,6 +13,7 @@
 
 #include "sass/tier.hpp"
 #include "vgpu/error.hpp"
+#include "vgpu/exec/mem_counters.hpp"
 #include "vgpu/sass/sass.hpp"
 #include "vtest.hpp"
 
@@ -97,7 +98,8 @@ void check_corpus(const std::string& file, int sm) {
     const bool terminal = op.form == sass::tier::Form::Plop3 || op.form == sass::tier::Form::S2r || op.form == sass::tier::Form::Sel ||
                           op.form == sass::tier::Form::Shfl || op.form == sass::tier::Form::Vote || op.form == sass::tier::Form::Hmma ||
                           op.form == sass::tier::Form::Umov || op.form == sass::tier::Form::Uldc || op.form == sass::tier::Form::Usel ||
-                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts;   // end a run, and have handlers
+                          op.form == sass::tier::Form::Cs2r || op.form == sass::tier::Form::Match || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Atom || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Movm ||
+                          op.form == sass::tier::Form::Ldcu || op.form == sass::tier::Form::Iadd64 || op.form == sass::tier::Form::S2ur;   // end a run, and have handlers
     VCHECK(ins.straight != (ends || terminal));
     VCHECK(op.maxreg <= 256);   // 0 is possible: constants into RZ
     const std::string what = std::string(sass::tier::form_name(op.form)) + " " + sass::to_text(ins);
@@ -105,13 +107,15 @@ void check_corpus(const std::string& file, int sm) {
     const bool mem = (op.form >= sass::tier::Form::Ldg && op.form <= sass::tier::Form::Stl) || op.form == sass::tier::Form::Hmma || op.form == sass::tier::Form::Imma || op.form == sass::tier::Form::Ldsm || op.form == sass::tier::Form::Ldgsts || op.form == sass::tier::Form::Ld || op.form == sass::tier::Form::St;   // s[] holds raw register numbers there
     // A double operand, and IMAD.WIDE's and IMAD.HI's addend, are pairs of rows.
     for (int i = 0; i < 3 && !mem; ++i) {
-      const bool pair = op.form == sass::tier::Form::Dop || op.form == sass::tier::Form::Dsetp || (i == 2 && (op.form == sass::tier::Form::ImadWide ||
+      const bool pair = op.form == sass::tier::Form::Dop || op.form == sass::tier::Form::Dsetp ||
+                        ((op.form == sass::tier::Form::Isetp64 || op.form == sass::tier::Form::Iadd64) && i < 2) || (op.form == sass::tier::Form::Mov64 && i == 0) ||
+                        (i == 2 && (op.form == sass::tier::Form::ImadWide ||
                                                                        (op.form == sass::tier::Form::ImadHi && (op.aux & 4))));
       check_src(op.s[i], prog, pair ? 1 : 0, what.c_str());
     }
     // A destination register the handler writes lies inside the file the op claims to need.
     if (op.dst != sass::tier::kNoReg && op.form != sass::tier::Form::Isetp && op.form != sass::tier::Form::Fsetp &&
-        op.form != sass::tier::Form::IsetpEx && op.form != sass::tier::Form::Plop3 && op.form != sass::tier::Form::Dsetp && op.form != sass::tier::Form::Vote && op.form != sass::tier::Form::Fchk && !uniform && !ends)
+        op.form != sass::tier::Form::IsetpEx && op.form != sass::tier::Form::Plop3 && op.form != sass::tier::Form::Dsetp && op.form != sass::tier::Form::Vote && op.form != sass::tier::Form::Fchk && op.form != sass::tier::Form::Isetp64 && op.form != sass::tier::Form::Ldcu && op.form != sass::tier::Form::S2ur && !uniform && !ends)
       VCHECK(op.dst < op.maxreg);
     if (ends) VCHECK(op.fn == nullptr);
   }
@@ -196,7 +200,7 @@ VTEST(tier_leaves_turing_global_memory_to_the_interpreter) {
 // reads tier_ops.inc: a handler of a K form must call a kernel, one of an I form the interpreter, and no handler may contain the scalar
 // float arithmetic a rule would be written in (the interpreter's functions for it are called, not copied).
 const char* const kExpectedImpl =
-    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I";
+    "none:O mov:O iadd3:K iadd3x:O imad:K imad32:O imadwide:O imadhi:O isetpex:O popc:K i2fp:K ldg:O stg:O lds:O sts:O ldl:O stl:O lop3:K lea:O shf:O isetp:K fsetp:K fsel:K ffma:K fadd:K fmul:K dop:K bra:O bssy:O nop:O plop3:O s2r:O cs2r:O sel:O prmt:K imnmx:K fmnmx:K mufu:K f2i:K i2f:K f2fp:I dsetp:K hop2:K unary:K iabs:O ldc:O bsync:O yield:O bar:O exit:O shfl:O vote:O umov:O uldc:O uiadd3:O uimad:O uisetp:O ulea:O ulop3:O ushf:O uunary:O usel:O hmma:K match:O ldsm:O imma:O atom:O fchk:O call:O ret:O warpsync:O ldgsts:O ld:O st:O cvt64:K fltinterp:I movm:O ldcu:O iadd64:O isetp64:O mov64:O s2ur:O";
 
 std::string read_file(const std::string& path) {
   std::ifstream in(path);
@@ -342,6 +346,79 @@ VTEST(tier_shuffle_shapes_move_what_the_per_lane_rule_moves) {
           }
         }
   VCHECK(shaped > total / 100);   // (not vacuous: the full-width shuffles are shaped)
+}
+
+// MOVM.16.MT88 (the tier's movm_mt88) against exec_mma's definition, lane by lane: lane 4g+t holds row g of an 8x8 matrix of halves (columns 2t and
+// 2t+1); the answer's lane 4g+t holds column g, rows 2t (low half) and 2t+1. Random warps, and the patterns that would hide a swapped pair of
+// halves (every half its own number; one lane set; zeros), and the transpose twice is the matrix.
+VTEST(movm_mt88_is_the_transpose_the_interpreter_makes) {
+  uint64_t x = 0x9e3779b97f4a7c15ull;
+  const auto next = [&] { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return x; };
+  const auto reference = [](const uint32_t* src, uint32_t* out) {
+    uint16_t m[8][8];
+    for (unsigned l = 0; l < 32; ++l) {
+      m[l / 4][2 * (l % 4)] = static_cast<uint16_t>(src[l]);
+      m[l / 4][2 * (l % 4) + 1] = static_cast<uint16_t>(src[l] >> 16);
+    }
+    for (unsigned l = 0; l < 32; ++l) {
+      const unsigned g = l / 4, t = l % 4;
+      out[l] = m[2 * t][g] | (static_cast<uint32_t>(m[2 * t + 1][g]) << 16);
+    }
+  };
+  for (unsigned it = 0; it < 20000; ++it) {
+    uint32_t in[32], got[32], want[32], back[32];
+    for (unsigned l = 0; l < 32; ++l) in[l] = it == 0 ? 0 : it == 1 ? (2 * l) | ((2 * l + 1) << 16) : static_cast<uint32_t>(next());
+    sass::tier::movm_mt88(in, got);
+    reference(in, want);
+    VCHECK(std::memcmp(got, want, sizeof got) == 0);
+    sass::tier::movm_mt88(got, back);
+    VCHECK(std::memcmp(back, in, sizeof back) == 0);
+  }
+}
+
+// The closed form of a fragment tile's sectors (tier::tile_rows, tier::tile_sectors: what h_global counts for a warp of 8 rows of 16 bytes on one pitch)
+// against the memory counters' own count of the same 32 addresses, over pitches from 64 bytes to 1 MiB, every 4-byte-aligned base (a row that
+// crosses a sector end among them), and against what the detection must refuse: a pitch under 64, a lane out of place, a misaligned base.
+VTEST(a_fragment_tiles_sectors_are_what_the_counters_count) {
+  uint64_t x = 0x1234567899abcdefull;
+  const auto next = [&] { x ^= x << 13, x ^= x >> 7, x ^= x << 17; return x; };
+  unsigned seen = 0, crossing = 0;
+  for (unsigned it = 0; it < 200000; ++it) {
+    const uint64_t stride = 4 * (16 + next() % ((it % 4 == 0 ? 1u << 18 : 512u) - 16));   // 64 bytes up
+    const uint64_t a0 = (next() % (uint64_t{1} << 40)) & ~uint64_t{3};
+    uint64_t a[32];
+    for (unsigned l = 0; l < 32; ++l) a[l] = a0 + (l / 4) * stride + 4 * (l % 4);
+    uint64_t s = 0;
+    VCHECK(sass::tier::tile_rows(a, s) && s == stride);
+    const uint64_t counted = exec::memcount::distinct_sectors_uncapped(a, 0xffffffffull, 32, 4);
+    VCHECK(sass::tier::tile_sectors(a) == counted);
+    VCHECK(sass::tier::tile_sectors_at(a0, stride) == counted);   // (the same from the first address and the pitch)
+    // tile_ok: the tile_rows conditions on a0 and the pitch, and no byte of the tile in the constant window; a window placed on the tile's last byte, one past it, or its first byte
+    {
+      const uint64_t last = a0 + 7 * stride + 15;
+      VCHECK(sass::tier::tile_ok(a0, stride, a0 + 7 * stride + 16 + (next() % 5000)));        // window above the tile
+      VCHECK(sass::tier::tile_ok(a0, stride, a0 + 7 * stride + 16));                          // window right after the last byte
+      VCHECK(!sass::tier::tile_ok(a0, stride, last));                                         // window starts on the last byte
+      VCHECK(!sass::tier::tile_ok(a0, stride, a0));                                           // window starts on the first byte
+      VCHECK(!sass::tier::tile_ok(a0, stride, a0 - (next() % 4096)));                         // window starts below the tile and covers it
+      if (a0 > (uint64_t{1} << 32) + 16) VCHECK(sass::tier::tile_ok(a0, stride, a0 - (uint64_t{1} << 32)));   // window ends right before a0
+      VCHECK(!sass::tier::tile_ok(a0 + 1, stride, a0 + 7 * stride + 4096));                   // misaligned base
+    }
+    ++seen;
+    crossing += ((a0 + 15) >> 5) != (a0 >> 5);
+    // one lane moved: not a tile
+    uint64_t b[32];
+    std::memcpy(b, a, sizeof b);
+    b[next() % 32] += 4 * (1 + next() % 3);
+    VCHECK(!sass::tier::tile_rows(b, s));
+  }
+  VCHECK(seen == 200000 && crossing > 10000);
+  uint64_t a[32], s = 0;
+  for (unsigned l = 0; l < 32; ++l) a[l] = 4096 + (l / 4) * 32 + 4 * (l % 4);   // pitch 32: sectors are shared, so not taken
+  VCHECK(!sass::tier::tile_rows(a, s));
+  for (unsigned l = 0; l < 32; ++l) a[l] = 4098 + (l / 4) * 128 + 4 * (l % 4);  // misaligned
+  VCHECK(!sass::tier::tile_rows(a, s));
+  VCHECK(!sass::tier::tile_ok(4096, 32, 1ull << 40) && !sass::tier::tile_ok(4096, 4 + (1u << 20), 1ull << 40) && !sass::tier::tile_ok(4096, 6, 1ull << 40));
 }
 
 VTEST_MAIN

@@ -2,6 +2,7 @@
 //
 // Anything outside the subset throws Err::UnsupportedPtx naming the exact
 // instruction, source line, and kernel — never a silent wrong answer.
+#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
 #include "vgpu/ptx/parser.hpp"
 #include "vgpu/ptx/builder.hpp"
 #include "vgpu/ptx/contract.hpp"
@@ -459,7 +460,7 @@ class Parser {
     return t;
   }
 
-  bool peek_punct(const std::string& p, size_t off = 0) const {
+  bool peek_punct(std::string_view p, size_t off = 0) const {
     return peek(off).kind == Token::Kind::Punct && peek(off).text == p;
   }
 
@@ -751,6 +752,7 @@ class Parser {
     reg_retval_.clear();
     call_slots_.clear();
     declared_regs_.clear();
+    r36_regs_.clear(), r36_last_ = false;   // (round 36 part K5, patch 0175)
     fn_arrays_.clear();
     if (peek_punct("(")) {
       next();
@@ -879,6 +881,7 @@ class Parser {
     current_kernel_ = fn.name;
     call_slots_.clear();
     declared_regs_.clear();
+    r36_regs_.clear(), r36_last_ = false;   // (round 36 part K5, patch 0175)
     fn_arrays_.clear();
     if (peek_punct("(")) {
       next();
@@ -1222,6 +1225,20 @@ class Parser {
       }
     }
     const bool wide = ty.bits > 32 && ty.kind != Type::Kind::Pred;
+    // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT: a register the function has not met goes into its three tables beside the one declared before
+    // it, which is where the next of a bank belongs nine times in ten; the tables are the same.)
+    if (r36_front_ && fn.reg_ids.size() == r36_regs_.size() && !r36_regs_.count(nm)) {
+      const uint32_t id = wide ? fn.num_regs64++ : fn.num_regs32++;
+      ++fn.num_regs;
+      r36_decl_ = fn.reg_decls.emplace_hint(r36_last_ ? std::next(r36_decl_) : fn.reg_decls.end(), nm, ty);
+      r36_wide_ = fn.reg_wide.emplace_hint(r36_last_ ? std::next(r36_wide_) : fn.reg_wide.end(), nm, wide);
+      r36_id_ = fn.reg_ids.emplace_hint(r36_last_ ? std::next(r36_id_) : fn.reg_ids.end(), nm, id);
+      r36_last_ = true;
+      declared_regs_.insert(source_name);
+      if (nm != source_name) declared_regs_.insert(nm);
+      r36_regs_.emplace(nm, std::make_pair(id, wide));
+      return;
+    }
     if (fn.reg_ids.count(nm)) {
       auto was = fn.reg_wide.find(nm);
       const bool was_wide = was != fn.reg_wide.end() && was->second;
@@ -1529,6 +1546,8 @@ class Parser {
   // dense within each file, so both can be plain vectors.
   Reg intern(const std::string& source_name) {
     const std::string& name = scoped(source_name);
+    if (r36_front_)
+      if (const auto f = r36_regs_.find(name); f != r36_regs_.end()) return Reg{name, f->second.first, f->second.second};   // (round 36 part K5, patch 0175)
     auto wit = cur_fn_->reg_wide.find(name);
     bool wide = wit != cur_fn_->reg_wide.end() && wit->second;
     auto it = cur_fn_->reg_ids.find(name);
@@ -1538,6 +1557,7 @@ class Parser {
       cur_fn_->reg_wide.emplace(name, wide);
       ++cur_fn_->num_regs;
     }
+    if (r36_front_) r36_regs_.emplace(name, std::make_pair(it->second, wide));
     return Reg{name, it->second, wide};
   }
 
@@ -2433,6 +2453,50 @@ class Parser {
         expect_punct(",");
         op.c = parse_operand();
       }
+      ins.op = op;
+    } else if ((op0 == "add" || op0 == "sub" || op0 == "fma") &&
+               std::find(parts.begin() + 1, parts.end(), "f32") != parts.end() &&
+               std::any_of(parts.begin() + 1, parts.end(), [](const std::string& p) { return p == "f16" || p == "bf16"; })) {
+      // Mixed precision (PTX ISA 9.7.5, 8.6; sm_100 and later): add/sub{.rnd}{.sat}.f32.atype d, a, c and
+      // fma{.rnd}{.sat}.f32.abtype d, a, b, c with atype/abtype .f16 or .bf16. The 16-bit operands are widened to f32
+      // (exact), then one f32 add, sub or fma rounded as .rnd says (add and sub to nearest when none is written; fma needs
+      // one); subnormals are
+      // kept (there is no .ftz), .sat clamps to [0, 1] with a NaN to +0. LLVM's NVPTX back end makes fma.rn.f32.bf16
+      // of fpext + fmul + fadd for sm_100 and later, so Triton's kernels have it (fla's l2norm_fwd_kernel).
+      {
+        int sm = 0;
+        std::sscanf(target_.c_str(), "sm_%d", &sm);
+        if (!target_.empty() && sm < 100)
+          fail(ins.line, opcode + " (PTX ISA 8.6) requires sm_100 or later; this module targets " + target_);
+      }
+      OpMixedF32 op;
+      op.fma = op0 == "fma";
+      op.op = op0 == "sub" ? FloatBinOp::Sub : FloatBinOp::Add;
+      bool saw_f32 = false, saw_half = false, saw_round = false;
+      for (size_t i = 1; i < parts.size(); ++i) {
+        const std::string& p2 = parts[i];
+        if (p2 == "f32" && !saw_f32 && !saw_half) saw_f32 = true;
+        else if ((p2 == "f16" || p2 == "bf16") && saw_f32 && !saw_half) { saw_half = true; op.bf16 = p2 == "bf16"; }
+        else if (p2 == "rn") { op.round = FRound::Nearest; saw_round = true; }
+        else if (p2 == "rz") { op.round = FRound::Zero; saw_round = true; }
+        else if (p2 == "rm") { op.round = FRound::MinusInf; saw_round = true; }
+        else if (p2 == "rp") { op.round = FRound::PlusInf; saw_round = true; }
+        else if (p2 == "sat") op.sat = true;
+        else return unsupported("mixed-precision " + op0 + " modifier '." + p2 + "' (forms: " + op0 + "{.rnd}{.sat}.f32.{f16,bf16})");
+      }
+      if (!saw_f32 || !saw_half) return unsupported("mixed-precision " + op0 + " form (.f32 then .f16 or .bf16)");
+      // ptxas 13.5: "Rounding modifier required for instruction 'fma'" (add and sub default to .rn).
+      if (op.fma && !saw_round) return unsupported("fma.f32.{f16,bf16} without a rounding modifier (ptxas requires one)");
+      op.dst = expect_reg_operand("destination");
+      expect_punct(",");
+      op.a = parse_operand();
+      expect_punct(",");
+      if (op.fma) {
+        op.b = parse_operand();
+        expect_punct(",");
+      }
+      op.c = parse_operand();
+      if (!op.fma) op.b = op.c;   // add/sub have no b; a copy keeps every operand field a real one
       ins.op = op;
     } else if ((op0 == "add" || op0 == "sub" || op0 == "mul" || op0 == "fma" || op0 == "neg" ||
                 op0 == "abs" || op0 == "min" || op0 == "max") &&
@@ -6093,7 +6157,15 @@ class Parser {
   size_t pos_ = 0;
   std::string current_kernel_;
   std::set<std::string> call_slots_;
-  std::set<std::string> declared_regs_;  // every .reg name in the current kernel
+  std::unordered_set<std::string> declared_regs_;  // every .reg name in the current kernel
+  // (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT) The current function's registers by name (id, wide): its reg_ids and reg_wide, looked up by hash.
+  // A register's width cannot change once it is in reg_ids (declare_reg refuses). And where the last one was put in the function's tables.
+  const bool r36_front_ = hostgpu::r36pf::front_on();
+  std::unordered_map<std::string, std::pair<uint32_t, bool>> r36_regs_;
+  bool r36_last_ = false;
+  std::map<std::string, Type>::iterator r36_decl_;
+  std::map<std::string, bool>::iterator r36_wide_;
+  std::map<std::string, uint32_t>::iterator r36_id_;
   // The element size and count of every declared array, for the element form
   // `var[imm]` (PTX ISA 5.1.5: the address of element imm). Variables of the
   // module (.global, .const, module-scope .shared) and of the current function

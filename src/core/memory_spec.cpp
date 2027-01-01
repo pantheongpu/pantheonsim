@@ -385,6 +385,7 @@ bool MemoryManager::spec_possible() const {
   // The result cache hears of every host-side change; a trial's undo is one. It is let be only where the cache refuses every launch
   // anyway (memo_untrackable: the virtual-memory pools of llama.cpp and PyTorch), so nothing it records can come from a trial.
   if (memo_sink_ && !memo_untrackable()) return false;
+  if (card_gate_.load(std::memory_order_relaxed) || card_resident_.load(std::memory_order_relaxed) > 0) return false;
   SharedGuard table_guard(table_lock_.get());
   for (const auto& [base, a] : live_)
     if (a.external) return false;   // bytes that live in a file another process may map

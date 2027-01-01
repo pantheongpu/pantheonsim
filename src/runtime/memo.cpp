@@ -21,11 +21,13 @@
 #include <unordered_set>
 #include <variant>
 
+#include "vgpu/env_r37.hpp"
 #include "vgpu/profiling.hpp"
 #include "vgpu/ptx/ast.hpp"
 #include "vgpu/sass/exec.hpp"
+#include "vgpu/simd/turbo.hpp"
+#include "vgpu/exec/turbo_counters.hpp"
 
-extern char** environ;
 
 namespace vgpu::memo {
 
@@ -530,16 +532,13 @@ DeviceMemo::~DeviceMemo() {
 // Every VGPU_ variable but the ones that cannot change what a kernel computes (where output goes, what is printed, the thread
 // count, which is in the key as one fact: blocks in order or not). A variable that does change results (VGPU_PTX_CONTRACT, the
 // profile, VGPU_DARK_FILL, ...) is in by not being out. Worked out again only when the environment's entries have moved.
-Hash128 DeviceMemo::env_hash() {
-  uint64_t sig = 0, n = 0;
-  for (char** e = environ; e && *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
-  std::lock_guard<std::mutex> g(mu_);
-  if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
+Hash128 DeviceMemo::env_key() {
   static const char* const ignore[] = {"VGPU_MEMO",      "VGPU_COUNTERS", "VGPU_KERNEL_DIGEST", "VGPU_QUIET",    "VGPU_THREADS",
                                        "VGPU_TELEMETRY", "VGPU_SESSION",  "VGPU_STATE_DIR",     "VGPU_SASS_LOG", "VGPU_SASS_CACHE",
-                                       "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_REGISTERS_DIR"};
+                                       "VGPU_JIT_STATS", "VGPU_TIER_STATS", "VGPU_HOST_GPU_LOG", "VGPU_REGISTERS_DIR"};
   std::vector<std::string> vars;
-  for (char** e = environ; e && *e; ++e) {
+  const r37env::Walk walk;
+  for (char** e = r37env::entries(); *e; ++e) {
     if (std::strncmp(*e, "VGPU_", 5) != 0) continue;
     bool skip = false;
     for (const char* ig : ignore)
@@ -549,7 +548,21 @@ Hash128 DeviceMemo::env_hash() {
   std::sort(vars.begin(), vars.end());
   Hasher h(0x656e7673);
   for (const std::string& v : vars) h.str(v.c_str());
-  env_hash_ = h.done();
+  // CPU turbo (turbo/files/include/vgpu/simd/turbo.hpp) is decided once, when the kernel table is chosen, and the variables above are read again at
+  // every launch: a process that started in turbo and then changed VGPU_ENTERPRISE_MODE still computes with the turbo kernels, and must not store
+  // under the key of a simple run. Nothing is added when turbo is off, so a simple run's key is the public engine's.
+  if (vgpu::simd::turbo::cpu_turbo_enabled()) h.str("cpu-turbo");
+  // Patch 0066: a process that skips the memory counters stores launches without them; a run that reads counters must not be given those.
+  if (vgpu::exec::turbo_counters::skip_memory_counts()) h.str("no-memory-counts");
+  return h.done();
+}
+
+Hash128 DeviceMemo::env_hash() {
+  uint64_t sig = 0, n = 0;
+  for (char** e = r37env::entries(); *e; ++e, ++n) sig = sig * 1000003u + reinterpret_cast<uintptr_t>(*e);
+  std::lock_guard<std::mutex> g(mu_);
+  if (n == env_n_ && sig == env_sig_ && env_valid_) return env_hash_;
+  env_hash_ = env_key();
   env_n_ = n;
   env_sig_ = sig;
   env_valid_ = true;

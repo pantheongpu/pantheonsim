@@ -9,6 +9,7 @@
 #include "vgpu/exec/devrt.hpp"
 #include "ok_cache.hpp"
 #include "vgpu/sass/exec.hpp"
+#include "vgpu/sass/block_order.hpp"
 #include "vgpu/sass/reloc_patch.hpp"
 
 namespace vgpu::sass {
@@ -168,11 +169,22 @@ bool is_bank(const std::string& name, unsigned* bank) {
 // Writes `value` into the instruction a code relocation names (vgpu/sass/reloc_patch.hpp).
 static void patch_code(CubinSection& s, const CubinReloc& r, uint64_t value) { patch_code_word(&s.bytes[r.offset], r.type, value); }
 
-// The loader behind load(). A null `mem` places and relocates the code without a device (no device memory is taken, nothing is checked against a
-// profile); nothing calls it that way now.
+// `mem` null: an analysis-only load (analyze()): the code is placed, decoded when asked for and its relocations that name code or a function the
+// simulator provides are applied, but nothing is checked against a device and no device memory is taken (the variables and banks get addresses
+// that exist nowhere, and their bytes are not written).
+static thread_local bool t_borrow_image = false;
+void borrow_next_image(bool on) { t_borrow_image = on; }
+
 static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, MemoryManager* mem, const DeviceProfile* profile) {
   auto m = std::make_shared<Module>();
   m->cubin = parse_cubin(image, size);
+  // (round 18, patch 0036: VGPU_HOST_GPU=off or 0 is no host-GPU mode, and no copy of the image is kept for it; a borrowed image is not copied)
+  const bool borrow = t_borrow_image;
+  t_borrow_image = false;
+  if (const char* hg = std::getenv("VGPU_HOST_GPU"); mem && hg && *hg && std::strcmp(hg, "off") != 0 && std::strcmp(hg, "0") != 0) {
+    if (borrow) m->image.borrow(image, size);
+    else m->image.assign(image, image + size);
+  }
   const Cubin& c = m->cubin;
   m->sm = c.sm;
   if (profile) {
@@ -194,6 +206,7 @@ static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, Memo
   for (size_t si = 0; si < c.sections.size(); ++si) {
     const CubinSection& s = c.sections[si];
     if (s.name.rfind(".text.", 0) != 0) continue;
+    if (s.bytes.empty()) continue;   // (round 30 part H, patch 0107: another kernel's code, cut out of the image; a real one is never empty)
     Code code;
     code.section = s.name;
     code.base = code_va;
@@ -359,6 +372,7 @@ static std::shared_ptr<Module> load_impl(const uint8_t* image, size_t size, Memo
 
 std::shared_ptr<Module> load(const uint8_t* image, size_t size, MemoryManager& mem, const DeviceProfile& profile) { return load_impl(image, size, &mem, &profile); }
 
+std::shared_ptr<Module> analyze(const uint8_t* image, size_t size) { return load_impl(image, size, nullptr, nullptr); }
 
 void rebind(Module& m, MemoryManager& mem, const std::string& name, uint64_t va) {
   const auto it = m.symbol_va.find(name);
@@ -572,6 +586,34 @@ std::vector<std::string> reachable(const Module& m, const std::string& kernel) {
           if (r.type == 58 || r.type == 75) add(r.symbol);
   }
   return out;
+}
+
+bool kernel_sees_block_order(const Module& m, const CubinKernel& k) {
+  {
+    std::lock_guard<std::mutex> g(m.polling_mu);
+    if (const auto it = m.block_order.find(k.name); it != m.block_order.end()) return it->second;
+  }
+  const std::vector<std::string> callees = reachable(m, k.name);
+  // (a kernel that can print, by itself or in a function it calls: the lines of two blocks come out in the order the blocks ran)
+  bool sees = std::find(callees.begin(), callees.end(), "vprintf") != callees.end();
+  for (const CubinSection& s : m.cubin.sections) {
+    if (sees) break;
+    if (s.name.rfind(".text.", 0) != 0) continue;
+    if (s.name != k.text_section && std::find(callees.begin(), callees.end(), s.name.substr(6)) == callees.end()) continue;
+    for (size_t i = 0; i + 16 <= s.bytes.size() && !sees; i += 16) {
+      Word w;
+      std::memcpy(&w.lo, &s.bytes[i], 8);
+      std::memcpy(&w.hi, &s.bytes[i + 8], 8);
+      try {
+        sees = sees_block_order(decode(w, i, m.cubin.sm));
+      } catch (const Error&) {
+        // (a word the decoder refuses: the kernel cannot run it either)
+      }
+    }
+  }
+  std::lock_guard<std::mutex> g(m.polling_mu);
+  m.block_order[k.name] = sees;
+  return sees;
 }
 
 void unload(Module& m, MemoryManager& mem) {

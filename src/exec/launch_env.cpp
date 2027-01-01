@@ -3,13 +3,41 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__linux__)
-extern "C" char** environ;
-#endif
+#include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
+#include "vgpu/host_gpu_r28_defaults.hpp"   // (round 29 fold: VGPU_HOST_GPU_DEFAULTS=0 gives public's VGPU_PTX_EXACT default back)
+#include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST)
+namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
 
 namespace vgpu::exec {
 
+namespace {
+LaunchEnv read_launch_env_scan();
+}
+
+// Round 34 part T (patch 0140, VGPU_HOST_GPU_LAUNCHCOST=1): the pass is made again only when the environment changed (its array, its length or an
+// entry's address: setenv, putenv and unsetenv change one of them); the kept answer is this thread's.
 LaunchEnv read_launch_env() {
+#if defined(__linux__)
+  if (vgpu::hostgpu::r34lc::cut_on()) {
+    // (patch 0207: kept until r37env sees another entry; it compares the array as EnvNote did, and follows no entry it has not checked)
+    static thread_local uint64_t gen = 0;
+    static thread_local LaunchEnv kept;
+    const uint64_t now = vgpu::r37env::generation();
+    if (now != gen) {
+      kept = read_launch_env_scan();
+      gen = now;
+      vgpu::hostgpu::r34lc::g_cut_counts.env_made.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      vgpu::hostgpu::r34lc::g_cut_counts.env_kept.fetch_add(1, std::memory_order_relaxed);
+    }
+    return kept;
+  }
+#endif
+  return read_launch_env_scan();
+}
+
+namespace {
+LaunchEnv read_launch_env_scan() {
   LaunchEnv e;
 #if defined(__linux__)
   // `name` is "NAME=value": the whole name, then '='. (The name's length is a constant, so this is a few compares and no call; it stops
@@ -22,8 +50,8 @@ LaunchEnv read_launch_env() {
   const auto take = [](const char*& field, const char* value) {
     if (value && !field) field = value;
   };
-  if (!environ) return e;
-  for (char** p = environ; *p; ++p) {
+  const vgpu::r37env::Walk walk;
+  for (char** p = vgpu::r37env::entries(); *p; ++p) {
     const char* s = *p;
     if (s[0] != 'V' || s[1] != 'G' || s[2] != 'P' || s[3] != 'U' || s[4] != '_') continue;
     s += 5;
@@ -104,7 +132,12 @@ LaunchEnv read_launch_env() {
   e.fail_launch = std::getenv("VGPU_FAIL_LAUNCH");
   e.fail_memcpy = std::getenv("VGPU_FAIL_MEMCPY");
 #endif
+  // Turbo (round 29 part H, patch 0090; docs/enginepull-r29.md section 4): public VGPU_PTX_EXACT (block trials under a memory shadow, for the
+  // in-order bits at any thread count) is off under turbo unless it is set; it cost 2.0 to 2.4% of card-less Ollama prefill, and turbo does not
+  // promise simple mode's bits. With a card the trial never ran (spec_possible refuses while a card gate is in play).
+  if (!e.ptx_exact && vgpu::simd::turbo::cpu_turbo_enabled() && !vgpu::hostgpu::r28_defaults_off(std::getenv("VGPU_HOST_GPU_DEFAULTS"))) e.ptx_exact = "0";
   return e;
 }
+}  // namespace
 
 }  // namespace vgpu::exec

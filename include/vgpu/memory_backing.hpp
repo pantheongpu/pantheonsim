@@ -41,6 +41,7 @@
 //   VGPU_MEMORY_HOST_GUARD=0     switch the guard off: the old behaviour, where
 //                                only the kernel decides when memory is gone.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -89,6 +90,17 @@ void configure(const Config& config);
 // no spill directory is that error too.) Disk space is reserved before a chunk is handed out,
 // so a full disk is this error and never a SIGBUS in the middle of a write.
 uint8_t* acquire();
+// Turbo (round 37 part I, patch 0211): how many times acquire() threw that error in this process. The router does not take the time of a run that ended there for a price.
+std::atomic<uint64_t>& refusals();
+// What the last of them knew: the memory this process had for the device by then (`limited`: chunks, under VGPU_MEMORY_RAM_MB; else all its own memory and the spill
+// file's, the host was short), and the settings in force.
+struct Shortage {
+  uint64_t got = 0, settings = 0;
+  bool limited = false;
+};
+Shortage last_shortage();
+// Whether it would end otherwise now: other settings, or room for over a tenth (and 256 MiB) more than `s.got`. `room`: what there is room for. Reads the host's figures.
+bool shortage_over(const Shortage& s, uint64_t* room);
 
 // Gives a chunk back. A file chunk has its disk blocks released at once.
 //
@@ -103,6 +115,12 @@ inline constexpr uint64_t kAllBytesDirty = ~uint64_t{0};
 // Config::pool_max_bytes.
 inline constexpr uint64_t kPoolMaxDirty = 64 * 1024;
 void release(uint8_t* chunk, uint64_t dirty_bytes = kAllBytesDirty);
+// Turbo (patch 0072, docs/memtrack-r28.md): `hook` is called with every chunk release() is given, before its memory is cleared or dropped (one hook a
+// process; null: none). The host-GPU runtime forgets what it knows of the chunk's pages there.
+void set_release_hook(void (*hook)(uint8_t* chunk));
+// ... and a thread sets this around a fork() whose child does nothing but exec (the SASS JIT's compiler): the runtime's fork handler, which reads back
+// what only the card holds so that a child sees it, then has nothing to do for that child.
+inline thread_local bool t_fork_execs = false;
 // Chunks kept for hand-out (cleared, not counted in ram_bytes()).
 uint64_t pooled_chunks();
 

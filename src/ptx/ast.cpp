@@ -6,6 +6,8 @@
 #include <mutex>
 #include <unordered_map>
 
+namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
+
 namespace vgpu::ptx {
 
 std::string Type::str() const {
@@ -52,6 +54,14 @@ uint16_t intern_opcode(const std::string& mnemonic) {
 const std::vector<std::string>& opcode_names() {
   static std::vector<std::string> names;
   return names;
+}
+
+// Turbo (patch 0028, docs/ergo-ptx.md): whether build_micro also decodes dp4a, the 32-bit mov that packs or unpacks two 16-bit halves, and
+// cvt.f32.f16 -- the instructions a quantised dot product (ggml's mul_mat_vec_q) is made of beside its loads, which otherwise take the
+// general path one variant test after another. On exactly under `vgpu-enterprise --mode turbo` (the one gate), read once.
+static bool turbo_micro() {
+  static const bool on = vgpu::simd::turbo::cpu_turbo_enabled();
+  return on;
 }
 
 // The narrow-register or immediate operand a MicroOp source can be; false for
@@ -383,6 +393,16 @@ void build_micro(EntryFn& fn) {
         if (st.is_signed()) u.flags |= MicroOp::kSigned;
         if (dt.bits == 64) u.flags |= MicroOp::kDstWide;
       }
+    } else if (const auto* op = std::get_if<OpCvt>(&ins.op);
+               op && turbo_micro() && op->src_ty.is_float() && op->src_ty.bits == 16 && op->dst_ty.is_float() && op->dst_ty.bits == 32 &&
+               (op->round == Round::None || op->round == Round::Rn) && !op->sat && !op->ftz && !op->relu && !op->pzo) {
+      // Turbo: cvt.f32.f16 of a narrow register (exact: every binary16 value is an f32).
+      const auto* src = std::get_if<RegOperand>(&op->src);
+      ok = src && src->reg.id != kNoReg && !src->reg.wide && narrow_dst(op->dst);
+      if (ok) {
+        u.kind = MicroOp::CvtF16;
+        u.src[0] = src->reg.id;
+      }
     } else if (const auto* op = std::get_if<OpCvt>(&ins.op)) {
       // fast_cvt_int's conditions: an integer to an integer, no rounding, no saturation.
       const Type& st = op->src_ty;
@@ -457,6 +477,27 @@ void build_micro(EntryFn& fn) {
       // mov.b64 %rd, {lo, hi}.
       ok = wide_dst(op->dst) && source(0, op->srcs[0]) && source(1, op->srcs[1]);
       if (ok) u.kind = MicroOp::Pack64;
+    } else if (const auto* op = std::get_if<OpMovUnpack>(&ins.op); op && turbo_micro() && op->ty.bits == 32 && op->dsts.size() == 2) {
+      // Turbo: mov.b32 {lo, hi}, %r: the two 16-bit halves of a 32-bit register (either may be `_`).
+      const auto* src = std::get_if<RegOperand>(&op->src);
+      ok = src && !src->reg.wide && src->reg.id != kNoReg && !op->dsts[0].wide && !op->dsts[1].wide;
+      if (ok) {
+        u.kind = MicroOp::Unpack32;
+        u.src[0] = src->reg.id;
+        u.dst = op->dsts[0].id;
+        u.src[1] = op->dsts[1].id;
+      }
+    } else if (const auto* op = std::get_if<OpMovPack>(&ins.op); op && turbo_micro() && op->ty.bits == 32 && op->srcs.size() == 2) {
+      // Turbo: mov.b32 %r, {lo, hi}.
+      ok = narrow_dst(op->dst) && source(0, op->srcs[0]) && source(1, op->srcs[1]);
+      if (ok) u.kind = MicroOp::Pack32;
+    } else if (const auto* op = std::get_if<OpDp4a>(&ins.op); op && turbo_micro() && !op->two) {
+      // Turbo: dp4a (not dp2a), every operand a narrow register or an immediate.
+      ok = narrow_dst(op->dst) && source(0, op->a) && source(1, op->b) && source(2, op->c);
+      if (ok) {
+        u.kind = MicroOp::Dp4a;
+        u.sub = static_cast<uint8_t>((op->a_signed ? 1u : 0u) | (op->b_signed ? 2u : 0u));
+      }
     } else if (const auto* op = std::get_if<OpPopcClz>(&ins.op)) {
       // popc.b32 and clz.b32, into a narrow register.
       ok = op->ty.bits == 32 && narrow_dst(op->dst) && source(0, op->src);

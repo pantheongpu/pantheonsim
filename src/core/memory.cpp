@@ -20,6 +20,9 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 #include <unistd.h>
 
 #include "vgpu/error.hpp"
+#include "vgpu/host_gpu_r36_frameworks.hpp"   // (round 36 part C7, patch 0192)
+
+namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
 
 namespace vgpu {
 namespace {
@@ -202,9 +205,13 @@ void MemoryManager::remember_freed(uint64_t ptr, uint64_t size) {
 void MemoryManager::free(uint64_t ptr) {
   if (spec_) [[unlikely]] spec_refuse("a free during the launch");
   if (memo_sink_) memo_sink_->on_free(ptr);
+  // The gate is told of every free, not only while some allocation holds a card copy: it tracks allocations that have none (a launch the size rule
+  // refused still registers them), and an entry that outlives its allocation points into a freed record and reads freed memory.
+  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) gate->before_free(ptr);
   // Quiet: a free says which allocation it takes (note_free) and leaves every other answer a thread
   // remembered as it was.
   ExclusiveGuard table_guard(table_lock_.get(), /*quiet=*/true);
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   // An allocation that was exported for another process lives in a file now,
   // not in chunks. Freeing it takes the mapping and the file with it, which is
   // what the exporting process owns.
@@ -375,6 +382,10 @@ uint64_t MemoryManager::mapped_run(uint64_t addr, uint64_t len) const {
 const MemoryManager::Allocation& MemoryManager::resolve(uint64_t addr, uint64_t len, const char* op,
                                                         uint64_t* base_out, bool writing, bool page_slack,
                                                         const MemoryManager* accessor) const {
+  if (card_resident_.load(std::memory_order_relaxed) > 0)
+    if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
+      // A kernel-style scalar store asks for "device memory write" without the writing flag (which would also change the read-only checks).
+      gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
   SharedGuard table_guard(table_lock_.get());
   auto up = live_.upper_bound(addr);
   if (up != live_.begin()) {
@@ -461,6 +472,8 @@ struct LookupMemory {
     const void* allocation = nullptr;
   };
   Entry way[kWays];
+  Entry card;            // the allocation with a valid card copy this thread's scalar accesses found last (resolve_scalar, while a card gate is in play):
+                         // kept apart from the ways, whose hits never look at the card copy
   unsigned last = 0;     // the way that answered last: the next lookup tries it first
   unsigned prev = 0;     // the way that answered before it: the miss path tries it second (a kernel that reads one allocation and
                          // writes another alternates between two)
@@ -536,8 +549,14 @@ bool MemoryManager::lookup_cache_default() {
   return !(v && v[0] == '0' && v[1] == '\0');
 }
 
+// Turbo only (vgpu-enterprise --mode turbo); VGPU_TURBO_MAPPED_LOOKUP=0 is a debug opt-out.
+bool MemoryManager::mapped_lookups_default() {
+  const char* v = std::getenv("VGPU_TURBO_MAPPED_LOOKUP");
+  return vgpu::simd::turbo::cpu_turbo_enabled() && !(v && v[0] == '0' && v[1] == '\0');
+}
+
 // The table lookup behind a miss in the memory of recent lookups.
-[[gnu::noinline]] MemoryManager::Found MemoryManager::find_ordinary_miss(uint64_t addr, uint64_t len, void* memory) const {
+[[gnu::noinline]] MemoryManager::Found MemoryManager::find_ordinary_miss(uint64_t addr, uint64_t len, void* memory, bool card_ok) const {
   BigReaderLock* lock = table_lock_.get();
   LookupMemory& mem = *static_cast<LookupMemory*>(memory);
   const uint64_t epoch = lock->epoch();
@@ -560,13 +579,49 @@ bool MemoryManager::lookup_cache_default() {
   }
   if (lock->written_by_me()) return {nullptr, 0};
   SharedGuard table_guard(lock);
+  const Allocation* found = nullptr;
+  uint64_t found_base = 0;
   auto up = live_.upper_bound(addr);
-  if (up == live_.begin()) return {nullptr, 0};
-  auto prev = std::prev(up);
-  const Allocation& a = prev->second;
-  const uint64_t off = addr - prev->first;
-  if (!(off < a.size && len <= a.size - off)) return {nullptr, 0};
-  if (&mem == &g_ended_lookups) return {&a, prev->first};
+  if (up != live_.begin()) {
+    auto prev = std::prev(up);
+    const Allocation& a = prev->second;
+    const uint64_t off = addr - prev->first;
+    if (off < a.size && len <= a.size - off) {
+      if (a.card_valid.load(std::memory_order_relaxed) != 0) {   // a card copy: every access asks the gate
+        if (card_ok) return {&a, prev->first};   // (the scalar path asks it itself, and never remembers this answer)
+        return {nullptr, 0};   // everything else takes resolve(), which asks it
+      }
+      found = &a;
+      found_base = prev->first;
+    } else if (!mapped_lookups_) {
+      return {nullptr, 0};
+    } else {
+      // Turbo's mapped look-up below is only for an address resolve() would hand to resolve_mapped(): not one in this
+      // allocation's own range up to its padded end (resolve() answers or reports those itself).
+      const uint64_t align = std::max(alloc_align_, page_);
+      if (off < (a.size + align - 1) / align * align) return {nullptr, 0};
+    }
+  }
+  if (!found) {
+    // Turbo (patch 0028, docs/ergo-ptx.md): a cuMemMap mapping that is a whole handle, mapped from its first byte with read and write access,
+    // is remembered like an ordinary allocation, under the same epoch (every change to a mapping, its access or its handle takes the table
+    // lock in full, which voids it). resolve() gives exactly this allocation and base for an access wholly inside such a mapping, and
+    // nothing else (no page slack, no gate while no card copy is valid); every other mapped access is still resolve()'s.
+    if (!mapped_lookups_ || maps_.empty()) return {nullptr, 0};
+    auto mu = maps_.upper_bound(addr);
+    if (mu == maps_.begin()) return {nullptr, 0};
+    auto mp = std::prev(mu);
+    const Mapping& m = mp->second;
+    const uint64_t off = addr - mp->first;
+    if (!(off < m.size && len <= m.size - off) || m.offset != 0 || !m.readable || !m.writable) return {nullptr, 0};
+    const auto h = handles_.find(m.handle);
+    if (h == handles_.end() || h->second.mem.size != m.size || h->second.mem.external || h->second.fd >= 0 ||
+        h->second.mem.card_valid.load(std::memory_order_relaxed) != 0)
+      return {nullptr, 0};
+    found = &h->second.mem;
+    found_base = mp->first;
+  }
+  if (&mem == &g_ended_lookups) return {found, found_base};
   // The epoch read under the shared lock cannot move while it is held.
   uint32_t v = mem.victim;
   v ^= v << 13, v ^= v >> 17, v ^= v << 5;
@@ -575,14 +630,14 @@ bool MemoryManager::lookup_cache_default() {
   mem.last = v % LookupMemory::kWays;
   LookupMemory::Entry& e = mem.way[mem.last];
   e.epoch = lock->epoch();
-  e.base = prev->first;
-  e.size = a.size;
-  e.allocation = &a;
-  return {&a, prev->first};
+  e.base = found_base;
+  e.size = found->size;
+  e.allocation = found;
+  return {found, found_base};
 }
 
 [[gnu::always_inline]] inline const MemoryManager::Allocation* MemoryManager::find_ordinary(
-    uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint) const {
+    uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint, bool card_ok) const {
   BigReaderLock* lock = table_lock_.get();
   if (!lock || !lookup_cache_) return nullptr;
   LookupMemory& mem = lookups();
@@ -597,7 +652,7 @@ bool MemoryManager::lookup_cache_default() {
     if (base_out) *base_out = e.base;
     return static_cast<const Allocation*>(e.allocation);
   }
-  const Found f = find_ordinary_miss(addr, len, &mem);
+  const Found f = find_ordinary_miss(addr, len, &mem, card_ok);
   if (f.a) {
     if (base_out) *base_out = f.base;
     if (hint) __atomic_store_n(hint, static_cast<uint8_t>(mem.last), __ATOMIC_RELAXED);
@@ -625,6 +680,45 @@ bool MemoryManager::lookup_cache_default() {
 const MemoryManager::Allocation& MemoryManager::resolve_scalar(uint64_t addr, uint64_t len, const char* op,
                                                                uint64_t* base_out, bool writing,
                                                                bool page_slack) const {
+  if (card_resident_.load(std::memory_order_relaxed) > 0) {
+    // A card gate is in play (host-GPU mode). resolve() asks the gate and then looks the allocation up, and the lookup above has already found a card-valid
+    // allocation's record under the table lock for nothing (it is never remembered, so every access repeated it): ask the gate here, for the allocation
+    // that lookup found, and return it as resolve() would (an access wholly inside it; anything else is resolve()'s, diagnostics and all).
+    // The thread remembers the card-valid allocation it found last (the way the lookup memory does for the others, under the table lock's epoch), so an access to
+    // it takes neither the table lock nor the map; the gate is asked on every access, as before.
+    BigReaderLock* lock = table_lock_.get();
+    LookupMemory* mem = lock && lookup_cache_ ? &lookups() : nullptr;
+    const uint64_t epoch = mem ? lock->epoch() : 0;   // (read before the lookup: a table that changes after it voids the entry made below)
+    if (mem && epoch != 0 && mem->card.epoch == epoch) {
+      const uint64_t off = addr - mem->card.base;
+      if (off < mem->card.size && len <= mem->card.size - off) {
+        const Allocation* a = static_cast<const Allocation*>(mem->card.allocation);
+        if (a->card_valid.load(std::memory_order_relaxed) != 0)
+          if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
+            gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
+        if (base_out) *base_out = mem->card.base;
+        return *a;
+      }
+    }
+    uint64_t base = 0;
+    if (const Allocation* a = find_ordinary(addr, len, &base, nullptr, /*card_ok=*/true)) {
+      if (a->card_valid.load(std::memory_order_relaxed) != 0) {
+        if (CardGate* gate = card_gate_.load(std::memory_order_acquire))
+          gate->before_access(addr, len, writing || (op && std::strcmp(op, "device memory write") == 0));
+        if (mem && mem != &g_ended_lookups) {
+          mem->card.epoch = epoch;
+          mem->card.base = base;
+          mem->card.size = a->size;
+          mem->card.allocation = a;
+        }
+      }
+      if (base_out) *base_out = base;
+      return *a;
+    }
+    const Allocation& a = resolve(addr, len, op, base_out, writing, page_slack);
+    note_peer_access(addr, len, writing);   // a miss only, as below: a peer's allocation is never one of this device's own
+    return a;
+  }
   if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
   const Allocation& a = resolve(addr, len, op, base_out, writing, page_slack);
   note_peer_access(addr, len, writing);   // a miss only: the thread's memory holds this device's own allocations, never a peer's
@@ -662,10 +756,11 @@ bool MemoryManager::take_peer_access(uint64_t read[kDeviceVaWindows], uint64_t w
 // one) comes here once per lane, so it asks the thread's memory of recent lookups first, as a scalar access does (resolve_scalar), and
 // takes the shared table lock only on a miss: the answer is the allocation resolve() finds (a hit is an allocation of live_ that holds
 // the whole access, with nothing a table lookup adds: page slack is not asked here), and an access that is not one is resolve()'s, errors
-// and all.
+// and all. Not while a card gate is in play (card_resident_): resolve() asks the gate before it looks.
 const MemoryManager::Allocation& MemoryManager::resolve_bulk(uint64_t addr, uint64_t len, const char* op, uint64_t* base_out,
                                                              bool writing) const {
-  if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
+  if (card_resident_.load(std::memory_order_relaxed) <= 0)
+    if (const Allocation* a = find_ordinary(addr, len, base_out)) return *a;
   const Allocation& a = resolve(addr, len, op, base_out, writing);
   // A kernel's 16-byte vector access comes here per lane; a longer one is a host copy (or a bulk instruction), which is not counted.
   if (len <= 16) note_peer_access(addr, len, writing);
@@ -787,6 +882,40 @@ bool MemoryManager::load_batch(const uint64_t* addrs, size_t count, uint32_t siz
   if (count <= 64 && (a = find_ordinary(addrs[0], size, &base, hint)) && host_map_free_span(base, a->size)) {
     const uint64_t limit = a->size - size + 1;   // (the first access is inside, so size <= a->size)
     const std::atomic<uint8_t*>* chunks = a->chunks.get();
+    // The lanes all in one chunk that lies wholly inside the allocation, which is what a warp's loads nearly always are (the fragments of a tensor
+    // operand, a few elements of a row): one pass over the addresses finds that and their alignment without a branch or a lookup, and then the chunk is
+    // looked up once and each lane is its load alone. The pass below does a bounds test and a chunk lookup for every lane; it stays for every other
+    // warp (lanes in two chunks, a lane outside the allocation or misaligned, the allocation's last, partial chunk), with its answer for each.
+    {
+      const uint64_t off0 = addrs[0] - base;
+      uint64_t bits = 0, differ = 0;
+      for (size_t i = 0; i < count; ++i) {
+        bits |= addrs[i];
+        differ |= (addrs[i] - base) ^ off0;
+      }
+      const uint64_t first = off0 / kChunkSize;
+      if (differ < kChunkSize && !(bits & (size - 1)) && (first + 1) * kChunkSize <= a->size) {
+        const uint8_t* chunk = chunks[first].load(std::memory_order_acquire);
+        if (__builtin_expect(chunk != nullptr && !is_uniform(chunk), 1)) {
+          const uint64_t start = base + first * kChunkSize;   // (the address of the chunk's first byte)
+          const auto lanes = [&](auto width) {
+            constexpr uint32_t kSize = decltype(width)::value;
+            using Word = std::conditional_t<kSize == 1, uint8_t, std::conditional_t<kSize == 2, uint16_t, std::conditional_t<kSize == 4, uint32_t, uint64_t>>>;
+            for (size_t i = 0; i < count; ++i) out[i] = relaxed_load<Word>(chunk + (addrs[i] - start));
+          };
+          switch (size) {
+            case 1: lanes(std::integral_constant<uint32_t, 1>()); break;
+            case 2: lanes(std::integral_constant<uint32_t, 2>()); break;
+            case 4: lanes(std::integral_constant<uint32_t, 4>()); break;
+            default: lanes(std::integral_constant<uint32_t, 8>()); break;
+          }
+        } else {
+          const uint64_t v = chunk ? repeated(uniform_byte(chunk), size) : 0;   // (untouched, or uniform)
+          for (size_t i = 0; i < count; ++i) out[i] = v;
+        }
+        return true;
+      }
+    }
     const auto each = [&](auto width) {
       constexpr uint32_t kSize = decltype(width)::value;
       return gather_loads<kSize>(chunks, base, limit, addrs, count, out, [&](const uint8_t* chunk, uint64_t) -> uint64_t {
@@ -865,6 +994,80 @@ bool MemoryManager::load_broadcast(uint64_t addr, size_t count, uint32_t size, u
   return true;
 }
 
+// A warp's loads in the shape of a fragment's tile (see the declaration): load_batch's one-chunk pass for these addresses without its passes over them
+// (alignment, offsets, the 64-bit buffer and the widening after it): the 8 rows are tested as one span, the chunk looked up once, each lane one relaxed
+// 32-bit load, stored where the register's word goes.
+bool MemoryManager::load_tile_rows(uint64_t a0, uint64_t stride, uint32_t* out, uint8_t* hint) const {
+  if (spec_) [[unlikely]] return false;   // (a trial: load_batch notes each lane's read)
+  if (((a0 | stride) & 3) || stride == 0 || stride >= kChunkSize) return false;
+  if (!batch_faults_clear(/*store=*/false)) return false;
+  uint64_t base = 0;
+  const Allocation* a = find_ordinary(a0, 4, &base, hint);
+  if (!a || !host_map_free_span(base, a->size)) return false;
+  const uint64_t off0 = a0 - base;
+  const uint64_t first = off0 / kChunkSize;
+  if ((off0 + 7 * stride + 15) / kChunkSize != first || (first + 1) * kChunkSize > a->size) return false;
+  const uint8_t* chunk = a->chunks[first].load(std::memory_order_acquire);
+  if (!chunk || is_uniform(chunk)) return false;   // (untouched or uniform: load_batch's)
+  const uint8_t* p = chunk + off0 % kChunkSize;
+  for (unsigned g = 0; g < 8; ++g)
+    for (unsigned t = 0; t < 4; ++t) out[4 * g + t] = relaxed_load<uint32_t>(p + g * stride + 4 * t);
+  return true;
+}
+
+// A warp's loads on a constant stride (a column of a row-major array, every second element, one field of an array of records): what load_batch does for
+// those addresses, without its per-lane work. load_batch tests every lane against the allocation and looks every lane's chunk up; here the first and the
+// last lane are tested (the stride is at most half a chunk, so the offsets between them neither wrap nor leave the allocation) and a chunk is looked up
+// once for the lanes in it. Each lane is still one relaxed load of its width, in lane order.
+bool MemoryManager::load_strided(uint64_t a0, int64_t stride, size_t count, uint32_t size, uint64_t* out, uint8_t* hint) const {
+  if (spec_) [[unlikely]] return false;   // (a trial: load_batch, which the caller asks next, notes each lane's read)
+  constexpr int64_t kHalf = static_cast<int64_t>(kChunkSize / 2);
+  if (count < 2 || count > 32 || (size != 1 && size != 2 && size != 4 && size != 8) || stride == 0 || stride > kHalf || stride < -kHalf) return false;
+  if ((a0 | static_cast<uint64_t>(stride)) & (size - 1)) return false;
+  if (!batch_faults_clear(/*store=*/false)) return false;
+  uint64_t base = 0;
+  const Allocation* a = find_ordinary(a0, size, &base, hint);
+  if (!a || !host_map_free_span(base, a->size)) return false;
+  const uint64_t limit = a->size - size + 1;   // (the first access is inside, so size <= a->size)
+  const uint64_t off0 = a0 - base;
+  const uint64_t step = static_cast<uint64_t>(stride);
+  if (off0 + step * (count - 1) >= limit) return false;   // (a last lane below the base wraps to far above any size)
+  const std::atomic<uint8_t*>* chunks = a->chunks.get();
+  // (The width a constant, so each load is the one instruction.)
+  const auto each = [&](auto width) {
+    constexpr uint32_t kSize = decltype(width)::value;
+    using Word = std::conditional_t<kSize == 1, uint8_t, std::conditional_t<kSize == 2, uint16_t, std::conditional_t<kSize == 4, uint32_t, uint64_t>>>;
+    size_t l = 0;
+    uint64_t off = off0;
+    do {
+      const uint8_t* chunk = chunks[off / kChunkSize].load(std::memory_order_acquire);
+      // The lanes in this chunk: all that are left when the last lane is in it too (nearly every warp: no division then), else from this one to the
+      // last whose offset is still in it (going up, or going down).
+      const uint64_t io = off % kChunkSize;
+      size_t end = count;
+      if ((off0 + step * (count - 1)) / kChunkSize != off / kChunkSize) {
+        const uint64_t room = stride > 0 ? (kChunkSize - 1 - io) / step : io / (0 - step);
+        end = l + std::min<uint64_t>(room + 1, count - l);
+      }
+      if (__builtin_expect(chunk != nullptr && !is_uniform(chunk), 1)) {
+        const uint8_t* p = chunk + io;
+        for (; l < end; ++l, p += stride) out[l] = relaxed_load<Word>(p);
+      } else {
+        const uint64_t v = chunk ? repeated(uniform_byte(chunk), kSize) : 0;   // (untouched, or uniform)
+        for (; l < end; ++l) out[l] = v;
+      }
+      off = off0 + step * l;
+    } while (l < count);
+  };
+  switch (size) {
+    case 1: each(std::integral_constant<uint32_t, 1>()); break;
+    case 2: each(std::integral_constant<uint32_t, 2>()); break;
+    case 4: each(std::integral_constant<uint32_t, 4>()); break;
+    default: each(std::integral_constant<uint32_t, 8>()); break;
+  }
+  return true;
+}
+
 bool MemoryManager::store_strided(uint64_t a0, int64_t stride, size_t count, uint32_t size, const uint64_t* vals, size_t* failed_at, uint8_t* hint) {
   if (spec_) [[unlikely]] spec_write_strided(a0, stride, count, size);
   constexpr int64_t kHalf = static_cast<int64_t>(kChunkSize / 2);
@@ -928,6 +1131,23 @@ void MemoryManager::store_batch_in(Allocation& a, uint64_t base, const uint64_t*
     }
     store_at(chunk + off % kChunkSize, size, vals[i]);
   }
+}
+
+bool MemoryManager::view_window(uint64_t addr, uint64_t* lo, uint64_t* hi, uint8_t** host) const {
+  if (spec_) return false;
+  if (!batch_faults_clear(false) || !batch_faults_clear(true)) return false;
+  const Allocation* a = nullptr;
+  uint64_t base = 0;
+  if (!batch_addresses_ok(&addr, 1, 1, &a, &base)) return false;
+  if (a->external || a->card_valid.load(std::memory_order_relaxed) != 0 || !host_map_free_span(base, a->size)) return false;
+  const uint64_t ci = (addr - base) / kChunkSize;
+  if (ci >= a->chunk_count) return false;
+  uint8_t* chunk = a->chunks[ci].load(std::memory_order_acquire);
+  if (!chunk || is_uniform(chunk)) return false;
+  *lo = base + ci * kChunkSize;
+  *hi = std::min(base + a->size, *lo + kChunkSize);
+  *host = chunk;
+  return true;
 }
 
 bool MemoryManager::store_batch(const uint64_t* addrs, size_t count, uint32_t size, const uint64_t* vals,
@@ -1162,6 +1382,14 @@ void MemoryManager::write(uint64_t dst, const void* src, uint64_t len) {
   }
 }
 
+bool MemoryManager::write_parallel_ok(uint64_t dst, uint64_t len) const {
+  if (!len || spec_ || memo_sink_ || card_resident_.load(std::memory_order_relaxed) > 0) return false;
+  if (host_maps_ && (host_maps_->may_contain(dst) || host_maps_->may_contain(dst + len - 1))) return false;
+  if (mapped_run(dst, len) || !batch_faults_clear(true)) return false;
+  uint64_t base = 0;
+  return find_ordinary(dst, len, &base) != nullptr;
+}
+
 bool MemoryManager::host_pieces(uint64_t addr, uint64_t len, std::vector<HostPiece>* pieces,
                                 bool for_write) const {
   if (!host_maps_ || !host_maps_->may_contain(addr)) return false;
@@ -1266,6 +1494,7 @@ void MemoryManager::unmap_host(uint64_t addr) {
       if (retired.size() >= kRetiredHostMaps) retired.erase(retired.begin());
       retired.push_back(HostMap{v[i].base, v[i].len, nullptr});
       v.erase(v.begin() + static_cast<long>(i));
+      host_maps_->unmaps.fetch_add(1, std::memory_order_relaxed);
       host_maps_->gen.store(fresh_generation(), std::memory_order_release);
       break;
     }
@@ -1273,6 +1502,7 @@ void MemoryManager::unmap_host(uint64_t addr) {
 
 void MemoryManager::free_all() {
   if (memo_sink_) memo_sink_->on_poison("free_all");
+  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) gate->before_free(UINT64_MAX);
   // The heap's blocks go in the sweep below with every other allocation; its
   // record of them, and the budget they held, go here.
   std::lock_guard<std::mutex> heap_guard(heap_->mu);
@@ -1280,9 +1510,11 @@ void MemoryManager::free_all() {
   heap_->blocks.clear();
   heap_->strings.clear();   // the allocations go in the sweep below
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   // A reset takes mapped memory, reservations and handles with it, as it takes
   // allocations: nothing survives it on a real device either.
   maps_.clear();
+  card_layout_gen_.fetch_add(1, std::memory_order_release);
   reserved_.clear();
   for (auto& [id, h] : handles_) used_ -= h.size;
   handles_.clear();
@@ -1332,6 +1564,20 @@ uint64_t MemoryManager::reserve(uint64_t size, uint64_t alignment) {
   high_water_va_ = next_va_;
   reserved_.emplace(base, Reservation{size});
   return base;
+}
+
+bool MemoryManager::vmm_range(uint64_t va, hostgpu::r36fw::VmmRange* out) const {   // (round 36 part C7, patch 0192)
+  SharedGuard table_guard(table_lock_.get());
+  auto r = reserved_.upper_bound(va);
+  if (r == reserved_.begin() || va - (--r)->first >= r->second.size) return false;
+  *out = {r->first, r->second.size, 0, 0, false};
+  auto m = maps_.upper_bound(va);
+  if (m != maps_.begin() && va - (--m)->first < m->second.size) {
+    out->map_base = m->first;
+    out->map_size = m->second.size;
+    out->readable = m->second.readable;
+  }
+  return true;
 }
 
 bool MemoryManager::range_mapped(uint64_t va, uint64_t size) const {
@@ -1384,6 +1630,7 @@ void MemoryManager::address_free(uint64_t va, uint64_t size) {
 uint64_t MemoryManager::create_handle(uint64_t size, int shareable_types, bool compressible) {
   if (memo_sink_) memo_sink_->on_poison("create_handle");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (size == 0 || size % kVmmGranularity)
     throw Error::make(Err::InvalidValue, "creating ", size,
                       " bytes of device memory: the size must be a non-zero multiple of the ",
@@ -1427,6 +1674,7 @@ bool MemoryManager::handle_compressible(uint64_t handle) const {
 int MemoryManager::export_handle(uint64_t handle) {
   if (memo_sink_) memo_sink_->on_poison("export_handle");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   auto it = handles_.find(handle);
   if (it == handles_.end())
     throw Error::make(Err::InvalidValue, "no such memory handle: ", handle);
@@ -1480,6 +1728,7 @@ uint64_t MemoryManager::import_handle(int fd) {
     throw Error::make(Err::NotFound, "importing a memory handle: ", fd, " is not an exported handle");
   const uint64_t size = static_cast<uint64_t>(st.st_size);
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (size % kVmmGranularity)
     throw Error::make(Err::NotFound, "importing a memory handle: the file is ", size,
                       " bytes, not a whole number of the ", kVmmGranularity, "-byte granularity");
@@ -1540,6 +1789,7 @@ uint64_t MemoryManager::retain_handle_at(uint64_t va) {
 void MemoryManager::release_handle(uint64_t handle) {
   if (memo_sink_) memo_sink_->on_poison("release_handle");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   auto it = handles_.find(handle);
   if (it == handles_.end())
     throw Error::make(Err::InvalidValue, "releasing memory handle ", handle,
@@ -1553,6 +1803,7 @@ void MemoryManager::release_handle(uint64_t handle) {
 
 void MemoryManager::collect_handle(uint64_t handle) {
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   auto it = handles_.find(handle);
   if (it == handles_.end() || it->second.refs || it->second.mapped) return;
   used_ -= it->second.size;
@@ -1563,6 +1814,7 @@ void MemoryManager::collect_handle(uint64_t handle) {
 void MemoryManager::map(uint64_t va, uint64_t size, uint64_t offset, uint64_t handle) {
   if (memo_sink_) memo_sink_->on_poison("map");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (size == 0 || size % kVmmGranularity || va % kVmmGranularity)
     throw Error::make(Err::InvalidValue, "mapping ", size, " bytes at ", Hex{va},
                       ": the address and size must be multiples of the ", kVmmGranularity,
@@ -1602,12 +1854,32 @@ void MemoryManager::map(uint64_t va, uint64_t size, uint64_t offset, uint64_t ha
   Mapping mapping{size, offset, handle, false, false};
   mapping.id = next_mapping_id.fetch_add(1, std::memory_order_relaxed);
   maps_.emplace(va, mapping);
+  card_layout_gen_.fetch_add(1, std::memory_order_release);
   ++h->second.mapped;
+}
+
+// The card copy of the mappings in [va, va + size) (turbo mode, section 25) goes before the mapping does: what only the card holds comes back into the handle's
+// memory, which outlives the mapping and may be mapped again elsewhere, and the gate drops its entry for the address (a later mapping there is another record).
+// Called with no table lock held: the gate's pulls write through resolve(). `pull`: false when only the entry is dropped (nothing is read).
+void MemoryManager::card_release_mappings(uint64_t va, uint64_t size, bool pull) {
+  CardGate* gate = card_gate_.load(std::memory_order_acquire);
+  if (!gate) return;
+  std::vector<std::pair<uint64_t, uint64_t>> spans;
+  {
+    SharedGuard table_guard(table_lock_.get());
+    for (auto it = maps_.lower_bound(va); it != maps_.end() && it->first < va + size; ++it) spans.emplace_back(it->first, it->second.size);
+  }
+  for (const auto& [a, n] : spans) {
+    if (pull && card_resident_.load(std::memory_order_relaxed) > 0) gate->before_access(a, n, false);
+    gate->before_free(a);
+  }
 }
 
 void MemoryManager::unmap(uint64_t va, uint64_t size) {
   if (memo_sink_) memo_sink_->on_poison("unmap");
+  card_release_mappings(va, size, true);
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   // The range is whole mappings, one after another: a program that maps a
   // pool a chunk at a time (ggml's VMM pool) unmaps it all in one call.
   std::vector<uint64_t> handles;
@@ -1628,6 +1900,7 @@ void MemoryManager::unmap(uint64_t va, uint64_t size) {
     a += it->second.size;
     maps_.erase(it);
   }
+  card_layout_gen_.fetch_add(1, std::memory_order_release);
   for (uint64_t handle : handles) {
     auto h = handles_.find(handle);
     if (h != handles_.end() && h->second.mapped) --h->second.mapped;
@@ -1637,7 +1910,10 @@ void MemoryManager::unmap(uint64_t va, uint64_t size) {
 
 void MemoryManager::set_access(uint64_t va, uint64_t size, bool readable, bool writable) {
   if (memo_sink_) memo_sink_->on_poison("set_access");
+  // A mapping that stops being readable and writable keeps nothing on the card that only the card holds (the gate's pulls write through the mapping).
+  if (!(readable && writable)) card_release_mappings(va, size, true);
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (size == 0 || size % kVmmGranularity || va % kVmmGranularity)
     throw Error::make(Err::InvalidValue, "granting access to ", size, " bytes at ", Hex{va},
                       ": the address and size must be multiples of the ", kVmmGranularity,
@@ -1662,6 +1938,7 @@ void MemoryManager::set_access(uint64_t va, uint64_t size, bool readable, bool w
 void MemoryManager::set_access_for(uint64_t va, uint64_t size, const DeviceAccess* d, size_t count, int device_count) {
   if (memo_sink_) memo_sink_->on_poison("set_access");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (size == 0 || size % kVmmGranularity || va % kVmmGranularity)
     throw Error::make(Err::InvalidValue, "granting access to ", size, " bytes at ", Hex{va},
                       ": the address and size must be multiples of the ", kVmmGranularity,
@@ -1721,7 +1998,14 @@ bool MemoryManager::access_at(uint64_t va, bool* readable, bool* writable) const
 
 uint64_t MemoryManager::share(uint64_t ptr, const std::string& path) {
   if (memo_sink_) memo_sink_->on_poison("share");
+  // The exported file is the allocation from here on: whatever only the card holds comes back first.
+  // (the allocation leaves live_ below, for a file: the gate drops what it tracks of it as well)
+  if (CardGate* gate = card_gate_.load(std::memory_order_acquire)) {
+    if (card_resident_.load(std::memory_order_relaxed) > 0) gate->before_access(ptr, UINT64_MAX / 2, false);
+    gate->before_free(ptr);
+  }
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   if (const auto it = shared_.find(ptr); it != shared_.end()) return it->second.size;
   const auto live = live_.find(ptr);
   if (live == live_.end())
@@ -1757,6 +2041,7 @@ uint64_t MemoryManager::share(uint64_t ptr, const std::string& path) {
     read_chunks(live->second, off, static_cast<uint8_t*>(host) + off, std::min(kChunkSize, size - off));
   }
   live_.erase(live);
+  card_layout_gen_.fetch_add(1, std::memory_order_release);
   map_host(ptr, host, size);
   shared_[ptr] = SharedRegion{ptr, size, host, path, /*owner=*/true};
   return size;
@@ -1770,6 +2055,7 @@ bool MemoryManager::is_shared(uint64_t ptr) const {
 uint64_t MemoryManager::adopt(const std::string& path, uint64_t size) {
   if (memo_sink_) memo_sink_->on_poison("adopt");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   const int fd = ::open(path.c_str(), O_RDWR);
   if (fd < 0)
     throw Error::make(Err::InvalidValue, "opening shared device memory ", path, ": ",
@@ -1793,6 +2079,7 @@ uint64_t MemoryManager::adopt(const std::string& path, uint64_t size) {
 bool MemoryManager::unlink_shared(uint64_t ptr) {
   if (memo_sink_) memo_sink_->on_poison("unlink_shared");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   const auto it = shared_.find(ptr);
   if (it == shared_.end() || !it->second.owner) return false;
   ::unlink(it->second.path.c_str());
@@ -1802,6 +2089,7 @@ bool MemoryManager::unlink_shared(uint64_t ptr) {
 void MemoryManager::abandon(uint64_t va) {
   if (memo_sink_) memo_sink_->on_poison("abandon");
   ExclusiveGuard table_guard(table_lock_.get());
+  card_blocker_gen_.fetch_add(1, std::memory_order_release);   // (patch 0184)
   const auto it = shared_.find(va);
   if (it == shared_.end() || it->second.owner)
     throw Error::make(Err::InvalidPointer, "closing shared device memory at ", Hex{va},
@@ -1825,6 +2113,15 @@ uint8_t* MemoryManager::host_address(uint64_t addr, uint64_t len) const {
   if (h.read_only) throw_read_only_host_write(addr, len);
   return h.host + (addr - h.base);
 }
+
+std::vector<MemoryManager::HostSpan> MemoryManager::host_spans() const {
+  std::vector<HostSpan> out;
+  std::lock_guard<std::mutex> lock(host_maps_->mu);
+  for (const HostMap& m : host_maps_->maps) out.push_back(HostSpan{m.base, m.len, m.host, m.read_only});
+  return out;
+}
+
+uint64_t MemoryManager::host_unmaps() const { return host_maps_->unmaps.load(std::memory_order_relaxed); }
 
 bool MemoryManager::is_host_mapped(uint64_t addr) const {
   // Nothing mapped near it: no lock, as before any buffer was mapped at all.
@@ -1934,6 +2231,7 @@ const MemoryManager::Allocation* MemoryManager::run_allocation(uint64_t addr, ui
   auto prev = std::prev(up);
   *base = prev->first;
   if (addr - *base >= prev->second.size || len > prev->second.size - (addr - *base)) return nullptr;
+  if (prev->second.card_valid.load(std::memory_order_relaxed) != 0) return nullptr;
   return &prev->second;
 }
 
@@ -2060,6 +2358,30 @@ bool MemoryManager::store_host_run(uint64_t addr, const void* src, uint64_t len,
   return true;
 }
 
+// (cold and out of line, as copy_to is: a library call's question, not a kernel's access)
+[[gnu::cold, gnu::noinline]] bool MemoryManager::view_run(uint64_t addr, uint64_t len, std::vector<ViewPiece>* out) const {
+  if (spec_ || len == 0 || !out) return false;
+  const auto armed = [](const uint64_t* pending) { return pending && __atomic_load_n(pending, __ATOMIC_RELAXED); };
+  if (access_fault_ && armed(access_fault_->copy_pending)) return false;   // (run_allocation declines loads, stores and stuck cells)
+  if (host_maps_ && (host_maps_->may_contain(addr) || host_maps_->may_contain(addr + len - 1))) return false;
+  uint64_t base = 0;
+  const Allocation* a = run_allocation(addr, len, 1, &base);
+  if (!a || a->external) return false;
+  VGPU_MEM_TRACE('R', addr, len);
+  out->clear();
+  out->reserve(static_cast<size_t>(len / kChunkSize) + 2);
+  for (uint64_t off = addr - base; len > 0;) {
+    const uint64_t n = std::min(len, kChunkSize - off % kChunkSize);
+    const uint8_t* chunk = a->chunks[off / kChunkSize].load(std::memory_order_acquire);
+    if (!chunk) out->push_back({nullptr, n, 0});   // untouched: reads zero
+    else if (is_uniform(chunk)) out->push_back({nullptr, n, uniform_byte(chunk)});
+    else out->push_back({chunk + off % kChunkSize, n, 0});
+    off += n;
+    len -= n;
+  }
+  return true;
+}
+
 void MemoryManager::read_chunks(const Allocation& a, uint64_t off, uint8_t* d, uint64_t len) const {
   while (len > 0) {
     uint64_t chunk_idx = off / kChunkSize;
@@ -2078,12 +2400,82 @@ void MemoryManager::read_chunks(const Allocation& a, uint64_t off, uint8_t* d, u
   }
 }
 
+std::atomic<uint32_t>* MemoryManager::card_slot(uint64_t base) const {
+  SharedGuard table_guard(table_lock_.get());
+  const auto it = live_.find(base);
+  if (it != live_.end()) return const_cast<std::atomic<uint32_t>*>(&it->second.card_valid);
+  // A VMM mapping's address (turbo mode with VGPU_HOST_GPU_VMM): the count of its handle's memory, which is where the mapping's bytes are.
+  if (const auto m = maps_.find(base); m != maps_.end())
+    if (const auto h = handles_.find(m->second.handle); h != handles_.end())
+      return const_cast<std::atomic<uint32_t>*>(&h->second.mem.card_valid);
+  return nullptr;
+}
+
+int MemoryManager::card_chunk_ptrs(uint64_t base, uint64_t first, uint64_t count, const uint8_t** out) const {
+  SharedGuard table_guard(table_lock_.get());
+  const Allocation* a = nullptr;
+  if (const auto it = live_.find(base); it != live_.end()) a = &it->second;
+  else if (const auto m = maps_.find(base); m != maps_.end())
+    if (const auto h = handles_.find(m->second.handle); h != handles_.end()) a = &h->second.mem;
+  if (!a) return 0;
+  for (uint64_t i = 0; i < count; ++i) {
+    const uint64_t c = first + i;
+    if (a->external) out[i] = (c + 1) * kChunkSize <= a->external_len ? a->external + c * kChunkSize : nullptr;
+    else out[i] = c < a->chunk_count ? a->chunks[c].load(std::memory_order_acquire) : nullptr;
+  }
+  return a->external ? 2 : 1;
+}
+
+const char* MemoryManager::vmm_card_blocker() const {
+  SharedGuard table_guard(table_lock_.get());
+  for (const auto& [va, m] : maps_) {
+    if (m.offset != 0) return "a virtual memory mapping starts inside its handle";
+    if (!m.readable || !m.writable) return "a virtual memory mapping has no read and write access granted";
+    const auto h = handles_.find(m.handle);
+    if (h == handles_.end()) return "a virtual memory mapping has no handle";
+    if (h->second.mapped != 1) return "a virtual memory handle is mapped at more than one address";
+    if (h->second.fd >= 0 || h->second.mem.external) return "a virtual memory handle is exported or imported (IPC)";
+  }
+  return nullptr;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> MemoryManager::card_ranges(bool with_vmm) const {
+  SharedGuard table_guard(table_lock_.get());
+  std::vector<std::pair<uint64_t, uint64_t>> out;
+  out.reserve(live_.size() + (with_vmm ? maps_.size() : 0));
+  for (const auto& [base, a] : live_) out.emplace_back(base, a.size);
+  if (with_vmm && !maps_.empty()) {
+    for (const auto& [va, m] : maps_) out.emplace_back(va, m.size);
+    std::sort(out.begin(), out.end());
+  }
+  return out;
+}
+
+void MemoryManager::card_void_lookups(const std::vector<uint64_t>& bases) {
+  ExclusiveGuard table_guard(table_lock_.get(), /*quiet=*/true);
+  for (uint64_t b : bases) table_lock_->note_free(b);
+}
+
 std::vector<std::pair<uint64_t, uint64_t>> MemoryManager::live_ranges() const {
   SharedGuard table_guard(table_lock_.get());
   std::vector<std::pair<uint64_t, uint64_t>> out;
   out.reserve(live_.size());
   for (const auto& [base, a] : live_) out.emplace_back(base, a.size);
   return out;
+}
+
+const char* MemoryManager::card_blocker(bool allow_vmm) const {
+  if (allow_vmm) {
+    if (const char* why = vmm_card_blocker()) return why;
+  }
+  {
+    SharedGuard table_guard(table_lock_.get());
+    if (!allow_vmm && !maps_.empty()) return "virtual memory mappings (cuMemMap) hold device memory the card copy would lack";
+    if (!shared_.empty()) return "memory shared with another process (IPC) is outside the card copy";
+  }
+  if (heap_used() != 0) return "the device heap (kernel malloc) holds device memory the card copy would lack";
+  if (peer_linked()) return "peer access links this device's memory with another device's, which the card copy would lack";
+  return nullptr;
 }
 
 void MemoryManager::set_peer(MemoryManager& peer, bool enabled) {

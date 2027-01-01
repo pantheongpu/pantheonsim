@@ -481,6 +481,7 @@ CodeObject load_code_object(std::string_view bytes, const std::string& origin) {
         arg.size = static_cast<uint32_t>(a.number(".size"));
         arg.kind = a.text(".value_kind");
         arg.address_space = a.text(".address_space");
+        arg.name = a.text(".name");
         kern.args.push_back(std::move(arg));
       }
     // The descriptor: where the code starts, and which user SGPRs the

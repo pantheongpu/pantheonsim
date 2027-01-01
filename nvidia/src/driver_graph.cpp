@@ -36,6 +36,7 @@
 #include "kept_args.hpp"
 #include "vgpu/profiling.hpp"
 #include "vgpu_cuda_graph.h"
+#include "vgpu/host_gpu_r36_frameworks.hpp"   // (patch 0192)
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
 

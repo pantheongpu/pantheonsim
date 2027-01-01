@@ -17,6 +17,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 #include <vector>
 
 #include "vgpu/simd/fp16.hpp"
+#include "vgpu/simd/turbo.hpp"
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
 #include <immintrin.h>
@@ -168,6 +169,42 @@ template <bool Hi>
 
 bool warp_run_k(const uint32_t* lo, const uint32_t* hi, unsigned bytes) {
   return hi ? warp_run_body<true>(lo, hi, bytes) : warp_run_body<false>(lo, hi, bytes);
+}
+
+// simd::WarpTileFn: lane l = 4g + t is at lane 0's address + g * pitch + 4 t, eight lanes (two rows of the tile) to a step. The offsets are below 2^32, so the high word is lane 0's
+// plus the carry out of the low sum (found as warp_run_body does); with no high row that carry must be zero in every lane.
+template <bool Hi>
+[[gnu::always_inline]] static inline bool warp_tile_body(const uint32_t* lo, const uint32_t* hi, uint32_t& pitch_out) {
+  const uint32_t lo0 = lo[0], pitch = lo[4] - lo0;
+  if (pitch < 64 || pitch > (1u << 20)) return false;
+  const __m256i vlo0 = _mm256_set1_epi32(static_cast<int>(lo0));
+  const __m256i sign = _mm256_set1_epi32(static_cast<int>(0x8000'0000u));
+  const __m256i vlo0b = _mm256_xor_si256(vlo0, sign);
+  const __m256i vhi0 = Hi ? _mm256_set1_epi32(static_cast<int>(hi[0])) : _mm256_setzero_si256();
+  const __m256i vpitch = _mm256_set1_epi32(static_cast<int>(pitch));
+  const __m256i row = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);   // (g of the lanes of a step, from its first row)
+  const __m256i col = _mm256_setr_epi32(0, 4, 8, 12, 0, 4, 8, 12);
+  const __m256i two = _mm256_set1_epi32(2);
+  __m256i g = row;
+  __m256i differ = _mm256_setzero_si256();
+#pragma GCC unroll 4
+  for (unsigned i = 0; i < 32; i += 8) {
+    const __m256i e = _mm256_add_epi32(vlo0, _mm256_add_epi32(_mm256_mullo_epi32(g, vpitch), col));
+    differ = _mm256_or_si256(differ, _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(lo + i)), e));
+    const __m256i wrapped = _mm256_cmpgt_epi32(vlo0b, _mm256_xor_si256(e, sign));   // all ones in a lane whose low sum wrapped
+    if constexpr (Hi)
+      differ = _mm256_or_si256(differ, _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(hi + i)), _mm256_sub_epi32(vhi0, wrapped)));
+    else
+      differ = _mm256_or_si256(differ, wrapped);
+    g = _mm256_add_epi32(g, two);
+  }
+  if (!_mm256_testz_si256(differ, differ)) return false;
+  pitch_out = pitch;
+  return true;
+}
+
+bool warp_tile_k(const uint32_t* lo, const uint32_t* hi, uint32_t& pitch) {
+  return hi ? warp_tile_body<true>(lo, hi, pitch) : warp_tile_body<false>(lo, hi, pitch);
 }
 
 void warp_rows_k(const uint32_t* lo, const uint32_t* hi, uint64_t add, uint64_t window, uint64_t* addrs, WarpRowsInfo& info) {
@@ -618,8 +655,10 @@ int resolve_f16c() {
 extern const Kernels kAvx2Lazy, kAvx512Lazy;
 // The checked table the engines get at the level in use, and the lazy one they start on.
 const Kernels& avx512_final();
-const Kernels& final_table() { return use_avx512() ? avx512_final() : avx2_final(); }
-const Kernels& lazy_table() { return use_avx512() ? kAvx512Lazy : kAvx2Lazy; }
+// CPU turbo (turbo/files/include/vgpu/simd/turbo.hpp): the same table with the host's own instructions in it under `--mode turbo` (VGPU_ENTERPRISE_MODE=turbo).
+// The result-cache key holds every VGPU_ variable not ignored (runtime/memo.cpp), so a turbo entry is never served to an exact run.
+const Kernels& final_table() { return turbo::table_for(use_avx512() ? avx512_final() : avx2_final()); }
+const Kernels& lazy_table() { return turbo::table_for(use_avx512() ? kAvx512Lazy : kAvx2Lazy); }
 void publish(const Kernels* from) {
   const Kernels* expect = from;
   detail::g_kernels.compare_exchange_strong(expect, &final_table(), std::memory_order_acq_rel);
@@ -724,6 +763,7 @@ SectorUpFn g_sector_up __attribute__((visibility("hidden"))) = nullptr;
 BankOffsetsFn g_bank_offsets __attribute__((visibility("hidden"))) = nullptr;
 WarpRowsFn g_warp_rows __attribute__((visibility("hidden"))) = nullptr;
 WarpRunFn g_warp_run __attribute__((visibility("hidden"))) = nullptr;
+WarpTileFn g_warp_tile __attribute__((visibility("hidden"))) = nullptr;
 }  // namespace detail
 
 bool avx2_f64_available() {
@@ -754,6 +794,7 @@ void use_sector_window_kernel(bool on) {
   detail::g_bank_offsets = on && level() == Level::Avx2 ? avx2_impl::bank_offsets_k : nullptr;
   detail::g_warp_rows = on && level() == Level::Avx2 ? avx2_impl::warp_rows_k : nullptr;
   detail::g_warp_run = on && level() == Level::Avx2 ? avx2_impl::warp_run_k : nullptr;
+  detail::g_warp_tile = on && level() == Level::Avx2 ? avx2_impl::warp_tile_k : nullptr;
 #else
   (void)on;
 #endif

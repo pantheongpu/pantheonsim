@@ -149,6 +149,9 @@ class DeviceMemo final : public EventSink {
   Hash128 memory_hash() const;
   // Drops everything held in memory (not on disk): a test's way of asking whether the disk alone serves.
   void drop_memory_store();
+  // The part of a launch's key that comes from the environment now (every VGPU_ variable that can change a result), and from CPU turbo as this
+  // process latched it at start. Public for tests/unit/test_turbo_core.cpp.
+  static Hash128 env_key();
 
  private:
   struct PageCache {

@@ -110,6 +110,8 @@ cublasStatus_t getri_batched(cublasHandle_t h, int n, const T* const A[], int ld
   if (n == 0 || batch == 0) return CUBLAS_STATUS_SUCCESS;
   if (lda < n || ldc < n) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    if (!factor && r36_getri_batched<T>(r28, h, n, A, lda, P, Cs, ldc, info, batch)) return CUBLAS_STATUS_SUCCESS;
     const auto pa = fetch<const T*>(A, (size_t)batch);
     const auto pc = fetch<T*>(Cs, (size_t)batch);
     std::vector<int> infos(batch, 0);

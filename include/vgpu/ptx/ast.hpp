@@ -18,8 +18,13 @@
 #include <variant>
 #include <vector>
 
+#include "vgpu/turbo_modkey.hpp"
+
 namespace vgpu::sass {
 struct Module;
+}
+namespace vgpu::hostgpu {
+struct CardSource;   // (vgpu/host_gpu_source.hpp)
 }
 
 namespace vgpu::ptx {
@@ -831,6 +836,19 @@ struct OpF16x2Neg { bool bf16 = false; bool packed = true; bool absolute = false
 // Packed single precision (sm_100+): add/sub/mul/fma.f32x2 on 64-bit registers
 // holding two f32 lanes, the first in the low half. Each lane is an ordinary
 // f32 operation, rounded as .rn/.rz/.rm/.rp asks, with .ftz applied.
+// Mixed precision (PTX ISA 8.6, sm_100 and later): add/sub{.rnd}{.sat}.f32.{f16,bf16} d, a, c and fma{.rnd}{.sat}.f32.{f16,bf16}
+// d, a, b, c. a (and b for fma) are 16-bit values in the low half of their registers, widened to f32 exactly; c and d are f32.
+// One f32 add, sub or fma (product and sum unrounded), rounded once as `round` says. No .ftz: subnormals are kept. .sat clamps to
+// [0, 1], a NaN to +0; without it a NaN result is the canonical 0x7fffffff. op is Add or Sub (unused when fma); for add/sub, b is a
+// copy of c.
+struct OpMixedF32 {
+  FloatBinOp op = FloatBinOp::Add;
+  bool fma = false, bf16 = false, sat = false;
+  FRound round = FRound::Nearest;
+  Reg dst;
+  Operand a, b, c;
+};
+#define VGPU_PTX_HAS_MIXED_F32 1
 struct OpF32x2 {
   FloatBinOp op = FloatBinOp::Add;
   bool fma = false, ftz = false;
@@ -1262,6 +1280,7 @@ struct OpCpAsync {
   Addr src;                            // global
   bool have_src_size = false;
   Operand src_size;                    // bytes actually read; the rest is zeroed
+  bool size_is_pred = false;           // (round 36 part C7, patch 0192) src_size is a predicate: true writes zeros, false copies
   bool have_ignore_src = false;
   Reg ignore_src;                      // a predicate: true reads nothing
 };
@@ -1417,7 +1436,7 @@ struct OpCoopMma {
 using Op = std::variant<OpLd, OpSt, OpMov, OpMovPack, OpMovUnpack, OpCvta, OpCvt, OpNot, OpNeg, OpAbs, OpMath, OpBfe, OpBfi,
                         OpBrev, OpPopcClz, OpShfl, OpVote, OpPrmt, OpLop3, OpSlct, OpTestp, OpSad, OpMatch, OpMul24, OpSzext, OpFns, OpMbarrier, OpBfind, OpElect, OpIsSpacep, OpCvtFp8, OpVideo, OpCopysign, OpDp4a, OpBmsk, OpTrap, OpTex, OpTxq, OpSuld, OpSust, OpBarRed, OpMovPred, OpRedux, OpCvtF16x2, OpCvtTf32, OpCvtPack, OpLdMatrix, OpStMatrix, OpMma, OpWgmma, OpTcgen05, OpClc, OpClusterBarrier, OpBulkCopy, OpBulkGroup, OpIntBin, OpMadLo, OpMulWide, OpMadWide, OpMulHi, OpMadHi, OpShf, OpIsTypep, OpStBulk, OpStack,
                         OpFloatBin, OpFloatMinMax3, OpFma, OpF16x2Bin, OpF16x2Fma, OpF16x2Neg, OpF32x2, OpWmmaMma, OpWmmaLoad, OpWmmaStore, OpSetp, OpSet, OpSelp, OpPredBin, OpNotPred, OpAtom, OpBra, OpBrx, OpBar,
-                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapQuery, OpTensormapCopy, OpSpCompress, OpSpDecompress, OpPackedInt, OpF8x4Arith, OpLibm, OpWgCollective, OpCoopMma>;
+                        OpRet, OpDeclSlot, OpStSlot, OpLdSlot, OpCall, OpCpAsync, OpCpAsyncGroup, OpMovMatrix, OpNop, OpFence, OpActiveMask, OpMapa, OpGetCtaRank, OpStAsync, OpTensormapReplace, OpTensormapQuery, OpTensormapCopy, OpSpCompress, OpSpDecompress, OpPackedInt, OpF8x4Arith, OpLibm, OpWgCollective, OpCoopMma, OpMixedF32>;
 
 // An instruction of the commonest, simplest forms, decoded once at parse time
 // for the interpreter's inner loop. The general Instr is ~1 KB of variant and
@@ -1440,7 +1459,10 @@ struct MicroOp {
   enum Kind : uint8_t { None = 0, Int32, MadLo32, Mov32, Setp32, Fma32, Float32, Selp32, Not32, Shf32, Bra,
                         Int64, Cvt, MulWide32, Setp64, MulHi32, Sign32, CvtI2F, Mov64, MovSreg, LdParam, PredBin,
                         NotPred, Int16, Setp16, Mov16, PopcClz32, Shfl32, Vote, CarryAddSub32, CarryMadLo32,
-                        Float64, Fma64, MovImm64, CvtF2I, CvtF2F, Unpack64, Pack64 };
+                        Float64, Fma64, MovImm64, CvtF2I, CvtF2F, Unpack64, Pack64,
+                        // Decoded only under `vgpu-enterprise --mode turbo` (turbo patch 0028, docs/ergo-ptx.md); in simple mode these
+                        // instructions keep kind None and run on the general path, as they always did.
+                        Dp4a, Pack32, Unpack32, CvtF16 };
   enum Flags : uint8_t { kSigned = 1, kFloat = 2, kHasPred = 4, kPredNeg = 8, kLeft = 16, kWrap = 32,
                          kDstWide = 64, kFtz = 128 };
   Kind kind = None;
@@ -1470,7 +1492,11 @@ struct MicroOp {
                                  // CvtF2I, CvtF2F: src[0] the source register (src_imm bit 3: in the 64-bit file),
                                  // src[1] the destination's width in bits (kSigned: a signed integer; kDstWide);
                                  // Unpack64: src[0] the 64-bit register, dst and src[1] the low and high halves' registers
-                                 // (kNoReg: unused); Pack64: src[0], src[1] the halves, dst the 64-bit register
+                                 // (kNoReg: unused); Pack64: src[0], src[1] the halves, dst the 64-bit register;
+                                 // Dp4a: src[0..2] are a, b and c, sub bit 0 a signed, bit 1 b signed;
+                                 // Pack32: mov.b32 d, {lo, hi} of two 16-bit halves in src[0], src[1];
+                                 // Unpack32: mov.b32 {lo, hi}, r: src[0] the register, dst and src[1] the halves' registers
+                                 // (kNoReg: unused); CvtF16: cvt.f32.f16, src[0] the register
 };
 static_assert(sizeof(MicroOp) == 24, "keep MicroOp small");
 
@@ -1619,6 +1645,10 @@ struct EntryFn {
   // A kernel loaded from a cubin rather than PTX: its SASS, which the launch
   // runs instead of `body` (empty then). See nvidia/docs/sass.md.
   std::shared_ptr<const sass::Module> sass;
+  // The images of the kernel's module that the host GPU could run (VGPU_HOST_GPU=turbo only; null otherwise, and for a module built without an image).
+  // The card is given one of these for the card's own architecture, whatever the simulated profile's is (vgpu/host_gpu_source.hpp).
+  std::shared_ptr<const hostgpu::CardSource> card;
+  ModKey uid;   // (patch 0193)
   // What the kernel's loops poll global memory with (vgpu/exec/lockstep.hpp): -1 not yet
   // looked at, else 0 (nothing), 1 (loads), 2 (atomics) or 3 (both). Memoized here, as the register analysis is, and copyable so that the
   // function still is.

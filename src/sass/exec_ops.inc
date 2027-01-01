@@ -2093,7 +2093,9 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
       if (op > 9 || ins.src.empty() || !plain(ins.src[0]) || ins.src[0].bnot || ins.dst[0].kind != Kind::Reg)
         return false;
       if ((ins.f[1] || ins.f[2]) && vgpu::mufu::enabled() && vgpu::mufu::has_f16(op)) return false;   // the half-precision forms (.F16, .BF16): exec_float (below) computes them
-      if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has(op) && vgpu::mufu::enabled()) {
+      if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has_turbo(op) && vgpu::mufu::turbo()) {
+        sk->mufu(vgpu::mufu::kTurboKind + op, r, lanes(0, ins.src[0], true));   // turbo: the host's vector instructions, a few ulp from the unit
+      } else if (!ins.f[1] && !ins.f[2] && vgpu::mufu::has(op) && vgpu::mufu::enabled()) {
         // The card's unit (vgpu/exec/mufu_model.hpp), unless VGPU_MUFU_EXACT=0: the operand's bits with |x| and -x applied (to the
         // upper word's sign in the 64H forms too: an RTX 3060's MUFU.RCP64H R, -|R|), the result's bits as the unit gives them.
         const uint32_t* a = lanes(0, ins.src[0], true);
@@ -2282,6 +2284,14 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
       return true;
     }
     case Op::F2FP: {
+      // Turbo: F2FP.<F16|BF16>.E2M1.UNPACK_B, the MXFP4 dequantisation's conversion, as a table of the 256 bytes: the bits of the general rule below
+      // (turbo/files/include/vgpu/exec/fp4_turbo.hpp builds the table with that rule's own functions).
+      if (ins.f[5] == 4 && ins.f[4] == 14) {
+        if (ins.src.empty() || ins.dst[0].kind != Kind::Reg || !plain(ins.src[0]) || ins.src[0].bnot || !vgpu::simd::turbo::cpu_turbo_enabled()) return false;
+        vgpu::exec::fp4_unpack_warp(lanes(0, ins.src[0], false), ins.f[7] ? 16u : 0u, ins.f[0] != 0, ins.f[2] != 0, r);
+        if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
+        return true;
+      }
       // Two f32 packed into the halves of a register -- f16 or bf16, to nearest even, .RELU first sending a negative value to 0 (not
       // the narrow formats, TF32 packs or the unpacks, which take the general path).
       // (A directed rounding mode (ins.f[1]) and the MERGE_C form (f[5] == 2) are the general rule's.)
@@ -2291,6 +2301,11 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
       alignas(32) float fa[32], fb[32];
       const uint32_t* ra = lanes(0, ins.src[0], true);
       const uint32_t* rb = lanes(1, ins.src[1], true);
+      if (simd::turbo::f2fp_pack) {   // CPU turbo (lanes_turbo_bf16.cpp): both formats and .RELU in vector registers
+        simd::turbo::f2fp_pack(r, ra, rb, ins.f[0] != 0, ins.f[2] != 0);
+        if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
+        return true;
+      }
       for (unsigned l = 0; l < 32; ++l) {
         fa[l] = as_f32(ra[l]);
         fb[l] = as_f32(rb[l]);
@@ -2387,9 +2402,15 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
       return true;
     }
     case Op::FCHK: {
-      // Whether a / b must take the slow path: always (see exec_float), so the predicate is true on every executing lane.
+      // Whether a / b must take the slow path: always (see exec_float), so the predicate is true on every executing lane. Turbo: from
+      // the operands' exponents (vgpu/exec/fchk_turbo.hpp).
       if (ins.dst[0].kind != Kind::Pred) return false;
-      setp(ins.dst[0], kAll);
+      if (!vgpu::mufu::turbo()) {
+        setp(ins.dst[0], kAll);
+        return true;
+      }
+      if (ins.src.size() < 2 || !plain(ins.src[0]) || !plain(ins.src[1])) return false;
+      setp(ins.dst[0], vgpu::mufu::fchk_slow_mask(lanes(0, ins.src[0], false), lanes(1, ins.src[1], false)));
       return true;
     }
     case Op::F2F: {
@@ -2416,6 +2437,18 @@ bool Runner::fast_float(Warp& w, const Instr& ins, Mask ex) {
           for (unsigned l = 0; l < 32; ++l) slo[l] = static_cast<uint32_t>(v64[l]), shi[l] = static_cast<uint32_t>(v64[l] >> 32);
         }
         in_mode(rnd, [&] { sk->f2f_narrow(slo, shi, mods, r); });
+        if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
+        return true;
+      }
+      // CPU turbo (lanes_turbo_bf16.cpp): f32 to f16/bf16 in the instruction's rounding mode, and f16 to f32, in vector registers. Both give
+      // the bits of the loop below.
+      if (simd::turbo::f2f_narrow32 && ssize == 2 && (dsize == 1 || dsize == 4)) {
+        simd::turbo::f2f_narrow32(r, lanes(0, ins.src[0], false), mods, dsize == 4, rnd);
+        if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
+        return true;
+      }
+      if (simd::turbo::f2f_widen16 && ssize == 1 && dsize == 2 && ins.f[5] <= 1) {
+        simd::turbo::f2f_widen16(r, lanes(0, ins.src[0], false), ins.f[5], mods);
         if (ins.dst[0].reg != kRZ) store_row(ins.dst[0].reg, r);
         return true;
       }
@@ -3136,7 +3169,11 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
       // Whether a / b must take the division's slow path. Saying yes always
       // is exact: the slow path is correctly rounded for every input, the
       // fast one only for the inputs this check lets through.
-      each_lane(ex, [&](unsigned l) { set_pred(w, ins.dst[0], l, true); });
+      // (Turbo: from the operands' exponents, vgpu/exec/fchk_turbo.hpp.)
+      each_lane(ex, [&](unsigned l) {
+        set_pred(w, ins.dst[0], l,
+                 !vgpu::mufu::turbo() || vgpu::mufu::fchk_slow(read32(w, ins.src[0], l), read32(w, ins.src[1], l)));
+      });
       return;
     case Op::HSETP2: case Op::HSET2: {
       const unsigned cmp = ins.f[0], bop = ins.f[1];
@@ -3193,6 +3230,7 @@ void Runner::exec_float(Block&, Warp& w, const Instr& ins, Mask ex) {
 
 // A warp's shared-memory access of `n` lanes of `bytes` bytes, taking `passes` passes through the banks.
 inline void count_shared(exec::LaunchStats& st, bool store, uint64_t n, uint32_t bytes, uint64_t passes) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   (store ? st.shared_stores : st.shared_loads) += n;
   (store ? st.shared_bytes_written : st.shared_bytes_read) += n * bytes;
   ++st.shared_requests;
@@ -3203,6 +3241,7 @@ inline void count_shared(exec::LaunchStats& st, bool store, uint64_t n, uint32_t
 
 // A warp's global access of `n` lanes of `bytes` bytes touching `distinct` sectors.
 inline void count_global(exec::LaunchStats& st, bool store, uint64_t n, uint32_t bytes, uint64_t distinct) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   (store ? st.global_stores : st.global_loads) += n;
   (store ? st.global_bytes_written : st.global_bytes_read) += n * bytes;
   st.global_sectors += distinct;
@@ -3216,6 +3255,7 @@ inline void count_global(exec::LaunchStats& st, bool store, uint64_t n, uint32_t
 // sectors the lanes' addresses touch, and shared-memory bank conflicts.
 void count_access(exec::LaunchStats& st, int space /* 0 global, 1 shared, 2 local */, bool store,
                   const uint64_t* addr, Mask lanes, uint32_t bytes) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   const uint64_t n = popc(lanes);
   if (!n) return;
   switch (space) {
@@ -3250,6 +3290,7 @@ exec::memcount::BankMemo& thread_bank_memo() {
 }
 
 void count_shared_access(exec::LaunchStats& st, bool store, const uint64_t* addr, Mask lanes, uint32_t bytes) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   const uint64_t n = popc(lanes);
   if (!n) return;
   exec::memcount::BankMemo* const memo = &thread_bank_memo();
@@ -3259,6 +3300,7 @@ void count_shared_access(exec::LaunchStats& st, bool store, const uint64_t* addr
 // count_shared_access for a warp given as 32-bit offsets (the tier's shared-memory handler): the same counts, without widening them.
 // (`hint`: the instruction's own place to look first in the table, MOp::way; `fast`: VGPU_FASTCOUNT is not off.)
 void count_shared_offsets(exec::LaunchStats& st, bool store, const uint32_t* offs, Mask lanes, uint32_t bytes, uint8_t* hint, bool fast) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   const uint64_t n = popc(lanes);
   if (!n) return;
   exec::memcount::BankMemo* const memo = &thread_bank_memo();
@@ -3272,6 +3314,7 @@ void count_shared_offsets(exec::LaunchStats& st, bool store, const uint32_t* off
 // byte's to the last's (memcount::run_sectors), so no address array is built; when that closed form does not apply
 // (VGPU_FASTCOUNT=0, or a run that would wrap) the addresses are built and counted as count_access does.
 void count_run(exec::LaunchStats& st, bool store, uint64_t g0, unsigned first, unsigned count, Mask ex, uint32_t bytes) {
+  if (st.skip_memory_counts) return;   // turbo, nothing reads them (patch 0066)
   uint64_t distinct;
   if (!exec::memcount::run_sectors(g0, uint64_t{count} * bytes, distinct)) {
     uint64_t addrs[32] = {};
@@ -3288,6 +3331,7 @@ void count_run(exec::LaunchStats& st, bool store, uint64_t g0, unsigned first, u
 // (Inlined into the tier's global-access handler: as a function of its own it saved and restored six registers for a dozen operations, and asked
 // VGPU_FASTCOUNT through the GOT; the caller asks `fast` of the launch's own copy.)
 [[gnu::always_inline]] inline bool count_global_progression(exec::LaunchStats& st, bool store, uint64_t a0, uint64_t stride, uint32_t bytes, bool fast) {
+  if (st.skip_memory_counts) return true;   // turbo, nothing reads them (patch 0066): counted, as far as the caller is concerned
   uint64_t distinct;
   if (!fast || !exec::memcount::detail::full_warp_progression_sectors(a0, stride, bytes, distinct)) return false;
   count_global(st, store, 32, bytes, distinct);

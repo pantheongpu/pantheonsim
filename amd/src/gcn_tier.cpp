@@ -30,6 +30,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 1536\n.popsection")
 #include "packed_math.hpp"
 #include "vgpu/amd_gcn.hpp"
 #include "vgpu/simd/simd.hpp"
+#include "vgpu/simd/turbo_amd.hpp"
 
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__)
 #include <immintrin.h>
@@ -2974,6 +2975,16 @@ void tier_classify(Inst& in) {
         if (in.arch == gcn::Target::Gfx1030) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : e.k == FLOG ? FLOG_G10 : e.k == FSIN_R ? FSIN_T_G10 : e.k == FCOS_R ? FCOS_T_G10 : kernel;   // (an RX 6800's bits: rdna2_trans.hpp)
         if (gfx950_card) kernel = e.k == FRCP ? FRCP_G10 : e.k == FSQRT ? FSQRT_G10 : e.k == FRSQ ? FRSQ_G10 : e.k == FEXP ? FEXP_G10 : e.k == FLOG ? FLOG_G10 : e.k == FSIN_R ? FSIN_T_G10 : FCOS_T_G10;
         f.kern = reinterpret_cast<AnyFn>(T.f32[kernel]);
+        // Enterprise turbo (--mode turbo; vgpu/simd/turbo_amd.hpp, docs/turbo-amd.md): the four functions libm computes a lane at a time run on the
+        // host's vector unit. Null in simple mode, and then nothing here changes. The handler and its NaN rule stay as they are: the turbo kernel hands
+        // every lane whose result is a zero, an infinity or a NaN to the kernel above. Not the sine and cosine of gfx1030: its exact zeros at half and
+        // odd quarter turns are the card's (public pull request 721) and the turbo kernel was never measured against them. Nor those of gfx950, for the
+        // same reason: since public pull request 844 its functions are the card's (an MI350X's bits, the kernels chosen above).
+        if (e.k == FEXP || e.k == FLOG || ((e.k == FSIN_R || e.k == FCOS_R) && in.arch != gcn::Target::Gfx1030 && in.arch != gcn::Target::Gfx950)) {
+          const simd::turbo::AmdFn fn = e.k == FEXP ? simd::turbo::AmdFn::Exp : e.k == FLOG ? simd::turbo::AmdFn::Log
+                                        : e.k == FSIN_R ? simd::turbo::AmdFn::Sin : simd::turbo::AmdFn::Cos;
+          if (const simd::turbo::AmdK3 tk = simd::turbo::amd_f32_kernel(fn, T.f32[kernel])) f.kern = reinterpret_cast<AnyFn>(tk);
+        }
         f.run = e.k == FLDEXP ? TIER_RUN(h_ldexp) : TIER_RUN(h_f32);
       } else {
         f.kern = reinterpret_cast<AnyFn>(T.ints[e.k]);

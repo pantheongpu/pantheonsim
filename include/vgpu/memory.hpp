@@ -50,6 +50,8 @@
 #include "vgpu/memo.hpp"
 #include "vgpu/memory_backing.hpp"
 
+namespace vgpu::hostgpu::r36fw { struct VmmRange; }   // (round 36 part C7, patch 0192: vgpu/host_gpu_r36_frameworks.hpp)
+
 namespace vgpu {
 
 // Device windows are 0x2000'0000'0000 to 0x3000'0000'0000. They used to start
@@ -86,11 +88,22 @@ inline constexpr uint64_t kDeviceVaEnd = kDeviceVaBase + kDeviceVaWindows * kDev
 // Whether an address is in some device's window. "At or above the base" alone
 // claimed every higher address -- the stack included -- for the devices.
 inline constexpr bool is_device_va(uint64_t addr) { return addr >= kDeviceVaBase && addr < kDeviceVaEnd; }
-// Instrumentation: when a hook is set, every allocation ('A' base size), free ('F' base size) and
+// Spike instrumentation (docs/perf-design/09-host-gpu-spike.md, step A): when a hook is set, every allocation ('A' base size), free ('F' base size) and
 // host-side copy into ('W'), out of ('R') or fill ('Z') of device memory ('W'/'R'/'Z' addr len) is reported. Null: one relaxed load per such call.
 using MemTraceHook = void (*)(char op, uint64_t a, uint64_t b);
 void set_mem_trace(MemTraceHook hook);
 
+// Host-GPU mode with a card copy that outlives a launch (vgpu/host_gpu_rt.hpp, docs/perf-design/09-host-gpu-spike.md section 4): an allocation
+// whose card copy is valid is kept out of the threads' lookup memories, so every access to it takes resolve(), which asks the gate first. The gate
+// brings back what the access needs (a read: the chunks only the card holds) and records what it makes stale (a write). Null gate: nothing here runs.
+class CardGate {
+ public:
+  virtual ~CardGate() = default;
+  // An access of [addr, addr + len) is about to look an allocation up (any access path that is not a thread's remembered allocation).
+  virtual void before_access(uint64_t addr, uint64_t len, bool write) = 0;
+  // The allocation at `base` is about to be freed; UINT64_MAX: all of them.
+  virtual void before_free(uint64_t base) = 0;
+};
 inline constexpr uint64_t kAllocAlign = 256;  // matches CUDA's documented minimum alignment
 inline constexpr uint64_t kChunkSize = 64 * 1024;
 // How many freed allocations stay individually diagnosable. Bounded so that
@@ -221,6 +234,10 @@ class MemoryManager {
   // Bulk copies (the H2D/D2H/D2D building blocks).
   void write(uint64_t dst, const void* src, uint64_t len);
   void read(uint64_t src, void* dst, uint64_t len) const;
+  // Turbo (round 30 part E, patch 0104): whether write(dst, src, len) may be made as several writes of disjoint runs of whole chunks by several threads
+  // at once with the same result: a range wholly inside one ordinary allocation, with nothing listening to writes (result cache, speculation, a fault
+  // armed), no host mapping in reach and no card copy of any allocation (the card gate is asked on the calling thread only).
+  bool write_parallel_ok(uint64_t dst, uint64_t len) const;
   // A device-to-device copy made chunk to chunk, with no staging buffer: what read(src, tmp, len) followed by
   // dst_mm.write(dst, tmp, len) leaves in the destination, chunk for chunk (a destination chunk that already holds
   // the bytes being written as one repeated byte stays unmaterialized, as write() leaves it). Returns true having done
@@ -229,6 +246,25 @@ class MemoryManager {
   // exported, out of range), or two ranges of one allocation that overlap. The caller then makes the pair of calls,
   // and meets any error where it would have.
   bool copy_to(MemoryManager& dst_mm, uint64_t dst, uint64_t src, uint64_t len) const;
+  // Where the bytes of [addr, addr + len) are, for a reader that takes them in place instead of copying them out (CPU turbo's library paths,
+  // patch 0024: a matrix-vector product reads its matrix where it lies). One piece per chunk the range touches, in order: `host` points at
+  // the piece's bytes when the chunk is real, and is null for a chunk that is untouched (fill 0) or holds one byte value throughout (fill).
+  // Reading the pieces gives what read(addr, dst, len) would have put in dst. Returns true with `out` filled, or false having done nothing
+  // wherever read() could differ from that or fail: a trial in progress, a fault armed (copies and stuck cells included), a host mapping in
+  // reach of either end, a range not wholly inside one ordinary allocation (freed, mapped, exported, out of range). The caller then calls
+  // read(), and meets any error there. The pointers are good until the allocation is freed; a kernel or a copy that writes the range
+  // meanwhile is seen or not, as on a card.
+  struct ViewPiece {
+    const uint8_t* host;
+    uint64_t len;
+    uint8_t fill;
+  };
+  bool view_run(uint64_t addr, uint64_t len, std::vector<ViewPiece>* out) const;
+  // Turbo (patch 0051, the PTX hybrid): the materialised 64 KiB chunk of an ordinary allocation holding `addr`, as [*lo, *hi) (cut at the
+  // allocation's end) and where its bytes are (*host). A relaxed access of its bytes, aligned and inside it, is what load_batch /
+  // store_batch make there. False, having done nothing, wherever they could do more: a trial, a fault armed, a host mapping in reach of the
+  // allocation, an external or card-copied allocation, an untouched or uniform chunk. Good until the allocation is freed.
+  bool view_window(uint64_t addr, uint64_t* lo, uint64_t* hi, uint8_t** host) const;
   // A kernel's run of `unit`-byte loads or stores (TMA's box rows), done at
   // once: exactly what load_scalar / store_scalar would do element by
   // element, each element still one relaxed atomic access, for a run wholly
@@ -265,6 +301,18 @@ class MemoryManager {
   // load_batch for `count` lanes that all load the same address: one lookup and one load, the word in every out[i]. False (out may be written) for
   // anything load_batch would decline (a fault armed, a host mapping, a misaligned or no-allocation address).
   bool load_broadcast(uint64_t addr, size_t count, uint32_t size, uint64_t* out, uint8_t* hint = nullptr) const;
+  // load_batch for the accesses a0 + i * stride (i < count <= 32; a stride up to half a chunk and not zero, a0 and the stride multiples of `size`): the two
+  // ends are tested against the allocation once (the lanes between them are then inside), the chunk is looked up once for the lanes that share it, and
+  // each lane is the relaxed load of its width load_batch makes (zero from an untouched chunk, the byte of a uniform one). False, having written nothing,
+  // for anything load_batch would decline or do more for: a trial in progress (load_batch notes every read), a fault armed, a host mapping in reach, an
+  // end outside the allocation the first address is in, a misaligned address or stride, a stride of zero or over half a chunk. The caller then calls load_batch.
+  bool load_strided(uint64_t a0, int64_t stride, size_t count, uint32_t size, uint64_t* out, uint8_t* hint = nullptr) const;
+  // A warp's 4-byte loads in the shape of a tensor-core fragment's row-major tile: lane 4g + t (g < 8, t < 4) loads the word at a0 + g * stride + 4 t, the
+  // words 0..3 of a row g of 16 bytes (an 8 x 8 tile of 16-bit elements, `stride` the row pitch). The same words as load_batch gives, stored straight to out[4g + t]
+  // (the lane's register) as 32-bit words. Taken when all 8 rows lie in ONE real (not untouched, not uniform) chunk that lies wholly inside the allocation of
+  // a0; a0 and the stride multiples of 4, the stride positive. False, having written nothing, for anything else, and for what load_batch would decline
+  // (a trial in progress, a fault armed, a host mapping in reach): the caller then calls load_batch.
+  bool load_tile_rows(uint64_t a0, uint64_t stride, uint32_t* out, uint8_t* hint = nullptr) const;
   // store_batch for the accesses a0 + i * stride (i < count <= 32; a stride up to half a chunk, a0 and the stride multiples of `size`): where a chunk is real the
   // lanes in it are plain stores after one lookup, where it is untouched or uniform each lane is store_batch's (a uniform chunk left
   // alone by a store of its own byte, any other materialized, a failure to do so reported through `*failed_at` and thrown as there).
@@ -335,6 +383,15 @@ class MemoryManager {
   }
   // Whether `addr` may be in a host mapping (false is a sure no, and the usual answer: nothing is mapped near a device window).
   bool host_map_possible(uint64_t addr) const { return host_maps_ && host_maps_->may_contain(addr); }
+  // The numbers that test reads, for a caller with many addresses to ask about (round 36 part U7, patch 0184: r36lp::may_point_to_host).
+  struct HostMapRange {
+    uint64_t lo = 0, hi = 0, dev_lo = 0, dev_hi = 0;
+    bool in_device_window = false;
+  };
+  HostMapRange host_map_range() const {
+    if (!host_maps_) return {};
+    return {host_maps_->lo.load(std::memory_order_relaxed), host_maps_->hi.load(std::memory_order_relaxed), kDeviceVaBase, kDeviceVaEnd, host_maps_->in_device_window.load(std::memory_order_relaxed)};
+  }
 
   // A lock-free atomic read-modify-write on a 4- or 8-byte naturally aligned word: `compute(old)` is applied with a
   // compare-and-swap loop on the word itself (the value it is called with is the one the swap replaces, so it is
@@ -481,6 +538,9 @@ class MemoryManager {
   // there to be switched off and compared against, never to be tuned.
   void set_lookup_cache(bool on) { lookup_cache_ = on; }
   bool lookup_cache() const { return lookup_cache_; }
+  // Turbo's memory of mapped (cuMemMap) lookups, on by default exactly under `vgpu-enterprise --mode turbo`; a test sets it.
+  void set_mapped_lookups(bool on) { mapped_lookups_ = on; }
+  bool mapped_lookups() const { return mapped_lookups_; }
 
   // Locates the live allocation containing `addr`. Returns false if none.
   bool find_allocation(uint64_t addr, uint64_t* base, uint64_t* size) const;
@@ -511,6 +571,8 @@ class MemoryManager {
   uint64_t reserve(uint64_t size, uint64_t alignment);
   // Whether any part of [va, va + size) has a handle mapped into it.
   bool range_mapped(uint64_t va, uint64_t size) const;
+  // (round 36 part C7, patch 0192) The cuMemAddressReserve range holding `va` and the mapping under it; false outside every reservation.
+  bool vmm_range(uint64_t va, hostgpu::r36fw::VmmRange* out) const;
   // What the mapping API knows of an address inside a reservation.
   struct VmmInfo {
     uint64_t reserved_base = 0, reserved_size = 0;   // the reservation around it
@@ -623,6 +685,16 @@ class MemoryManager {
   void unmap_host(uint64_t addr);
   // True when `addr` falls in a mapped host buffer rather than device VA.
   bool is_host_mapped(uint64_t addr) const;
+  // The host buffers mapped now (the card path registers them with the real driver), and how many mappings were ever removed (a buffer freed and
+  // mapped again at the same address is new memory).
+  struct HostSpan {
+    uint64_t base;
+    uint64_t len;
+    uint8_t* host;
+    bool read_only;
+  };
+  std::vector<HostSpan> host_spans() const;
+  uint64_t host_unmaps() const;
   // Where [addr, addr + len) is in host memory, when one mapped host buffer
   // holds all of it; null otherwise. An atomic on host memory the host also
   // updates has to be made with the CPU's own atomics, there.
@@ -638,8 +710,41 @@ class MemoryManager {
   uint64_t used() const { return used_; }
   uint64_t capacity() const { return capacity_; }
   size_t live_allocations() const { return live_.size(); }
-  // Every live allocation's (base, size), in address order (what the result cache hashes and a memory dump walks).
+  // --- card residency (CardGate above) ---
+  void set_card_gate(CardGate* g) { card_gate_.store(g, std::memory_order_release); }
+  // The count of chunks of the allocation at `base` whose card copy is valid, or null if there is no such allocation. Zero keeps the allocation
+  // in the threads' lookup memories; above zero it is out of them. The pointer lives until the allocation is freed (before_free comes first).
+  std::atomic<uint32_t>* card_slot(uint64_t base) const;
+  // How many allocations have a valid card copy: the one load the access paths make before they ask the gate.
+  std::atomic<int32_t>& card_resident_count() { return card_resident_; }
+  // Voids what threads remember of these allocations (call after their slots went above zero).
+  void card_void_lookups(const std::vector<uint64_t>& bases);
+  // Every live allocation's (base, size), in address order: what a host-GPU launch has to make resident.
   std::vector<std::pair<uint64_t, uint64_t>> live_ranges() const;
+  // Why some of this device's memory is not in the allocation table that live_ranges() lists (so a card holding a copy of that table would lack it):
+  // VMM mappings (cuMemMap), memory exported or imported for another process (IPC), blocks of the device heap (kernel malloc). nullptr when every
+  // device byte is in a live allocation. Host-mapped memory (pinned, managed, registered) is outside the device windows and is the caller's check.
+  const char* card_blocker(bool allow_vmm = false) const;
+  // Turbo mode (docs/perf-design/12-host-gpu-turbo.md section 25): with `allow_vmm` the VMM mappings are not a blocker and are part of the card copy,
+  // as ranges of their own (card_ranges), when every one of them is a plain one: the only mapping of its handle, from offset 0, readable and writable,
+  // the handle not exported or imported. Names the first mapping that is not (nullptr when all are).
+  const char* vmm_card_blocker() const;
+  // live_ranges() plus, with `with_vmm`, the (address, size) of every VMM mapping, in address order. The card_slot of a mapping's address is its handle's.
+  std::vector<std::pair<uint64_t, uint64_t>> card_ranges(bool with_vmm) const;
+  // Round 15 (docs/ergo-card.md): a number that changes whenever what card_ranges() lists may have changed (an allocation or a handle made or freed, a
+  // mapping made or removed, a reset). While it has not changed, the list a caller holds is the current one and the card_slot of each entry is the same.
+  uint64_t card_layout_generation() const { return card_layout_gen_.load(std::memory_order_acquire); }
+  // (round 36 part U7, patch 0184) A number that changes with everything else card_blocker reads of the tables: a mapping's access, a handle exported, imported or
+  // mapped, shared memory made, opened or closed. (The device heap and the peers are not in it: heap_used, peer_linked.)
+  uint64_t card_blocker_generation() const { return card_blocker_gen_.load(std::memory_order_acquire); }
+  // Round 15: where the bytes of chunks [first, first + count) of the range card_ranges() lists at `base` are in host memory now, one pointer per 64 KiB chunk:
+  // the chunk's own memory, or what the chunk table holds for a chunk without any (null: untouched, reads as zero; an odd value: one byte value throughout).
+  // Returns 0 when there is no such range, 1 for heap chunks (each pointer is one chunk of memory_backing.hpp), 2 when the range is one host mapping (a
+  // virtual-memory handle: the pointers are consecutive). The pointers say where the bytes are, not that they may be touched: only the write watch of the
+  // host-GPU mode (vgpu/host_gpu_resident.hpp) uses them, to mark pages and to see that a chunk still has the memory it had.
+  int card_chunk_ptrs(uint64_t base, uint64_t first, uint64_t count, const uint8_t** out) const;
+  // How many address reservations (cuMemAddressReserve) exist: the card backs the window range by range, not as one run, while any does (section 25).
+  size_t reserved_ranges() const { return reserved_.size(); }
 
   // ---- support for launch-level result caching (vgpu/memo.hpp, src/runtime/memo.cpp) ----
   // The sink hears of every host-side change (write, fill, copy, allocation, free) and of whatever its history cannot
@@ -718,7 +823,7 @@ class MemoryManager {
     SpecStats stats;
   };
   // Whether the device's memory can be shadowed at all: nothing mapped twice or outside the chunk tables (virtual-memory
-  // reservations and handles, shared-file memory), no fault armed, no result cache or trace listening.
+  // reservations and handles, shared-file memory), no fault armed, no card behind it, no result cache or trace listening.
   bool spec_possible() const;
   // The launching thread, before the blocks: starts a trial for `workers` host threads. Nothing else may use the device until spec_end.
   // `plan` (null: every page may be noted as a whole) says what is noted by word from the start.
@@ -753,6 +858,10 @@ class MemoryManager {
   // The bytes of ordinary allocations in [addr, addr + len), for the undo log: appends (address, bytes) pieces to the calling worker's log.
   void spec_keep(uint64_t addr, uint64_t len) const;
   size_t memo_host_map_count() const;
+  MovableAtomic<CardGate*> card_gate_{nullptr};
+  MovableAtomic<int32_t> card_resident_{0};
+  mutable MovableAtomic<uint64_t> card_layout_gen_{0};   // card_layout_generation()
+  MovableAtomic<uint64_t> card_blocker_gen_{0};   // card_blocker_generation()
   bool any_stuck() const {
     return access_fault_ && access_fault_->stuck_pending &&
            __atomic_load_n(access_fault_->stuck_pending, __ATOMIC_RELAXED);
@@ -770,11 +879,13 @@ class MemoryManager {
     std::unique_ptr<std::atomic<uint8_t*>[]> chunks;
     uint8_t* external = nullptr;
     size_t external_len = 0;
+    std::atomic<uint32_t> card_valid{0};   // chunks whose card copy is valid (host-GPU mode)
 
     Allocation() = default;
     Allocation(Allocation&& o) noexcept
         : size(o.size), chunk_count(o.chunk_count), chunk_capacity(o.chunk_capacity), chunks(std::move(o.chunks)),
           external(o.external), external_len(o.external_len) {
+      card_valid.store(o.card_valid.load(std::memory_order_relaxed), std::memory_order_relaxed);
       o.size = 0;
       o.chunk_count = 0;
       o.chunk_capacity = 0;
@@ -789,6 +900,7 @@ class MemoryManager {
         chunks = std::move(o.chunks);
         external = o.external;
         external_len = o.external_len;
+        card_valid.store(o.card_valid.load(std::memory_order_relaxed), std::memory_order_relaxed);
         o.size = 0;
         o.chunk_count = 0;
         o.chunk_capacity = 0;
@@ -818,6 +930,7 @@ class MemoryManager {
     // A fresh allocation of `bytes`: every chunk untouched.
     void set_up(uint64_t bytes) {
       size = bytes;
+      card_valid.store(0, std::memory_order_relaxed);
       chunk_count = static_cast<size_t>((bytes + kChunkSize - 1) / kChunkSize);
       if (!chunks || chunk_capacity < chunk_count) {
         chunks = std::make_unique<std::atomic<uint8_t*>[]>(chunk_count);
@@ -904,7 +1017,9 @@ class MemoryManager {
   // takes resolve(), so every diagnostic is the one resolve() makes.
   // The ordinary allocation holding [addr, addr + len), from the memory of
   // recent lookups or the table; null if there is none or the memory is off.
-  const Allocation* find_ordinary(uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint = nullptr) const;
+  // `card_ok` (the scalar path while a card gate is in play): an allocation with a valid card copy is answered too (from the table, never remembered), and the caller
+  // asks the gate for it; without it such an allocation is a miss, which takes resolve().
+  const Allocation* find_ordinary(uint64_t addr, uint64_t len, uint64_t* base_out, uint8_t* hint = nullptr, bool card_ok = false) const;
   uint8_t* hot_location(uint64_t addr, uint32_t size) const;
   // True when no address in [base, base + size) can be in a host mapping, by the one range test that covers them all: the span is
   // wholly in the device windows and no host buffer has ever been mapped inside one. (False says nothing: ask each address.)
@@ -918,7 +1033,7 @@ class MemoryManager {
     uint64_t base;
   };
   // `memory` is the calling thread's lookup memory (found by the caller, which has just looked in it).
-  Found find_ordinary_miss(uint64_t addr, uint64_t len, void* memory) const;
+  Found find_ordinary_miss(uint64_t addr, uint64_t len, void* memory, bool card_ok = false) const;
   bool batch_ok(const uint64_t* addrs, size_t count, uint32_t size, bool store, const Allocation** alloc,
                 uint64_t* base, uint8_t* hint = nullptr) const;
   // The part of batch_ok that is about armed faults, for a load or for a store, and the part that is about the addresses.
@@ -950,6 +1065,9 @@ class MemoryManager {
 
   static bool lookup_cache_default();
   bool lookup_cache_ = lookup_cache_default();
+  // Turbo: whether the memory of recent lookups also remembers whole-handle cuMemMap mappings (find_ordinary_miss; docs/ergo-ptx.md).
+  static bool mapped_lookups_default();
+  bool mapped_lookups_ = mapped_lookups_default();
   uint64_t capacity_;
   uint64_t va_base_;
   uint64_t used_ = 0;
@@ -957,6 +1075,7 @@ class MemoryManager {
   uint64_t page_ = 0;   // set_page_size
   uint64_t alloc_align_ = kAllocAlign;   // set_alloc_alignment
   void notify_usage() const {
+    card_layout_gen_.fetch_add(1, std::memory_order_release);   // (round 15: an allocation or a handle came or went)
     if (usage_observer_) usage_observer_(used_);
   }
 
@@ -1009,6 +1128,7 @@ class MemoryManager {
   uint64_t next_handle_ = 1;
   // Drops a handle when its last reference and last mapping are gone.
   void collect_handle(uint64_t handle);
+  void card_release_mappings(uint64_t va, uint64_t size, bool pull);
 
   // An allocation moved into a file for another process to map, or a mapping of
   // one this process did not export. Both are host mappings as far as reads and
@@ -1060,6 +1180,7 @@ class MemoryManager {
     // value no HostMaps has had before (process-wide counter), so an entry cached for a destroyed manager whose
     // HostMaps lived at the same address can never be taken for a current one.
     std::atomic<uint64_t> gen;
+    std::atomic<uint64_t> unmaps{0};
     HostMaps();
     // The range alone is not enough: a PIE program's heap (0x55...) and the
     // mmap area (0x7f...) sit either side of the device windows, so a pinned
