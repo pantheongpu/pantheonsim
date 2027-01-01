@@ -10,7 +10,12 @@ ran, no test ran, and the simulator was not built with any of them (the change s
 compile). A planned run on a CPU host (every toolkit side by side, the ctest set that uses `nvcc`, CUDA Samples, HeCBench,
 the library paths) did not happen: the AWS account had no vCPU headroom in the permitted regions that day. Everything below is
 therefore "the header says", never "measured". The simulator's own nightly checks do cover 13.1 and 13.2 at the level of
-`tests/version-matrix/` (see `.github/workflows/version-matrix.yml`); 13.3, 13.4 and 13.5 are in no workflow.
+`tests/version-matrix/` (see `.github/workflows/version-matrix.yml`); 13.3, 13.4 and 13.5 were in no workflow then.
+
+**Since 2027-01-01** the version matrix also has 13.3, 13.4 and 13.5, and all three passed it: each toolkit's `nvcc`
+built the simulator's libraries and `tests/version-matrix/cuda_libs.cu` (a kernel, cuBLAS, cuFFT, cuRAND), and the program
+ran on a simulated T4. Nothing else in this page has been run with these toolkits, and the names listed as missing below are
+still missing.
 
 ## What can be installed
 
@@ -99,7 +104,6 @@ toolkit (the library reads `CUDART_VERSION`; `runtime_133.inc` and `nvrtc_api.cp
 run the `nvcc` part of ctest, `lint_header_exports`, `lint_driver_proc_versions` and `lint_driver_arg_sizes` against each toolkit's
 `include`; build and run CUDA Samples, the HeCBench subset and `tests/version-matrix/` with each toolkit's `nvcc` for
 `sm_75` to `sm_120` including `sm_100a`; and add nvJitLink, NVRTC, cuSOLVER, cuSPARSE, a graph with `cudaGraphAddNode` and a
-cuGetProcAddress program to the version matrix. In CI that is three more rows in `version-matrix.yml` (`'13.3'`, `'13.4'`, `'13.5'`,
-`ubuntu-24.04`) and a `ci-image` build with `CUDA_VERSION=13.5` if an image is wanted
-(`docs/docker.md`); `tests/lint/check_version_matrix.py` and the range in `docs/install.md` and `docs/ci/ci.md` would follow. None of
-those was changed here, because none of those versions was run.
+cuGetProcAddress program to the version matrix.
+The version matrix rows are in place; the rest is still to do. A `ci-image` build with `CUDA_VERSION=13.5` is needed only if
+an image is wanted (`docs/docker.md`).

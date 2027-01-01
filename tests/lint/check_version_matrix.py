@@ -119,8 +119,8 @@ for f in re.findall(r"tests/version-matrix/[\w.]+", matrix):
     if not (ROOT / f).is_file():
         bad(f"version-matrix.yml builds {f}, which does not exist")
 install = (ROOT / "docs" / "install.md").read_text()
-if "12.4 to 13.2" not in install or "6.4, 7.0, 7.1 and 7.2" not in install:
-    bad("docs/install.md does not state the range the matrix checks (CUDA 12.4 to 13.2, ROCm 6.4 to 7.2)")
+if "12.4 to 13.5" not in install or "6.4, 7.0, 7.1 and 7.2" not in install:
+    bad("docs/install.md does not state the range the matrix checks (CUDA 12.4 to 13.5, ROCm 6.4 to 7.2)")
 for rel in ROCM_NEWER:
     if rel not in install:
         bad(f"docs/install.md does not mention ROCm {rel}, which the matrix checks")
