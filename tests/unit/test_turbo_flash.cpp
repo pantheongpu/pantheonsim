@@ -419,6 +419,9 @@ void fastdiv_values(uint32_t d, uint32_t (&v)[3]) {
   v[0] = static_cast<uint32_t>((uint64_t{1} << 32) * ((uint64_t{1} << L) - d) / d + 1), v[1] = L, v[2] = d;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wsubobject-linkage"   // Outcome is this file's own, from the matcher it includes
+#endif
 struct MmaOutcome : Outcome {
   uint64_t dst_bytes = 0;
 };

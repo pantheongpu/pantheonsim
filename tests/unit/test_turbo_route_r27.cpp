@@ -274,7 +274,7 @@ VTEST(the_gate_runs_the_prior_cold_then_each_policy_once_then_the_cheapest) {
   Table t;
   const auto cost = [](int p, int, uint64_t) { return p == kCard ? 25e-6 : 100e-6; };
   Router r1(small());
-  r1.on_signature = [&](uint64_t s, double) { r1.learn(false, Learned{}, 1e-4); };   // cold, small units: the prior is kDefault
+  r1.on_signature = [&](uint64_t, double) { r1.learn(false, Learned{}, 1e-4); };   // cold, small units: the prior is kDefault
   drive(r1, 10, 30, cost);
   VCHECK(r1.gate_policy() == kDefault);
   Router big(small());

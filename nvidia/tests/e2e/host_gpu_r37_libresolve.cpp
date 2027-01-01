@@ -87,6 +87,12 @@ int main(int c, char** v) {
   std::vector<std::string> w(v + 1, v + c); if (w.empty()) w = {"all"};
   const auto on = [&](const char* n) { for (auto& s : w) if (s == n || s == "all") return true; return false; };
   OK(cudaSetDevice(0));
-  if (on("blas")) blas(); if (on("lt")) lt(); if (on("fft")) fft(); if (on("solver")) solver(); if (on("sparse")) sparse(); if (on("rand")) rnd(); if (on("nvrtc")) rtc();
+  if (on("blas")) blas();
+  if (on("lt")) lt();
+  if (on("fft")) fft();
+  if (on("solver")) solver();
+  if (on("sparse")) sparse();
+  if (on("rand")) rnd();
+  if (on("nvrtc")) rtc();
   std::printf("END\n");
 }

@@ -137,7 +137,8 @@ uint32_t f32_bits(float f) {
 }
 
 // x + y correctly rounded to f32 in `mode`, through a double rounded to odd.
-[[gnu::noinline]] uint32_t add_to_f32(volatile double x, volatile double y, int mode) {
+[[gnu::noinline]] uint32_t add_to_f32(double x_in, double y_in, int mode) {
+  volatile double x = x_in, y = y_in;   // kept out of the compiler's constant folding: the sum is made under the rounding mode set below
   if (std::isnan(x) || std::isnan(y)) return 0x7FFFFFFFu;
   if (std::isinf(x) && std::isinf(y) && std::signbit(x) != std::signbit(y)) return 0x7FFFFFFFu;
   std::fesetround(FE_TOWARDZERO);
