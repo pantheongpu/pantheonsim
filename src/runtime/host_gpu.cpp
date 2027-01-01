@@ -134,6 +134,11 @@ extern char** environ;
 #include "vgpu/host_gpu_r36_cardregs.hpp"   // (round 36 part P6, patch 0179: VGPU_HOST_GPU_CARDREGS)
 #include "vgpu/host_gpu_r38_notice.hpp"   // (round 38 part J, patch 0227: VGPU_HOST_GPU_NOTICE)
 #include "vgpu/host_gpu_r35_heapwarm.hpp"   // (round 35 part E, patch 0149: VGPU_HOST_GPU_HEAPWARM)
+// The member lists in the host_gpu_*_members.inc files name this file's own driver types; they are one translation unit with it.
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wsubobject-linkage"
+#endif
+
 namespace vgpu::exec {
 bool ptx_host_kernel_known(const ptx::EntryFn& fn);   // round 18: src/exec/interpreter.cpp (patch 0031's host kernels)
 }
@@ -4404,7 +4409,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
   // path (they read the card's memory straight after), and not with the performance rules (VGPU_HOST_GPU_FIT=0), which time the card path.
   // Round 26 (patch 0062): with one device too, unless the kernel is given mapped host memory (r26g::queue_launch; VGPU_HOST_GPU_BATCH=0 as before).
   // (round 29 part C, VGPU_HOST_GPU_THIN=1: a kernel that can print is queued too; the driver prints its lines at the next synchronisation, as CUDA does)
-  const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify, dec.printf && !im.r29thin_print_queued(), dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
+  const bool queue = r26g::queue_launch({im.r26_batch, turbo, fit_send, im.resident, im.verify != 0, dec.printf && !im.r29thin_print_queued(), dec.host_args, g_runtimes.load(std::memory_order_relaxed) > 1});
   im.watchdog.arm(fn.name);
   r36nl::Span r36_c("driver_launch", &fn.name);
   CUresult r = im.r28fusion_copy(params);   // (patch 0076: the overlapped input's copy, queued ahead of the kernel)

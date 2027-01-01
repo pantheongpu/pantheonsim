@@ -375,7 +375,7 @@
     std::fprintf(stderr, "host_gpu_route_key: units route launches(default/card/cpu) us_per_unit(default/card/cpu/mix) name\n");
     for (size_t i = 0; i < ks.size() && i < 80; ++i) {
       const r27::KeyStat& k = *ks[i];
-      std::fprintf(stderr, "host_gpu_route_key: %llu %s %llu/%llu/%llu %.1f/%.1f/%.1f/%.1f %s\n", ull(k.n), r27::policy_name(r.incumbent() == r27::kMix ? k.mix_route : r.incumbent()),
+      std::fprintf(stderr, "host_gpu_route_key: %llu %s %llu/%llu/%llu %.1f/%.1f/%.1f/%.1f %s\n", ull(k.n), r27::policy_name(r.incumbent() == r27::kMix ? static_cast<int>(k.mix_route) : static_cast<int>(r.incumbent())),
                    ull(k.launches[0]), ull(k.launches[1]), ull(k.launches[2]), k.mean(0) * 1e6, k.mean(1) * 1e6, k.mean(2) * 1e6, k.mean(3) * 1e6, k.name.c_str());
     }
   }

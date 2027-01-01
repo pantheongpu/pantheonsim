@@ -610,7 +610,7 @@ void analyze(const Instr& ins, int sm, Program& prog, MOp& op) {
     }
     case Op::MOVM: {   // movmatrix: the 16-bit form of one register (the 4-bit M832 form is the interpreter's)
       if (ins.f[0] || ins.guard_uniform || ins.dst.empty() || ins.dst[0].kind != Kind::Reg || ins.src.empty() || ins.src[0].kind != Kind::Reg) return;
-      const unsigned ra = ins.src[0].reg, d = ins.dst[0].reg;
+      const unsigned ra = ins.src[0].reg;
       if (ra != kRZ) {
         maxreg = static_cast<uint16_t>(ra + 1);
         m.s[0].kind = SrcKind::Row;
