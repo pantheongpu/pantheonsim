@@ -1872,6 +1872,12 @@ endif()
 foreach(_f ${_turbo_cpu_tests})
   get_filename_component(_n ${_f} NAME_WE)
   vgpu_unit_test(${_n})
+  # These tests came from the pantheonsim-turbo repository, which did not build with VGPU_WERROR. Their warnings (most of them GCC's
+  # -O3 array-bounds and dangling-pointer reports inside the standard library) are still printed; they stop being errors here until each
+  # test is cleaned (issue 849). The simulator's own sources and every other test keep -Werror.
+  if(VGPU_WERROR)
+    target_compile_options(${_n} PRIVATE -Wno-error)
+  endif()
 endforeach()
 if(TARGET test_turbo_firstfwd_r30)   # patch 0107 (docs/firstfwd-r30.md): VGPU_HOST_GPU_FIRSTFWD unset (the glob's test; on by default from the round 30 fold), =1, and VGPU_HOST_GPU_DEFAULTS=0 (_off)
   add_test(NAME test_turbo_firstfwd_r30_on COMMAND test_turbo_firstfwd_r30)
