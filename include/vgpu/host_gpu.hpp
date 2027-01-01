@@ -37,11 +37,12 @@ inline Mode mode_from_text(const char* text) {
   return t == "exact" ? Mode::Exact : t == "turbo" ? Mode::Turbo : Mode::Off;
 }
 
-// PantheonSim Enterprise hook (enterprise turbo/README.md): host-GPU offload, exact and turbo, is accepted only when the vgpu-enterprise wrapper has been
-// started with `--mode turbo` (it checked the license and set VGPU_ENTERPRISE_MODE=turbo). Read at the two places that turn the mode on.
+// Host-GPU offload, exact and turbo, is what VGPU_HOST_GPU asks for. `vgpu --mode simple` (which sets VGPU_ENTERPRISE_MODE=simple) turns it off whatever
+// VGPU_HOST_GPU says, so that simple mode is the simulator alone; `--mode turbo`, or no mode at all, leaves it to VGPU_HOST_GPU. Read at the two places
+// that turn the mode on.
 inline bool enterprise_turbo_allowed() {
   const char* m = std::getenv("VGPU_ENTERPRISE_MODE");
-  return m && std::string(m) == "turbo";
+  return !m || std::string(m) == "turbo";
 }
 
 // A mode value that is none of off, exact and turbo (a typo, or `approx`, which is not a mode) must be said, never read as off in silence.

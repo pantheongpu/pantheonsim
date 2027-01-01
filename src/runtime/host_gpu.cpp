@@ -2842,8 +2842,8 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
     if (!mode_text_is_known(mode_text)) std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU=%s is not a mode (off, exact or turbo); mode off\n", mode_text);
     const Mode mode = mode_from_text(mode_text);
     if (mode == Mode::Off) return;
-    if (!enterprise_turbo_allowed()) {   // (enterprise hook: host-GPU offload is a feature of vgpu-enterprise, `--mode turbo`)
-      std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU=%s is a PantheonSim Enterprise feature: run vgpu-enterprise --mode turbo; mode off\n", mode_text);
+    if (!enterprise_turbo_allowed()) {   // (simple mode is the simulator alone)
+      std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU=%s is not used in simple mode: run vgpu --mode turbo; mode off\n", mode_text);
       return;
     }
     // Said even under VGPU_QUIET: someone who asked for the mode and got none must be told why.

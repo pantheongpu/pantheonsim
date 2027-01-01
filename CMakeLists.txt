@@ -2074,6 +2074,8 @@ if(TARGET test_turbo_fusion_host_r28_sm120)
 endif()
 if(TARGET test_turbo_ptx_hybrid AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")   # patch 0051 (docs/ptx-hybrid.md): the PTX hybrid against
   # the interpreter; simple (vgpu_unit_test's), turbo with a pack of the test's kernels built here (no compiler at run time), turbo with the JIT
+  # (not under ThreadSanitizer: the pack is written by running the test at build time, which TSan refuses without `setarch -R`)
+  if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
   set(_hyb_src ${CMAKE_CURRENT_BINARY_DIR}/ptxhyb_test_pack.cpp)
   add_custom_command(OUTPUT ${_hyb_src} COMMAND ${CMAKE_COMMAND} -E env VGPU_ENTERPRISE_MODE=turbo $<TARGET_FILE:test_turbo_ptx_hybrid> pack ${_hyb_src}
                      DEPENDS test_turbo_ptx_hybrid VERBATIM)
@@ -2082,6 +2084,7 @@ if(TARGET test_turbo_ptx_hybrid AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64
   target_compile_options(ptxhyb_test_pack PRIVATE -O2 -march=x86-64-v3 -ffp-contract=off -fno-math-errno -fno-tree-loop-distribute-patterns -w)
   add_test(NAME test_turbo_ptx_hybrid_on COMMAND test_turbo_ptx_hybrid)
   set_tests_properties(test_turbo_ptx_hybrid_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTXHYB_PACK=$<TARGET_FILE:ptxhyb_test_pack>")
+  endif()
   add_test(NAME test_turbo_ptx_hybrid_jit COMMAND test_turbo_ptx_hybrid)
   set_tests_properties(test_turbo_ptx_hybrid_jit PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTXHYB_JIT=sync;VGPU_TURBO_PTXHYB_PACK=/nonexistent")
 endif()

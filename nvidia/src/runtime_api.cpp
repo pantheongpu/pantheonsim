@@ -2145,7 +2145,8 @@ static bool async_launch_eligible(State& s, const char* api, cudaStream_t stream
   // (round 34 part T, patch 0140, VGPU_HOST_GPU_LAUNCHCOST=1: the answers that make it no whatever the probes below say are asked first: a launch on
   // the default stream (async_launch_stream_ok's no; `behind` asks async_runtime_stream instead), and a library shim found loaded before (once loaded it
   // stays loaded). Neither the loader's pass for the driver's probe nor the stream table's lookup is then made a launch.)
-  if (vgpu::hostgpu::r34lc::cut_on() && ((!behind && (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread)) ||
+  // (VGPU_ASYNC_LAUNCH=late is the exception: there the default stream's launches are held too, so its answer is not a no)
+  if (vgpu::hostgpu::r34lc::cut_on() && ((!behind && async_launch_mode() != 3 && (stream == nullptr || stream == cudaStreamLegacy || stream == cudaStreamPerThread)) ||
                                          r34lc_libraries_found().load(std::memory_order_relaxed))) {
     vgpu::hostgpu::r34lc::g_cut_counts.async_kept.fetch_add(1, std::memory_order_relaxed);
     return false;

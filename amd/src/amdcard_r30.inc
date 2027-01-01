@@ -113,12 +113,12 @@ Card& card() {
 }
 
 bool enabled() {
-  // (the enterprise gate, as patch 0002's enterprise_turbo_allowed: host-GPU offload only under vgpu-enterprise --mode turbo)
+  // (as enterprise_turbo_allowed in vgpu/host_gpu.hpp: off under `vgpu --mode simple`, else what VGPU_HOST_GPU_AMD asks for)
   static const bool on = [] {
     if (!vgpu::amdcard::switch_on(std::getenv("VGPU_HOST_GPU_AMD"))) return false;
     const char* m = std::getenv("VGPU_ENTERPRISE_MODE");
-    if (m && std::strcmp(m, "turbo") == 0) return true;
-    std::fprintf(stderr, "amdcard: VGPU_HOST_GPU_AMD=1 is a PantheonSim Enterprise feature: run vgpu-enterprise --mode turbo; mode off\n");
+    if (!m || std::strcmp(m, "turbo") == 0) return true;
+    std::fprintf(stderr, "amdcard: VGPU_HOST_GPU_AMD=1 is not used in simple mode: run vgpu --mode turbo; mode off\n");
     return false;
   }();
   return on;
