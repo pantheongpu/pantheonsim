@@ -12,8 +12,7 @@ PantheonSim runs CUDA and HIP programs on a CPU, with no GPU. It supplies fake d
 - The v0.2.0 release has two bugs, both fixed in v0.2.1: `shfl.sync` returned 0 for a lane still in a long loop, with no error ([#488](https://github.com/pantheongpu/pantheonsim/issues/488)), and a kernel could not read another simulated GPU's memory after `cudaDeviceEnablePeerAccess` ([#598](https://github.com/pantheongpu/pantheonsim/issues/598)). Use v0.2.1 or later.
 - OptiX and NVIDIA's Nsight tools are not supported.
 - 30 of the 49 GPU profiles come from public documents, not from a card. The 19 that were read from one (15 NVIDIA, 4 AMD) are listed in [status and limits](docs/status.md#gpu-profiles); for NVIDIA parts the check is 512 values of two conformance programs diffed against the card.
-
-See [status and limits](docs/status.md).
+- The full list is in [status and limits](docs/status.md).
 
 ## Install
 
@@ -97,6 +96,4 @@ PantheonSim is developed by a small maintainer team. Most of its code, tests and
 
 ## More
 
-[All docs](docs/README.md), [Getting started](docs/getting-started.md), [the machine](docs/machine-simulator.md), [commands](docs/cli.md), [status and limits](docs/status.md), [where things are](ARCHITECTURE.md#where-things-are), [architecture](ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security](SECURITY.md), [code of conduct](CODE_OF_CONDUCT.md). Questions go in [Discussions](https://github.com/pantheongpu/pantheonsim/discussions), bugs in [issues](https://github.com/pantheongpu/pantheonsim/issues).
-
-Apache-2.0. CUDA is a trademark of NVIDIA. This project is not affiliated with NVIDIA or AMD.
+[All docs](docs/README.md), [Getting started](docs/getting-started.md), [the machine](docs/machine-simulator.md), [commands](docs/cli.md), [status and limits](docs/status.md), [where things are](ARCHITECTURE.md#where-things-are), [architecture](ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [governance](GOVERNANCE.md), [security](SECURITY.md), [code of conduct](CODE_OF_CONDUCT.md). Questions go in [Discussions](https://github.com/pantheongpu/pantheonsim/discussions), bugs in [issues](https://github.com/pantheongpu/pantheonsim/issues). Apache-2.0. CUDA is a trademark of NVIDIA. This project is not affiliated with NVIDIA or AMD.
