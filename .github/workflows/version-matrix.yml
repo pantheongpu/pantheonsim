@@ -1,6 +1,6 @@
 name: Version matrix
 
-# Every CUDA toolkit from 12.4 to 13.2 and every ROCm from 6.4 to 7.2, installed the way the setup action does for a
+# Every CUDA toolkit from 12.4 to 13.5 and every ROCm from 6.4 to 7.2, installed the way the setup action does for a
 # user, with a program built by that toolkit's compiler and run on a simulated GPU: a kernel and the libraries the
 # simulator stands in for (tests/version-matrix/). The heavy suites per version stay where they are: cuda-toolkits.yml
 # (12.4, 12.8, 12.9), rocm-libraries.yml (ROCm's own libraries), ci.yml (12.0 and 13.0). tests/lint/check_version_matrix.py
@@ -70,6 +70,9 @@ jobs:
           - { cuda: '13.0', os: ubuntu-24.04 }
           - { cuda: '13.1', os: ubuntu-24.04 }
           - { cuda: '13.2', os: ubuntu-24.04 }
+          - { cuda: '13.3', os: ubuntu-24.04 }
+          - { cuda: '13.4', os: ubuntu-24.04 }
+          - { cuda: '13.5', os: ubuntu-24.04 }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard

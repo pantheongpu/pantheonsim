@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The version matrix covers every CUDA toolkit from 12.4 to 13.2 and every ROCm from 6.4 to 7.2, and ROCm's later releases:
+"""The version matrix covers every CUDA toolkit from 12.4 to 13.5 and every ROCm from 6.4 to 7.2, and ROCm's later releases:
 7.2.4, the 7.14 line (7.14.0, 7.14.1) and the 10.x line (10.0.0, 10.1.0, 10.2.0), each by the routes docs/rocm-newer-releases.md lists.
 
 The range is the one docs/install.md and docs/status.md promise. A version is covered when a workflow installs it:
@@ -19,7 +19,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WF = ROOT / ".github" / "workflows"
-CUDA = ["12.4", "12.5", "12.6", "12.8", "12.9", "13.0", "13.1", "13.2"]  # 12.7 never shipped
+CUDA = ["12.4", "12.5", "12.6", "12.8", "12.9", "13.0", "13.1", "13.2", "13.3", "13.4", "13.5"]  # 12.7 never shipped
 ROCM = ["6.4", "7.0", "7.1", "7.2"]
 # After 7.2.0: the release and the routes (rows of the rocm-newer job: release, route) the nightly installs it by. A release
 # of the support promise (docs/install.md) is in the matrix by every route AMD ships it through that this runs.
