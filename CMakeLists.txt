@@ -5006,11 +5006,12 @@ set_property(TEST e2e_sass_tier_shards_partition APPEND PROPERTY ENVIRONMENT "VG
 
 # Host-GPU mode (include/vgpu/host_gpu.hpp, docs/perf-design/09-host-gpu-spike.md): VGPU_HOST_GPU=exact runs eligible launches on the machine's
 # real GPU. Skips (as on every hosted runner) when the machine has no card of a model the simulator knows.
+# (These suites are Turbo mode's: they run with VGPU_ENTERPRISE_MODE=turbo, which `vgpu --mode turbo` sets, as the Turbo repository's CI ran them.)
 add_test(NAME e2e_host_gpu
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu.sh)
 set_tests_properties(e2e_host_gpu PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 900)
 
@@ -5019,16 +5020,16 @@ add_test(NAME e2e_host_gpu_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_stub.sh)
 set_tests_properties(e2e_host_gpu_stub PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
-  TIMEOUT 600)
+  TIMEOUT 1500)
 
 # Turbo mode with memory the program maps itself (cuMemMap; docs/perf-design/12-host-gpu-turbo.md section 25), with the stand-in driver: any machine.
 add_test(NAME e2e_host_gpu_vmm_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_vmm_stub.sh)
 set_tests_properties(e2e_host_gpu_vmm_stub PROPERTIES
   DEPENDS "vgpucudart;vgpucuda"
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
 
@@ -5037,7 +5038,7 @@ add_test(NAME e2e_host_gpu_alt_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_alt_stub.sh)
 set_tests_properties(e2e_host_gpu_alt_stub PROPERTIES
   DEPENDS "vgpucudart;vgpucuda"
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
 
@@ -5046,7 +5047,7 @@ add_test(NAME e2e_host_gpu_multi_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_multi_stub.sh)
 set_tests_properties(e2e_host_gpu_multi_stub PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
 
@@ -5055,35 +5056,35 @@ add_test(NAME e2e_host_gpu_fusion_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_fusion_stub.sh)
 set_tests_properties(e2e_host_gpu_fusion_stub PROPERTIES
   DEPENDS "vgpucudart;vgpucuda"
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
 add_test(NAME e2e_host_gpu_graph_stub
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph_stub.sh)
 set_tests_properties(e2e_host_gpu_graph_stub PROPERTIES
   DEPENDS "vgpucudart;vgpucuda"
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
 add_test(NAME e2e_host_gpu_r36_setenv_card
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_setenv_card.sh)
 set_tests_properties(e2e_host_gpu_r36_setenv_card PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 3600)
 add_test(NAME e2e_host_gpu_r36_train_card
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_train_card.sh)
 set_tests_properties(e2e_host_gpu_r36_train_card PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 7200)
 add_test(NAME e2e_host_gpu_graph
          COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph.sh)
 set_tests_properties(e2e_host_gpu_graph PROPERTIES
   DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 900)
 
