@@ -110,3 +110,11 @@ count: 1
 # Log every runtime and driver entry point.
 # true or false; default: false
 # trace: false
+
+# Run launches on this machine's real NVIDIA GPU, which must be the simulated model (Turbo mode's card path).
+# off, exact or turbo; default: off
+# host_gpu: off
+
+# Print each host GPU decision (sent to the card, kept in the simulator and why) with its numbers.
+# true or false; default: false
+# host_gpu_log: false

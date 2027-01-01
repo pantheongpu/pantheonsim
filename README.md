@@ -86,6 +86,8 @@ All settings:
 | `counters` | `true` or `false` | `false` | Print exact per-launch performance counters |
 | `quiet` | `true` or `false` | `false` | Silence every simulator message on stderr |
 | `trace` | `true` or `false` | `false` | Log every runtime and driver entry point |
+| `host_gpu` | `off`, `exact` or `turbo` | `off` | Run launches on this machine's real NVIDIA GPU (Turbo mode's card path) |
+| `host_gpu_log` | `true` or `false` | `false` | Print each host GPU decision with its numbers |
 
 Each setting is described in [docs/config.md](docs/config.md). It also runs [in a browser](https://pantheonsim.com/play/), [in CI](docs/github-action.md) and [in Docker](docs/docker.md).
 
