@@ -20,6 +20,10 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 `VGPU_HOST_GPU_AMD_ADMIT`, `VGPU_HOST_GPU_AMD_QUEUE`, `VGPU_HOST_GPU_AMD_RESIDENT`
 
+## `include/vgpu/exec/crew.hpp`
+
+`VGPU_TURBO_CREW_SPIN_US`
+
 ## `include/vgpu/exec/ptx_host_kernels.inc`
 
 `VGPU_TURBO_PTX_KERNELS`, `VGPU_TURBO_PTX_KERNELS_SCALAR`, `VGPU_TURBO_PTX_MISS`, `VGPU_TURBO_PTX_OTHER_BUILDS`
@@ -46,7 +50,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `include/vgpu/exec/ptx_host_kernels_oll40.inc`
 
-`VGPU_TURBO_OLL40`, `VGPU_TURBO_OLL40_CHECK`, `VGPU_TURBO_OLL40_ISA`, `VGPU_TURBO_OLL40_TEST_FLIP`, `VGPU_TURBO_OLL40_TRACE`, `VGPU_TURBO_PTX_KERNELS_LOG`
+`VGPU_TURBO_OLL40`, `VGPU_TURBO_OLL40_CARD`, `VGPU_TURBO_OLL40_CHECK`, `VGPU_TURBO_OLL40_ISA`, `VGPU_TURBO_OLL40_TEST_FLIP`, `VGPU_TURBO_OLL40_TRACE`, `VGPU_TURBO_PTX_KERNELS_LOG`
 
 ## `include/vgpu/exec/ptx_host_kernels_prefill.inc`
 
@@ -78,7 +82,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `include/vgpu/host_gpu_r28_defaults.hpp`
 
-`VGPU_HOST_GPU_BIGCARD`, `VGPU_HOST_GPU_CALLABS`, `VGPU_HOST_GPU_CARDEDGES`, `VGPU_HOST_GPU_CARDHELP`, `VGPU_HOST_GPU_CARDREGS`, `VGPU_HOST_GPU_CARDSTORES`, `VGPU_HOST_GPU_CARDSTORES_ONCE`, `VGPU_HOST_GPU_COLD`, `VGPU_HOST_GPU_COLDROUTE`, `VGPU_HOST_GPU_CONVPLAN`, `VGPU_HOST_GPU_CUTGUARD`, `VGPU_HOST_GPU_ERGOCARD`, `VGPU_HOST_GPU_EVENTTIME`, `VGPU_HOST_GPU_FRONT`, `VGPU_HOST_GPU_GRAPHBOUND`, `VGPU_HOST_GPU_GRAPHPRED`, `VGPU_HOST_GPU_GRAPHSAME`, `VGPU_HOST_GPU_GRAPHSEG`, `VGPU_HOST_GPU_GRAPHSHAPE`, `VGPU_HOST_GPU_HOSTREG`, `VGPU_HOST_GPU_LATESITE`, `VGPU_HOST_GPU_LATETHREADS`, `VGPU_HOST_GPU_LAUNCHCOST`, `VGPU_HOST_GPU_LAUNCHLANE`, `VGPU_HOST_GPU_LAUNCHQ`, `VGPU_HOST_GPU_LIBS2_PLAN`, `VGPU_HOST_GPU_LOAD`, `VGPU_HOST_GPU_MEMTRACK_USER`, `VGPU_HOST_GPU_NOTICE`, `VGPU_HOST_GPU_PARSEAHEAD`, `VGPU_HOST_GPU_PINREAD`, `VGPU_HOST_GPU_PREFILL4`, `VGPU_HOST_GPU_PRINTQ`, `VGPU_HOST_GPU_PULLPIPE`, `VGPU_HOST_GPU_PUSHFILL`, `VGPU_HOST_GPU_ROUTE3_ASFIXED`, `VGPU_HOST_GPU_ROUTEFILE`, `VGPU_HOST_GPU_ROUTE_GATEBOUND`, `VGPU_HOST_GPU_ROUTE_SERVER`, `VGPU_HOST_GPU_SETTLE2`, `VGPU_HOST_GPU_TORCHHELP`, `VGPU_HOST_GPU_TRAIN`, `VGPU_HOST_GPU_VERIFY`, `VGPU_HOST_GPU_VERIFY_NARROW`
+`VGPU_HOST_GPU_BIGCARD`, `VGPU_HOST_GPU_CALLABS`, `VGPU_HOST_GPU_CARDEDGES`, `VGPU_HOST_GPU_CARDHELP`, `VGPU_HOST_GPU_CARDREGS`, `VGPU_HOST_GPU_CARDSTORES`, `VGPU_HOST_GPU_CARDSTORES_ONCE`, `VGPU_HOST_GPU_COLD`, `VGPU_HOST_GPU_COLDROUTE`, `VGPU_HOST_GPU_CONVPLAN`, `VGPU_HOST_GPU_CUTGUARD`, `VGPU_HOST_GPU_ERGOCARD`, `VGPU_HOST_GPU_EVENTTIME`, `VGPU_HOST_GPU_FRONT`, `VGPU_HOST_GPU_GRAPHBOUND`, `VGPU_HOST_GPU_GRAPHPRED`, `VGPU_HOST_GPU_GRAPHSAME`, `VGPU_HOST_GPU_GRAPHSEG`, `VGPU_HOST_GPU_GRAPHSHAPE`, `VGPU_HOST_GPU_HOSTREG`, `VGPU_HOST_GPU_LATESITE`, `VGPU_HOST_GPU_LATETHREADS`, `VGPU_HOST_GPU_LAUNCHCOST`, `VGPU_HOST_GPU_LAUNCHLANE`, `VGPU_HOST_GPU_LAUNCHQ`, `VGPU_HOST_GPU_LIBS2_PLAN`, `VGPU_HOST_GPU_LOAD`, `VGPU_HOST_GPU_MEMTRACK_USER`, `VGPU_HOST_GPU_NOTICE`, `VGPU_HOST_GPU_PARSEAHEAD`, `VGPU_HOST_GPU_PINREAD`, `VGPU_HOST_GPU_PREFILL4`, `VGPU_HOST_GPU_PRINTQ`, `VGPU_HOST_GPU_PULLPIPE`, `VGPU_HOST_GPU_PUSHFILL`, `VGPU_HOST_GPU_ROUTE3_ASFIXED`, `VGPU_HOST_GPU_ROUTEFILE`, `VGPU_HOST_GPU_ROUTE_GATEBOUND`, `VGPU_HOST_GPU_ROUTE_SERVER`, `VGPU_HOST_GPU_SETTLE2`, `VGPU_HOST_GPU_TORCHHELP`, `VGPU_HOST_GPU_TRAIN`, `VGPU_HOST_GPU_VERIFY`, `VGPU_HOST_GPU_VERIFY_NARROW`, `VGPU_TURBO_CREW`
 
 ## `include/vgpu/host_gpu_r28_fusion.hpp`
 
@@ -230,7 +234,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `include/vgpu/host_gpu_r35_settle.hpp`
 
-`VGPU_HOST_GPU_SETTLESCAN`, `VGPU_HOST_GPU_SIMFLOOR`
+`VGPU_HOST_GPU_FLOORAGAIN`, `VGPU_HOST_GPU_SETTLESCAN`, `VGPU_HOST_GPU_SIMFLOOR`
 
 ## `include/vgpu/host_gpu_r35_steadyload.hpp`
 
@@ -318,7 +322,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `include/vgpu/host_gpu_r37_drvpath.hpp`
 
-`VGPU_HOST_GPU_DRVPATH`
+`VGPU_HOST_GPU_DRVPATH`, `VGPU_HOST_GPU_DRVSTREAM`
 
 ## `include/vgpu/host_gpu_r37_firstuse.hpp`
 
@@ -335,6 +339,18 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 ## `include/vgpu/host_gpu_r38_bigroute.hpp`
 
 `VGPU_HOST_GPU_BIGROUTE`
+
+## `include/vgpu/host_gpu_r38_firstreq.hpp`
+
+`VGPU_HOST_GPU_CARDKEEP`, `VGPU_HOST_GPU_WARMAPPEND`
+
+## `include/vgpu/host_gpu_r38_histroute.hpp`
+
+`VGPU_HOST_GPU_HISTROUTE`
+
+## `include/vgpu/host_gpu_r38_ltqueue.hpp`
+
+`VGPU_HOST_GPU_LTQUEUE`
 
 ## `include/vgpu/host_gpu_r38_notice.hpp`
 
@@ -354,7 +370,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `include/vgpu/host_gpu_r38_split.hpp`
 
-`VGPU_HOST_GPU_SPLIT`, `VGPU_HOST_GPU_SPLIT_AFTER`, `VGPU_HOST_GPU_SPLIT_CARD_MIB`, `VGPU_HOST_GPU_SPLIT_HOST_MIB`, `VGPU_HOST_GPU_SPLIT_MOVE`
+`VGPU_HOST_GPU_SPLIT`, `VGPU_HOST_GPU_SPLIT_AFTER`, `VGPU_HOST_GPU_SPLIT_CARD_MIB`, `VGPU_HOST_GPU_SPLIT_HOST_MIB`, `VGPU_HOST_GPU_SPLIT_LOSS`, `VGPU_HOST_GPU_SPLIT_LOSS_MS`, `VGPU_HOST_GPU_SPLIT_MOVE`
 
 ## `include/vgpu/host_gpu_r38_trial.hpp`
 
@@ -363,6 +379,34 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 ## `include/vgpu/host_gpu_r38_warmbits.hpp`
 
 `VGPU_HOST_GPU_COLDSTART`, `VGPU_HOST_GPU_LIBS_WARM`, `VGPU_HOST_GPU_WARMBITS`
+
+## `include/vgpu/host_gpu_r39_fliplist.hpp`
+
+`VGPU_HOST_GPU_FLIPLIST`
+
+## `include/vgpu/host_gpu_r39_ltrow.hpp`
+
+`VGPU_HOST_GPU_LTROW`
+
+## `include/vgpu/host_gpu_r39_rent.hpp`
+
+`VGPU_HOST_GPU_ROUTE_CARDOPEN`, `VGPU_HOST_GPU_ROUTE_RENT`
+
+## `include/vgpu/host_gpu_r39_rpcmov.hpp`
+
+`VGPU_HOST_GPU_RPCMOV`
+
+## `include/vgpu/host_gpu_r39_samecode.hpp`
+
+`VGPU_HOST_GPU_SAMECODE`
+
+## `include/vgpu/host_gpu_r39_tmap.hpp`
+
+`VGPU_HOST_GPU_TMAP`
+
+## `include/vgpu/host_gpu_r39_trialahead.hpp`
+
+`VGPU_HOST_GPU_TRIALAHEAD`
 
 ## `include/vgpu/host_gpu_resident.hpp`
 
@@ -502,7 +546,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `src/runtime/host_gpu_r28_cold_members.inc`
 
-`VGPU_HOST_GPU_CARDNEXT`, `VGPU_HOST_GPU_COLD_HOLD`, `VGPU_HOST_GPU_COLD_LOG`, `VGPU_HOST_GPU_COLD_SPLIT`, `VGPU_HOST_GPU_COLD_THREADS`, `VGPU_HOST_GPU_COLD_WAIT`
+`VGPU_HOST_GPU_CARDKEEP_QUIET`, `VGPU_HOST_GPU_CARDKEEP_SETTLED`, `VGPU_HOST_GPU_CARDNEXT`, `VGPU_HOST_GPU_COLD_HOLD`, `VGPU_HOST_GPU_COLD_LOG`, `VGPU_HOST_GPU_COLD_SPLIT`, `VGPU_HOST_GPU_COLD_THREADS`, `VGPU_HOST_GPU_COLD_WAIT`
 
 ## `src/runtime/host_gpu_r28_launchq_members.inc`
 
@@ -559,6 +603,14 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 ## `src/runtime/host_gpu_r37_libresolve.inc`
 
 `VGPU_HOST_GPU_LIBS2_DIR`, `VGPU_HOST_GPU_LIBS_DIR`
+
+## `src/runtime/host_gpu_r38_smallbig_members.inc`
+
+`VGPU_HOST_GPU_LIBSTORES`
+
+## `src/runtime/host_gpu_r39_trialahead_members.inc`
+
+`VGPU_HOST_GPU_TRIALAHEAD_CAP_S`, `VGPU_HOST_GPU_TRIALAHEAD_MIN_FREE_MIB`
 
 ## `src/runtime/runtime.cpp`
 
