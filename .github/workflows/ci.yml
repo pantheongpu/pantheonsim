@@ -871,13 +871,14 @@ jobs:
           key: ml-release
           persistent: true
 
+      # At most 3 compiles: the server's memory is shared with what else it runs, and 4 took it below the memory guard's floor (2027-01-02).
       - name: Build
         env:
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(ci/jobs.sh -p release)"
+          cmake --build build -j"$(ci/jobs.sh -p release -m 3)"
 
       - name: PyTorch, rocBLAS and hipSPARSELt
         # A test that skips fails the job: here each has what it needs, so a
