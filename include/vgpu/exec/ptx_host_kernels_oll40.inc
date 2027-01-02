@@ -785,7 +785,7 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
   const uint32_t gx = eff.grid[0], gy = eff.grid[1], gz = eff.grid[2];
   const uint64_t nchan = uint64_t{gy} * gz, rows = nchan * gx;
   if (rows == 0 || rows > (uint64_t{1} << 28) || ncols > (1u << 24)) return VGPU_O40_SHAPE();
-  const uint32_t bs = type_bytes(in.type), n = ncols >> type_shift(in.type), per = in.type == kQ8 ? 1 : 8;   // (y blocks a superblock)
+  const uint32_t bs = type_bytes(in.type), n = ncols >> type_shift(in.type);
   const uint32_t xunit = in.type == kQ4K ? 4 : 2;   // the kernel's widest load of x
   if ((pdst & 3) || (pids & 3) || (py & 3) || (bias & 3) || (gate_bias & 3) || (ldst & 3)) return VGPU_O40_MEMORY();
   if (((px | gate | lx | lgate) & (xunit - 1))) return VGPU_O40_MEMORY();
