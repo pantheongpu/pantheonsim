@@ -24,6 +24,13 @@
 
 using namespace vgpu;
 
+#if defined(__SANITIZE_ADDRESS__)
+// Under AddressSanitizer 98 of 100 samples of this test were in the search for a free frame on its fake stack (the random cases throw tens of
+// thousands of exceptions): twenty minutes, nine seconds without it. What goes unseen is the use of a local after its function has returned;
+// ASAN_OPTIONS can turn the check on again.
+extern "C" const char* __asan_default_options() { return "detect_stack_use_after_return=0"; }
+#endif
+
 namespace {
 
 constexpr uint64_t kG = MemoryManager::kVmmGranularity;
