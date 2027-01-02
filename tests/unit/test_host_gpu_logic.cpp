@@ -2470,6 +2470,70 @@ VTEST(the_card_image_has_the_simulator_s_addresses_of_the_module_s_variables) {
   VCHECK(sh_field(only_c.bytes, tab[0], 32) == 96 && sh_field(only_c.bytes, tab[1], 32) == 32);
 }
 
+// nvcc 12.0 to 12.2 link the code's relocation tables to .nv.info and not to .symtab: the variables are found all the same. A table that cannot be read refuses
+// the image: passed over, it left the card's code at the driver's own copy of each variable (wrong results in turbo and exact mode, round 40).
+VTEST(the_card_image_reads_or_refuses_every_relocation_table) {
+  const uint64_t gva = 0x7f0000100000ull;
+  const auto vars = [&](const std::string& sec) -> std::optional<uint64_t> { return sec == ".nv.global" ? std::optional<uint64_t>(gva) : std::nullopt; };
+  struct Built { std::vector<uint8_t> img; uint16_t info, text; size_t table, symtab; };
+  const auto build = [&](const std::string& target, bool second_symtab = false, uint32_t sym = 1) {
+    ElfBuilder b;
+    Built o;
+    o.info = b.add(".nv.info", 0x70000000, std::vector<uint8_t>(24, 0));
+    o.text = b.add(target, 1, std::vector<uint8_t>(32, 0));
+    const uint16_t glob = b.add(".nv.global", 8, {}, 64);
+    if (second_symtab) {
+      const uint16_t other = b.add(".symtab2", 2, std::vector<uint8_t>(48, 0));
+      b.secs[other].entsize = 24;
+    }
+    b.sym("g", glob, 8);
+    std::vector<size_t> tab;
+    o.symtab = b.secs.size();
+    o.img = b.build({{o.text, false, {{0, sym, 56, 0}, {16, sym, 57, 0}}}}, &tab);
+    o.table = tab[0];
+    return o;
+  };
+  const auto poke = [](std::vector<uint8_t>& img, size_t section, size_t field, uint64_t v, size_t n) { std::memcpy(&img[rd64(img, 0x28) + 64 * section + field], &v, n); };
+  const auto run = [&](const Built& o) { return card_image_at_sim_addresses(o.img.data(), o.img.size(), vars); };
+  Built a = build(".text.k");
+  const CardImage plain = run(a);
+  VCHECK(plain.ok && plain.applied == 2);
+  poke(a.img, a.table, 40, a.info, 4);   // the link of nvcc 12.0
+  const CardImage old = run(a);
+  VCHECK(old.ok && old.applied == 2);
+  const uint64_t text = sh_field(a.img, a.text, 24);
+  VCHECK((rd64(old.bytes, text) >> 32) == ((gva + 8) & 0xffffffffu) && (rd64(old.bytes, text + 16) >> 32) == (gva + 8) >> 32);
+  VCHECK(sh_field(old.bytes, a.table, 32) == 0);
+  poke(a.img, a.table, 40, 9999, 4);     // a link past the last section
+  VCHECK(run(a).ok && run(a).applied == 2);
+  // which of two symbol tables is meant is not known; the link that names one is followed
+  Built two = build(".text.k", true);
+  VCHECK(run(two).ok && run(two).applied == 2);
+  poke(two.img, two.table, 40, two.info, 4);
+  VCHECK(!run(two).ok && run(two).bytes.empty() && run(two).why.find(".rel.text.k") != std::string::npos);
+  // no symbol table, no section to patch, a table that ends inside an entry, a symbol the table lacks
+  Built none = build(".text.k");
+  poke(none.img, none.symtab, 4, 1, 4);
+  VCHECK(!run(none).ok);
+  Built nowhere = build(".text.k");
+  poke(nowhere.img, nowhere.table, 44, 0, 4);
+  VCHECK(!run(nowhere).ok);
+  poke(nowhere.img, nowhere.table, 44, 9999, 4);
+  VCHECK(!run(nowhere).ok);
+  Built cut = build(".text.k");
+  poke(cut.img, cut.table, 32, 24, 8);
+  VCHECK(!run(cut).ok);
+  VCHECK(!run(build(".text.k", false, 7)).ok);
+  // an empty table holds nothing to read, and a debug section's is never read by a kernel
+  Built empty = build(".text.k");
+  poke(empty.img, empty.table, 32, 0, 8);
+  poke(empty.img, empty.table, 44, 0, 4);
+  VCHECK(run(empty).ok && run(empty).applied == 0);
+  Built debug = build(".debug_frame", true);
+  poke(debug.img, debug.table, 40, debug.info, 4);
+  VCHECK(run(debug).ok && run(debug).applied == 0);
+}
+
 VTEST(the_card_image_refuses_what_it_cannot_apply) {
   const auto vars = [](const std::string& sec) -> std::optional<uint64_t> {
     return sec == ".nv.global" ? std::optional<uint64_t>(0x7f0000100000ull) : std::nullopt;
@@ -3228,6 +3292,17 @@ VTEST(the_card_image_must_lay_variables_out_as_the_simulator_s_does) {
   fn.section = ".text.f";
   card.symbols.push_back(fn);
   VCHECK(variable_layout_mismatch(card, sim).empty());
+  // a string constant of the compiler's own must hold the same bytes (two builds' messages of two different kernels can be equally long); a named variable
+  // starts with what its own build gives it, and the card reads the simulator's
+  for (const char* name : {"$str", "$str$1", "__unnamed_2", "table"}) {
+    vgpu::sass::Cubin one = cubin_with({{name, ".nv.global", 4, 8}}), other = one;
+    one.sections[0].bytes.assign(64, 'x');
+    other.sections[0].bytes.assign(64, 'x');
+    other.sections[0].bytes[3] = other.sections[0].bytes[12] = 'y';   // (outside the variable)
+    VCHECK(variable_layout_mismatch(one, other).empty());
+    other.sections[0].bytes[11] = 'y';
+    VCHECK(variable_layout_mismatch(one, other).empty() == (std::string(name) == "table"));
+  }
 }
 
 VTEST(the_card_image_must_take_the_simulator_s_arguments) {

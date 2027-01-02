@@ -4,6 +4,8 @@
 //   vec8w  the form with 128 bytes a thread: no sibling
 //   attn   fmha_cutlassF_f32_aligned_64x64_rf_sm75, launched with PyTorch's shared memory for it: sm_75 to sm_79; its sibling is the _sm80 one
 //   attnx  the same with another amount of shared memory: no sibling is known
+// Built with -DEVEN, a program of its own (one message per image, both as long, so the two builds lay their strings out alike):
+//   even   a kernel for sm_75 to sm_79, with no sibling
 #include <array>
 #include <cassert>
 #include <cstdio>
@@ -17,6 +19,36 @@
 #else
 #define ARCH 0
 #endif
+#ifdef EVEN
+constexpr int kEven = 128 * 16;
+__global__ void even_a(unsigned* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+#if ARCH >= 75 && ARCH < 80
+  if (i < n) out[i] = i + 1;
+#else
+  if (i < n) printf("FATAL: kernel `even_a` is for sm75-sm79, but was built for sm%d\n", ARCH);
+#endif
+}
+__global__ void even_b(unsigned* out, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+#if ARCH >= 80 && ARCH < 90
+  if (i < n) out[i] = i + 1;
+#else
+  if (i < n) printf("FATAL: kernel `even_b` is for sm80-sm89, but was built for sm%d\n", ARCH);
+#endif
+}
+int main() {
+  unsigned* d;
+  static unsigned h[kEven];
+  if (cudaMalloc(&d, sizeof h) || cudaMemset(d, 0, sizeof h)) return 1;
+  for (int k = 0; k < 4; ++k) even_a<<<kEven / 128, 128>>>(d, kEven);
+  if (cudaMemcpy(h, d, sizeof h, cudaMemcpyDeviceToHost) || cudaFree(d)) return 1;
+  int bad = 0;
+  for (int i = 0; i < kEven; ++i) bad += h[i] != unsigned(i + 1);
+  std::printf("even wrong=%d\n", bad);
+  return 0;
+}
+#else
 namespace at { namespace native {
 template <class T> struct FillFunctor { T v; };
 template <int V, class F, class A, bool W = false> __global__ void vectorized_elementwise_kernel(int n, F f, A a) {
@@ -68,9 +100,10 @@ int main(int argc, char** argv) {
     else fmha_cutlassF_f32_aligned_64x64_rf_sm75<<<n / 128, 128, std::strcmp(m, "attn") ? ATTN_ASKED + 256 : ATTN_ASKED>>>({d, n});
   }
   static unsigned h[128 * 16];
-  if (cudaMemcpy(h, d, sizeof h, cudaMemcpyDeviceToHost)) return 1;
+  if (cudaMemcpy(h, d, sizeof h, cudaMemcpyDeviceToHost) || cudaFree(d)) return 1;
   int bad = 0;
   for (int i = 0; i < n; ++i) bad += h[i] != unsigned(i + 1);
   std::printf("%s wrong=%d\n", m, bad);
   return 0;
 }
+#endif

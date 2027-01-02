@@ -29,7 +29,7 @@ namespace vgpu::hostgpu {
 // Turbo mode gives the card another build of the module than the simulator's (src/runtime/host_gpu.cpp), so the card's references to the module's variables are made
 // the simulator's addresses by the same patch. That is only right when the two builds lay the variables out alike. Empty when they do; else why not. A variable is a
 // non-function symbol of a variable section (.nv.global*, .nv.constant*): the same name, section, offset and size in both, the sections equally large, and no variable of
-// one build missing from the other. (Static shared memory and other sections the loader gives no address are not compared.)
+// one build missing from the other, and the same bytes in each string constant. (Static shared memory and other sections the loader gives no address are not compared.)
 inline std::string variable_layout_mismatch(const sass::Cubin& card, const sass::Cubin& sim) {
   const auto is_var = [](const sass::CubinSymbol& y) {
     return !y.function && !y.name.empty() && y.name[0] != '.' && (y.section.rfind(".nv.global", 0) == 0 || y.section.rfind(".nv.constant", 0) == 0);
@@ -45,6 +45,12 @@ inline std::string variable_layout_mismatch(const sass::Cubin& card, const sass:
     const sass::CubinSection* a = card.section(y.section);
     const sass::CubinSection* b = sim.section(y.section);
     if (!o || o->section != y.section || o->value != y.value || o->size != y.size || !a || !b || a->size != b->size) return y.name + " is laid out differently in the card's image than in the simulator's";
+    // A string constant of the compiler's own ($str, __unnamed_1: numbered per build) is the same variable only with the same bytes: one build's kernel for
+    // sm75-sm79 and the other's for sm80-sm89 each name themselves in a message as long as the other's, and that message is how a stub is told from a kernel.
+    if ((y.name.rfind("__unnamed_", 0) == 0 || y.name.rfind("$str", 0) == 0) && y.value <= a->size && y.size <= a->size - y.value && a->bytes.size() == a->size &&
+        b->bytes.size() == b->size &&
+        std::memcmp(a->bytes.data() + y.value, b->bytes.data() + y.value, y.size) != 0)
+      return y.name + " holds other bytes in the card's image than in the simulator's";
   }
   for (const sass::CubinSymbol& o : sim.symbols)
     if (is_var(o) && !find(card, o)) return o.name + " is not in the card's image";
@@ -156,9 +162,24 @@ inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const
     const bool merc = sh[i].type == kMercRela;
     if (sh[i].type != kRel && sh[i].type != kRela && !merc) continue;
     const uint64_t es = sh[i].type == kRel ? 16 : 24;
-    const uint64_t dst = sh[i].info, symtab = sh[i].link;
-    if (dst == 0 || dst >= shnum || symtab >= shnum || sh[symtab].type != (merc ? kMercSymtab : kSymtab) || sh[symtab].entsize < 24) continue;   // (the loader's rule: what it does not patch)
-    const std::string dst_name = name_of(dst);
+    if (sh[i].size == 0) continue;
+    const uint64_t dst = sh[i].info;
+    const std::string dst_name = dst != 0 && dst < shnum ? name_of(dst) : std::string();
+    // The symbol table: the one the link names, else the image's only one of that kind. nvcc 12.0 to 12.2 link the code's tables to .nv.info
+    // (link 5, where 11.8 and 12.3 write 3, .symtab), and a table passed over left the card's code at the driver's copy of each variable. The
+    // simulator's loader does not read the link (src/sass/cubin.cpp). A table of variables that cannot be read refuses the image.
+    uint64_t symtab = sh[i].link;
+    const auto is_symtab = [&](uint64_t k) { return k < shnum && sh[k].type == (merc ? kMercSymtab : kSymtab) && sh[k].entsize >= 24; };
+    if (!is_symtab(symtab)) {
+      unsigned tables = 0;
+      for (uint64_t k = 1; k < shnum; ++k)
+        if (is_symtab(k)) symtab = k, ++tables;
+      if (tables != 1) symtab = shnum;
+    }
+    if (dst_name.empty() || symtab >= shnum || sh[i].size % es != 0) {
+      if (dst_name.rfind(".debug_", 0) == 0 || dst_name.rfind(".nv_debug", 0) == 0 || dst_name.rfind(".nv.merc.debug_", 0) == 0) continue;   // (never read by a kernel)
+      return fail("a relocation table this code cannot read (" + name_of(i) + ")");
+    }
     const bool code = dst_name.rfind(".text.", 0) == 0;
     const bool merc_code = dst_name.rfind(".nv.capmerc.text.", 0) == 0 || dst_name.rfind(".nv.merc.text.", 0) == 0;
     uint64_t kept = 0;   // entries left for the driver, moved down over the ones applied
@@ -170,7 +191,8 @@ inline CardImage card_image_at_sim_addresses(const uint8_t* img, size_t n, const
       const uint64_t sym = r_info >> 32, type = merc ? (r_info & 0xffffffffu) & ~kMercType : r_info & 0xffffffffu;
       std::optional<uint64_t> base;
       uint64_t st_value = 0, st_shndx = 0;
-      if (sym * sh[symtab].entsize < sh[symtab].size) {
+      if (sym >= sh[symtab].size / sh[symtab].entsize) return fail("a relocation in " + dst_name + " of a symbol the image lacks");
+      {
         const uint64_t so = sh[symtab].offset + sym * sh[symtab].entsize;
         rd(so + 6, 2, &st_shndx);
         rd(so + 8, 8, &st_value);
