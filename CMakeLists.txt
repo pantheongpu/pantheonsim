@@ -5082,15 +5082,20 @@ vgpu_shard_tests(e2e_sass_tier ENV_VAR VGPU_SASS_TIER_SHARD LIST_ENV VGPU_SASS_T
 set_property(TEST e2e_sass_tier_shards_partition APPEND PROPERTY ENVIRONMENT "VGPU_TIER_ARCHS=" "VGPU_TIER_PROGRAMS=")
 
 # Host-GPU mode (include/vgpu/host_gpu.hpp, docs/perf-design/09-host-gpu-spike.md): VGPU_HOST_GPU=exact runs eligible launches on the machine's
-# real GPU. Skips (as on every hosted runner) when the machine has no card of a model the simulator knows.
+# real GPU. Registered only where nvidia-smi is installed: a machine without an NVIDIA driver (every hosted runner) has nothing for it to run
+# on, and a test that can only skip there would be one more entry in ci/skip-budget.txt. It still skips when the card is of a model the
+# simulator does not know. card-host-gpu.yml runs it on a card.
 # (These suites are Turbo mode's: they run with VGPU_ENTERPRISE_MODE=turbo, which `vgpu --mode turbo` sets, as the Turbo repository's CI ran them.)
-add_test(NAME e2e_host_gpu
-         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu.sh)
-set_tests_properties(e2e_host_gpu PROPERTIES
-  DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
-  SKIP_REGULAR_EXPRESSION "^SKIP:"
-  TIMEOUT 900)
+find_program(VGPU_NVIDIA_SMI nvidia-smi)
+if(VGPU_NVIDIA_SMI)
+  add_test(NAME e2e_host_gpu
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu.sh)
+  set_tests_properties(e2e_host_gpu PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 900)
+endif()
 
 # The same mode's start-up on any machine, with a stand-in driver (nvidia/tests/e2e/host_gpu_stub_driver.c): lazy, off the launch path, failing cleanly.
 add_test(NAME e2e_host_gpu_stub

@@ -1,6 +1,6 @@
 test	asan_pr	tsan_pr	asan_full	tsan_full	asan_pr_shard	asan_full_shard	pure	threads	lock	mem_mib	kind	normal_s	asan_s	tsan_s	ml_s	amdco_s	jobs	skipped_in	peak_mib	evidence	note
 e2e_graph_port_edges	yes	no	yes	no	3	3	no	no			e2e									3 file(s) read, none starts a thread	not under ThreadSanitizer yet (issue 849)
-e2e_host_gpu	yes	no	yes	no	1	1	no	no			e2e									10 file(s) read, none starts a thread	not under ThreadSanitizer yet (issue 849)
+e2e_host_gpu	yes	no	yes	no	1	1	no	no			e2e									10 file(s) read, none starts a thread	registered only where nvidia-smi is installed, not under ThreadSanitizer yet (issue 849)
 e2e_host_gpu_alt_stub	yes	no	yes	no	1	1	no	no			e2e									12 file(s) read, none starts a thread	not under ThreadSanitizer yet (issue 849)
 e2e_host_gpu_fusion_stub	yes	no	yes	no	2	2	no	no			e2e									11 file(s) read, none starts a thread	not under ThreadSanitizer yet (issue 849)
 e2e_host_gpu_graph	yes	no	yes	no	3	3	no	no			e2e									3 file(s) read, none starts a thread	not under ThreadSanitizer yet (issue 849)
