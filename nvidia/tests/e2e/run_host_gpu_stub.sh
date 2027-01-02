@@ -1580,10 +1580,10 @@ if (( nvv >= 128 )) && [[ -f "$ec_yaml" && -n "$e2fe" && -d "$e2inc" ]]; then
     -o "$work/ergo2" -ldl || { echo "FAIL: host_gpu_r29_ergo2.cu does not compile for sm_120a"; fails=1; }
   e2=(VGPU_GPU=nvidia/rtx-pro-6000-server STUB_SM=120 STUB_MP=188 VGPU_HOST_GPU=turbo "${pol[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE_DIR=off)
   e2_line() { grep -m1 '^host_gpu_ergo2:' "$work/$1.err"; }
-  PROG=ergo2 run e2_off x "${e2[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/e2_off.err"; fails=1; }
-  PROG=ergo2 run e2_on x "${e2[@]}" VGPU_HOST_GPU_ALL=1 VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 failed"; tail -5 "$work/e2_on.err"; fails=1; }
-  PROG=ergo2 run e2_noall x "${e2[@]}" VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 and no ALL failed"; tail -5 "$work/e2_noall.err"; fails=1; }
-  PROG=ergo2 run e2_plain x "${e2[@]}" || { echo "FAIL: step 94, the run without ALL or the switch failed"; tail -5 "$work/e2_plain.err"; fails=1; }
+  PROG=ergo2 run e2_off x "${e2[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/e2_off.err"; tail -5 "$work/e2_off.out"; fails=1; }
+  PROG=ergo2 run e2_on x "${e2[@]}" VGPU_HOST_GPU_ALL=1 VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 failed"; tail -5 "$work/e2_on.err"; tail -5 "$work/e2_on.out"; fails=1; }
+  PROG=ergo2 run e2_noall x "${e2[@]}" VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 and no ALL failed"; tail -5 "$work/e2_noall.err"; tail -5 "$work/e2_noall.out"; fails=1; }
+  PROG=ergo2 run e2_plain x "${e2[@]}" || { echo "FAIL: step 94, the run without ALL or the switch failed"; tail -5 "$work/e2_plain.err"; tail -5 "$work/e2_plain.out"; fails=1; }
   e2_line e2_off | grep -Eq '^host_gpu_ergo2: on=0 asked=0 card=0 ' || { echo "FAIL: step 94, switch off: $(e2_line e2_off)"; fails=1; }
   e2_line e2_on | grep -Eq '^host_gpu_ergo2: on=1 asked=1 card=1 .* failed=0 ' || { echo "FAIL: step 94, switch on: $(e2_line e2_on)"; fails=1; }
   e2_line e2_noall | grep -Eq '^host_gpu_ergo2: on=1 asked=[0-9]+ card=0 ' || { echo "FAIL: step 94, switch on without ALL took it: $(e2_line e2_noall)"; fails=1; }
