@@ -5845,7 +5845,8 @@ if(TARGET vgpucublas)
     DEPENDS vgpucublas
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
-    TIMEOUT 3600)
+    # Every NVIDIA card in turn: on GitHub's hosted runner an hour ran out with a few cards left (PR 868's run).
+    TIMEOUT 5400)
   # The drift detection of the comparison with the card's reply (run_ollama.sh's card_check), against a fake
   # server: no Ollama or GPU needed, so it runs in every job.
   find_program(VGPU_PYTHON NAMES python3 python)
