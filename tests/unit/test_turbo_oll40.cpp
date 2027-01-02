@@ -697,8 +697,8 @@ std::vector<FlashCase> flash_cases(int D, int n1) {
 
 std::string renumbered(const std::string& text) {
   // every %r / %f / %rd number raised and the labels renamed: another allocation of the same code
-  std::string s = std::regex_replace(text, std::regex(R"(%(r|f|rd|rs|p)(\d+))"), "%$1$029");   // (%r5 -> %r529)
-  s = std::regex_replace(s, std::regex(R"(%(r|f|rd|rs|p)<\d+>)"), "%$1<99999>");
+  std::string s = std::regex_replace(text, std::regex(R"(%(r|f|rd|rs|p)(\d+))"), "%$1$022");   // (%r5 -> %r52)
+  s = std::regex_replace(s, std::regex(R"(%(r|f|rd|rs|p)<(\d+)>)"), "%$1<$023>");   // (as many as the numbers need: the parser makes every register declared)
   return std::regex_replace(s, std::regex(R"(\$L__BB(\d+)_)"), "$$L__BB7$1_");
 }
 
