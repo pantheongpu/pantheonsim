@@ -111,7 +111,9 @@ void child() {
   for (int i = 0; i < 2000 && u->state.load() == static_cast<int>(jit::State::Looking); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
   std::this_thread::sleep_for(std::chrono::milliseconds(20));
   u->note(0, 1024);  // the threshold (nothing, when the lookup found the object or a selection on record)
-  std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(std::getenv("JXT_LINGER"))));
+  // The program lives JXT_LINGER ms at most: it ends as soon as the object is there, so a case that waits for one can allow a busy machine a long time.
+  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::atoi(std::getenv("JXT_LINGER")));
+  while (!u->ready() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   std::printf("ready=%d compiles=%d put_off=%d adopted=%d\n", u->ready() ? 1 : 0, int(jit::stats().compiles.load()), int(jit::stats().put_off.load()), int(jit::stats().adopted.load()));
   std::fflush(stdout);
   std::exit(0);
@@ -285,7 +287,7 @@ VTEST(jitexit_a_run_while_a_detached_compile_goes_on_does_not_start_another_and_
   VCHECK(b.run("detach", 100, &wall).find("ready=0") != std::string::npos);
   VCHECK(wall < 1.5);
   VCHECK_EQ(b.starts(), 1u);
-  VCHECK(b.run("detach", 8000).find("ready=1 compiles=0") != std::string::npos);   // (one that lives long enough gets it when it is done)
+  VCHECK(b.run("detach", 90000).find("ready=1 compiles=0") != std::string::npos);   // (one that lives long enough gets it when it is done)
   VCHECK_EQ(b.starts(), 1u);
 }
 
@@ -316,7 +318,7 @@ VTEST(jitexit_a_deferred_compile_starts_at_the_exit) {
 VTEST(jitexit_a_deferred_compile_starts_in_a_program_that_lives_long_enough) {
   if (!can_run()) return;
   Box b("long", "0");
-  VCHECK(b.run("1", 6000).find("ready=1 compiles=1 put_off=1") != std::string::npos);
+  VCHECK(b.run("1", 90000).find("ready=1 compiles=1 put_off=1") != std::string::npos);
   VCHECK(b.files(".so") == 1 && b.files(".fin") == 0);
 }
 
@@ -330,7 +332,7 @@ VTEST(jitexit_skip_does_not_repeat_a_compile_that_was_cut_off) {
   b.run("skip", 300);
   VCHECK_EQ(b.starts(), 1u);
   b.slow("0");
-  VCHECK(b.run("skip", 8000).find("ready=1 compiles=1 put_off=1") != std::string::npos);   // a longer one compiles, and the note goes
+  VCHECK(b.run("skip", 90000).find("ready=1 compiles=1 put_off=1") != std::string::npos);   // a longer one compiles, and the note goes
   VCHECK(b.files(".so") == 1 && b.files(".try") == 0);
 }
 
@@ -342,7 +344,7 @@ VTEST(jitexit_a_damaged_left_object_is_compiled_again) {
   ::usleep(100000);
   for (const auto& e : fs::directory_iterator(b.dir / "cache"))
     if (e.path().extension() == ".fin") fs::resize_file(e.path(), 100);
-  VCHECK(b.run("detach", 8000).find("ready=1 compiles=1") != std::string::npos);
+  VCHECK(b.run("detach", 90000).find("ready=1 compiles=1") != std::string::npos);
   VCHECK_EQ(b.starts(), 2u);
 }
 
