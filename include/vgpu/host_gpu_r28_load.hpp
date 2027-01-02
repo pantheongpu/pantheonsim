@@ -39,6 +39,7 @@
 #include "vgpu/host_gpu_ptxcard.hpp"
 #include "vgpu/host_gpu_rates.hpp"
 #include "vgpu/host_gpu_source.hpp"
+#include "vgpu/host_gpu_r38_firstreq.hpp"   // (round 38 part Z, patch 0235)
 
 namespace vgpu::hostgpu::r28load {
 
@@ -231,6 +232,7 @@ struct Prepared {
   bool has_ct = false;
   std::string own;                     // the rewrite's input when it is not *text (the retargeted text)
   PtxCardText ct;                      // ptx_card_rewrite(own or *text, record, base, cells)
+  r38fr::Cut cut;                      // (round 38 part Z, patch 0235, VGPU_HOST_GPU_CARDKEEP: of ct.text)
   const std::string& rewrite_source() const { return own.empty() ? *text : own; }
 };
 inline Prepared prepare(const CardSource& s, const Params& p) {
@@ -257,6 +259,7 @@ inline Prepared prepare(const CardSource& s, const Params& p) {
   }
   out.ct = ptx_card_rewrite(out.rewrite_source(), p.record, p.base, p.cells);
   out.has_ct = true;
+  if (out.ct.ok && r38fr::cardkeep_on()) out.cut = r38fr::cut_of(out.ct.text);   // (round 38 part Z, patch 0235)
   return out;
 }
 
@@ -365,7 +368,7 @@ class Store {
     return false;
   }
   // (taken once: the text is moved out and its entry forgotten)
-  bool rewrite(const std::string& text, bool record, uint64_t base, uint64_t cells, PtxCardText* out) {
+  bool rewrite(const std::string& text, bool record, uint64_t base, uint64_t cells, PtxCardText* out, r38fr::Cut* cut = nullptr) {
     if (!mine()) return false;
     std::lock_guard<std::mutex> g(mu_);
     const auto [b, e] = by_source_.equal_range(key_of(text));
@@ -375,6 +378,8 @@ class Store {
       *out = std::move(en.pr.ct);
       en.pr.has_ct = false;
       en.pr.ct = PtxCardText();
+      if (cut) *cut = std::move(en.pr.cut);   // (round 38 part Z, patch 0235)
+      en.pr.cut = r38fr::Cut();
       by_source_.erase(it);
       return true;
     }

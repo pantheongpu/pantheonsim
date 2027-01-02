@@ -98,12 +98,16 @@ inline constexpr const char* kR28DefaultOn[] = {
     "VGPU_HOST_GPU_BIGROUTE",                                    // (round 38 part A: patch 0217, a program larger than the card: its library products share the card; docs/bigroute-r38.md)
     "VGPU_HOST_GPU_READQ",                                       // (round 38 part D: patch 0220, a small read is queued behind the launches it follows; docs/ptdecode-r38.md)
     "VGPU_HOST_GPU_LATESITE",                                    // (round 38 part D: patch 0220, launch sites in a run whose route record is found late; docs/ptdecode-r38.md)
+    "VGPU_HOST_GPU_PARSEKEEP",                                   // (round 36 part R6: patch 0181, the kernels a program used are parsed ahead in its next run; sm_120 rows and 2 vCPUs in docs/firstreq-r38.md)
+    "VGPU_HOST_GPU_LTQUEUE",                                     // (round 38 part Z: patch 0235, a cuBLASLt product is queued behind the launches without a wait before it; docs/firstreq-r38.md)
+    "VGPU_HOST_GPU_WARMAPPEND",                                  // (round 38 part Z: patch 0235, the library warm records grow a line at a time; docs/firstreq-r38.md. Its CARDKEEP is off: docs/firstreq-r39.md)
     "VGPU_HOST_GPU_CUTGUARD",                                    // (round 36 part Z7: patch 0191, a trimmed image is tried in a helper process first; sm_100+ cards only; docs/proofs-120-r38.md)
     "VGPU_HOST_GPU_CARDSTORES", "VGPU_HOST_GPU_CARDEDGES",       // (round 38 part S: patch 0229, a program settled on the card runs its kernels as written, with its own programmatic edges;
     "VGPU_HOST_GPU_GRAPHSAME", "VGPU_HOST_GPU_PINREAD",          //  an unchanged graph is launched without being read, large reads go into the program's page-locked memory;
     "VGPU_HOST_GPU_ROUTE_SERVER",                                //  a server that waited for a request keeps its settled plan; docs/smallbig-r38.md)
     "VGPU_HOST_GPU_CARDSTORES_ONCE",                             // (round 38 part S: patch 0237, the first compile of the kernels CARDSTORES loads is one-time cost to the router; docs/smallbig-r38.md)
     "VGPU_HOST_GPU_WARMBITS",                                    // (round 38 part Y: patch 0234, cuBLAS and cuBLASLt calls have the card library's bits, a new shape's first too; docs/warmbits-r38.md)
+    "VGPU_TURBO_CREW",                                           // (round 39 part h: patch 0248, the threads of the Ollama host kernels work with their caller; no card needed; docs/cpuollama-r39.md)
     // VGPU_HOST_GPU_QUEUES is on too (`auto`), but not here: "1" is one queue there. Its default is r36q::kNotSet (vgpu/host_gpu_r36_queues.hpp; round 37 part F).
 };
 

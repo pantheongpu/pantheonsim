@@ -20,7 +20,7 @@
 //                    4, 2, 1; a = ex2.approx(g log2 e); u = beta (v - a dk) (the difference contracted to one fma, src/ptx/contract.cpp);
 //                    s = fma(a, s, u k); o = the same chains of s q times the output scale
 
-enum MiscKind : int { kQuantQ81, kQuantMmq0, kQuantMmq1, kRmsNorm, kDeltaNet };
+enum MiscKind : int { kQuantQ81, kQuantMmq0, kQuantMmq1, kRmsNorm, kDeltaNet, kRmsNorm32, kRmsScale32 };
 struct MiscInstance {
   MiscKind kind;
   const char* name;
@@ -38,6 +38,11 @@ constexpr MiscInstance kMiscInstances[] = {
      0xf3c339e636eb38f4ull},
     {kDeltaNet, "_Z20gated_delta_net_cudaILi128ELb0ELb0ELb0ELi4EEvPKfS1_S1_S1_S1_S1_PfS2_llllllllllll5uint3S3_fli15gdn_replay_args",
      0x0a75cf246a02f1c7ull},
+    // (patch 0248, tests/unit/ggml_elem40.ptx.inc) one warp of 32 threads, rows of up to 128 values: times a weight, and times a constant
+    {kRmsNorm32, "_Z12rms_norm_f32IfLi32ELi1ELb1ELb1ELb0ELb0EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f",
+     0xe776bdbc3ee22c7cull},
+    {kRmsScale32, "_Z12rms_norm_f32IfLi32ELi1ELb1ELb0ELb0ELb1EfEvPKT_PS0_iiilllfPKflll5uint3S6_S6_S6_PKT6_lllS6_S6_S6_S6_f",
+     0x39707b8bc96108eeull},
 };
 inline const MiscInstance* misc_instance(const std::string& n) {
   for (const MiscInstance& f : kMiscInstances)
@@ -321,15 +326,15 @@ VGPU_O40_AVX2 inline void rms_row_avx2(const uint32_t* xw, const uint32_t* ww, u
 #endif
 
 inline Took rms_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
-                       unsigned nthreads, Runs& runs, std::string& key) {
+                       uint32_t width, bool weight, unsigned nthreads, Runs& runs, std::string& key) {
   static constexpr uint32_t sizes[26] = {8, 8, 4, 4, 4, 8, 8, 8, 4, 8, 8, 8, 8, 12, 12, 12, 12, 8, 8, 8, 8, 12, 12, 12, 12, 4};
   if (!param_sizes_are(fn, args, sizes)) return VGPU_O40_SHAPE();
-  if (eff.block != std::array<uint32_t, 3>{1024, 1, 1}) return VGPU_O40_SHAPE();
-  const uint64_t px = u64_at(args, 0), pd = u64_at(args, 1), pw = u64_at(args, 9);
+  if (eff.block != std::array<uint32_t, 3>{width, 1, 1}) return VGPU_O40_SHAPE();
+  const uint64_t px = u64_at(args, 0), pd = u64_at(args, 1), pw = weight ? u64_at(args, 9) : 0;
   const uint32_t n = u32_at(args, 2), ny = u32_at(args, 3), nz = u32_at(args, 4), eps = u32_at(args, 8);
   const int64_t sx = i64_at(args, 5), sy = i64_at(args, 6), sz = i64_at(args, 7), wx = i64_at(args, 10), wy = i64_at(args, 11), wz = i64_at(args, 12);
   const uint32_t gx = eff.grid[0], gy = eff.grid[1], gz = eff.grid[2];
-  if (n == 0 || n > 4096 || n % 32 || ny > (1u << 20) || nz > (1u << 20) || !small64({sx, sy, sz, wx, wy, wz})) return VGPU_O40_SHAPE();
+  if (n == 0 || n > 4 * width || n % 32 || ny > (1u << 20) || nz > (1u << 20) || !small64({sx, sy, sz, wx, wy, wz})) return VGPU_O40_SHAPE();
   if ((px & 15) || (pd & 15) || (pw & 15) || ((sx | sy | sz | wx | wy | wz) & 3)) return VGPU_O40_MEMORY();
   const uint64_t rows = uint64_t{gx} * ny * nz;   // (the blocks step over rows and planes by the grid's size: every row once)
   if (rows == 0 || rows > (1u << 24) || gy == 0 || gz == 0 || rows * n > 0x7FFFFFFFu) return VGPU_O40_SHAPE();
@@ -339,6 +344,11 @@ inline Took rms_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   Range r_x, r_w;
   for (uint64_t i = 0; i < rows; ++i) {
     const uint32_t x = static_cast<uint32_t>(i % gx), y = static_cast<uint32_t>(i / gx % ny), z = static_cast<uint32_t>(i / gx / ny);
+    if (!weight) {
+      rs[i].x = px + 4 * (static_cast<uint64_t>(sx) * x + static_cast<uint64_t>(sy) * y + static_cast<uint64_t>(sz) * z);
+      r_x.add(rs[i].x, uint64_t{n} * 4);
+      continue;
+    }
     const uint32_t mx = mod(x, 14), my = mod(y, 15), mz = mod(z, 16);
     if (mx > 0xFFFFFF || my > 0xFFFFFF || mz > 0xFFFFFF) return VGPU_O40_SHAPE();
     rs[i].x = px + 4 * (static_cast<uint64_t>(sx) * x + static_cast<uint64_t>(sy) * y + static_cast<uint64_t>(sz) * z);
@@ -347,13 +357,15 @@ inline Took rms_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   }
   // (z ny + y) gx + x: the rows' results are one run
   runs.emplace_back(pd, std::vector<uint8_t>(rows * n * 4));
-  const bool in_place = pd == px && rows == 1;   // (a block has read its whole row before it stores)
+  bool in_place = rows == 1 || !added_stay_out();   // (a block has read its whole row before it stores: a row may be stored over itself)
+  for (uint64_t i = 0; i < rows && in_place; ++i) in_place = rs[i].x == pd + i * n * 4;
   if (any_overlap(runs, {&r_w}) || (!in_place && any_overlap(runs, {&r_x}))) return VGPU_O40_SHAPE();
-  key = "rms_norm n=" + std::to_string(n) + " rows=" + std::to_string(rows);
+  key = std::string(weight ? "rms_norm n=" : "rms_scale n=") + std::to_string(n) + " rows=" + std::to_string(rows);
   const int level = isa();
   if (!each_item(rows, rows * n, nthreads, [&](uint64_t i) {
         uint32_t x[4096], w[4096];
-        if (!ptxkp::load_split(mem, rs[i].x, x, uint64_t{n} * 4, 4) || !ptxkp::load_split(mem, rs[i].w, w, uint64_t{n} * 4, 4)) return false;
+        if (!weight) std::fill_n(w, n, u32_at(args, 25));
+        if (!ptxkp::load_split(mem, rs[i].x, x, uint64_t{n} * 4, 4) || (weight && !ptxkp::load_split(mem, rs[i].w, w, uint64_t{n} * 4, 4))) return false;
         uint32_t* const o = reinterpret_cast<uint32_t*>(runs[0].second.data() + i * n * 4);
 #if defined(__x86_64__) && defined(__GNUC__)
         if (level >= 2) return rms_row_avx2(x, w, n, eps, o), true;
@@ -535,7 +547,9 @@ inline Took misc_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
     case kQuantQ81: return quant_q81_launch(fn, eff, args, mem, nthreads, runs, key);
     case kQuantMmq0: return quant_mmq_launch(fn, eff, args, mem, false, nthreads, runs, key);
     case kQuantMmq1: return quant_mmq_launch(fn, eff, args, mem, true, nthreads, runs, key);
-    case kRmsNorm: return rms_launch(fn, eff, args, mem, nthreads, runs, key);
+    case kRmsNorm: return rms_launch(fn, eff, args, mem, 1024, true, nthreads, runs, key);
+    case kRmsNorm32: return rms_launch(fn, eff, args, mem, 32, true, nthreads, runs, key);
+    case kRmsScale32: return rms_launch(fn, eff, args, mem, 32, false, nthreads, runs, key);
     case kDeltaNet: return delta_launch(fn, eff, args, mem, nthreads, runs, key);
   }
   return VGPU_O40_SHAPE();

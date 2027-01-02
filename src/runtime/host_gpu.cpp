@@ -40,6 +40,7 @@ extern char** environ;
 #include "vgpu/error.hpp"
 #include "vgpu/exec/devrt.hpp"
 #include "vgpu/exec/worker_pool.hpp"
+#include "vgpu/exec/oll40_card.hpp"   // (turbo patch 0248)
 #include "vgpu/host_gpu_env.hpp"
 #include "vgpu/env_r37.hpp"   // (round 37 part M, patch 0207)
 #include "vgpu/host_gpu_r36_queues.hpp"   // (round 36 part X7, patch 0187)
@@ -87,6 +88,8 @@ extern char** environ;
 #include "vgpu/host_gpu_r27_route_table.hpp"   // (round 27 part J, patch 0067: the router and its table)
 #include "vgpu/host_gpu_r33_tf32prewarm.hpp"   // (round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM)
 #include "vgpu/host_gpu_r28_bigcard.hpp"   // (round 28 part M, patch 0069)
+#include "vgpu/host_gpu_r39_rpcmov.hpp"   // (round 39 part f, patch 0256)
+#include "vgpu/host_gpu_r39_samecode.hpp"   // (round 39 part c, patch 0253)
 #include "vgpu/host_gpu_r28_callabs.hpp"   // (round 28 part AC, patch 0085)
 #include "vgpu/host_gpu_r29_verify.hpp"   // (round 29 part B, patch 0092)
 #include "vgpu/host_gpu_r29_prefill4.hpp"   // (round 29 part B, patch 0092)
@@ -115,6 +118,7 @@ extern char** environ;
 #include "vgpu/host_gpu_r34_safewarm.hpp"   // (round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM)
 #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: VGPU_HOST_GPU_SECONDRUN)
 #include "vgpu/host_gpu_r35_secondrun.hpp"   // (round 35 part F, patch 0150: SECONDRUN only on a card that finalizes, sm_100+)
+#include "vgpu/host_gpu_r39_trialahead.hpp"   // (round 39 part a, patch 0257: VGPU_HOST_GPU_TRIALAHEAD)
 #include "vgpu/host_gpu_r36_afterrun.hpp"   // (round 36 part Q, patch 0152: VGPU_HOST_GPU_AFTERRUN)
 #include "vgpu/host_gpu_r34_launchcost.hpp"   // (round 34 part T, patch 0140: VGPU_HOST_GPU_LAUNCHCOST_PROF)
 #include "vgpu/host_gpu_r34_copyov.hpp"   // (round 34 part U, patch 0141: VGPU_HOST_GPU_PULLPIPE, VGPU_HOST_GPU_PUSHFILL)
@@ -123,6 +127,8 @@ extern char** environ;
 #include "vgpu/host_gpu_r36_router.hpp"   // (round 36 part L, patch 0161: ROUTE_EXITCOST, HOSTMEMO, GRAPHWHOLE)
 #include "vgpu/host_gpu_r37_archtile.hpp"   // (round 37 part D, patch 0199: cub and thrust kernels of another architecture's build)
 #include "vgpu/host_gpu_r36_torchfirst.hpp"   // (round 36 part L5, patch 0176: VGPU_HOST_GPU_TORCHFIRST)
+#include "vgpu/host_gpu_r38_histroute.hpp"    // (round 38 part U, patch 0236: VGPU_HOST_GPU_HISTROUTE)
+#include "vgpu/host_gpu_r39_rent.hpp"         // (round 39 part G, patch 0247: VGPU_HOST_GPU_ROUTE_RENT)
 #include "vgpu/host_gpu_r36_torchdec.hpp"   // (round 36 part M5, patch 0177: VGPU_HOST_GPU_HELPKEEP, VGPU_HOST_GPU_LAUNCHREP)
 #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: VGPU_HOST_GPU_HELPER)
 #include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: VGPU_HOST_GPU_CUTGUARD)
@@ -1186,11 +1192,14 @@ struct Runtime::Impl : CardGate {
 #include "host_gpu_r27_route_members.inc"  // (round 27 part J, patch 0067, docs/route-r27.md)
 #include "host_gpu_r38_notice_members.inc"  // (round 38 part J, patch 0227, docs/notice-r38.md)
 #include "host_gpu_r28_bigcard_members.inc"  // (round 28 part M, patch 0069, docs/bigcard-r28.md)
+#include "host_gpu_r39_samecode_members.inc"   // (round 39 part c, patch 0253: VGPU_HOST_GPU_SAMECODE)
 #include "host_gpu_r28_callabs_members.inc"  // (round 28 part AC, patch 0085, docs/qwen4call-r28.md)
 #include "host_gpu_r28_launchq_members.inc"  // (round 28 part O, patch 0071, docs/launchq-r28.md)
 #include "host_gpu_r28_memtrack_members.inc"   // (round 28 part P, patch 0072, docs/memtrack-r28.md)
+#include "host_gpu_r39_fliplist_members.inc"   // (round 39 part b, patch 0242)
 #include "host_gpu_r28_libs2_members.inc"  // (round 28 part Q, patch 0073, docs/libs2-r28.md)
 #include "host_gpu_r28_cold_members.inc"   // (round 28 part S, patch 0075, docs/cold-r28.md)
+#include "host_gpu_r39_trialahead_members.inc"   // (round 39 part a, patch 0257, docs/load1-r39.md)
 #include "host_gpu_r28_fusion_members.inc"  // (round 28 part T, patch 0076, docs/fusion-r28.md)
 #include "host_gpu_r28_passthru_members.inc"  // (round 28 part U, patch 0077, docs/passthru-r28.md)
 #include "host_gpu_r28_fold_members.inc"  // (round 28 fold, docs/fold-r28.md: where 0076 and 0077 meet)
@@ -1295,6 +1304,7 @@ struct Runtime::Impl : CardGate {
       hist_hold = false;
       return false;
     }
+    if (hist_hold && r38hr_gives_up()) return false;   // (round 38 part U, patch 0236)
     return !d.start_driver;
   }
   // Why this launch stays in the simulator on the history's word, or null. Called before the launch is decided; the budget counts the simulator's launches so far.
@@ -1306,7 +1316,7 @@ struct Runtime::Impl : CardGate {
     hk.max_threads = std::max(hk.max_threads, threads);
     hist_threads += threads;
     if (history::known_faulted(hist_have ? &hist_rec : nullptr, kernel)) return "this kernel failed on the card in an earlier run";
-    if (hist_hold && !hist_released) {
+    if (hist_hold && !hist_released && !r38hr_gives_up()) {
       const double left = hist_lim.budget_s - stats.sim_seconds;
       if (left > 0 && !history::kernel_outlasts(hist_have ? &hist_rec : nullptr, kernel, left, threads)) return "the program is known to be shorter in the simulator than the driver's start";
       hist_released = true;
@@ -1356,6 +1366,7 @@ struct Runtime::Impl : CardGate {
     }
     history::Record rec;
     if (!history::load(hist_dir, hist_key, &rec)) rec = history::Record{};
+    rec.verdict = r38hr::dropped(r38hr_gave_up, rec.verdict);   // (round 38 part U, patch 0236)
     const history::Verdict r36h_was = rec.verdict;
     history::update(&rec, o, hist_lim);
     rec.verdict = r36h::kept_verdict(g_r36h_waited, r36h_was, rec.verdict);   // (patch 0206)
@@ -1828,6 +1839,7 @@ struct Runtime::Impl : CardGate {
     }
   }
 
+#include "host_gpu_r39_rpcmov_members.inc"  // (round 39 part f, patch 0256)
 #include "host_gpu_r36_cutguard_members.inc"   // (round 36 part Z7, patch 0191: VGPU_HOST_GPU_CUTGUARD)
   // Round 36 part S (patch 0155, docs/cutload-r36.md): the driver refused `mc`'s image and that image is a FIRSTFWD cut: `mc` is made again from the
   // module's whole image (in place: the launch holds references to it). False: not a cut, or the whole image cannot stand in for it.
@@ -1986,7 +1998,8 @@ struct Runtime::Impl : CardGate {
     };
     const bool turbo = mode == Mode::Turbo;
     if (!turbo && (!fn.sass || fn.sass->image.empty())) return unsafe("not a SASS module");
-    if ((cfg.cooperative && !(turbo && coop)) || cfg.cluster != std::array<uint32_t, 3>{0, 0, 0} || fn.req_cluster != std::array<uint32_t, 3>{0, 0, 0}) return unsafe("cooperative or cluster launch");
+    const std::array<uint32_t, 3> no_cluster{0, 0, 0};
+    if ((cfg.cooperative && !(turbo && coop)) || ((cfg.cluster != no_cluster || fn.req_cluster != no_cluster) && !(turbo && !cfg.cooperative && r39tm_cluster(cfg.cluster != no_cluster ? cfg.cluster : fn.req_cluster, cfg.grid)))) return unsafe("cooperative or cluster launch");   // (a cluster: round 39, patch 0246)
     // (Texture objects: a kernel reads one only through a texture or surface instruction, which neither the exact set nor any turbo class admits,
     // so a launch is no longer refused because the device has one; until Round sp66 one live texture object kept every launch off the card.)
     if (!wider && cfg.textures) return unsafe("texture objects");
@@ -2208,7 +2221,8 @@ struct Runtime::Impl : CardGate {
           indirect = indirect || (own && (ins.op == sass::Op::BRX || ins.op == sass::Op::CALL || ins.op == sass::Op::RET));
           const bool trap_ok = turbo && !sw.assert_off;   // (BPT.TRAP and the bounded call through a register: section 20)
           InsnClass c = turbo_class(ins.mnemonic, ins.mods, trap_ok);
-          if (turbo) c = r28bigcard_note(c, ins, mcard.same_as_sim && !mcard.is_ptx && !mcard.use_own, fn.name);   // (round 28 part M, patch 0069)
+          if (turbo) c = r28bigcard_note(c, ins, (mcard.same_as_sim && !mcard.is_ptx && !mcard.use_own) || r39sc_code(c, fn.sass.get(), sec, mcard.is_ptx), fn.name);   // (round 28 part M, patch 0069; round 39 part c, patch 0253)
+          if (turbo) c = r39rpc_note(c, ins, fn, mcard, sec);   // (round 39 part f, patch 0256)
           if (trap_ok && bpt_is_trap(ins.mnemonic, ins.mods)) v.trap = true;
           if (call_needs_scan(ins.op == sass::Op::CALL, c)) {   // (an unlisted CALL, one with a modifier the decoder cannot name, is followed like any other)
             // A call that leaves the section runs code this scan has to see. Three kinds are followed: a relative call inside the section; the absolute
@@ -2506,7 +2520,7 @@ struct Runtime::Impl : CardGate {
       PtxCardText card_text;
       bool rewritten = false, record = false, plain = false;
       if (mode == Mode::Turbo && mc.is_ptx && mc.use_own && ptxcard_on && mc.pc.ok) {
-        record = r38sb_record();   // (round 38 part S, patch 0229)
+        record = r39tm_record(mc.own);   // (round 38 part S, patch 0229)
         plain = r38sb_plain;
         card_text = r38sb_rewrite(mc.own, record, plain);   // (round 28 part R; round 38 part S, patch 0237)
         rewritten = card_text.ok;
@@ -2700,6 +2714,8 @@ void print_summary(Runtime::Impl* im) {
     if (turbo) im->r33allback1_summary();   // (round 33 part E)
     if (turbo) im->jit_summary();   // (round 27 part H)
     if (turbo) im->r28bigcard_summary();   // (round 28 part M)
+    if (turbo) im->r39rpc_summary();   // (round 39 part f, patch 0256)
+    if (turbo) im->r39sc_summary();   // (round 39 part c, patch 0253)
     if (turbo) im->r38sb_summary();   // (round 38 part H, patch 0225)
     if (turbo && im->r37at_named + im->r37at_shaped)   // (round 37 part D, patch 0199)
       std::fprintf(stderr, "host_gpu_archtile: refused_kernels=%llu named=%llu shaped=%llu\n", static_cast<unsigned long long>(im->r37at_named + im->r37at_shaped),
@@ -2708,10 +2724,12 @@ void print_summary(Runtime::Impl* im) {
     if (turbo) im->r27_summary();   // (round 27 part J)
     if (turbo) im->r28memtrack_summary();   // (round 28 part P)
     if (turbo && im->r28cold_on) im->r28cold_summary();   // (round 28 part S)
+    if (turbo) im->r39ta_summary();   // (round 39 part a)
     if (turbo) im->r28passthru_summary();   // (round 28 part U)
     if (turbo) im->r36td_summary();   // (round 36 part M5)
     if (turbo) im->r36ub_summary();   // (round 36 part B7)
     if (turbo) im->r38sp_summary();   // (round 38 part B)
+    if (turbo) im->r39fl_summary();   // (round 39 part b)
     if (turbo) im->libs_summary();   // (round 26 part D)
     if (turbo) im->r28libs2_summary();   // (round 28 part Q)
     if (turbo) im->r28settle_summary();   // (round 28 part W)
@@ -3087,6 +3105,7 @@ Runtime* Runtime::for_device(const DeviceProfile& profile, int ordinal, int phys
         for (Runtime::Impl* im : g_all_impls) try { im->settle(); } catch (...) {}   // (a launch no one waited for: its kernel ends before the process does)
         for (Runtime::Impl* im : g_other_impls) im->settle_start();
         g_summary_impl->settle_start();
+        for (Runtime::Impl* im : g_all_impls) im->r39ta_stop();   // (round 39 part a, patch 0257: no helper outlives the run)
         for (Runtime::Impl* im : g_all_impls) im->r28cold_settle();   // (round 28 part S: no compile runs under the driver's teardown)
         print_summary(g_summary_impl);
         if (!g_other_impls.empty()) print_card_line(g_summary_impl);   // (with several devices the first has a line of its own too, so that the lines add up to the process)
@@ -3161,6 +3180,17 @@ void note_program_image(const void* wrapper) {
 
 bool Runtime::turbo() const { return impl_->mode == Mode::Turbo; }
 
+bool Runtime::card_in_use() const {   // (patch 0248)
+  if (impl_->mode != Mode::Turbo) return false;
+  std::lock_guard<GateLock> g(impl_->mu);
+  bool done = false, ok = false;
+  if (impl_->start_sh && !impl_->start_ready && !impl_->start_failed) {   // (the start may have ended and nobody asked yet)
+    std::lock_guard<std::mutex> lk(impl_->start_sh->mu);
+    done = impl_->start_sh->done, ok = impl_->start_sh->ok;
+  }
+  return exec::card_possible(impl_->start_sh != nullptr, done, ok, impl_->start_failed);
+}
+
 void Runtime::prestart(const DeviceProfile& profile, int ordinal, int physical) {
   if (!turbo_selected()) return;   // (turbo mode starts every simulated device's card; slot 0 alone in exact mode, which never prestarts)
   const char* off = std::getenv("VGPU_HOST_GPU_PRESTART");
@@ -3218,7 +3248,9 @@ void Runtime::before_simulated(MemoryManager& mem) {
   }
   const uint64_t pulled_before = impl_->stats.pulled_bytes;
   const double r36_t0 = impl_->r34gb_armed && impl_->r27_log ? impl_->r27_now() : -1, r36_p0 = impl_->r34co_st.pull_s;   // (round 36 part L: what a trial's node pays to bring memory back)
+  impl_->r39sg_leave();   // (round 39 part b, patch 0242: what a refused launch costs a split program)
   impl_->reset_for_simulator();
+  impl_->r39sg_left();
   if (r36_t0 >= 0)
     std::fprintf(stderr, "host_gpu_graph_back: at_s=%.6f took_s=%.6f in_pulls_s=%.6f pulled=%llu\n", r36_t0 - impl_->r34gb_t0, impl_->r27_now() - r36_t0, impl_->r34co_st.pull_s - r36_p0,
                  static_cast<unsigned long long>(impl_->stats.pulled_bytes - pulled_before));
@@ -3343,6 +3375,7 @@ void Runtime::note_simulated(const ptx::EntryFn& fn, const exec::LaunchConfig& c
     ++k.launches;
     k.sim_s += sim_seconds;
   }
+  if (impl_->r27) impl_->r27->note_sim(sim_seconds + r39rt::moved_s(impl_->side.moved, &impl_->r39_moved, impl_->rates.move_per_s));   // (round 39 part G, patch 0247)
   if (fk) SimTimeTable::record_at(fk->times, uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2], sim_seconds);
   else impl_->sim_times.record(fn.name, uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2], sim_seconds);
   if (impl_->last.in_set) impl_->eligible_sim_spent_s += sim_seconds;   // an exact-set kernel that the card could have run
@@ -3752,7 +3785,7 @@ bool Runtime::keeps_at_once(const ptx::EntryFn& fn, const exec::LaunchConfig& cf
   impl_->r36tf_ask();   // (round 36 part T7, patch 0183: the first launch's policy is known before it is asked for)
   // (round 27 part J: under the router's card or mix window the launch may go to the card, so its checks are made; else such a launch goes to the
   // card only under today's rules)
-  const bool keep = !impl_->r27_may_card() && impl_->fast_would_keep(fn, cfg, args) != nullptr;
+  const bool keep = !impl_->r27_may_card() && !(impl_->r27 && impl_->r27->rent_due()) /* round 39 part G: the next unit is the card's */ && impl_->fast_would_keep(fn, cfg, args) != nullptr;
   impl_->r27_kao = keep;
   return keep;
 }
@@ -4043,6 +4076,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
   if (im.mode == Mode::Turbo && im.ptxcard_on)
     if (const auto mit = im.module_cards.find(im.module_key(fn)); mit != im.module_cards.end() && mit->second.is_ptx && mit->second.pc.ok) pmc = &mit->second;
   const bool ptx_recording = pmc && im.ptx_record && im.resident && !im.wmap_failed && !im.verify && !im.r28passthru_live() && (pmc->recorded || !im.r38sb_st.plain_modules);   // (round 28 part U: no write map in the state)
+  im.r39sg_side();   // (round 39 part b, patch 0242)
   im.r28memtrack_card_side();   // (round 28 part P: chunks nobody touched while the simulator ran are the card's again, not pushed)
   bool ahead = false;
   if (ptx_recording && im.ptx_streak && im.card_ahead && !forced) {
@@ -4380,6 +4414,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
     if (!im.push_finish()) { im.dead = true; ++im.stats.failed; ++im.stats.simulated; return false; }
   }
   im.r29r3_push_end(r29r3_t0, im.stats.pushed_bytes - pushed_before);
+  im.r39sg_returned();   // (round 39 part b, patch 0242)
   r36_p.end();
   // The module's constant banks with __constant__ variables, from the window, which holds the simulator's bytes now (module_card).
   if (const auto mc = im.module_cards.find(im.module_key(fn)); mc != im.module_cards.end())
@@ -4415,6 +4450,7 @@ bool Runtime::Impl::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg
   CUresult r = im.r28fusion_copy(params);   // (patch 0076: the overlapped input's copy, queued ahead of the kernel)
   if (r36h_remote()) g_r36h->next_launch(&args, !im.resident || !card_holds_data(), dec.trap);   // (round 36 part V, patch 0158: what a launch lost with the helper needs)
   if (!r) r = cfg.cooperative ? im.api.cuLaunchCooperativeKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data())
+                               : cfg.cluster != std::array<uint32_t, 3>{0, 0, 0} ? im.r39tm_launch(f, cfg, params.data())   // (patch 0246)
                                : im.api.cuLaunchKernel(f, cfg.grid[0], cfg.grid[1], cfg.grid[2], cfg.block[0], cfg.block[1], cfg.block[2], cfg.shared_bytes, nullptr, params.data(), nullptr);
   r36_c.end();
   if (!r && !queue) r = im.api.cuCtxSynchronize();

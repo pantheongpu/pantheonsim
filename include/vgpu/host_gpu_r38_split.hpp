@@ -17,6 +17,10 @@
 // last 4 GiB available). VGPU_HOST_GPU_SPLIT_CARD_MIB: pretends the card has only so much (tests). VGPU_HOST_GPU_SPLIT_MOVE=0: units stay where they were first put.
 // VGPU_HOST_GPU_SPLIT_AFTER=<n>: the launches before the first move (tests).
 //
+// (round 39 part b, docs/splitgive-r39.md, patch 0242) A launch the card refuses runs in the simulator between launches of the card's, and the memory changes sides twice for it. Two such
+// kernels of PyTorch's made a too-large program 0.035 tokens a second, so the time those changes take is counted (Loss) and the split gives up when they take most of the run
+// (VGPU_HOST_GPU_SPLIT_LOSS=0: never). The answer is kept beside the router's record (Marks), so that the next run of the program does not lose the same time again.
+//
 // Here: the switch, where a new unit goes, what is hot and which units change places; no card (unit test tests/unit/test_turbo_split_r38.cpp).
 #pragma once
 
@@ -28,6 +32,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -94,6 +99,8 @@ struct Switch {
   uint64_t host_max = 0;   // 0: half of the machine's memory
   uint64_t card_max = 0;   // 0: the card's own
   uint64_t after = kFirstLook;
+  bool loss = true;        // (round 39 part b) give up when the changes of side take most of the run
+  double loss_floor = 2.0; // seconds lost before anything is decided (VGPU_HOST_GPU_SPLIT_LOSS_MS, tests)
 };
 inline Switch switch_with(const char* (*get)(const char*)) {
   Switch s;
@@ -109,6 +116,9 @@ inline Switch switch_with(const char* (*get)(const char*)) {
   if (const char* n = get("VGPU_HOST_GPU_SPLIT_AFTER"); n && *n >= '1' && *n <= '9') s.after = std::strtoull(n, nullptr, 10);
   const char* m = get("VGPU_HOST_GPU_SPLIT_MOVE");
   s.move = !(m && m[0] == '0' && !m[1]);
+  const char* l = get("VGPU_HOST_GPU_SPLIT_LOSS");
+  s.loss = !(l && l[0] == '0' && !l[1]);
+  if (const char* f = get("VGPU_HOST_GPU_SPLIT_LOSS_MS"); f && *f >= '0' && *f <= '9') s.loss_floor = std::strtod(f, nullptr) / 1e3;
   return s;
 }
 inline const Switch& sw() {
@@ -146,6 +156,133 @@ struct Told {
     return said;
   }
 };
+
+// The router's records as this run found them, before its first save of each. A checkpoint saves while the program still loads and fits the card; once the split has taken over, the run measures no
+// policy, and a record left from before makes the program's next run a trial without the card. F: r38rf::File.
+template <class Rec>
+class Found {
+ public:
+  void before(uint64_t key, const Rec* r) {
+    if (!was_.count(key)) was_.emplace(key, r ? std::optional<Rec>(*r) : std::nullopt);
+  }
+  // Each record this run has written is again what it was, or goes. How many; the file is the caller's to write.
+  template <class F>
+  size_t put_back(F& file) {
+    const size_t n = was_.size();
+    for (const auto& [key, r] : was_) {
+      if (r) file.edit(key) = *r;
+      else file.erase(key);
+    }
+    was_.clear();
+    return n;
+  }
+
+ private:
+  std::map<uint64_t, std::optional<Rec>> was_;
+};
+
+// ---- round 39 part b (docs/splitgive-r39.md): what a refused launch costs a split program -------------------------------------------------------------------
+//
+// A trip: a launch the simulator ran after one of the card's, until the card has the memory again. lost_s: the time of its bookkeeping and copies both ways (not of the launch itself: a
+// refused kernel is the simulator's whatever is decided here). run_s: the program's time since its first trip, a pause of more than kPause (a server that waits) counted as kPause.
+inline constexpr uint64_t kTrips = 64;        // a first run has a few refusals while kernels are prepared
+inline constexpr double kLossShare = 0.5;     // of the run
+inline constexpr double kPause = 5.0;
+struct Loss {
+  uint64_t trips = 0;
+  double lost_s = 0, run_s = 0, last = -1;
+  void trip(double now, double lost) {        // `now`: when the trip ended
+    if (last >= 0) run_s += std::min(now - last, kPause);
+    else run_s += lost;
+    last = now;
+    ++trips;
+    lost_s += lost;
+  }
+  bool give_up(double floor_s) const { return trips >= kTrips && lost_s >= floor_s && lost_s > kLossShare * run_s; }
+};
+// The loss can be small and giving up still right: with cheap changes of side (VGPU_HOST_GPU_FLIPLIST) the refused launches themselves, run by the simulator between the card's, are the cost
+// (an RTX PRO 6000 as an A10G: 12,501 trips before the time said so, two prompts of three at a sixth of the speed). So the share of the launches the card refuses (no image of the kernel for
+// this card, its code, a safety rule, no room, its name) counts by itself, once enough launches were made while host memory was held. What only takes time (a kernel that is still prepared) is
+// not in that count; later the trips count whatever their reason was.
+inline constexpr uint64_t kShareLaunches = 512;
+inline constexpr uint64_t kAnyLaunches = 4096;
+inline constexpr double kShare = 0.1;
+// The launches refused so far, whatever the reason: the kernel's code (never, atomics, off, exact: each counted with refused_kernel too), no image, a safety rule (refused_launch), no room, its
+// name. S: hostgpu::Stats.
+template <class S>
+uint64_t refused(const S& s, uint64_t named) {
+  return std::max(s.refused_kernel, s.refused_never + s.refused_atomics + s.refused_off + s.refused_exact) + s.refused_image + s.refused_launch + s.refused_fit + named;
+}
+struct Refused {
+  bool begun = false;
+  uint64_t n0 = 0, r0 = 0, n = 0, r = 0;
+  void at(uint64_t launches, uint64_t refused) {
+    if (!begun) begun = true, n0 = launches, r0 = refused;
+    n = launches - n0, r = refused - r0;
+  }
+  bool give_up(uint64_t trips) const {
+    const double least = kShare * static_cast<double>(n);
+    return trips >= kTrips && ((n >= kShareLaunches && static_cast<double>(r) >= least) || (n >= kAnyLaunches && static_cast<double>(trips) >= least));
+  }
+};
+// Whether giving up was right is known only afterwards: the simulator may be slower still for a program whose kernels are its own (ggml's, 150 times). Pace: launches a second over
+// the program's time (pauses as above), before and after. A run that was slower after giving up says so in the mark, and the program's later runs keep the split.
+struct Pace {
+  uint64_t n0 = 0, n = 0;
+  double s = 0, last = -1;
+  void at(double now, uint64_t launches) {
+    if (last < 0) n0 = launches;
+    else s += std::min(now - last, kPause);
+    last = now;
+    n = launches;
+  }
+  double rate() const { return s > 0 ? static_cast<double>(n - n0) / s : 0; }
+};
+inline constexpr uint64_t kPaceLaunches = 512;   // after giving up, before the two are compared
+inline constexpr double kWorse = 0.8;            // the pace after, over the pace before, under which giving up was wrong
+enum class Mark : uint8_t { None, Lost, Keep };
+inline Mark judge(const Pace& before, const Pace& after) {
+  if (after.n - after.n0 < kPaceLaunches || after.s <= 0 || before.s <= 0) return Mark::Lost;   // (not known: the loss was measured)
+  return after.rate() < kWorse * before.rate() ? Mark::Keep : Mark::Lost;
+}
+// The marks: a line a program ("<signature> lost|keep"), the newest last, at most kMaxMarks. The file's name has the build, the driver, the card and the simulated card (it is the router's
+// record's name), so another pair starts without marks.
+inline constexpr size_t kMaxMarks = 256;
+inline std::vector<std::pair<uint64_t, Mark>> read_marks(const std::string& path) {
+  std::vector<std::pair<uint64_t, Mark>> out;
+  if (FILE* f = path.empty() ? nullptr : std::fopen(path.c_str(), "rb")) {
+    char line[128], word[8];
+    unsigned long long k = 0;
+    while (std::fgets(line, sizeof line, f)) {
+      if (std::sscanf(line, "%llx %7s", &k, word) != 2) continue;
+      const std::string w = word;
+      if (w == "lost" || w == "keep") out.push_back({k, w == "lost" ? Mark::Lost : Mark::Keep});
+    }
+    std::fclose(f);
+  }
+  return out;
+}
+inline Mark mark_of(const std::string& path, uint64_t program) {
+  Mark m = Mark::None;
+  for (const auto& [k, v] : read_marks(path))
+    if (k == program) m = v;
+  return m;
+}
+inline bool write_mark(const std::string& path, uint64_t program, Mark mark) {
+  if (path.empty() || mark == Mark::None) return false;
+  auto all = read_marks(path);   // (another run may have written since)
+  all.erase(std::remove_if(all.begin(), all.end(), [&](const auto& e) { return e.first == program; }), all.end());
+  all.push_back({program, mark});
+  const std::string tmp = path + "." + std::to_string(::getpid());
+  FILE* const f = std::fopen(tmp.c_str(), "wb");
+  if (!f) return false;
+  bool ok = true;
+  for (size_t i = all.size() > kMaxMarks ? all.size() - kMaxMarks : 0; i < all.size(); ++i)
+    ok = std::fprintf(f, "%016llx %s\n", static_cast<unsigned long long>(all[i].first), all[i].second == Mark::Lost ? "lost" : "keep") > 0 && ok;
+  if ((std::fclose(f) == 0) & ok && std::rename(tmp.c_str(), path.c_str()) == 0) return true;
+  std::remove(tmp.c_str());
+  return false;
+}
 
 // What of `total` bytes of host memory the split may take.
 inline uint64_t host_budget(const Switch& s, uint64_t total) { return s.host_max ? s.host_max : total / 2; }

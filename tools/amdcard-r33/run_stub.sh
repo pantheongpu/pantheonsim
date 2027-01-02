@@ -151,6 +151,17 @@ if ${CXX:-c++} -std=c++20 -O2 -I"$S/include" -I"$S/amd/include" -I"$S/amd/src" "
     timeout -s KILL 40 "$w/hang_exit" 5 inflight >"$w/x.out" 2>"$w/x.err"; rc=$?
   got=$(tr '\n' ' ' <"$w/x.out"); echo "exit_inflight rc=$rc $((SECONDS - t0)) s | $got"
   [[ $rc == 7 && $got == "atexit static " ]] && (( SECONDS - t0 < 20 )) && ! grep -q 'AFTER HANG' "$w/x.err" || { echo "FAIL: exit_inflight"; tail -5 "$w/x.err"; fail=1; }
+  # (round 39 part m, docs/amdcard2-r39.md) return from main while another thread launches, nothing hung: ROCm's teardown must not run, or the next launch crashes in it
+  bad=0
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    env VGPU_GPU=amd/mi300x VGPU_ENTERPRISE_MODE=turbo VGPU_HOST_GPU_AMD_ROCM="$w/rocm" VGPU_HOST_GPU_ROUTE_DIR=off $on timeout -s KILL 40 "$w/hang_exit" 2000000 inflight >"$w/x.out" 2>"$w/x.err"; rc=$?
+    [[ $rc == 7 && $(tr '\n' ' ' <"$w/x.out") == "atexit static " ]] && ! grep -q 'AFTER TEARDOWN\|^stub_hip: h2d=' "$w/x.err" && grep -q 'launches_card=[1-9]' "$w/x.err" || { bad=$((bad + 1)); [[ $bad == 1 ]] && tail -3 "$w/x.err"; }
+  done
+  echo "exit_launching: $bad of 10 runs ended wrongly"; [[ $bad == 0 ]] || { echo "FAIL: exit_launching"; fail=1; }
+  # ... and with launches from the exiting thread alone it runs as before (round 39 part a: the launches are made by the stream's thread, which is not a second thread of the program)
+  env VGPU_GPU=amd/mi300x VGPU_ENTERPRISE_MODE=turbo VGPU_HOST_GPU_AMD_ROCM="$w/rocm" VGPU_HOST_GPU_ROUTE_DIR=off $on timeout -s KILL 40 "$w/hang_exit" 5 return >"$w/x.out" 2>"$w/x.err"; rc=$?
+  got=$(tr '\n' ' ' <"$w/x.out"); echo "exit_plain rc=$rc | $got | $(grep -h '^stub_hip: h2d=' "$w/x.err")"
+  [[ $rc == 7 && $got == "launches=5 wrong=0 atexit static " ]] && grep -q '^stub_hip: h2d=' "$w/x.err" && ! grep -q 'AFTER TEARDOWN' "$w/x.err" || { echo "FAIL: exit_plain"; tail -5 "$w/x.err"; fail=1; }
   # a program stopped for longer than the limit (a debugger, Ctrl-Z) with 0.3 s launches on the card is not taken for a hang
   env VGPU_GPU=amd/mi300x VGPU_ENTERPRISE_MODE=turbo VGPU_HOST_GPU_AMD_ROCM="$w/rocm" VGPU_HOST_GPU_ROUTE_DIR=off $on VGPU_HOST_GPU_AMD_WATCHDOG_S=3 \
     STUB_HIP_LAUNCH_US=300000 "$w/hang_exit" 4 return >"$w/x.out" 2>"$w/x.err" & p=$!
@@ -208,7 +219,7 @@ lost() {   # lost <name> <what the message says>
 h="VGPU_HOST_GPU_AMD_WATCHDOG_S=0.5"
 vrow v_h1 0 11 60 v $res $h STUB_HIP_HANG=launch:1; has v_h1 'expired=1'; has v_h1 'hung:[1-9]'
 vrow v_h9 124 11 300 v $res $h STUB_HIP_HANG=launch:9; lost v_h9 'did not finish the kernel in time'
-vrow v_hq 124 11 300 v $que $h STUB_HIP_HANG=launch:9; lost v_hq 'did not finish'
+vrow v_hq 124 11 300 v $que $h STUB_HIP_HANG=launch:9; lost v_hq 'did not finish the kernel in time'   # (round 39 part m: the kernel itself, not a later copy after the limits of everything queued)
 vrow v_hd2h 124 11 300 v $res $h STUB_HIP_HANG=d2h:3; lost v_hd2h 'did not finish a copy from the card in time'
 vrow v_f9 124 11 300 v $res STUB_HIP_FAIL=launch:9; lost v_f9 'the kernel failed on the card'
 vrow v_fd2h 124 11 300 v $res STUB_HIP_FAIL=d2h:3; lost v_fd2h 'a copy'

@@ -9,6 +9,7 @@
   std::unique_ptr<r28route2::Session> r28route2;
 #include "host_gpu_r38_routekey_members.inc"     // (round 38 part T, patch 0230, docs/routekey-r38.md: VGPU_HOST_GPU_ROUTEKEY)
 #include "host_gpu_r36_torchfirst_members.inc"   // (round 36 part L5, patch 0176, docs/torchfirst-r36.md)
+#include "host_gpu_r38_histroute_members.inc"    // (round 38 part U, patch 0236, docs/trial-r38.md: VGPU_HOST_GPU_HISTROUTE)
   r28route2::Config2 r28route2_cfg;
   const bool r38rf_on = r38rf::on();   // (round 38 part T, patch 0231, docs/routefile-r38.md: the table read and written by the record)
   double r28route2_wait_s = 0;       // seconds waited for the card's queue (settle), in total
@@ -68,6 +69,7 @@
     r28route2_cfg.lib_warm_calls = std::getenv("VGPU_HOST_GPU_ROUTE2_WARM_CALLS") ? static_cast<int>(std::max(0.0, warm_calls)) : -1;
     if (r29r3_on) {
       r28route2_cfg.route3 = true;
+      r28route2_cfg.back_to_card = r39rt::cardopen([](const char* n) -> const char* { return std::getenv(n); });   // (round 39 part G, patch 0254)
       num("VGPU_HOST_GPU_ROUTE3_SKIP_RATIO", &r28route2_cfg.skip_ratio);
       num("VGPU_HOST_GPU_ROUTE3_RETRY_RATIO", &r28route2_cfg.retry_ratio);
       num("VGPU_HOST_GPU_ROUTE3_LOAD_SHARE", &r28route2_cfg.load_share);
@@ -183,7 +185,7 @@
   void r28route2_ended() {
     if (!logging()) return;
     const r28route2::Plan& pl = r28route2->the_plan();
-    const int back = r29r3_on ? r28route2::r3::back_policy(pl, r28route2->record()) : pl.ref;
+    const int back = r29r3_on ? r28route2::r3::back_policy(pl, r28route2->record(), r28route2_cfg) : pl.ref;
     std::fprintf(stderr, "host_gpu: route2: the %s trial ends at unit %llu, %.3f s behind %s: the rest of the run is %s's\n", r27::policy_name(pl.policy),
                  static_cast<unsigned long long>(r28route2->ended_at()), r28route2->ended_by(), pl.ref == r28route2::kColdRef ? "the cold run" : r27::policy_name(pl.ref), r27::policy_name(back));
   }
@@ -215,6 +217,7 @@
       const backing::Shortage m = backing::last_shortage();
       r28route2->set_shortage(m.got, m.settings, m.limited);
     }
+    if (r38sp::sw().on) r39sg_found.before(r27_sig, t.find(r27_sig));   // (round 39 part b, patch 0242: put back if the split takes over)
     r28route2::Record2& own = t.edit(r27_sig);
     r28route2->store(own, exit_wall);
     if (own.runs == 0) t.erase(r27_sig);   // (round 37 part I, patch 0211: the program's first run, and a kernel of it faulted)
@@ -308,6 +311,7 @@
       const r28route2::Record2& r = s.record();
       std::fprintf(stderr, "host_gpu_route_firstuse: on=1 once_s=%.3f/%.3f/%.3f this_run_s=%.3f\n", r.p[0].once_s, r.p[1].once_s, r.p[2].once_s, std::max(0.0, m.onetime() - m.held()));
     }
+    r38hr_summary();
     r36tf_summary();   // (round 36 part L5, patch 0176)
     r38rk_summary();   // (round 38 part T, patch 0230)
   }

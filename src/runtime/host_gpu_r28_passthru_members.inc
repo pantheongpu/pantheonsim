@@ -93,9 +93,11 @@
     const r28pt::State::Step step = r28passthru_state.note(wanted, sent);
     if (step == r28pt::State::Step::Leave) {
       r28passthru_left();
+      r39ls_state(true);   // (round 39 part f)
       if (!quiet() && r28passthru_state.leaves <= 3) std::fprintf(stderr, "host_gpu: pass-through left: %s was not the card's\n", fn.name.c_str());
       return;
     }
+    if (r39ls::went_wrong(r39ls_on, r38sb_st.plain_modules, sent, &r39ls_kept)) r39ls_state(true);   // (round 39 part f)
     if (!wanted || !sent) return;
     r28pt::Plain p;
     p.queued = last.fn == &fn && last.queued;
@@ -122,6 +124,7 @@
     }
     if (step == r28pt::State::Step::Enter) {
       r28passthru_enter();
+      r39ls_state(false);   // (round 39 part f)
       if (!quiet() && r28passthru_state.enters <= 3)   // (said the first times only: a program may enter and leave often)
         std::fprintf(stderr, "host_gpu: pass-through entered after %u launches the card took (VGPU_HOST_GPU_PASSTHRU, docs/passthru-r28.md)\n", r28passthru_state.need);
     }
@@ -134,6 +137,7 @@
     if (!r28passthru_wanted()) {   // (the router left its card policy, the mode ended, a log was asked for)
       r28passthru_state.note(false, false);
       r28passthru_left();
+      if (r32allback_done) r39ls_state(true);   // (round 39 part f: all-card backed off)
       return false;
     }
     if (!start_ready || start_failed) return false;

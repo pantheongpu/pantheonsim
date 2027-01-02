@@ -53,6 +53,9 @@ struct RealHip {
   int (*hipHostFree)(void*) = nullptr;
   int (*hipMemsetD16)(void*, unsigned short, size_t) = nullptr;
   int (*hipMemsetD32)(void*, int, size_t) = nullptr;
+  int (*hipEventCreate)(void**) = nullptr;   // (round 39 part m: how far the queue has got, res_settle)
+  int (*hipEventRecord)(void*, void*) = nullptr;
+  int (*hipEventSynchronize)(void*) = nullptr;
   int (*ns_fflush)(void*) = nullptr;   // the card's namespace has a C library, and a stdout buffer, of its own
 };
 
@@ -85,6 +88,8 @@ struct Card {
   std::atomic<bool> expired{false};   // ... because a call did not come back
   std::string kernel, hung_in;     // the launch being made; what did not come back
   bool tried = false, ok = false;
+  std::atomic<pthread_t> user{};   // (round 39 part m) the thread of the program that queued work first (note_caller)
+  std::atomic<bool> used{false}, users{false};   // ... that there is one, and more than one
   double pending_s = 0;            // (round 37 part V, QUEUE) the limits of launches queued and not yet waited for: any later call may wait for them
   bool span_ran = false;           // (round 37 part V, ADMIT) the launch being made ran on the card and may have written the program's own memory
   std::string why;
@@ -227,6 +232,20 @@ void note_image(const Module& m, const void* image, size_t size) {
   if (m.globals) c.image_at[m.globals] = m.code_object_id;   // (round 37 part V, RESIDENT)
 }
 
+// (round 39 part a, docs/int-r39.md) The program's threads that queue work, told by the shim's in_order() on the caller's own thread. Not to be asked in guarded(): a launch
+// is made there by the stream's thread, which is never the one that exits, so every program looked like one with a second thread.
+void note_caller() {
+  if (!enabled()) return;
+  Card& c = card();
+  if (c.users.load(std::memory_order_relaxed)) return;
+  if (!c.used.load(std::memory_order_acquire)) {
+    static std::mutex first;
+    std::lock_guard<std::mutex> g(first);
+    if (!c.used.load(std::memory_order_relaxed)) return c.user.store(pthread_self()), c.used.store(true, std::memory_order_release);
+  }
+  if (!pthread_equal(c.user.load(std::memory_order_relaxed), pthread_self())) c.users.store(true, std::memory_order_release);
+}
+
 void delta_summary();
 
 void route_save();
@@ -236,7 +255,10 @@ bool res_drain_at_exit(Card& c);
 void summary() {
   route_save();   // (round 34 part R: the gate's per-program record, amdcard_r33_delta.inc)
   Card& c = card();
-  if (c.worker.busy() || (c.pending_s > 0 && c.ok && !res_drain_at_exit(c))) drop_card_finalisers(c);   // (round 36 part O: exit() with a call still out, on another thread: its end is not waited for)
+  // (round 39 part m, docs/amdcard2-r39.md) A thread of the program other than this one has queued work: it may launch again while exit() goes on, and a launch made after ROCm's
+  // finalisers have run crashes in ROCm (a worker that is idle at this moment says nothing about the next one).
+  const bool others = c.users.load(std::memory_order_acquire) || (c.used.load(std::memory_order_acquire) && !pthread_equal(c.user.load(), pthread_self()));
+  if (others || c.worker.busy() || (c.pending_s > 0 && c.ok && !res_drain_at_exit(c))) drop_card_finalisers(c);   // (round 36 part O: exit() with a call still out, on another thread: its end is not waited for)
   const Stats& s = c.st;
   if (std::getenv("VGPU_QUIET") && !logging()) return;
   std::string why;
@@ -297,6 +319,7 @@ bool load_real(Card& c) {
 #undef VGPU_AC_SYM
 #define VGPU_AC_OPT(n) reinterpret_cast<void*&>(c.h.n) = dlsym(c.h.lib, #n);
   VGPU_AC_OPT(hipHostRegister) VGPU_AC_OPT(hipHostUnregister) VGPU_AC_OPT(hipHostGetDevicePointer) VGPU_AC_OPT(hipHostMalloc) VGPU_AC_OPT(hipHostFree) VGPU_AC_OPT(hipMemsetD16) VGPU_AC_OPT(hipMemsetD32)
+  VGPU_AC_OPT(hipEventCreate) VGPU_AC_OPT(hipEventRecord) VGPU_AC_OPT(hipEventSynchronize)
 #undef VGPU_AC_OPT
   reinterpret_cast<void*&>(c.h.ns_fflush) = dlsym(lc, "fflush");
   if (!all) c.why = "ROCm's libamdhip64 lacks a call this path uses";
@@ -477,7 +500,9 @@ bool push(Card& c, vgpu::MemoryManager& mem, uint64_t sim, uint64_t card_at, uin
 }
 
 // Fills `to` (sized by the caller) from the card. A copy that never came back may still write there: `to` is then kept and comes back empty.
+int res_settle(Card& c);
 bool pull(Card& c, uint64_t card_at, std::vector<uint8_t>& to) {
+  if (res_settle(c)) return false;   // (round 39 part m: queued launches first, each within its own limit)
   for (uint64_t at = 0, len = to.size(); at < len;) {
     const uint64_t n = piece(c, card_at + at, std::min<uint64_t>(len - at, 32ull << 20));
     if (const int e = guarded(c, "a copy from the card", c.watch.call_limit(n), [h = &c.h, dst = to.data() + at, from = card_at + at, n] {

@@ -61,6 +61,7 @@ none other; same other
 old other || fail "step 1: another error lost its line"
 run a4 part "${card[@]}" STUB_TOTAL_MIB=2048 STUB_USED_MIB=1990
 said part "other processes held about 1.7 GiB of the host GPU's 2.0 GiB"
+grep -qE "^host_gpu: notice: this program \(prog, process [0-9]+\) uses " "$work/part.err" || fail "part: the line does not name the process"
 for off in VGPU_HOST_GPU_NOTICE=0 VGPU_HOST_GPU_DEFAULTS=0 VGPU_QUIET=1; do
   run "b-$off" "$off" "${card[@]}" STUB_CTX_FAIL=2 "$off"
   none "$off"; same "$off"
@@ -72,6 +73,7 @@ run c1 small "${card[@]}" STUB_TOTAL_MIB=48
 said small "does not fit the host GPU"
 run c2 tight "${card[@]}" STUB_TOTAL_MIB=200
 said tight "(0.1 GiB so far) does not fit the host GPU (0.2 GiB, 0.2 GiB of it free)"
+grep -qE "^host_gpu: notice: this program's \(prog, process [0-9]+\) GPU memory \(" "$work/tight.err" || fail "tight: the line does not name the process"
 run c3 smallq "${card[@]}" STUB_TOTAL_MIB=48 VGPU_HOST_GPU_NOTICE=0
 none smallq; same smallq
 

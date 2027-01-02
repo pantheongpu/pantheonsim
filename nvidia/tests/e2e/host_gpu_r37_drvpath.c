@@ -8,6 +8,7 @@ int cuInit(unsigned); int cuDevicePrimaryCtxRetain(void**, int); int cuCtxSetCur
 int cuModuleLoadData(void**, const void*); int cuModuleUnload(void*); int cuModuleGetFunction(void**, void*, const char*); int cuFuncSetAttribute(void*, int, int); int cuMemcpyDtoH_v2(void*, u64, size_t);
 int cuLaunchKernel(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);
 int cuLaunchKernelEx(const void*, void*, void**, void**);
+int cuStreamCreate(void**, unsigned); int cuStreamBeginCapture_v2(void*, int); int cuStreamEndCapture(void*, void**); int cuGraphInstantiate_v2(void**, void*, void**, char*, size_t); int cuGraphLaunch(void*, void*);
 struct config { unsigned gx, gy, gz, bx, by, bz, shared; void* stream; const void* attrs; unsigned num; };
 /* k(p, v): p[thread] = p[thread] * 3 + v + ADD, so a launch that is lost, sent twice, out of order or with another's arguments shows */
 static const char kText[] = ".version 7.1\n.target sm_86\n.address_size 64\n.visible .entry k(.param .u64 p, .param .u32 v) {\n .reg .b32 %%r<8>; .reg .b64 %%d<4>;\n"
@@ -66,5 +67,20 @@ int main(int c, char** v) {
   if (!check) printf("the unloaded module's function: %s\n", launch(f, 1, N / 256, 0, 0) ? "refused" : "ran");   /* (undefined on the real driver) */
   printf("another module: %d refused\n", e);
   see("another module");
+  if (c > 3) {   /* (round 39, patch 0246, VGPU_HOST_GPU_DRVSTREAM) streams of the program's own, one of them capturing for a while */
+    void *st[2], *gr = 0, *ex = 0;
+    e = cuStreamCreate(&st[0], 0) + cuStreamCreate(&st[1], 0);
+    for (int i = 1; i <= n; ++i) { e += launch(g, i, N / 256, 0, st[i % 2]) != 0; want = want * 3 + i + 1000; }
+    see("its own streams");
+    e += cuStreamBeginCapture_v2(st[0], 0) != 0;
+    for (int i = 1; i <= 3; ++i) e += launch(g, i, N / 256, 0, st[0]) != 0;
+    e += cuStreamEndCapture(st[0], &gr) != 0;
+    see("captured, not run");
+    e += cuGraphInstantiate_v2(&ex, gr, 0, 0, 0) != 0 || cuGraphLaunch(ex, st[0]) != 0;
+    for (int i = 1; i <= 3; ++i) want = want * 3 + i + 1000;
+    for (int i = 1; i <= n; ++i) { e += launch(g, i, N / 256, 0, st[0]) != 0; want = want * 3 + i + 1000; }
+    printf("its own streams: %d refused\n", e);
+    see("the graph and what follows");
+  }
   return 0;
 }

@@ -76,6 +76,12 @@ VTEST(notice_texts) {
   VCHECK(has(held_at_start(2), "another process") && has(held_at_start(46), "exclusive"));
   VCHECK(has(held_in_part(12 * G, 22 * G, 14 * G), "uses 12.0 GiB") && has(held_in_part(12 * G, 22 * G, 14 * G), "about 14.0 GiB of the host GPU's 22.0 GiB"));
   VCHECK(has(no_fit(30 * G, 22 * G, G), "(30.0 GiB so far) does not fit the host GPU (22.0 GiB, 1.0 GiB of it free)"));
+  // the two memory lines name the process (round 39, patch 0240)
+  VCHECK(who("llama-server", 1234) == " (llama-server, process 1234)" && who("", 7) == " (process 7)" && who(nullptr, 7) == " (process 7)");
+  VCHECK(who("a\nb", 7) == " (a?b, process 7)" && who(std::string(300, 'x').c_str(), 7) == " (" + std::string(64, 'x') + ", process 7)");
+  const std::string me = who(program_invocation_short_name, static_cast<long>(::getpid()));
+  VCHECK(has(no_fit(30 * G, 22 * G, G), ("this program's" + me + " GPU memory (30.0 GiB so far)").c_str()));
+  VCHECK(has(held_in_part(12 * G, 22 * G, 14 * G), ("this program" + me + " uses 12.0 GiB").c_str()));
   VCHECK(has(route_cpu(Route::kChosen, 3.21, 4.06), "(3.2 s, against 4.1 s with the host GPU)"));
   VCHECK(!has(route_cpu(Route::kChosen, 0, 4), "against") && !has(route_cpu(Route::kChosen, 4, 3), "against"));   // (times that do not say it are left out)
   for (const std::string& t : {held_at_start(2), held_at_start(46), held_in_part(G, 2 * G, G), no_fit(G, G, 0), route_cpu(Route::kChosen, 1, 2), route_cpu(Route::kComparing, 1, 2), route_cpu(Route::kMeasured, 1, 2)}) {

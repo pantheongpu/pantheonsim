@@ -20,7 +20,7 @@ bool r37dp_env_plain() {
   return plain = !(env.fail_alloc || env.fail_launch || env.fail_memcpy || env.trace || env.race || env.race_continue || env.max_steps || env.strict || env.sass_trace);
 }
 bool r37dp_plain(CUstream st, void** extra, unsigned shared) {
-  return vgpu::hostgpu::r37dp::plain_call(reinterpret_cast<uintptr_t>(st), extra != nullptr, shared) && !vgpu::profiling::enabled() && !vgpu::profiling::hooked() && !vgpu::faults::enabled() && !trace_calls();
+  return vgpu::hostgpu::r37dp::plain_call(reinterpret_cast<uintptr_t>(st), extra != nullptr, shared, vgpu::hostgpu::r37dp::any_stream()) && !vgpu::profiling::enabled() && !vgpu::profiling::hooked() && !vgpu::faults::enabled() && !trace_calls();
 }
 // The program's launch call `name`. True: `rc` is its result. False: nothing was done (or the router has answered for this launch, which the ordinary way takes).
 bool r37dp_launch(const char* name, CUfunction f, const vgpu::hostgpu::r36lp::Shape& shape, CUstream st, void** args, CUresult* rc) {

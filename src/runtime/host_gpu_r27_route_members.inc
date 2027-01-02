@@ -118,6 +118,9 @@
     num("VGPU_HOST_GPU_ROUTE_GATEBOUND_FLOOR_S", &c.gate_bound_floor_s);
     num("VGPU_HOST_GPU_ROUTE_GATEBOUND_CARD_FLOOR_S", &c.gate_bound_card_floor_s);
     num("VGPU_HOST_GPU_ROUTE2_TRIAL_RATIO", &c.trial_ratio);
+    c.rent_s = r39rt::seconds([](const char* n) -> const char* { return std::getenv(n); });   // (round 39 part G, patch 0247: VGPU_HOST_GPU_ROUTE_RENT)
+    c.card_open = r39rt::cardopen([](const char* n) -> const char* { return std::getenv(n); });   // (patch 0254: VGPU_HOST_GPU_ROUTE_CARDOPEN)
+    c.card_open_s = r39rt::kRentS;
     r27 = std::make_unique<r27::Router>(c, r27::kDefault, setting >= 0 ? setting : -1);
     r27_profile = profile_id;
     r27_dir = r27::table_dir(std::getenv("VGPU_HOST_GPU_ROUTE_DIR"), std::getenv("XDG_CACHE_HOME"), std::getenv("HOME"));
@@ -336,6 +339,7 @@
   }
 
   // VGPU_HOST_GPU_ROUTE_LOG: each window as it ends (a server such as Ollama's runner is killed, and never prints the summary).
+  uint64_t r39_moved = 0;   // (round 39 part G, patch 0247: of SideChanges::moved, already counted as the rent of a first run)
   size_t r27_said = 0;
   void r27_live() {
     const auto& w = r27->windows_log();
@@ -362,6 +366,11 @@
       std::fprintf(stderr, "host_gpu_graphbound: on=%d ratio=%.2f floor_s=%.3f armed=%llu cut=%llu cut_after_s=%.6f\n", r34gb_c.on ? 1 : 0, r34gb_c.ratio, r34gb_c.floor_s,
                    ull(r34gb_arms), ull(r34gb_cuts), r34gb_cut_s);
     if (r35gp_on || r35gp_cuts) std::fprintf(stderr, "host_gpu_graphpred: on=%d cuts=%llu unbounded=%llu\n", r35gp_on ? 1 : 0, ull(r35gp_cuts), ull(r35gp_unbounded));   // (round 35 part D, patch 0148)
+    if (r.config().rent_s > 0) {   // (round 39 part G)
+      const auto& w = r.rent_said();
+      std::fprintf(stderr, "host_gpu_route_rent: on=1 rent_s=%.3f acted=%d won=%d end=%c at_unit=%llu at_s=%.3f paid_s=%.3f excess_s=%.6f\n", r.config().rent_s, w.acted ? 1 : 0, w.won ? 1 : 0, w.end,
+                   static_cast<unsigned long long>(w.unit), w.t, w.paid_s, w.excess_s);
+    }
     if (r.config().gate_bound) std::fprintf(stderr, "host_gpu_route_gatebound: on=1 cut=%d gate=%s\n", r.gate_cut() ? 1 : 0, r27::policy_name(r.gate_policy()));   // (round 29 part A)
     r28route2_summary();
     if (!r27_log) return;

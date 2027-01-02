@@ -115,9 +115,12 @@ inline int choose_steady(const Record2& r, const Config2& c, const int* cand, in
 }
 
 // The policy an ended trial goes back to: its reference, or (held to the cold run) the policy the cold run settled on, else the default.
-inline int back_policy(const Plan& pl, const Record2& r) {
+// (round 39 part G, patch 0254) The default's own trial, held to a cold run that was the default's too, went back to the cpu, also where the record predicts the cpu far out of the
+// running: aligned-types' second run, 112 s instead of 3.8 (its cold run's one card window had covered the launches the default keeps). It goes to the card then, unless that is out.
+inline int back_policy(const Plan& pl, const Record2& r, const Config2& c) {
   if (pl.ref >= 0) return pl.ref;
   if (pl.ref == kColdRef && r.cold_inc >= 0 && r.cold_inc < kPure && r.cold_inc != pl.policy) return r.cold_inc;
+  if (pl.policy == kDefault && c.back_to_card && cpu_predicted_out(r, c) && r.p[kCard].aborted == 0 && !lost(r.p[kCard], kCard)) return kCard;
   return pl.policy == kDefault ? kCpu : kDefault;
 }
 

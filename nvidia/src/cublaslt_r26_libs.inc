@@ -86,18 +86,19 @@ bool r26_layout_regions(const void* p, const MatrixLayout& L, bool read, bool wr
   if (!p || !L.rows || !L.cols) return false;
   const uint64_t addr = reinterpret_cast<uint64_t>(p);
   const uint64_t eb = lib_elem_bytes(L.type);
-  if (!eb || L.ld < static_cast<int64_t>(L.rows) || L.batch < 1) return false;
+  const auto [run, lines] = r39lr::lines_of(L.order == CUBLASLT_ORDER_ROW, L.rows, L.cols);   // (patch 0246)
+  if (!eb || L.ld < static_cast<int64_t>(run) || L.batch < 1) return false;
   if (L.batch == 1) {
-    out.push_back(lib_matrix(addr, L.rows, L.cols, static_cast<uint64_t>(L.ld), L.type, read, write));
+    out.push_back(lib_matrix(addr, run, lines, static_cast<uint64_t>(L.ld), L.type, read, write));
     return true;
   }
-  if (L.batch_stride == L.ld * static_cast<int64_t>(L.cols)) {
-    out.push_back(lib_matrix(addr, L.rows, L.cols * static_cast<uint64_t>(L.batch), static_cast<uint64_t>(L.ld), L.type, read, write));
+  if (L.batch_stride == L.ld * static_cast<int64_t>(lines)) {
+    out.push_back(lib_matrix(addr, run, lines * static_cast<uint64_t>(L.batch), static_cast<uint64_t>(L.ld), L.type, read, write));
     return true;
   }
-  if (L.batch_stride <= 0 || (write && L.batch_stride < L.ld * static_cast<int64_t>(L.cols))) return false;
+  if (L.batch_stride <= 0 || (write && L.batch_stride < L.ld * static_cast<int64_t>(lines))) return false;
   for (int32_t i = 0; i < L.batch; ++i)
-    out.push_back(lib_matrix(addr + static_cast<uint64_t>(i) * static_cast<uint64_t>(L.batch_stride) * eb, L.rows, L.cols, static_cast<uint64_t>(L.ld), L.type, read, write));
+    out.push_back(lib_matrix(addr + static_cast<uint64_t>(i) * static_cast<uint64_t>(L.batch_stride) * eb, run, lines, static_cast<uint64_t>(L.ld), L.type, read, write));
   return true;
 }
 
@@ -111,7 +112,7 @@ bool r26_lt(R26LtTry& t, const MatmulDesc& md, const MatrixLayout& la, const Mat
   const bool bias = ep == CUBLASLT_EPILOGUE_BIAS || ep == CUBLASLT_EPILOGUE_RELU_BIAS || ep == CUBLASLT_EPILOGUE_GELU_BIAS;
   if (!(ep == CUBLASLT_EPILOGUE_DEFAULT || ep == CUBLASLT_EPILOGUE_RELU || ep == CUBLASLT_EPILOGUE_GELU || bias)) return false;
   for (const MatrixLayout* L : {&la, &lb, &lc, &ld})
-    if (L->order != CUBLASLT_ORDER_COL || !r26_lt_type(L->type)) return false;
+    if (!r39lr::order_goes(L->order, L == &la || L == &lb, r39lr::on()) || !r26_lt_type(L->type)) return false;
   if (md.transa != CUBLAS_OP_N && md.transa != CUBLAS_OP_T) return false;
   if (md.transb != CUBLAS_OP_N && md.transb != CUBLAS_OP_T) return false;
   const int pm = md.pointer_mode;

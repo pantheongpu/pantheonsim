@@ -35,6 +35,7 @@
 #include <optional>
 #include <vector>
 
+#include "vgpu/host_gpu.hpp"   // (round 39 part G: SimTimeTable)
 #include "vgpu/host_gpu_r28_defaults.hpp"
 #include "vgpu/host_gpu_resident.hpp"
 
@@ -71,6 +72,30 @@ inline double simfloor_seconds() {
 }
 // Whether a launch the floor keeps passes it on its kernel's measured time (`predicted`: SimTimeTable::predict for this grid).
 inline bool simfloor_passes(double bound_s, const std::optional<double>& predicted) { return bound_s > 0 && predicted && *predicted >= bound_s; }
+
+// VGPU_HOST_GPU_FLOORAGAIN (round 39 part G, patch 0252, docs/route-r39.md): the remembered keep of the early size policy (FastKeep) asks SIMFLOOR again. A kernel's first
+// launch has no measured time, so the floor keeps it, and that keep was remembered: every later launch stayed without the floor being asked, whatever the kernel had been
+// measured at (concurrentKernels, 4.3 s a launch). "1" on; read through r28_env.
+inline bool flooragain_with(const char* (*get)(const char*)) { return flag_with("VGPU_HOST_GPU_FLOORAGAIN", get); }
+// Whether a remembered keep still answers for a launch of `blocks`: not once the measured time (`times`: SimTimeTable::entry_of) passes the floor.
+inline bool keep_stands(bool again, double bound_s, const void* times, uint64_t blocks) {
+  return !again || bound_s <= 0 || !simfloor_passes(bound_s, SimTimeTable::predict_at(times, blocks));
+}
+
+// ... And the cost test that comes after the floor takes the measured time too. It took the time from the code, in which a loop counts once: a kernel of 23 ms a launch passed the
+// floor and was kept there. The driver's start is charged less what the simulator has spent in the process so far (rent or buy, as should_offload_with_start).
+//
+// A kernel whose one launch does not pay for its memory there and back is priced with its own rent (patch 0135's rule and guard), whatever VGPU_HOST_GPU_KRENT says: the memory is moved
+// once, for all the launches after it (aligned-types: 1,000 launches of 22 ms, each with 48 MiB, were kept one by one).
+inline bool rents(bool again, double bound_s, const std::optional<double>& predicted) { return again && simfloor_passes(bound_s, predicted); }
+inline bool measured_pays(double bound_s, const std::optional<double>& predicted, uint64_t bytes, bool driver_up, double spent_s, const Costs& c) {
+  if (!simfloor_passes(bound_s, predicted)) return false;
+  Estimate e;
+  e.sim_s = *predicted;
+  e.push_bytes = e.pull_bytes = bytes;
+  e.start_s = driver_up ? 0.0 : std::max(0.0, c.start_cost_s - spent_s);
+  return should_offload(e, c);
+}
 
 // One run of kept chunks [first, last] of `keep` whose host memory is [lo, hi).
 struct Run {

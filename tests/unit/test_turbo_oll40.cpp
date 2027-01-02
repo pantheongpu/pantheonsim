@@ -38,6 +38,7 @@
 #include "vgpu/memory.hpp"
 #include "vgpu/ptx/parser.hpp"
 #include "vgpu/registry.hpp"
+#include "vgpu/exec/oll40_card.hpp"
 #include "vtest.hpp"
 #include "ggml_ptx_arch.hpp"
 
@@ -54,6 +55,15 @@ namespace {
 const char* kMmvqPtx =
 #include VGPU_GGML_PTX(ggml_mmvq_kquant)
     ;
+const char* kMmvqNPtx =   // (patch 0248: 2, 4 and 8 columns of y, and four rows a block)
+#include VGPU_GGML_PTX(ggml_mmvqn40)
+    ;
+#ifdef VGPU_O40_MMVQ_SM75   // (test_turbo_oll40_sm75.cpp, patch 0248: v0.40.21's K-quant products with 64 threads a block, its attention, and only they)
+constexpr bool kSm75 = true;
+[[maybe_unused]] const char *kMmqQ4Ptx = "", *kMmqQ6Ptx = "", *kMiscPtx = "";
+#define VGPU_O40_FLASH_N1 {2}
+#else
+constexpr bool kSm75 = false;
 const char* kMmqQ4Ptx =
 #include VGPU_GGML_PTX(ggml_mmq_q4_k)
     ;
@@ -63,6 +73,8 @@ const char* kMmqQ6Ptx =
 const char* kMiscPtx =
 #include VGPU_GGML_PTX(ggml_misc40)
     ;
+#define VGPU_O40_FLASH_N1 {2, 16}
+#endif
 const char* kFlashPtx =
 #include VGPU_GGML_PTX(ggml_flash40)
     ;
@@ -159,17 +171,21 @@ struct MmvqCase {
   uint32_t odd = 0;
   uint64_t seed = 1;
   bool out_over_x = false;
+  uint32_t cols = 1;
+  bool four = false;   // four rows a block
+  uint32_t rows_more = 0;   // (four) the bound on the rows is larger than what is launched
+  uint32_t pair_more = 0;   // (four) the second product's row count is another
 };
 std::string mmvq_entry(const MmvqCase& c) {
-  std::string s = "mul_mat_vec_qIL9ggml_type" + std::to_string(c.type) + "ELi1ELb" + (c.fused ? "1" : "0") + "E";
-  return s + (c.v40 ? std::string("Lb0ELb") + (c.b ? "1" : "0") + "EE" : "EvPKv");
+  std::string s = "mul_mat_vec_qIL9ggml_type" + std::to_string(c.type) + "ELi" + std::to_string(c.cols) + "ELb" + (c.fused ? "1" : "0") + "E";
+  return s + (c.v40 ? std::string(c.four ? "Lb1ELb" : "Lb0ELb") + (c.b ? "1" : "0") + "EE" : "EvPKv");
 }
 std::string describe(const MmvqCase& c) {
   char b[320];
   std::snprintf(b, sizeof b,
-                "mmvq<%d,%d>%s b=%d ncols=%u rows=%u chan=%u/%u samples=%u ids=%d bias=%d gate=%d gbias=%d pair=%d inplace=%d op=%u odd=%u seed=%llu",
+                "mmvq<%d,%d>%s b=%d ncols=%u rows=%u chan=%u/%u samples=%u ids=%d bias=%d gate=%d gbias=%d pair=%d inplace=%d op=%u odd=%u cols=%u four=%d seed=%llu",
                 c.type, c.fused, c.v40 ? "40" : "21", c.b, c.ncols, c.rows, c.chan_x, c.chan_dst, c.samples, c.ids, c.bias, c.gate, c.gate_bias, c.pair,
-                c.in_place, c.op, c.odd, static_cast<unsigned long long>(c.seed));
+                c.in_place, c.op, c.odd, c.cols, c.four, static_cast<unsigned long long>(c.seed));
   return b;
 }
 std::vector<uint8_t> weights(Rng& r, int type, uint64_t blocks, uint32_t odd) {
@@ -189,8 +205,8 @@ Outcome run_mmvq(const MmvqCase& c, const char* host_kernels, const std::string&
   Rng r{c.seed * 0x9E3779B97F4A7C15ull + 77};
   const uint32_t rb = c.ncols / block_cols(c.type), yb = c.ncols / 32 + 3;   // (y rows are padded)
   const uint32_t chan_y = c.ids ? 1 : c.chan_dst;
-  const uint64_t xblocks = uint64_t{c.samples} * c.chan_x * c.rows * rb + 2, yblocks = uint64_t{c.samples} * chan_y * yb + 8;
-  const uint64_t nout = uint64_t{c.samples} * c.chan_dst * c.rows;
+  const uint64_t xblocks = uint64_t{c.samples} * c.chan_x * c.rows * rb + 2, yblocks = uint64_t{c.samples} * chan_y * yb * c.cols + 8;
+  const uint64_t nout = uint64_t{c.samples} * c.chan_dst * c.rows * c.cols;
   const uint32_t bs = block_bytes(c.type);
   std::vector<uint8_t> x = weights(r, c.type, xblocks, c.odd), g = weights(r, c.type, xblocks, c.odd), x2 = weights(r, c.type, xblocks, c.odd),
                        g2 = weights(r, c.type, xblocks, c.odd), y(yblocks * 36);
@@ -218,7 +234,7 @@ Outcome run_mmvq(const MmvqCase& c, const char* host_kernels, const std::string&
     f(0, uint64_t{c.bias ? pb : 0}), f(8, uint64_t{c.gate ? pg : 0}), f(16, uint64_t{c.gate_bias ? pgb : 0});
     if (c.v40) {
       f(40, c.op), f(44, c.clamp);
-      if (c.pair) f(48, px2), f(56, uint64_t{c.gate ? pg2 : 0}), f(64, pd2);
+      if (c.pair) f(48, px2), f(56, uint64_t{c.gate ? pg2 : 0}), f(64, pd2), f(72, c.rows + c.pair_more);
     } else {
       f(24, c.op);
     }
@@ -229,12 +245,12 @@ Outcome run_mmvq(const MmvqCase& c, const char* host_kernels, const std::string&
   fastdiv_values(1, sample_ratio);
   std::vector<std::vector<uint8_t>> args = {
       bytes_of(px), bytes_of(py), bytes_of(uint64_t{c.ids ? pids : 0}), fusion, bytes_of(pd), bytes_of(c.ncols), bytes_of(nchan_y), bytes_of(rb),
-      bytes_of(yb), bytes_of(c.rows), bytes_of(chan_ratio), bytes_of(c.rows * rb), bytes_of(yb), bytes_of(c.rows), bytes_of(sample_ratio),
+      bytes_of(yb), bytes_of(c.rows + c.rows_more), bytes_of(chan_ratio), bytes_of(c.rows * rb), bytes_of(yb), bytes_of(c.rows), bytes_of(sample_ratio),
       bytes_of(c.chan_x * c.rows * rb), bytes_of(chan_y * yb), bytes_of(c.chan_dst * c.rows)};
   if (c.v40) args.push_back(bytes_of(uint32_t{1}));
   LaunchConfig cfg;
-  cfg.grid = {c.rows, c.chan_dst, c.samples};
-  cfg.block = {32, 4, 1};
+  cfg.grid = {c.cols > 1 ? (c.rows + 1) / 2 : c.four ? c.rows / (entry(text, mmvq_entry(c)).max_ntid[0] == 64 ? 2 : 4) : c.rows, c.chan_dst, c.samples};
+  cfg.block = {32, (c.cols == 1 && (c.four ? entry(text, mmvq_entry(c)).max_ntid[0] == 64 : kSm75)) || c.cols == 8 ? 2u : 4u, 1};
   Outcome o;
   o.stats = exec::launch(entry(text, mmvq_entry(c)), cfg, args, mem, prof);
   const uint64_t n = nout * 4 + 64;
@@ -249,6 +265,7 @@ std::vector<MmvqCase> mmvq_cases() {
   uint64_t seed = 1;
   for (int type : {8, 12, 14})
     for (int form = 0; form < 3; ++form) {   // v0.40.21 (last flag 0, 1), v0.21.0
+      if (kSm75 && (type == 8 || form == 2)) continue;
       if (form == 2 && type != 12) continue;   // (v0.21.0's Q8_0 is 0031's test; its Q6_K form is not taken)
       MmvqCase base;
       base.type = type, base.v40 = form < 2, base.b = form == 1;
@@ -305,6 +322,7 @@ struct MmqCase {
   bool tiny = false;   // y scales near the smallest normal number (Q6_K's are f32)
   bool out_over_x = false;
   uint64_t seed = 1;
+  bool experts = false;   // (patch 0248) tiles of experts chan_x, columns by id
 };
 std::string mmq_entry(const MmqCase& c) {
   return "9mul_mat_qIL9ggml_type" + std::to_string(c.type) + "ELi" + std::to_string(c.X) + "ELb0EL9ggml_prec30ELb" + (c.fused ? "1" : "0") + "ELb" +
@@ -330,7 +348,17 @@ Outcome run_mmq(const MmqCase& c, const char* host_kernels, const char* check = 
   set_mode(host_kernels, check);
   Rng r{c.seed * 0x9E3779B97F4A7C15ull + 7};
   const std::string text = other ? *other : c.type == 12 ? kMmqQ4Ptx : kMmqQ6Ptx;
-  const uint32_t ntx = (c.cols + c.X - 1) / c.X, ycols = ntx * c.X, chan_words = c.ncb * 2 * ycols * 36;
+  std::vector<std::array<int32_t, 4>> spec;   // {expert, lo, hi, 0}: each expert's columns in tiles of at most X
+  for (uint32_t e = 0, lo = 0; c.experts && lo < c.cols; ++e)
+    for (uint32_t left = e + 1 == c.chan_x ? c.cols - lo : std::min(c.cols - lo, 1 + r.next() % (2 * c.cols / c.chan_x)); left;) {
+      const uint32_t k = std::min(left, c.X);
+      spec.push_back({static_cast<int32_t>(e), static_cast<int32_t>(lo), static_cast<int32_t>(lo + k), 0}), lo += k, left -= k;
+      if (c.seed & 1) spec.push_back({static_cast<int32_t>(e), static_cast<int32_t>(lo), static_cast<int32_t>(lo), 0});   // (an empty tile)
+    }
+  std::vector<int32_t> ids(c.cols + 128);
+  for (uint32_t i = 0; i < c.cols; ++i) ids[i] = static_cast<int32_t>(i);
+  for (uint32_t i = c.cols; c.experts && i-- > 1;) std::swap(ids[i], ids[r.next() % (i + 1)]);
+  const uint32_t ntx = c.experts ? static_cast<uint32_t>(spec.size()) : (c.cols + c.X - 1) / c.X, ycols = c.experts ? c.cols + c.X : ntx * c.X, chan_words = c.ncb * 2 * ycols * 36;
   const uint64_t xb = uint64_t{c.samples} * c.chan_x * c.rows * c.ncb, yw = uint64_t{c.samples} * c.chan_y * chan_words;
   const std::vector<uint8_t> x = weights(r, c.type, xb + 1, c.odd), g = weights(r, c.type, xb + 1, c.odd);
   std::vector<uint8_t> y(yw * 4 + 144 * 32);   // (the kernel loads a little past a narrow tile; llama.cpp pads the buffer)
@@ -343,15 +371,16 @@ Outcome run_mmq(const MmqCase& c, const char* host_kernels, const char* check = 
   const auto put = [&](const void* p, uint64_t n) { const uint64_t a = mem.alloc(n + 256); mem.write(a, p, n); return a; };
   const uint64_t px = put(x.data(), x.size()), pg = put(g.data(), g.size()), py = put(y.data(), y.size());
   const uint64_t nout = uint64_t{c.samples} * c.chan_y * c.cols * c.rows, nfix = c.fused || c.tiled ? 0 : uint64_t{c.blocks} * c.X * 128;
+  const uint64_t pids = c.experts ? put(ids.data(), ids.size() * 4) : 0, pspec = c.experts ? put(spec.data(), spec.size() * 16) : 0;
   const std::vector<uint8_t> fill((nout + nfix) * 4 + 256, 0xA5);
   const uint64_t pd = c.out_over_x ? px + 64 : put(fill.data(), nout * 4 + 64), pf = put(fill.data(), nfix * 4 + 64);
   uint32_t ncb[3], cr[3], nwt[3], sr[3], nzt[3], ftx[3];
-  fastdiv_values(c.ncb, ncb), fastdiv_values(c.chan_y / c.chan_x, cr), fastdiv_values(c.chan_y, nwt), fastdiv_values(1, sr);
+  fastdiv_values(c.ncb, ncb), fastdiv_values(c.experts ? 1 : c.chan_y / c.chan_x, cr), fastdiv_values(c.chan_y, nwt), fastdiv_values(1, sr);
   fastdiv_values(c.samples, nzt), fastdiv_values(ntx, ftx);
   const auto i32 = [](uint64_t v) { return bytes_of(static_cast<int32_t>(v)); };
   const uint64_t none = 0;
   const std::vector<std::vector<uint8_t>> args = {
-      bytes_of(px), bytes_of(c.fused ? pg : none), bytes_of(py), bytes_of(none), bytes_of(none), bytes_of(pd), bytes_of(nfix ? pf : none), bytes_of(none),
+      bytes_of(px), bytes_of(c.fused ? pg : none), bytes_of(py), bytes_of(pids), bytes_of(pspec), bytes_of(pd), bytes_of(nfix ? pf : none), bytes_of(none),
       bytes_of(c.op), bytes_of(c.clamp), bytes_of(none), bytes_of(none), bytes_of(ncb), i32(c.rows), i32(c.cols), i32(c.ncb), i32(ycols), i32(c.rows),
       bytes_of(cr), bytes_of(nwt), i32(uint64_t{c.rows} * c.ncb), i32(chan_words), i32(uint64_t{c.rows} * c.cols), bytes_of(sr), bytes_of(nzt),
       i32(uint64_t{c.chan_x} * c.rows * c.ncb), i32(uint64_t{c.chan_y} * chan_words), i32(uint64_t{c.chan_y} * c.cols * c.rows), bytes_of(ftx)};
@@ -406,6 +435,20 @@ std::vector<MmqCase> mmq_cases() {
     }
     c = base, c.fused = true, c.op = 2, c.chan_x = 1, c.chan_y = 3, c.samples = 2, c.rows = 64, c.odd = 60, c.seed = ++seed;
     v.push_back(c);
+    // (patch 0248) experts: stream-k, tiled, fused
+    for (uint32_t blocks : {1u, 7u, 40u})
+      for (uint32_t odd : {0u, 100u}) {
+        c = base, c.experts = true, c.chan_x = 3 + blocks % 5, c.cols = 24, c.ncb = 2, c.blocks = blocks, c.odd = odd, c.seed = ++seed;
+        v.push_back(c);
+      }
+    c = base, c.experts = c.tiled = true, c.chan_x = 6, c.cols = 30, c.rows = 128, c.seed = ++seed;
+    v.push_back(c);
+    c.X = 32, c.cols = 70, c.seed = ++seed;
+    v.push_back(c);
+    for (uint32_t op : {1u, 2u}) {
+      c = base, c.experts = c.fused = true, c.op = op, c.chan_x = 9, c.cols = 40, c.rows = 128, c.odd = op * 30, c.seed = ++seed;
+      v.push_back(c);
+    }
   }
   return v;
 }
@@ -697,6 +740,198 @@ VTEST(mmvq_same_bytes) {
   VCHECK_EQ(taken, turbo_mode() ? n : 0);
 }
 
+VTEST(mmvq_columns_same_bytes) {
+  // VGPU_O40_MMVQN_PTX=<file.ptx>: another architecture's entries
+  std::string text = kMmvqNPtx;
+  if (const char* f = std::getenv("VGPU_O40_MMVQN_PTX"); f && *f) {
+    std::ifstream in(f);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    text = ss.str();
+  }
+  int n = 0;
+  uint64_t seed = 9000;
+  for (int type : {8, 12, 14})
+    for (uint32_t cols : {2u, 4u, 8u}) {
+      if (type == 8 && (kSm75 || cols == 8)) continue;   // (Q8_0 over 8 columns has no host code)
+      MmvqCase c;
+      c.type = type, c.cols = cols;
+      const uint32_t unit = block_cols(type);
+      for (uint32_t blocks : {1u, 2u, 7u, 8u, 9u, 16u, 33u})
+        for (uint32_t odd : {0u, 40u}) {
+          c.ncols = blocks * unit, c.rows = 2 + blocks % 4 * 30, c.odd = odd, c.seed = ++seed;
+          const Outcome a = run_mmvq(c, "0", text), b = run_mmvq(c, nullptr, text);
+          require_same(a, b, describe(c));
+          if (turbo_mode() && b.stats.instructions != 0) throw vtest::Failure("not taken: " + describe(c));
+          ++n;
+        }
+      // an odd number of rows and results over the weights stay in the interpreter
+      c.ncols = 2 * unit, c.odd = 0, c.rows = 31, c.seed = ++seed;
+      require_same(run_mmvq(c, "0", text), run_mmvq(c, nullptr, text), describe(c));
+      VCHECK(run_mmvq(c, nullptr, text).stats.instructions > 0);
+      c.rows = 32, c.out_over_x = true;
+      VCHECK(run_mmvq(c, nullptr, text).stats.instructions > 0);
+    }
+  std::printf("mmvq columns: %d cases\n", n);
+}
+
+VTEST(mmvq_four_rows_same_bytes) {
+  std::string text = kMmvqNPtx;
+  if (const char* f = std::getenv("VGPU_O40_MMVQN_PTX"); f && *f) {
+    std::ifstream in(f);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    text = ss.str();
+  }
+  int n = 0;
+  uint64_t seed = 9900;
+  const auto same = [&](const MmvqCase& c) {
+    const Outcome a = run_mmvq(c, "0", text), b = run_mmvq(c, nullptr, text);
+    require_same(a, b, describe(c));
+    if (turbo_mode() && b.stats.instructions != 0) throw vtest::Failure("not taken: " + describe(c));
+    ++n;
+  };
+  for (int type : {8, 12, 14}) {
+    if (kSm75 && type == 8) continue;
+    MmvqCase base;
+    base.type = type, base.four = true;
+    const uint32_t unit = block_cols(type);
+    for (uint32_t blocks : {1u, 2u, 7u, 8u, 9u, 16u, 33u})
+      for (uint32_t odd : {0u, 40u}) {
+        MmvqCase c = base;
+        c.ncols = blocks * unit, c.rows = 4 + blocks % 4 * 32, c.odd = odd, c.seed = ++seed;
+        same(c);
+        c.fused = true, c.bias = blocks & 1, c.gate = true, c.gate_bias = blocks & 2, c.op = blocks % 4, c.seed = ++seed;
+        same(c);
+      }
+    // experts by id, channels and samples, the pair
+    MmvqCase c = base;
+    c.ncols = 3 * unit, c.rows = 40, c.chan_x = 5, c.chan_dst = 3, c.ids = true, c.seed = ++seed;
+    same(c);
+    c.fused = c.bias = true, c.odd = 60, c.seed = ++seed;
+    same(c);
+    c.rows_more = 2 * c.rows, c.seed = ++seed;   // (as Ollama passes it: the rows of all experts)
+    same(c);
+    c = base, c.ncols = 3 * unit, c.rows = 40, c.chan_x = 2, c.chan_dst = 6, c.samples = 2, c.seed = ++seed;
+    same(c);
+    c = base, c.fused = c.pair = c.gate = true, c.op = 2, c.chan_dst = 2, c.rows = 48, c.seed = ++seed;
+    same(c);
+    // results over the weights stay in the interpreter
+    c = base, c.ncols = 2 * unit, c.rows = 32, c.out_over_x = true, c.seed = ++seed;
+    VCHECK(run_mmvq(c, nullptr, text).stats.instructions > 0);
+    c = base, c.rows = 32, c.rows_more = 0u - 3u, c.seed = ++seed;   // (fewer rows than the blocks hold)
+    require_same(run_mmvq(c, "0", text), run_mmvq(c, nullptr, text), describe(c));
+    VCHECK(run_mmvq(c, nullptr, text).stats.instructions > 0);
+    // and so does a pair whose second product has fewer rows
+    c = base, c.fused = c.pair = true, c.chan_dst = 2, c.rows = 48, c.pair_more = 0u - 5u, c.seed = ++seed;
+    require_same(run_mmvq(c, "0", text), run_mmvq(c, nullptr, text), describe(c));
+    VCHECK(run_mmvq(c, nullptr, text).stats.instructions > 0);
+  }
+  std::printf("mmvq four rows: %d cases\n", n);
+}
+
+// ---- mul_mat_vec_q_moe (patch 0248) ----
+
+struct MoeCase {
+  int type = 12;
+  bool fused = false, bias = false, gate = false, gate_bias = false, pair = false, out_over_ids = false;
+  uint32_t ncols = 512, rows = 6, experts = 5, used = 3, cols = 4, op = 0, odd = 0;
+  uint64_t seed = 1;
+};
+Outcome run_moe(const MoeCase& c, const char* host_kernels, const std::string& text) {
+  set_mode(host_kernels, "0");
+  Rng r{c.seed * 0x9E3779B97F4A7C15ull + 5};
+  const uint32_t rb = c.ncols / 256, yb = c.ncols / 32 + 3, ids_stride = c.cols + 1;
+  const uint64_t xblocks = uint64_t{c.experts} * c.rows * rb + 2, yblocks = uint64_t{c.used} * c.cols * yb + 8;
+  const auto mat = [&] { return weights(r, c.type, xblocks, c.odd); };
+  const std::vector<uint8_t> x = mat(), g = mat(), x2 = mat(), g2 = mat();
+  std::vector<uint8_t> y(yblocks * 36);
+  for (auto& v : y) v = static_cast<uint8_t>(r.next() % 17 ? r.next() : 0x80);
+  for (uint64_t i = 0; i < yblocks; ++i) {
+    const uint16_t h = half_value(r, c.odd);
+    std::memcpy(&y[i * 36], &h, 2);
+  }
+  // results: [column of y][expert used][row], as ggml lays them out
+  const uint32_t s_col_dst = c.rows + 2, s_chan_dst = s_col_dst * c.used, nout = s_chan_dst * c.cols;
+  std::vector<uint32_t> bias(uint64_t{c.experts} * s_chan_dst + 64), gbias(bias.size()), ids(uint64_t{c.used} * ids_stride + 8);
+  for (auto& v : bias) v = float_value(r, c.odd);
+  for (auto& v : gbias) v = float_value(r, c.odd);
+  for (auto& v : ids) v = r.next() % c.experts;
+  MemoryManager mem{1ull << 28};
+  DeviceProfile prof = load_gpu("nvidia/a10g");
+  const auto put = [&](const void* p, uint64_t n) { const uint64_t a = mem.alloc(n + 64); mem.write(a, p, n); return a; };
+  const std::vector<uint8_t> fill(nout * 4 + 64, 0xA5);
+  const uint64_t px = put(x.data(), x.size()), pg = put(g.data(), g.size()), px2 = put(x2.data(), x2.size()), pg2 = put(g2.data(), g2.size());
+  const uint64_t py = put(y.data(), y.size()), pb = put(bias.data(), bias.size() * 4), pgb = put(gbias.data(), gbias.size() * 4), pids = put(ids.data(), ids.size() * 4);
+  const uint64_t pd = c.out_over_ids ? pids : put(fill.data(), fill.size()), pd2 = put(fill.data(), fill.size());
+  std::vector<uint8_t> fusion(80, 0);
+  const auto f = [&](size_t at, auto v) { std::memcpy(fusion.data() + at, &v, sizeof v); };
+  if (c.fused) {
+    f(0, uint64_t{c.bias ? pb : 0}), f(8, uint64_t{c.gate ? pg : 0}), f(16, uint64_t{c.gate_bias ? pgb : 0}), f(40, c.op), f(44, 7.0f);
+    if (c.pair) f(48, px2), f(56, uint64_t{c.gate ? pg2 : 0}), f(64, pd2), f(72, c.rows + 1);
+  }
+  uint32_t ny[3];
+  fastdiv_values(c.cols, ny);
+  const std::vector<std::vector<uint8_t>> args = {
+      bytes_of(px), bytes_of(py), bytes_of(pids), fusion, bytes_of(pd), bytes_of(c.ncols), bytes_of(ny), bytes_of(c.rows), bytes_of(rb), bytes_of(yb), bytes_of(s_col_dst),
+      bytes_of(c.rows * rb), bytes_of(yb * c.used), bytes_of(s_chan_dst), bytes_of(c.used), bytes_of(ids_stride)};
+  LaunchConfig cfg;
+  cfg.grid = {(c.rows + 1) / 2, c.cols, 1};
+  cfg.block = {32, c.used, 1};
+  Outcome o;
+  o.stats = exec::launch(entry(text, "mul_mat_vec_q_moeIL9ggml_type" + std::to_string(c.type) + "ELi2ELb" + (c.fused ? "1" : "0") + "E"), cfg, args, mem, prof);
+  const uint64_t n = uint64_t{nout} * 4;
+  o.out.resize(2 * n);
+  mem.read(pd, o.out.data(), n);
+  mem.read(pd2, o.out.data() + n, n);
+  return o;
+}
+VTEST(mmvq_experts_same_bytes) {
+  std::string text = kMmvqNPtx;
+  if (const char* f = std::getenv("VGPU_O40_MMVQN_PTX"); f && *f) {
+    std::ifstream in(f);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    text = ss.str();
+  }
+  int n = 0;
+  uint64_t seed = 12000;
+  const auto both = [&](const MoeCase& c, bool taken) {
+    char w[200];
+    std::snprintf(w, sizeof w, "moe<%d,%d> ncols=%u rows=%u experts=%u used=%u cols=%u bias=%d gate=%d gbias=%d pair=%d op=%u odd=%u seed=%llu", c.type, c.fused, c.ncols, c.rows,
+                  c.experts, c.used, c.cols, c.bias, c.gate, c.gate_bias, c.pair, c.op, c.odd, static_cast<unsigned long long>(c.seed));
+    const Outcome a = run_moe(c, "0", text), b = run_moe(c, nullptr, text);
+    require_same(a, b, w);
+    if (turbo_mode() && (b.stats.instructions == 0) != taken) throw vtest::Failure(std::string(taken ? "not taken: " : "taken: ") + w);
+    ++n;
+  };
+  for (int type : {12, 14}) {
+    MoeCase base;
+    base.type = type;
+    for (uint32_t blocks : {1u, 2u, 3u, 8u, 17u})
+      for (uint32_t odd : {0u, 50u}) {
+        MoeCase c = base;
+        c.ncols = blocks * 256, c.used = 1 + blocks % 8, c.cols = 1 + blocks % 5, c.rows = 2 + blocks % 3 * 32, c.odd = odd, c.seed = ++seed;
+        both(c, true);
+        c.fused = true, c.bias = blocks & 1, c.gate = blocks != 2, c.gate_bias = blocks & 2, c.op = blocks % 4, c.seed = ++seed;
+        both(c, true);
+      }
+    for (uint32_t op : {0u, 1u, 2u, 3u, 6u}) {
+      MoeCase c = base;
+      c.fused = c.gate = true, c.pair = op & 1, c.op = op, c.used = 8, c.experts = 11, c.seed = ++seed;
+      both(c, true);
+    }
+    MoeCase c = base;
+    c.fused = c.pair = true, c.seed = ++seed;
+    both(c, true);
+    c = base, c.out_over_ids = true, c.cols = c.used = 1, c.rows = 2, c.seed = ++seed;   // the results over the id (one warp: read before it is stored)
+    both(c, false);
+    c = base, c.rows = 7, c.seed = ++seed;   // an odd number of rows
+    both(c, false);
+  }
+  std::printf("mmvq experts: %d cases\n", n);
+}
+
 VTEST(mmvq_without_contraction) {
   // VGPU_PTX_CONTRACT=0: mul, mul, sub as written. (Read when the module is parsed: its own text, so its own module.)
   struct Env {
@@ -710,6 +945,12 @@ VTEST(mmvq_without_contraction) {
     const Outcome a = run_mmvq(c, "0", text), b = run_mmvq(c, nullptr, text);
     require_same(a, b, "no contraction " + describe(c));
     VCHECK_EQ(b.stats.instructions == 0, turbo_mode());
+  }
+  for (int type : {12, 14}) {
+    MmvqCase c;
+    c.type = type, c.cols = 4, c.ncols = 2048, c.rows = 60, c.seed = 6;
+    const std::string n = std::string(kMmvqNPtx) + "// no contraction\n";
+    require_same(run_mmvq(c, "0", n), run_mmvq(c, nullptr, n), "no contraction " + describe(c));
   }
 }
 
@@ -733,6 +974,7 @@ VTEST(mmvq_rules) {
   const std::string other = renumbered(kMmvqPtx);
   for (int type : {8, 12, 14})
     for (bool fused : {false, true}) {
+      if (kSm75 && type == 8) continue;
       MmvqCase c;
       c.type = type, c.fused = fused, c.bias = fused, c.rows = 37, c.seed = 40 + static_cast<uint64_t>(type);
       const std::string name = mmvq_entry(c);
@@ -773,6 +1015,7 @@ VTEST(mmvq_first_launch_checked_and_check_mode) {
   VCHECK(first.stats.instructions > 0);
   VCHECK_EQ(second.stats.instructions == 0, turbo_mode());
   for (int type : {8, 12, 14}) {
+    if (kSm75 && type == 8) continue;
     c.type = type, c.ncols = 1024;
     require_same(run_mmvq(c, "0"), run_mmvq(c, "check"), "check " + describe(c));
   }
@@ -827,6 +1070,7 @@ VTEST(another_build_is_named_at_exit) {
   }
 }
 
+#ifndef VGPU_O40_MMVQ_SM75
 VTEST(mmq_same_bytes) {
   int n = 0;
   for (const MmqCase& c : mmq_cases()) mmq_both(c, n);
@@ -964,6 +1208,8 @@ VTEST(misc_rules) {
   }
 }
 
+#endif
+
 // Not at the scalar level: that is the interpreter's.
 bool flash_taken() {
   const char* v = std::getenv("VGPU_TURBO_OLL40_ISA");
@@ -978,7 +1224,7 @@ void flash_both(const FlashCase& c, int& n, const std::string* text = nullptr) {
 }
 VTEST(flash_same_bytes) {
   int n = 0;
-  for (int n1 : {2, 16})
+  for (int n1 : VGPU_O40_FLASH_N1)
     for (const FlashCase& c : flash_cases(128, n1)) flash_both(c, n);
   std::printf("flash: %d cases\n", n);
 }
@@ -990,10 +1236,11 @@ VTEST(flash_other_shapes) {
   std::stringstream ss;
   ss << in.rdbuf();
   const std::string text = ss.str();
+  const bool sm75 = text.find(".target sm_75") != std::string::npos;   // (<.., 16> is an assert there)
   int n = 0;
   std::string bad;
   for (int D : {64, 128, 256})
-    for (int n1 : {2, 4, 8, 16})
+    for (int n1 : sm75 ? std::vector<int>{2, 4, 8} : std::vector<int>{2, 4, 8, 16})
       for (const FlashCase& c : flash_cases(D, n1)) try {
           flash_both(c, n, &text);
         } catch (const std::exception& e) {
@@ -1005,7 +1252,7 @@ VTEST(flash_other_shapes) {
 
 VTEST(flash_rules) {
   const std::string text = kFlashPtx, other = shifted(text);
-  for (int n1 : {2, 16}) {
+  for (int n1 : VGPU_O40_FLASH_N1) {
     FlashCase c;
     c.n1 = n1, c.ne01 = 5, c.kv = 256, c.seed = 70 + static_cast<uint64_t>(n1);
     const Outcome a = run_flash(c, "0"), b = run_flash(c, nullptr, "0", &other);
@@ -1032,6 +1279,50 @@ VTEST(flash_rules) {
     unsetenv("VGPU_THREADS");
     require_same(a, run_flash(c, "check"), "check " + describe(c));
   }
+}
+
+// Patch 0248's kernels leave a process with a card to the interpreter, and patch 0228's do not (vgpu/exec/oll40_card.hpp: the card's rules count the
+// simulator's seconds).
+VTEST(only_the_first_kernels_with_a_card) {
+  VCHECK(exec::card_possible(false, false, false, false));   // the start was not asked for yet
+  VCHECK(exec::card_possible(true, false, false, false));    // it runs
+  VCHECK(exec::card_possible(true, true, true, false));
+  VCHECK(!exec::card_possible(true, true, false, false));    // it ended without a driver, and nobody has asked yet
+  VCHECK(!exec::card_possible(true, false, false, true));
+  VCHECK(exec::oll40_added_stay_out(nullptr, true) && exec::oll40_added_stay_out("", true) && !exec::oll40_added_stay_out(nullptr, false));
+  VCHECK(exec::oll40_added_stay_out("0", false) && !exec::oll40_added_stay_out("1", true));
+  const auto taken = [](const auto& run_it, bool has_code = turbo_mode()) {   // (has_code: the attention has none at the scalar level)
+    const bool none = run_it().stats.instructions == 0;
+    const exec::HostCardScope card(true);
+    const bool with = run_it().stats.instructions == 0;
+    setenv("VGPU_TURBO_OLL40_CARD", "1", 1);
+    const bool asked = run_it().stats.instructions == 0;
+    unsetenv("VGPU_TURBO_OLL40_CARD");
+    VCHECK_EQ(none, has_code);
+    VCHECK_EQ(asked, has_code);
+    return with;
+  };
+  MmvqCase one;
+  one.type = 12, one.ncols = 1024, one.rows = 32;
+  VCHECK_EQ(taken([&] { return run_mmvq(one, nullptr); }), turbo_mode() && !kSm75);   // (sm_75's body is patch 0248's)
+  MmvqCase cols = one, four = one;
+  cols.cols = 2, four.four = true;
+  VCHECK(!taken([&] { return run_mmvq(cols, nullptr, kMmvqNPtx); }));
+  VCHECK(!taken([&] { return run_mmvq(four, nullptr, kMmvqNPtx); }));
+  const MoeCase moe;
+  VCHECK(!taken([&] { return run_moe(moe, nullptr, kMmvqNPtx); }));
+#ifdef VGPU_O40_MMVQ_SM75
+  VCHECK(!taken([&] { return run_flash(flash_cases(128, 2).front(), nullptr); }, flash_taken()));
+#else
+  VCHECK_EQ(taken([&] { return run_flash(flash_cases(128, 2).front(), nullptr); }, flash_taken()), flash_taken());
+  MmqCase plain, experts;
+  plain.tiled = experts.tiled = true, plain.rows = experts.rows = 128;
+  experts.experts = true, experts.chan_x = 6, experts.cols = 30;
+  VCHECK_EQ(taken([&] { return run_mmq(plain, nullptr); }), turbo_mode());
+  VCHECK(!taken([&] { return run_mmq(experts, nullptr); }));
+  for (const MiscCase& c : misc_cases())
+    if (!c.in_place && !c.overlap) VCHECK_EQ(taken([&] { return run_misc(c, nullptr); }), turbo_mode());
+#endif
 }
 
 // Last: a mismatch turns the path off for the kernel's build, for the rest of the process.

@@ -29,8 +29,18 @@ inline bool on() {
 }
 
 // What the launch call itself says for a site: the legacy, the default and the per-thread stream (0, 1, 2), an argument array, no more shared memory than
-// every function may ask for.
-inline bool plain_call(uintptr_t stream, bool extra, size_t shared) { return stream <= 2 && !extra && shared <= r36lp::kMaxShared; }
+// every function may ask for. With `any_stream` a stream the program made too: this engine runs every stream in the order of the calls, and r37dp_launch waits for
+// the stream's own host functions and asks whether it is capturing, as cuLaunchKernel_impl does.
+inline bool plain_call(uintptr_t stream, bool extra, size_t shared, bool any_stream = false) { return (stream <= 2 || any_stream) && !extra && shared <= r36lp::kMaxShared; }
+// Round 39 part f (patch 0246, docs/frameworks-r39.md), VGPU_HOST_GPU_DRVSTREAM=1 (off when not set): XLA, TensorFlow and CuPy launch on streams of their own.
+inline bool any_stream_with(r36lp::Get get) {
+  const char* v = r28_env_with("VGPU_HOST_GPU_DRVSTREAM", get);
+  return v && v[0] == '1' && !v[1];
+}
+inline bool any_stream() {
+  static const bool v = any_stream_with(&r36lp::process_env);
+  return v;
+}
 
 // An attribute of cuLaunchKernelEx that changes nothing here (cuLaunchKernelEx_impl): all but a cluster shape (4) and a cooperative launch (2, when its value says so).
 // Triton gives CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION.

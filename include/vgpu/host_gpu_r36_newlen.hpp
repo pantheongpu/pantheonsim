@@ -154,6 +154,7 @@ class Keep {
         note(d, std::string(end + 1, line + len - 1));
       }
       std::fclose(f);
+      for (const auto& [d, v] : by_) before_[d] = v.size();
     }
   }
   bool on() const { return !path_.empty(); }
@@ -162,6 +163,14 @@ class Keep {
     std::lock_guard<std::mutex> g(mu_);
     const auto it = by_.find(d);
     return it == by_.end() ? std::vector<std::string>() : it->second;
+  }
+  // Only those an earlier run recorded (round 38 part Z, patch 0235): what this process itself has met so far says nothing about what comes next.
+  std::vector<std::string> names_before(uint64_t d) {
+    std::lock_guard<std::mutex> g(mu_);
+    const auto it = before_.find(d);
+    if (it == before_.end()) return {};
+    const auto& v = by_[d];
+    return {v.begin(), v.begin() + static_cast<std::ptrdiff_t>(it->second)};
   }
   void used(uint64_t d, const std::string& name) {
     if (path_.empty() || !d || name.find('\n') != std::string::npos || name.size() > 4000) return;
@@ -186,11 +195,13 @@ class Keep {
   std::string path_;
   std::mutex mu_;
   std::unordered_map<uint64_t, std::vector<std::string>> by_;
+  std::unordered_map<uint64_t, size_t> before_;   // (how many of them were in the file)
   size_t n_ = 0;
 };
 // The process's (host_gpu_r36_newlen_rt.inc, in the library): <route dir>/parse-<program key>.r36, or nothing (VGPU_HOST_GPU_ROUTE_DIR=off, or a program
 // that is not in turbo mode).
 Keep& keep();
+Keep& card_keep();   // (round 38 part Z, patch 0235: <route dir>/card-<program key>.r36, the kernels that were launched on the card; the same format)
 void ahead_summary();
 struct AheadStats {
   std::atomic<uint64_t> siblings{0}, kept{0}, prepared{0}, prepared_taken{0}, prepared_waited{0}, prepared_late{0}, prepared_failed{0};

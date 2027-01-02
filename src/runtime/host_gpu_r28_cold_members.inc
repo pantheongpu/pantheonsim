@@ -24,6 +24,7 @@
     CUdeviceptr tab = 0;
     std::vector<uint64_t> tab_vals;   // (while the sub is not the module's active one)
     bool guess = false;               // (round 36 part R6, patch 0181: compiled ahead, not launched yet)
+    bool kept = false;                // (round 38 part Z, patch 0235: ... because the program's record names it)
     size_t bytes = 0;                 // of the kernel's definition (the whole text for a whole module): CompileRate's measure
   };
   struct R28ColdMod {
@@ -34,7 +35,9 @@
     size_t relocated = 0, sites = 0;
     std::map<std::string, R28ColdSub> subs;   // by kernel; "": the whole module
     R28ColdSub* active = nullptr;
+    bool r38_kept = false;            // (round 38 part Z, patch 0235: the record's kernels were asked for)
     std::map<std::string, CUfunction> whole_fns;
+    std::weak_ptr<const std::string> r39_own;   // (round 39 part a, patch 0257: the module's own text, while the trial's is being made from it)
   };
   std::map<const void*, R28ColdMod> r28cold_mods;
   std::unique_ptr<r28cold::Compiler> r28cold_q;
@@ -64,10 +67,11 @@
     if (mc.load_failed || !mc.refuse.empty() || !mc.is_ptx || !mc.use_own || mc.patched) return nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     std::string text;
+    r38fr::Cut cut;   // (round 38 part Z, patch 0235: the text's cut, when a worker made both)
     if (ptxcard_on && mc.pc.ok) {   // (round 17: the variables at the simulator's addresses, the stores recorded; function_for's rewrite)
-      const bool record = r38sb_record();   // (round 38 part S, patch 0229)
+      const bool record = r39tm_record(mc.own);   // (round 38 part S, patch 0229)
       cm.plain = r38sb_plain;
-      PtxCardText ct = r38sb_rewrite(mc.own, record, cm.plain);   // (round 38 part S, patch 0237)
+      PtxCardText ct = r38sb_rewrite(mc.own, record, cm.plain, &cut);   // (round 38 part S, patch 0237; the cut: patch 0235)
       if (ct.ok) {
         cm.rewritten = true;
         cm.table = ct.table;
@@ -90,8 +94,10 @@
     }
     // (one card module per kernel only when no two kernels can talk through a variable the driver would copy: r28cold::split_safe)
     std::string unsafe;
-    r28cold::ModuleFacts facts;   // (one pass over the text for the functions and for what its variables allow)
-    cm.split = r28cold_split && r28cold::list_functions(text, &cm.fns, &facts) && r28cold::split_safe_facts(facts, cm.rewritten, &unsafe) && r28cold::entries(cm.fns) != 0;
+    const bool cut_ahead = cut.made && cm.rewritten && !lowered;   // (round 38 part Z, patch 0235)
+    if (cut_ahead) cm.fns = std::move(cut.fns), ++r38fr_st.cuts;
+    r28cold::ModuleFacts facts = cut.facts;   // (one pass over the text for the functions and for what its variables allow)
+    cm.split = r28cold_split && (cut_ahead ? cut.ok : r28cold::list_functions(text, &cm.fns, &facts)) && r28cold::split_safe_facts(facts, cm.rewritten, &unsafe) && r28cold::entries(cm.fns) != 0;
     if (r28cold_split && !unsafe.empty()) {
       ++r28cold_st.unsafe_modules;
       if (logging()) std::fprintf(stderr, "host_gpu: the card's %s is compiled whole: %s\n", mc.what.c_str(), unsafe.c_str());
@@ -115,7 +121,8 @@
             t_internal = true;
             r26_thread_enter();   // (round 26: the driver's namespace's C library on this thread)
             api.cuCtxSetCurrent(ctx);
-          });
+          },
+          r28cold::env_on(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_CARDKEEP_QUIET"), false));   // (round 39 part d, patch 0244)
     }
     return &cm;
   }
@@ -169,6 +176,9 @@
     }
     sub.mod = mod;
     sub.state = 1;
+    if (uint64_t digest = 0; !whole && r38fr::cardkeep_on() && fn.card && fn.card->fatbin && r28load::fatbin_digest(fn.card->fatbin, &digest))   // (round 38 part Z, patch 0235)
+      r36nl::card_keep().used(digest, fn.name);
+    if (r39ta_on && !whole) r39ta_note(fn.name, mc.own, cm);   // (round 39 part a, patch 0257)
     ++r28cold_st.ready;
     const double now_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - r28cold_t0).count();
     if (r28cold_st.first_ready_s < 0) r28cold_st.first_ready_s = now_s;
@@ -202,6 +212,17 @@
   // (round 36 part R6, patch 0181, docs/newlen-r36.md, VGPU_HOST_GPU_CARDNEXT) A kernel of `cm` was launched for the first time: the kernels that differ from
   // it in one integer template argument are compiled by the driver behind every compile that is waited for. A guess the driver refuses costs its own launch
   // what a refusal costs without the switch (r28cold_finish, at that launch).
+  std::shared_ptr<r28cold::Job> r36nl_compile_later(const R28ColdMod& cm, const std::string& o, int rank) {
+    const R28ColdMod* const m = &cm;   // (its text and functions do not change once the module is split, and the map's nodes stay)
+    return r28cold_q->submit_later([m, o] { return r28cold::one_kernel(m->text, m->fns, o); }, rank, [this, o](void* mod) {
+      CUdeviceptr tab = 0;
+      size_t bytes = 0;
+      CUfunction f = nullptr;
+      int regs = 0;
+      api.cuModuleGetGlobal(&tab, &bytes, static_cast<CUmodule>(mod), kPtxCardTable);
+      if (!api.cuModuleGetFunction(&f, static_cast<CUmodule>(mod), o.c_str()) && api.cuFuncGetAttribute) api.cuFuncGetAttribute(&regs, kFuncAttrNumRegs, f);
+    });
+  }
   size_t r36nl_card_left = size_t{8} << 20;   // (bytes of kernel text, as VGPU_HOST_GPU_PARSENEXT_MIB's default)
   void r36nl_card_siblings(const std::string& name, R28ColdMod& cm) {
     static const bool on = r36nl::switch_on(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_CARDNEXT"));
@@ -219,16 +240,30 @@
       R28ColdSub& s = cm.subs[o];
       s.guess = true;
       s.bytes = bytes;
-      const R28ColdMod* const m = &cm;   // (its text and functions do not change once the module is split, and the map's nodes stay)
-      s.job = r28cold_q->submit_later([m, o] { return r28cold::one_kernel(m->text, m->fns, o); }, rank, [this, o](void* mod) {
-        CUdeviceptr tab = 0;
-        size_t bytes = 0;
-        CUfunction f = nullptr;
-        int regs = 0;
-        api.cuModuleGetGlobal(&tab, &bytes, static_cast<CUmodule>(mod), kPtxCardTable);
-        if (!api.cuModuleGetFunction(&f, static_cast<CUmodule>(mod), o.c_str()) && api.cuFuncGetAttribute) api.cuFuncGetAttribute(&regs, kFuncAttrNumRegs, f);
-      });
+      s.job = r36nl_compile_later(cm, o, rank);
       ++r36nl_st.card_asked;
+    }
+  }
+
+  // (round 38 part Z, patch 0235, docs/firstreq-r38.md, VGPU_HOST_GPU_CARDKEEP) The module's first kernel was just asked for: the ones the program used the last time
+  // on the card (its own record: a kernel only the simulator ran would cost the driver a compile nobody waits for) are compiled behind it, in the record's order, and behind any other a launch asks for meanwhile.
+  struct R38frStats {
+    uint64_t cuts = 0, asked = 0, used = 0;
+  } r38fr_st;
+  const bool r38fr_settled = r28cold::env_on(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_CARDKEEP_SETTLED"), false);   // (round 39 part d, patch 0255)
+  size_t r38fr_left = size_t{16} << 20;   // (bytes of kernel text a process compiles for its record)
+  void r38fr_kept(const ptx::EntryFn& fn, R28ColdMod& cm) {
+    if (cm.r38_kept) return;
+    cm.r38_kept = true;
+    if (!r38fr::kept_ahead(r38fr_settled, r38sb_first_run())) return;   // (round 39 part d, patch 0255)
+    uint64_t digest = 0;
+    if (!r38fr::cardkeep_on() || !cm.split || !fn.card || !fn.card->fatbin || !r28load::fatbin_digest(fn.card->fatbin, &digest)) return;
+    for (const auto& [name, bytes] : r38fr::kept_kernels(r36nl::card_keep().names_before(digest), cm.fns, [&](const std::string& o) { return cm.subs.count(o) != 0; }, &r38fr_left)) {
+      R28ColdSub& s = cm.subs[name];
+      s.guess = s.kept = true;
+      s.bytes = bytes;
+      s.job = r36nl_compile_later(cm, name, -1);
+      ++r38fr_st.asked;
     }
   }
 
@@ -258,13 +293,14 @@
         sub->job = r28cold_q->submit(std::move(text), r28cold_rate.estimate(sub->bytes));
         ++r28cold_st.compiles;
         ++jit_stats.loads;
+        if (!whole) r38fr_kept(fn, *cm);   // (round 38 part Z, patch 0235: VGPU_HOST_GPU_CARDKEEP)
         if (!whole) r36nl_card_siblings(fn.name, *cm);   // (round 36 part R6, patch 0181: VGPU_HOST_GPU_CARDNEXT)
       } else if (sub->state == 0 && sub->guess) {
         sub->guess = false;
         r28cold_q->ask(sub->job, r28cold_rate.estimate(sub->bytes));
         ++r28cold_st.compiles;
         ++jit_stats.loads;
-        ++r36nl_st.card_used;
+        ++(sub->kept ? r38fr_st.used : r36nl_st.card_used);   // (kept: round 38 part Z, patch 0235)
         r36nl_card_siblings(fn.name, *cm);
       }
       if (sub->state == 0) {
@@ -343,6 +379,8 @@
   }
   void r28cold_summary() const {
     const auto ull = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    if (r38fr_st.cuts || r38fr_st.asked)   // (round 38 part Z, patch 0235)
+      std::fprintf(stderr, "host_gpu_cardkeep: on=1 cuts=%llu asked=%llu used=%llu\n", ull(r38fr_st.cuts), ull(r38fr_st.asked), ull(r38fr_st.used));
     std::fprintf(stderr,
                  "host_gpu_cold: on=%d split=%d wait=%s hold=%d threads=%u modules=%llu split_modules=%llu whole_for_variables=%llu compiles=%llu ready=%llu failed=%llu whole_fallback=%llu kept_launches=%llu "
                  "held_launches=%llu waited_launches=%llu compile_s=%.6f wait_s=%.6f text_s=%.6f first_ready_s=%.3f last_ready_s=%.3f\n",

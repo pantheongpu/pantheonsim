@@ -1749,6 +1749,24 @@ if [[ -n "${hh+x}" ]]; then
     [[ "$(hline ${ft}_4)" == before=$fv\ *held=$fe* ]] || { echo "FAIL: step 198, $ft: the run after a run planned on the CPU: $(hline ${ft}_4)"; fails=1; }
   done
 fi
+# 236. (round 38 part U, patch 0236, docs/trial-r38.md) VGPU_HOST_GPU_HISTROUTE: step 198's fs with the switch on. Run 3, planned on the CPU, leaves a candidate as there; run 4 is planned on
+#      the card and gives the hold up: it is not held, it runs on the card, and it prints what run 2, the router's trial of the card without a history, prints
+#      (the stand-in card computes nothing). Run 4 reads the route record run 1 left, at the same path, so that its plan is run 2's and not a matter of a few
+#      milliseconds.
+if [[ -n "${hh+x}" ]]; then
+  hr=("${hh[@]}" "${pol[@]}" STUB_INIT_MS=0 VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_ROUTE_DIR="$work/rt236" VGPU_MEMO=0 VGPU_HOST_GPU_START_COST=0.25 VGPU_HOST_GPU_HISTROUTE=1)
+  for n in 1 2 3 4; do
+    fh=(); (( n < 3 )) || fh=(VGPU_HOST_GPU_HISTORY="$work/hist236")
+    (( n != 4 )) || { rm -rf "$work/rt236"; cp -r "$work/rt236.1" "$work/rt236"; }
+    PROG=fit run hr_$n tiny "${hr[@]}" "${fh[@]}" || { echo "FAIL: step 236, run $n failed"; tail -5 "$work/hr_$n.err"; fails=1; }
+    (( n != 1 )) || cp -r "$work/rt236" "$work/rt236.1"
+  done
+  [[ ! -s "$work/hr_3.log" && "$(hline hr_3)" == before=none\ after=candidate\ held=0* ]] || { echo "FAIL: step 236: a run planned on the CPU left: $(hline hr_3); $(calls hr_3)"; fails=1; }
+  grep -q '^host_gpu_route2: on=3 plan=[a-z]* policy=card ' "$work/hr_4.err" || { echo "FAIL: step 236: the fourth run was not planned on the card: $(grep -m1 '^host_gpu_route2:' "$work/hr_4.err")"; fails=1; }
+  [[ -s "$work/hr_4.log" && "$(hline hr_4)" == before=candidate\ *held=0*kept_launches=0* ]] || { echo "FAIL: step 236: the router's run on the card after a run planned on the CPU: $(hline hr_4); $(calls hr_4)"; fails=1; }
+  grep -q '^host_gpu_histroute: on=1 before=candidate gave_up=1 held=0$' "$work/hr_4.err" || { echo "FAIL: step 236: $(grep -m1 '^host_gpu_histroute:' "$work/hr_4.err")"; fails=1; }
+  diff -q "$work/hr_2.out" "$work/hr_4.out" > /dev/null || { echo "FAIL: step 236: the run on the card printed $(cat "$work/hr_4.out"), run 2 $(cat "$work/hr_2.out")"; fails=1; }
+fi
 # 184. (round 36 part U7, patch 0184, docs/launchpath-r36.md) VGPU_HOST_GPU_LAUNCHPATH=1 under the new defaults, with pass-through from the 4th launch: the same lines, the same 16
 #      launches on the card, some of them by a launch site, and in `streakread` the 128-byte copies answered by the card. Without the switch there is no summary line.
 lp=("${dflt_pt[@]}" VGPU_HOST_GPU_DEFAULTS=1 VGPU_HOST_GPU_PASSTHRU_N=4 VGPU_HOST_GPU_LAUNCHPATH=0)   # (the new defaults: a site needs VGPU_HOST_GPU_LAUNCHCOST, which is one of them)

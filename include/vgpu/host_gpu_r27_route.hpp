@@ -113,6 +113,13 @@ struct Config {
   double gate_bound_floor_s = 0.25;
   double gate_bound_card_floor_s = 2.0;   // a learned gate on the card (its driver start and module loads come first): this floor at least
                                            // (mini-B on the RTX PRO 6000: the card's gate ran 57-69 s against 6.6 s runs)
+  // Round 39 part G (patch 0247, docs/route-r39.md; with route3; VGPU_HOST_GPU_ROUTE_RENT): rent or buy in a first run. Once not being on the card has cost rent_s (the simulator's time, the memory's moves between the sides) and what
+  // moving the program's memory to the card is estimated to take, the gate ends early for one window of the card. The window may cost as much over the
+  // default as had been spent; a card that does not win puts the run back before its gate, as if nothing had been tried. 0: off.
+  double rent_s = 0;
+  // Round 39 part G (patch 0254, docs/route-r39.md; with route3; VGPU_HOST_GPU_ROUTE_CARDOPEN): a run past its gate that ends before the card's window was judged records no choice.
+  bool card_open = false;
+  double card_open_s = 0.25;   // ... unless not being on the card cost it less than this (r39rt::kRentS)
 };
 
 // The key of a unit: kernel (or graph) identity and shape class.
@@ -348,6 +355,7 @@ class Router {
     fixed_ = -1;
     inc_ = p;
     phase_ = Phase::Gate;
+    rent_done_ = true;   // (round 39 part G: the card has just been left)
     gate_t_ = last_t_;
     set(p, last_t_);
   }
@@ -365,6 +373,34 @@ class Router {
       if (ruled_[p]) ruled_[p] = tried_[p] = lost_[p] = false;
   }
   bool past_gate() const { return phase_ != Phase::Gate; }
+  // (round 39 part G, patch 0247) What the run is on is its choice: past its gate, and with the early window on, past its exploration too. (A run that ended inside a
+  // window left the policy it started with in the record, and the next run was that policy's from start to end: JACOBI1D, LU.)
+  bool settled() const { return card_open() ? false : c_.rent_s > 0 ? phase_ == Phase::Exploit || exploit_from_ > 0 : past_gate(); }   // (a later look at the others does not unsettle it)
+  // (round 39 part G, patch 0254) The run is past its gate and has not judged the card: no window of it was finished, or the round it was in was not decided and what it
+  // measured does not say the card is the dearer. What such a run was on is no choice for the next one, which tries the card. (Refused kernels: as before. So is a run whose launches were the card's anyway: trying the card first gains
+  // nothing there, and put off the day a program of large launches settled by a run or two.)
+  bool card_open() const {
+    if (!c_.card_open || !c_.route3 || fixed_ >= 0 || !past_gate() || inc_ == kCard || ruled_[kCard] || paid_s_ < c_.card_open_s) return false;
+    if (!tried_[kCard]) return true;
+    if (exploit_from_ > 0) return false;   // (a round was decided, and the card lost it)
+    return relative(kCard, inc_, nullptr) < 1;   // (0: no unit ran on both)
+  }
+  // The early window did not say the card loses: it won, or the program ended inside it. The next run tries the card first.
+  bool rent_open() const { return rent_said_.acted && (rent_said_.won || renting_); }
+  // (round 39 part G, patch 0247) Seconds a launch cost for not being the card's: the simulator's, and the moves of the memory it caused.
+  void note_sim(double s) { paid_s_ += std::max(0.0, s); }
+  // The next unit opens the early card window.
+  bool rent_due() {
+    if (c_.rent_s <= 0 || paid_s_ < std::max(c_.rent_s, rent_next_s_) || !c_.route3 || rent_done_ || fixed_ >= 0 || phase_ != Phase::Gate || has_learned_ || trial_ || !started_ ||
+        inc_ != kDefault || cur_ != kDefault || ruled_[kCard])
+      return false;
+    const double need = c_.rent_s + (move_estimate ? move_estimate(kCard) : 0);
+    if (paid_s_ >= need) return true;
+    rent_next_s_ = need;   // (not asked again before: the estimate walks the program's allocations)
+    return false;
+  }
+  struct RentSaid { bool acted = false, won = false; uint64_t unit = 0; double t = 0, paid_s = 0, excess_s = 0; char end = '-'; };
+  const RentSaid& rent_said() const { return rent_said_; }
   bool gate_cut() const { return gate_cut_; }   // (round 29 part A, gate_bound: this run's cpu gate was ended)
   uint64_t predicted_skips() const { return pred_skips_; }
   // The reference window's units at the CPU side's predicted prices over the same units at the incumbent's: 0 when nothing is predicted.
@@ -546,6 +582,14 @@ class Router {
   void step(double t) {
     if (fixed_ >= 0) return;
     const double win_s = t - win_t0_;
+    if (rent_due()) {   // (round 39 part G)
+      rent_done_ = renting_ = true;
+      rent_said_ = {true, false, units_, t - t0_, paid_s_, 0, '-'};
+      phase_ = Phase::Explore;
+      plan_.clear();
+      set(kCard, t);
+      return;
+    }
     if (phase_ == Phase::Gate) {
       if (units_ == c_.gate_units) gate_t_ = t;
       if (units_ == gate_from_ && gate_from_ > 0) gate_from_t_ = t;
@@ -609,7 +653,7 @@ class Router {
       }
       return;
     }
-    const bool broke = spend_ + win_excess_ > room(t) && !over_by_loads(t);
+    const bool broke = renting_ ? win_excess_ > rent_said_.paid_s : spend_ + win_excess_ > room(t) && !over_by_loads(t);   // (round 39 part G: the rent's own bound)
     if (enough || too_long || losing || broke) {
       if (losing || broke) {
         ++aborts_;
@@ -688,7 +732,40 @@ class Router {
   }
   double rank(int p) const { return tried_[p] ? (score_[p] > 0 ? score_[p] : 1e9) : -1; }
 
+  // (round 39 part G) The early card window ends: the card stays when it was cheaper on the units both ran, or, with too few of those, when the window as a
+  // whole cost less than the default's units. Otherwise the run is before its gate again.
+  void rent_end(double t) {
+    renting_ = false;
+    double cov = 0;
+    const double rel = relative(kCard, inc_, &cov);
+    const bool win = !ruled_[kCard] && end_ != 'a' && end_ != 'b' && end_ != 'r' && (rel > 0 && cov >= c_.min_coverage ? rel < 1 - c_.margin : win_excess_ < 0);
+    rent_said_.won = win;
+    rent_said_.excess_s = win_excess_;
+    rent_said_.end = end_;
+    note_window(t);
+    if (!win) {
+      if (!ruled_[kCard]) tried_[kCard] = lost_[kCard] = false;
+      phase_ = Phase::Gate;
+      if (units_ >= c_.gate_units) gate_t_ = t;
+      set(inc_, t);
+      return;
+    }
+    tried_[kCard] = true;
+    lost_[kCard] = false;
+    score_[inc_] = rel > 0 ? 1.0 / rel : 0;
+    score_[kCard] = 1.0;
+    inc_ = kCard;
+    ++switches_;
+    dirty_ = true;
+    phase_ = Phase::Exploit;
+    set(inc_, t);
+    exploit_from_ = units_;
+    exploit_t_ = t;
+    decay();
+  }
+
   void next_window(double t) {
+    if (renting_) return rent_end(t);
     // The window that ends: its policy is now measured.
     if (cur_ != inc_) {
       // (a window the budget ended before it recorded anything to compare, typically the card's first units paying its module loads, which are not
@@ -905,6 +982,9 @@ class Router {
   bool tried_[kPolicies] = {}, lost_[kPolicies] = {};
   bool ruled_[kPolicies] = {}, ruled_new_ = false;   // (round 28 part V, rule_out)
   bool gate_cut_ = false;                            // (round 29 part A, gate_bound)
+  double paid_s_ = 0, rent_next_s_ = 0;               // (round 39 part G)
+  bool renting_ = false, rent_done_ = false;
+  RentSaid rent_said_;
   double score_[kPolicies] = {};
 };
 

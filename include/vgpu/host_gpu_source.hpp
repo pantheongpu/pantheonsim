@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "vgpu/host_gpu.hpp"
+#include "vgpu/host_gpu_r39_tmap.hpp"   // (round 39, patch 0246)
 #include "vgpu/turbo_modkey.hpp"
 
 namespace vgpu::hostgpu {
@@ -243,7 +244,7 @@ inline bool ascii_alnum(char c) { return ascii_alpha(c) || (c >= '0' && c <= '9'
 
 // `at_sim` (round 17, vgpu/host_gpu_ptxcard.hpp): variables the card's text reads at the simulator's addresses, which are then no second copy and no refusal.
 inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool retarget = false, bool unreferenced_ok = true, bool assert_off = true,
-                                 const std::set<std::string>* at_sim = nullptr) {
+                                 const std::set<std::string>* at_sim = nullptr, bool card_forms = false) {   // (card_forms: round 39, patch 0246, vgpu/host_gpu_r39_tmap.hpp)
   PtxScan out;
   size_t at_stmt = 0, refused_at = 0;   // (the statement being read, and the one the first refusal came from: a variable's refusal is only known at the end, and still goes first if its declaration did)
   const auto refuse = [&](std::string why, bool never) {
@@ -385,7 +386,8 @@ inline PtxScan scan_ptx_for_card(const std::string& text, bool printf_off, bool 
       // stmatrix (a warp's 8x8 b16 tiles stored to shared memory) is not among them either since round 28: an ordinary store of the card's own registers to
       // its own shared memory, which the card runs itself (nothing of the simulator's is in it). Triton's FP8 block matmuls for sm_90+ (transformers'
       // w8a8_block_dynamic_fp8_matmul_*, Qwen4-35B-A3B-FP8's experts) store their tiles with it. Refused below for a card older than sm_90.
-      if (op.rfind("cp.async.bulk", 0) == 0 || op.rfind("cp.reduce.async.bulk", 0) == 0 || op.rfind("prefetch.tensormap", 0) == 0 || op.rfind("tensormap.", 0) == 0 ||
+      if (card_forms && (r39tm::admits(op) || (st.find("cluster") != std::string::npos && r39tm::admits_cluster(op)))) {   // (patch 0246: the maps are in the card's form)
+      } else if (op.rfind("cp.async.bulk", 0) == 0 || op.rfind("cp.reduce.async.bulk", 0) == 0 || op.rfind("prefetch.tensormap", 0) == 0 || op.rfind("tensormap.", 0) == 0 ||
           op.rfind("wgmma", 0) == 0 || base == "setmaxnreg" || base == "elect" || base == "multimem" || base == "mapa" ||
           base == "getctarank" || op.rfind("barrier.cluster", 0) == 0 || op.rfind("st.async", 0) == 0 || op.rfind("red.async", 0) == 0 ||
           (st.find("cluster") != std::string::npos && (has(".cluster") || st.find("%cluster") != std::string::npos || st.find("%is_explicit_cluster") != std::string::npos)))

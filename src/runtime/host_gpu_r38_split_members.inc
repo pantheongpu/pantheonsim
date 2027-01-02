@@ -38,6 +38,7 @@
     r38sp_host_total = r38sp::host_budget(r38sp::sw(), total);
     if (!r38sp_host_total || !limits.memory_total) return;
     r38sp_ready = true;
+    if (r39sg_marked_lost()) return;   // (round 39 part b: an earlier run gave up; patch 0217's rule from the start)
     r38sp::cannot() = false;
     r38sp_card_total = r38sp::sw().card_max ? std::min(r38sp::sw().card_max, limits.memory_total) : limits.memory_total;
     if (r27_table_on && r27::make_dirs(r27_dir)) (void)r38sp::write_size(r38sp_size_path(), limits.memory_total);
@@ -62,6 +63,84 @@
     r38nt::say(r38nt::Cause::kNoFit, r38nt::no_fit(need, r38sp_card_total, r38sp_card_free()));
 #endif
   }
+  // ---- round 39 part b (docs/splitgive-r39.md, patch 0242): the changes of side a refused launch makes, their time, and giving up for it ----
+  //
+  // A trip begins in Runtime::before_simulated (the memory's way back: r39sg_leave, r39sg_left), and ends in Impl::launch when the memory is pushed (r39sg_side before the first of its
+  // bookkeeping, r39sg_returned after the push). What the simulator's launch touches is read from the card while it runs: those reads have their own clocks.
+  r38sp::Loss r39sg_loss;
+  r38sp::Refused r39sg_share;   // (of the launches made while host memory is held)
+  uint64_t r39sg_refused() const { return r38sp::refused(stats, r30sn_kept); }
+  r38sp::Pace r39sg_before, r39sg_after;
+  r38sp::Mark r38sp_mark = r38sp::Mark::None;
+  uint64_t r39sg_sig = 0, r39sg_judge_at = 0;   // the program the mark was looked for
+  double r39sg_t = 0, r39sg_lost = 0, r39sg_reads0 = 0, r39sg_once0 = 0;
+  enum class Trip : uint8_t { None, Out, Side } r39sg_trip = Trip::None;
+  bool r39sg_gave = false, r39sg_judged = false;
+  std::string r39sg_path() const { return r27_table_on ? r27_table_path() + ".split" : std::string(); }
+  uint64_t r39sg_launches() const { return stats.card_runs + stats.simulated; }
+  double r39sg_reads() const { return r34co_st.pull_s + (r28memtrack_lazy ? r28memtrack_lazy->stats().fill_s : 0); }
+  double r39sg_once() const { return ks.mod_load_s + r29r3_first_push_s; }   // (a kernel's load, an allocation's first push: every way of running the program has them)
+  bool r39sg_counts() const { return r38sp::sw().loss && r38sp_host && r38sp_on() && r38sp_mark != r38sp::Mark::Keep; }
+  // The program's mark, looked for again when its signature has changed (a late key).
+  bool r39sg_marked_lost() {
+    if (!r38sp::sw().loss || r39sg_sig == r27_sig) return r38sp_mark == r38sp::Mark::Lost;
+    r39sg_sig = r27_sig;
+    r38sp_mark = r38sp::mark_of(r39sg_path(), r27_sig);
+    return r38sp_mark == r38sp::Mark::Lost;
+  }
+  void r39sg_leave() {
+    if (r39sg_trip != Trip::None || !r39sg_counts() || dead) return;
+    {   // (the card's queue is waited for first: that is the launches' time)
+      InternalScope internal;
+      settle();
+    }
+    r39sg_trip = Trip::Out;
+    r39sg_lost = 0;
+    r39sg_t = r27_now();
+  }
+  void r39sg_left() {
+    if (r39sg_trip != Trip::Out || r39sg_lost > 0) return;
+    r39sg_lost = std::max(r27_now() - r39sg_t, 1e-9);
+    r39sg_reads0 = r39sg_reads();
+  }
+  void r39sg_side() {
+    if (r39sg_trip == Trip::None) return;
+    if (r39sg_trip == Trip::Out) r39sg_lost += std::max(0.0, r39sg_reads() - r39sg_reads0);
+    r39sg_trip = Trip::Side;
+    r39sg_t = r27_now();
+    r39sg_once0 = r39sg_once();
+  }
+  void r39sg_returned() {
+    if (r39sg_trip != Trip::Side) return;
+    r39sg_trip = Trip::None;
+    const double now = r27_now();
+    r39sg_loss.trip(now, r39sg_lost + std::max(0.0, now - r39sg_t - (r39sg_once() - r39sg_once0)));
+    r39sg_before.at(now, r39sg_launches());
+  }
+  // Between two units, from r38sp_route.
+  void r39sg_check() {
+    if (r39sg_gave) {
+      if (r39sg_judged) return;
+      const uint64_t n = r39sg_launches();
+      if (n < r39sg_judge_at) return;   // (a look each 64 launches)
+      r39sg_judge_at = n + 64;
+      r39sg_after.at(r27_now(), n);
+      if (r39sg_after.n - r39sg_after.n0 < r38sp::kPaceLaunches) return;
+      r39sg_judged = true;
+      if (r38sp::judge(r39sg_before, r39sg_after) == r38sp::Mark::Keep) (void)r38sp::write_mark(r39sg_path(), r27_sig, r38sp_mark = r38sp::Mark::Keep);
+      return;
+    }
+    if (!r39sg_counts()) return;
+    r39sg_share.at(r39sg_launches(), r39sg_refused());
+    if (r39sg_trip != Trip::None || !(r39sg_loss.give_up(r38sp::sw().loss_floor) || r39sg_share.give_up(r39sg_loss.trips))) return;
+    r39sg_gave = true;
+    r38sp_mark = r38sp::Mark::Lost;
+    if (r27_table_on && r27::make_dirs(r27_dir)) (void)r38sp::write_mark(r39sg_path(), r27_sig, r38sp_mark);
+    if (logging())
+      std::fprintf(stderr, "host_gpu: split: %llu launches the card refused took %.1f s of the last %.1f s to move the memory, and %llu of %llu launches were refused: given up\n", static_cast<unsigned long long>(r39sg_loss.trips),
+                   r39sg_loss.lost_s, r39sg_loss.run_s, static_cast<unsigned long long>(r39sg_share.r), static_cast<unsigned long long>(r39sg_share.n));
+    r38sp_give_up(layout.total);
+  }
   // The router set aside (r38sp::route). `over`: the overflow was seen (r38sp_judge, or here); try_repeat, try_launch and a graph's replay act on it, between two units.
   std::unique_ptr<r27::Router> r38sp_r27;
   bool r38sp_over = false;
@@ -71,18 +150,35 @@
     static const bool y = r27::route_setting(std::getenv("VGPU_HOST_GPU_ROUTE")) < 0;
     return y;
   }
+  // (round 39 part b) What this run's checkpoints wrote while the program still fitted is undone: the record is as the run found it.
+  r38sp::Found<r28route2::Record2> r39sg_found;
+  size_t r39sg_undone = 0;
+  void r39sg_put_back() {
+    if (!r28route2 || !r27_table_on || !r27_table_read) return;
+    r38rf::File t(r28route2_path(), r29r3_on, r38rf_on);
+    if (const size_t n = r39sg_found.put_back(t); n && t.write(r27_dir)) r39sg_undone += n;
+  }
   void r38sp_saw(uint64_t live) {
     if (r38sp_over || r38sp::route(r38sp_on(), false, !r38sp_routes(), live, r38sp::room(r38sp_card_total, kWindowReserve), r38sp_host) != r38sp::Route::Aside) return;
     r38sp_over = true;
+    r39sg_put_back();   // (round 39 part b)
     r27_table_read = false;   // (nothing of this run is recorded: r27_save, r28route2_save)
   }
   // The card's size as the last run that started the driver wrote it (r38sp::read_size); 0 unknown.
   uint64_t r38sp_card_asked = r38sp::sw().card_max;
   bool r38sp_asked = r38sp::sw().card_max != 0;
   std::string r38sp_size_path() const { return r27_table_on ? r27_table_path() + ".card" : std::string(); }
+  // (round 39 part b) After giving up the program runs by patch 0217's rule, under no policy, so its record goes as it does there: also what a checkpoint of this run wrote while the program
+  // still fitted. The next run would else try the CPU against that record, and with no card patch 0217's rule never begins. A split that holds leaves the record as it found it.
+  void r39sg_forget() {
+    const bool read = std::exchange(r27_table_read, r27_table_on);
+    r38br_forget_run();
+    r27_table_read = read;
+  }
   // Before a unit is routed. True: this launch is the simulator's after all, its checks were left to it (keeps_at_once, asked under the policy that ends here).
   bool r38sp_route(const MemoryManager& mem) {
     if (!r38sp::sw().on || dead) return false;
+    r39sg_check();   // (round 39 part b)
     if (r38sp_r27) {
       if (r38sp::route(r38sp_on(), true, false, 0, 0, 0) != r38sp::Route::Back) return false;
       r38sp_over = false;
@@ -90,6 +186,8 @@
       r27 = std::move(r38sp_r27);
       r27_kao = false;
       r27_apply(r27->policy());
+      r39sg_forget();
+      if (r39sg_gave && gate_mem) (void)synced_layout(*gate_mem, vmm);   // (round 39 part b: the host memory goes now, and patch 0217's rule is asked, whatever the router says next)
       return false;
     }
     if (!r27 || !r38sp_routes() || r38sp_gave_up) return false;
@@ -103,6 +201,12 @@
       r38sp_saw(live);
     }
     if (!r38sp_over || dead) return false;
+    if (r39sg_marked_lost()) {   // (round 39 part b: the mark was not found before the program's files were known)
+      r38sp_over = false;
+      r38sp_give_up(layout.total);
+      r39sg_forget();
+      return false;
+    }
     const bool kept = std::exchange(r27_kao, false);
     r27_apply(r27::kCard);
     r27_cpu_now = r27_cpu_work = false;
@@ -374,8 +478,10 @@
   void r38sp_summary() {
     if (!r38sp_ready) return;
     r38sp_tell(true);
-    std::fprintf(stderr, "host_gpu_window_split: on=1 host_mib=%.1f host_most_mib=%.1f host_max_mib=%.1f card_mib=%.1f launches=%llu library_calls=%llu addresses=%zu rounds=%llu to_card_mib=%.1f to_host_mib=%.1f move_s=%.3f broken=%d gave_up=%d aside=%llu\n",
+    std::fprintf(stderr, "host_gpu_window_split: on=1 host_mib=%.1f host_most_mib=%.1f host_max_mib=%.1f card_mib=%.1f launches=%llu library_calls=%llu addresses=%zu rounds=%llu to_card_mib=%.1f to_host_mib=%.1f move_s=%.3f broken=%d gave_up=%d aside=%llu trips=%llu lost_s=%.3f trips_run_s=%.3f lost=%d mark=%s pace=%.1f/%.1f refused=%llu/%llu undone=%zu\n",
                  r38sp_host / 1048576.0, r38sp_host_most / 1048576.0, r38sp_host_total / 1048576.0, r36ub_pieces.bytes(false) / 1048576.0, static_cast<unsigned long long>(r38sp_launches),
                  static_cast<unsigned long long>(r38sp_libs), r38sp_heat.size(), static_cast<unsigned long long>(r38sp_rounds), r38sp_in / 1048576.0, r38sp_away / 1048576.0, r38sp_s, r38sp_broken ? 1 : 0, r38sp_gave_up ? 1 : 0,
-                 static_cast<unsigned long long>(r38sp_asides));
+                 static_cast<unsigned long long>(r38sp_asides), static_cast<unsigned long long>(r39sg_loss.trips), r39sg_loss.lost_s, r39sg_loss.run_s, r39sg_gave ? 1 : 0,
+                 r38sp_mark == r38sp::Mark::Lost ? "lost" : r38sp_mark == r38sp::Mark::Keep ? "keep" : "none", r39sg_before.rate(), r39sg_after.rate(),
+                 static_cast<unsigned long long>(r39sg_share.r), static_cast<unsigned long long>(r39sg_share.n), r39sg_undone);
   }

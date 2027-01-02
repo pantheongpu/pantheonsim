@@ -32,6 +32,17 @@ VTEST(which_calls_are_plain) {
   VCHECK(!dp::plain_call(0, true, 0));         // (the packed form of the arguments)
   VCHECK(dp::plain_call(0, false, 48 * 1024));
   VCHECK(!dp::plain_call(0, false, 48 * 1024 + 1));
+  VCHECK(dp::plain_call(0x1234, false, 0, true));   // (VGPU_HOST_GPU_DRVSTREAM=1)
+  VCHECK(!dp::plain_call(0x1234, true, 0, true) && !dp::plain_call(0x1234, false, 48 * 1024 + 1, true));
+}
+
+VTEST(any_stream_is_off_when_not_set) {
+  g_env = {};
+  VCHECK(!dp::any_stream_with(get));
+  g_env = {{"VGPU_HOST_GPU_DRVSTREAM", "1"}};
+  VCHECK(dp::any_stream_with(get));
+  g_env["VGPU_HOST_GPU_DRVSTREAM"] = "yes";
+  VCHECK(!dp::any_stream_with(get));
 }
 
 VTEST(which_attributes_change_nothing) {

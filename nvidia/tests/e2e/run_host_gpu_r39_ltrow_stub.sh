@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Round 39 part f (patch 0246, docs/frameworks-r39.md): VGPU_HOST_GPU_LTROW, with no card: a cublasLtMatmul with A or B in row order. The stand-ins of run_host_gpu_r38_ltq_stub.sh, with a
+# cublasLtMatmul that takes orders and transposes (host_gpu_r39_ltrow_stub_lib.c).
+#   1. the switch unset: the 4 products in column order run in the stand-in library, the 12 others on the host, all right;
+#   2. VGPU_HOST_GPU_LTROW=1: all 16 run in the stand-in library, all right;
+#   3. the switch with VGPU_HOST_GPU_LIBS=0, VGPU_HOST_GPU_DEFAULTS=0 and exact mode: the right result.
+set -uo pipefail
+root="$(cd "$(dirname "$0")/../../.." && pwd)"
+. "$root/tests/shim_guard.sh"
+shim="${VGPU_BUILD_DIR:-$root/build}/shim"
+profile="${VGPU_HOST_GPU_TEST_PROFILE:-nvidia/rtx3060}"
+yaml="$root/nvidia/profiles/${profile#nvidia/}.yaml"
+[[ -f "$yaml" ]] || { echo "SKIP: no profile $profile"; exit 0; }
+cc="$(sed -n 's/^compute_capability: "\([0-9]*\)\.\([0-9]*\)".*/\1\2/p' "$yaml" | head -1)"
+mp="$(sed -n 's/^  multiprocessors: \([0-9]*\).*/\1/p' "$yaml" | head -1)"
+shopt -s nullglob
+carts=("$shim"/libcudart.so.[0-9]*); blases=("$shim"/libcublasLt.so.[0-9]*)
+shopt -u nullglob
+(( ${#carts[@]} && ${#blases[@]} )) || { echo "SKIP: libvgpucudart or libvgpucublasLt not built"; exit 0; }
+nvcc_bin="$(pick_nvcc_for_shim "$shim")"
+[[ -n "$nvcc_bin" ]] || { echo "SKIP: no nvcc matching this shim's toolkit"; exit 0; }
+cc_bin="$(command -v cc || command -v gcc)"
+[[ -n "$cc_bin" ]] || { echo "SKIP: no C compiler"; exit 0; }
+[[ -z "$(shim_sanitizer "$shim")" ]] || { echo "SKIP: the sanitizer runtimes refuse a RTLD_DEEPBIND dlopen"; exit 0; }
+nvcc_host_compiler_fix
+work="$(mktemp -d "${TMPDIR:-/tmp}/vgpu-host-gpu-r39-ltrow.XXXXXX")"
+export VGPU_HOST_GPU_ROUTE_DIR=off
+trap 'rm -rf "$work"' EXIT
+e2e="$root/nvidia/tests/e2e"
+"$nvcc_bin" -std=c++17 -arch="sm_$cc" -cudart shared -w -Wno-deprecated-gpu-targets $(shim_sanitizer_nvcc_flags "$shim") "$e2e/host_gpu_r39_ltrow.cu" -o "$work/prog" -L"$shim" -lcublasLt \
+  || { echo "FAIL: host_gpu_r39_ltrow.cu does not compile"; exit 1; }
+"$cc_bin" -shared -fPIC -O1 -DSTUB_CARD_ALLOC -o "$work/libstubcuda.so" "$e2e/host_gpu_stub_driver.c" || { echo "FAIL: the stand-in driver does not compile"; exit 1; }
+mkdir -p "$work/libs"
+for so in libcublasLt.so.13 libcublas.so.13; do
+  "$cc_bin" -shared -fPIC -O1 -w -Wl,-soname,$so -o "$work/libs/$so" "$e2e/host_gpu_r39_ltrow_stub_lib.c" -ldl || { echo "FAIL: the stand-in library does not compile"; exit 1; }
+done
+if ! require_shim_libs "$shim" "$work/prog"; then exit 0; fi
+fails=0
+prog="$work/prog"
+run() {   # <tag> [env...]
+  local tag=$1
+  shift
+  : > "$work/$tag.log"
+  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_LOG="$work/$tag.log" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=0 STUB_KEEP_MEMORY=1 STUB_CARD_OK=1 \
+      STUB_BLAS_GEMM=1 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU_LIBS2_DIR="$work/libs" \
+      VGPU_HOST_GPU_MIN_THREADS=1000000000 VGPU_HOST_GPU_MIN_WORK=1000000000000000 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_SAMPLE=0 \
+      VGPU_HOST_GPU_LIBS_WARM=0 "$@" "$prog" > "$work/$tag.out" 2> "$work/$tag.err"
+}
+libs() { grep -m1 "^host_gpu_libs: on=" "$work/$1.err"; }
+gemms() { grep -c '^lt matmul' "$work/$1.log"; }
+env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" > "$work/off.out" 2> "$work/off.err" || { echo "FAIL: the run with the mode off failed"; tail -5 "$work/off.err"; exit 1; }
+grep -q '^ltrow products_right=16 padding_kept=16 of 16$' "$work/off.out" || { echo "FAIL: the mode-off output: $(cat "$work/off.out")"; exit 1; }
+same() { diff -q "$work/$1.out" "$work/$2.out" > /dev/null || { echo "FAIL: $3: $(cat "$work/$2.out") (expected: $(cat "$work/$1.out"))"; fails=1; }; }
+card=(VGPU_HOST_GPU=turbo VGPU_HOST_GPU_ALL=1)
+ok() { grep -q " lt=$2/0/0 " <<< "$(libs $1)" && (( $(gemms $1) == $2 )) || { echo "FAIL: $1: $2 products expected in the stand-in library: $(gemms $1), $(libs $1)"; fails=1; }; }
+# 1.
+run dflt "${card[@]}" || { echo "FAIL: the run with the switch unset failed"; tail -5 "$work/dflt.err"; fails=1; }
+same off dflt "the switch unset"; ok dflt 4
+# 2.
+run on "${card[@]}" VGPU_HOST_GPU_LTROW=1 || { echo "FAIL: the run with the switch on failed"; tail -5 "$work/on.err"; fails=1; }
+same off on "the switch on"; ok on 16
+for x in "0 0" "1 0" "0 1" "1 1"; do (( $(grep -c "^lt matmul orders $x$" "$work/on.log") == 4 )) || { echo "FAIL: the switch on: orders $x: $(grep -c "^lt matmul orders $x$" "$work/on.log") products, 4 expected"; fails=1; }; done
+# 3.
+for x in VGPU_HOST_GPU_LIBS=0 VGPU_HOST_GPU_DEFAULTS=0 VGPU_HOST_GPU=exact; do
+  run other "${card[@]}" VGPU_HOST_GPU_LTROW=1 "$x" || { echo "FAIL: the run with $x failed"; tail -5 "$work/other.err"; fails=1; }
+  same off other "$x"
+done
+(( fails == 0 )) && { echo "PASS: cublasLtMatmul with row-order operands on the stand-in card: 4 of 16 products without the switch, 16 with it"; exit 0; }
+exit 1

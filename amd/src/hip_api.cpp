@@ -224,6 +224,7 @@ class ApiCall {
 // A module placed on a device gets its ids here, and a profiler is told of
 // it and its kernels.
 namespace amdcard_r30 { void note_image(const Module& m, const void* image, size_t size); }   // (patch 0110, amdcard_r30.inc)
+namespace amdcard_r30 { void note_caller(); }   // (round 39, in patch 0226: which of the program's threads queue work)
 
 void report_loaded(Module& m, int device, const void* image, size_t image_size) {
   m.code_object_id = g_next_code_object.fetch_add(1);
@@ -754,6 +755,7 @@ constexpr uint64_t kInlineMemoryBytes = 256 * 1024;
 // its own result returned. Called without s.mutex held.
 hipError_t in_order(hipStream_t stream, Queue::Work work, bool wait = false, std::vector<Queue::Marker> also = {},
                     uint64_t memory_bytes = ~uint64_t{0}) {
+  amdcard_r30::note_caller();   // (round 39: nothing unless VGPU_HOST_GPU_AMD=1)
   State& s = state();
   Order o;
   {

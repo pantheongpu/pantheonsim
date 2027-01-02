@@ -524,6 +524,7 @@
 
   // ---- round 33 part C, patch 0123: VGPU_HOST_GPU_LIBS_TF32_PREWARM (vgpu/host_gpu_r33_tf32prewarm.hpp) ----
   // The record's path and lines, once (mu held).
+  size_t r33pw_bad = 0;   // (round 38 part Z, patch 0235: lines the reader refused)
   void r33pw_open() {
     if (r33pw_opened) return;
     r33pw_opened = true;
@@ -540,9 +541,13 @@
       char buf[1024];
       while (std::fgets(buf, sizeof buf, f) && r33pw_lines.size() < r33pw::kMaxShapes) {
         std::string s(buf);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!r38fr::whole_line(&s)) {   // (round 38 part Z, patch 0235)
+          ++r33pw_bad;
+          continue;
+        }
         r33pw::Shape sh;
-        if (r33pw::parse(s, &sh) && r33pw_lines.insert(s).second) ++r33pw_read;
+        if (!r33pw::parse(s, &sh)) ++r33pw_bad;
+        else if (r33pw_lines.insert(s).second) ++r33pw_read;
       }
       std::fclose(f);
     }
@@ -593,6 +598,10 @@
     if (r33pw_file.empty() || r33pw_lines.size() >= r33pw::kMaxShapes) return;
     const std::string line = r33pw::format(r33pw::Shape{c.math_mode, lib_shape(c), c.gemms[0]});
     if (!r33pw_lines.insert(line).second) return;
+    if (r38fr::append_on() && r33pw_bad <= r38fr::kMaxBad && (r38fr::append_line(r33pw_file, line) || (errno == ENOENT && r27::make_dirs(r33pw_file.substr(0, r33pw_file.rfind('/'))) && r38fr::append_line(r33pw_file, line)))) {   // (round 38 part Z, patch 0235)
+      ++r33pw_written;
+      return;
+    }
     const std::string dir = r33pw_file.substr(0, r33pw_file.rfind('/'));
     if (!r27::make_dirs(dir)) return;
     const std::string tmp = r33pw_file + ".tmp." + std::to_string(static_cast<long>(::getpid()));
@@ -605,11 +614,13 @@
       return;
     }
     ++r33pw_written;
+    r33pw_bad = 0;   // (round 38 part Z, patch 0235: the file is clean now)
   }
 
   // ---- round 34 part D, patch 0130: VGPU_HOST_GPU_SAFEWARM (vgpu/host_gpu_r34_safewarm.hpp) ----
   const int r34sw_mode = r34sw::mode([](const char* n) -> const char* { return std::getenv(n); });
   bool r34sw_opened = false;
+  size_t r34sw_bad = 0;   // (round 38 part Z, patch 0235: lines the reader refused)
   std::string r34sw_file;               // ("" no route directory)
   std::set<std::string> r34sw_lines;    // the record's lines, and this run's new ones
   std::vector<std::string> r34sw_order; // the record's lines in file order (warmed in that order: the order the shapes were first met)
@@ -640,9 +651,14 @@
       char buf[1024];
       while (std::fgets(buf, sizeof buf, f) && r34sw_lines.size() < r34sw::kMaxShapes) {
         std::string s(buf);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (!r38fr::whole_line(&s)) {   // (round 38 part Z, patch 0235)
+          ++r34sw_bad;
+          continue;
+        }
         r34sw::Shape sh;
-        if (r34sw::parse(s, &sh) && r34sw_lines.insert(s).second) {
+        if (!r34sw::parse(s, &sh)) {
+          ++r34sw_bad;
+        } else if (r34sw_lines.insert(s).second) {
           r34sw_order.push_back(s);
           ++r34sw_read;
         }
@@ -681,7 +697,7 @@
           size_t n = 0;
           while (std::fgets(buf, sizeof buf, f) && n++ < r33pw::kMaxShapes) {
             std::string s(buf);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+            if (!r38fr::whole_line(&s)) continue;   // (round 38 part Z, patch 0235)
             r33pw::Shape p;
             if (r33pw::parse(s, &p)) {
               jobs.push_back(r34sw::Shape{p.math, p.shape, p.g});
@@ -764,7 +780,11 @@
     if (!r34sw_lines.insert(line).second) return;
     r34sw_order.push_back(line);
     ++r34sw_new;
-    if (r38wb_on) {   // (round 38 part Y, patch 0234: only the new line, not the whole file again for each shape, 0.1 s for mini-B's 315; a line written twice is dropped when read)
+    if (r38fr::append_on() && r34sw_bad <= r38fr::kMaxBad && (r38fr::append_line(r34sw_file, line) || (errno == ENOENT && r27::make_dirs(r34sw_file.substr(0, r34sw_file.rfind('/'))) && r38fr::append_line(r34sw_file, line)))) {   // (round 38 part Z, patch 0235)
+      ++r34sw_written;
+      return;
+    }
+    if (r38wb_on && !r38fr::append_on()) {   // (round 38 part Y, patch 0234, without 0235's WARMAPPEND: only the new line, not the whole file again for each shape, 0.1 s for mini-B's 315; a line written twice is dropped when read)
       if (r34sw_written == 0 && !r27::make_dirs(r34sw_file.substr(0, r34sw_file.rfind('/')))) return;
       FILE* a = std::fopen(r34sw_file.c_str(), "ab");
       if (!a) return;
@@ -784,6 +804,7 @@
       return;
     }
     ++r34sw_written;
+    r34sw_bad = 0;   // (round 38 part Z, patch 0235: the file is clean now)
   }
 
 #include "host_gpu_r38_warmbits_members.inc"   // (round 38 part Y, patch 0234)

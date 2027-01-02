@@ -242,6 +242,35 @@ VTEST(a_cpu_trial_against_the_default_is_held_by_its_launches_and_not_run_again)
   VCHECK(r2::plan(&old.rec, config(true)).kind == r2::Plan::Choice);
 }
 
+// Round 39 (patch 0238, docs/fixes-r39.md): 200 launches of 1 ms; launch 100 takes 5 ms more and has a one-time load of `load_s` in it.
+static r2::Meter one_load(double load_s, bool fresh, bool held) {
+  r2::Meter m(config(true));
+  m.set_reference(priced(1, 1, 1));
+  m.set_tail(true, true);
+  double t = 0, once = 0;
+  for (int i = 1; i <= 200; ++i) {
+    if (fresh && i == 100) m.note_fresh();
+    if (held) m.set_held(0, once);   // (a finalization the caller did not count: it joins the one-time costs in unit())
+    m.unit(t, -1, 0, held ? 0 : once);
+    t += 1e-3;
+    if (i == 100) t += 5e-3 + load_s, once += load_s;
+  }
+  return m;
+}
+
+VTEST(a_load_in_a_kernels_first_launch_is_taken_off_once) {
+  const auto near = [](double a, double b) { return a - b < 1e-9 && b - a < 1e-9; };
+  for (bool held : {false, true})
+    for (double load : {0.0, 0.003, 0.2, 3.0}) {
+      // From launch 64 to 200: 136 launches of 1 ms. A first launch is left out whole, its load with it; any other counts without its load.
+      VCHECK(near(one_load(load, true, held).tail(-1).mine, 0.135));
+      VCHECK(near(one_load(load, false, held).tail(-1).mine, 0.141));
+    }
+  // 1 ms a launch against the card's 0.03 ms is behind, whatever was loaded (with 3 s taken off twice it was not).
+  VCHECK(tr::lost(one_load(0, true, false).tail(-1)) > 0);
+  VCHECK(tr::lost(one_load(3.0, true, false).tail(-1)) > 0);
+}
+
 VTEST(the_whole_run_kept_is_the_profiles_own) {
   r2::Record2 rec;
   const Cost card{0.2e-3, 2.5};

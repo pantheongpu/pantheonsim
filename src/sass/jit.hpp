@@ -272,6 +272,8 @@ struct Result {
   bool pending = false;             // lookup_selected(): a miss of a section that has a selection on record (a compile of an earlier run that did not finish)
   bool cancelled = false;           // obtain(): the compile was cancelled (the process is ending)
   bool detached = false;            // (patch 0169) obtain(): the process is ending and the compile goes on without it
+  bool too_long = false;            // (patch 0212) obtain(): not started, for the process is ending and it would not be done within the cap
+  uint64_t need_ms = 0;             // (patch 0212) obtain(), with `cap`: the predicted time of the whole compile
   r36je::Note note;                 // (patch 0169) lookup_selected(): the attempts that did not finish
   double compile_ms = 0, lookup_ms = 0;
   uint64_t source_bytes = 0;        // obtain(): the size of the generated source it compiled (the compile log of VGPU_JIT_STATS, round sp64)
@@ -309,7 +311,7 @@ class Engine {
   uint64_t compiles() const { return compiles_.load(); }
   void cancel();                                   // kills a compile in progress (process exit)
   void let_go();                                   // (patch 0169) lets a compile in progress, and any started after it, go on without this process
-  void note_unfinished(const UnitSpec& full, uint64_t ms);   // (patch 0169) an attempt at the section's compile was cut off `ms` after it was asked for
+  void note_unfinished(const UnitSpec& full, uint64_t ms, uint64_t need = 0);   // (patch 0169) an attempt at the section's compile was cut off `ms` after it was asked for (need: Result::need_ms)
   void record_selected(const UnitSpec& full, const std::vector<uint32_t>& sel);   // names the selection of a section (what obtain_selected does first)
   const Config& config() const { return cfg_; }
   std::string cache_path() const;                  // the directory in use (created on demand)

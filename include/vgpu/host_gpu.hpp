@@ -627,6 +627,14 @@ class Residency {
     n_[0] = state_.size();
     return pull;
   }
+  // (round 39 part b, patch 0242) sim_launch where the caller knows which chunks have to come back.
+  void sim_all() {
+    if (n_[0] == state_.size()) return;
+    bump();
+    std::fill(state_.begin(), state_.end(), Where::Host);
+    n_[1] = n_[2] = 0;
+    n_[0] = state_.size();
+  }
   // The same, for the chunks a simulator launch is known not to write (not used by the runtime: pointers inside memory cannot be followed).
   void set(uint64_t c, Where w) { put(c, w); }
 
@@ -1017,8 +1025,12 @@ class SimTimeTable {
   }
   std::optional<double> predict(const std::string& kernel, uint64_t blocks) const {
     const auto it = table_.find(kernel);
-    if (it == table_.end()) return std::nullopt;
-    const Entry& e = it->second;
+    return it == table_.end() ? std::nullopt : predict_at(&it->second, blocks);
+  }
+  // (round 39 part G, patch 0252: of an entry_of already found, without the name)
+  static std::optional<double> predict_at(const void* entry, uint64_t blocks) {
+    if (!entry) return std::nullopt;
+    const Entry& e = *static_cast<const Entry*>(entry);
     const bool one_sample_ok = e.samples == 1 && e.first_total_s >= kOneSampleMinSeconds && e.one_sample_offloads < kOneSampleOffloads;
     if (e.samples < kSamplesNeeded && !one_sample_ok) return std::nullopt;
     return e.per_block_s * static_cast<double>(std::max<uint64_t>(blocks, 1));

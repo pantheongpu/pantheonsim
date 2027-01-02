@@ -41,6 +41,16 @@ struct Resident {
   // QUEUE: launches not waited for
   uint64_t queued = 0;
   std::vector<uint64_t> queued_keys;
+  // (round 39 part m, docs/amdcard2-r39.md) The queue in groups, each ended by an event on the card, oldest first; `tail` has no event yet.
+  struct Group {
+    void* ev = nullptr;
+    double limit_s = 0;
+    uint64_t n = 0;
+    std::string kernel;   // the last one
+  };
+  std::deque<Group> groups;
+  Group tail;
+  std::vector<void*> events;   // not in use
   // stats
   uint64_t launches = 0, pushed_chunks = 0, zeroed_chunks = 0, pulled_chunks = 0, settles = 0, settled_chunks = 0, copies_in = 0, copies_out = 0, copies_dd = 0, fills = 0,
            waits = 0, var_pushes = 0, var_pulls = 0;
@@ -103,11 +113,32 @@ void res_waited(Card& c, double dt) {
   }
   R.queued = 0;
   R.queued_keys.clear();
+  for (Resident::Group& g : R.groups) R.events.push_back(g.ev);
+  R.groups.clear(), R.tail = {};
   c.pending_s = 0;
+}
+// (round 39 part m) Waits for the groups of the queue one by one, each within the limits of its own launches. A single wait for the whole queue had to allow for the
+// limits of everything in it: a kernel that hung with three calls behind it was found after four limits, and the message named the last of them.
+// What comes after the last event is left to the caller's own wait. 0: done; else the error, or kAbandoned (a program whose bytes only the card has ends in guarded()).
+int res_settle(Card& c) {
+  Resident& R = res();
+  while (!R.groups.empty()) {
+    const Resident::Group g = R.groups.front();
+    const double all = std::exchange(c.pending_s, 0.0);
+    std::string now = std::exchange(c.kernel, g.n > 1 ? g.kernel + " or one of the " + std::to_string(g.n - 1) + " launches before it" : g.kernel);
+    const int e = guarded(c, "the kernel", g.limit_s, [h = &c.h, ev = g.ev] { return h->hipEventSynchronize(ev); });
+    c.pending_s = std::max(all - g.limit_s, 0.0);
+    if (e) return e;
+    c.kernel = std::move(now);
+    R.events.push_back(g.ev);
+    R.groups.pop_front();
+  }
+  return 0;
 }
 bool res_drain(Card& c) {
   if (!res().queued) return true;
   const double t0 = now_s();
+  if (res_settle(c)) return false;
   const int e = guarded(c, "the queued kernels", c.watch.call_limit(0), [h = &c.h] { return h->hipDeviceSynchronize(); });
   if (e == 0) res_waited(c, now_s() - t0);
   return e == 0;
@@ -411,10 +442,19 @@ Refusal res_launch(Card& c, const LaunchJob& job, const std::vector<vgpu::Memory
   const double limit_s = launch_limit(c, job);
   const double t1 = now_s();
   auto ran = std::make_shared<bool>(false);
-  const int e = guarded(c, "the kernel", limit_s, [ran, wait, prints, h = &c.h, f, grid = job.grid, block = job.block, shared = job.shared, args = std::move(args), nbytes]() mutable {
+  // (round 39 part m) An event ends each group of 1 + queued / 16 launches: a short queue has one a launch, a queue of 1024 about 60.
+  struct Mark {
+    void* ev = nullptr;
+    bool on = false;
+  };
+  auto mark = std::make_shared<Mark>();
+  mark->on = !wait && c.h.hipEventCreate && c.h.hipEventRecord && c.h.hipEventSynchronize && R.tail.n >= R.queued / 16;
+  if (mark->on && !R.events.empty()) mark->ev = R.events.back(), R.events.pop_back();
+  const int e = guarded(c, "the kernel", limit_s, [ran, mark, wait, prints, h = &c.h, f, grid = job.grid, block = job.block, shared = job.shared, args = std::move(args), nbytes]() mutable {
     void* extra[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER, args.data(), HIP_LAUNCH_PARAM_BUFFER_SIZE, &nbytes, HIP_LAUNCH_PARAM_END};
     if (const int l = h->hipModuleLaunchKernel(f, grid.x, grid.y, grid.z, block.x, block.y, block.z, shared, nullptr, nullptr, nbytes ? extra : nullptr)) return l;
     *ran = true;
+    if (mark->on && ((!mark->ev && h->hipEventCreate(&mark->ev)) || h->hipEventRecord(mark->ev, nullptr))) mark->on = false;   // (the group goes on)
     const int w = wait ? h->hipDeviceSynchronize() : 0;
     if (prints && h->ns_fflush) h->ns_fflush(nullptr);
     return w;
@@ -440,6 +480,9 @@ Refusal res_launch(Card& c, const LaunchJob& job, const std::vector<vgpu::Memory
     res_waited(c, 0);
   } else {
     c.pending_s += limit_s;
+    R.tail.limit_s += limit_s, ++R.tail.n, R.tail.kernel = k.name;
+    if (mark->on) R.tail.ev = mark->ev, R.groups.push_back(std::exchange(R.tail, {}));
+    else if (mark->ev) R.events.push_back(mark->ev);
     if (++R.queued, t_route_key) R.queued_keys.push_back(t_route_key);
   }
   route_card_done(t2 - t0);
@@ -508,6 +551,7 @@ bool card_copy(vgpu::MemoryManager* tm, bool to, uint64_t dst, vgpu::MemoryManag
   const char* const what = to ? (from ? "a copy on the card" : "a copy to the card") : "a copy from the card";
   const int kind = to ? (from ? 3 : kH2D) : kD2H;   // (3: hipMemcpyDeviceToDevice)
   const double t0 = now_s();
+  if (!to && res_settle(c)) return res_copy_failed(c);
   for (uint64_t at = 0; at < n;) {
     uint64_t m = std::min<uint64_t>(n - at, 32ull << 20);
     if (to) m = piece(c, dst + at, m);

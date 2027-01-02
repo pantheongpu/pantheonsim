@@ -8942,7 +8942,7 @@ int rt_tensor_map_encode_tiled(void* tensorMap, unsigned dataType, unsigned rank
   std::string why;
   const auto r = vgpu::exec::encode_tiled(tensorMap, dataType, rank, globalAddress, globalDim,
                                           globalStrides, boxDim, elementStrides, interleave, swizzle,
-                                          l2Promotion, oobFill, &why);
+                                          l2Promotion, oobFill, &why, vgpu::hostgpu::r39tm::on() && vgpu::hostgpu::turbo_selected() && vgpu::runtime::shared_runtime()->device(0).profile().cc_major == 12);   // (the card's form: round 39, patch 0246)
   return tmap_result("cuTensorMapEncodeTiled", r, why);
 }
 int rt_tensor_map_replace_address(void* tensorMap, void* globalAddress) {

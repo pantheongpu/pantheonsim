@@ -62,6 +62,10 @@
 #include <atomic>
 
 #include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+#include "vgpu/host_gpu_r39_ltrow.hpp"   // (round 39 part f, patch 0246)
+#include "vgpu/host_gpu_r38_ltqueue.hpp"   // (round 38 part Z, patch 0235)
+
+extern "C" int vgpu_turbo_stream_wait_sim_v1(void* stream);   // (runtime_api.cpp, round 30 part F: the simulator's work on the stream only)
 extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
 extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
 
@@ -1465,9 +1469,12 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
   const int pm = md.pointer_mode;
 
   // The inputs are complete once the stream has reached this call.
-  cudaStreamSynchronize(stream);
+  const bool r38_queue = vgpu::hostgpu::r38lt::on();   // (round 38 part Z, patch 0235: what is queued on the host GPU is waited for only when the product is not the card's)
+  if (r38_queue) vgpu_turbo_stream_wait_sim_v1(stream);
+  else cudaStreamSynchronize(stream);
   R26LtTry r26;   // (round 26)
   if (r26_lt(r26, md, la, lb, lc, ld, alpha, A, B, beta, C, D, choice)) return CUBLAS_STATUS_SUCCESS;
+  if (r38_queue) cudaStreamSynchronize(stream);
 
   // alpha and beta: scalars on the host or device, or per-row vectors on the device.
   const bool alpha_vec = pm >= CUBLASLT_POINTER_MODE_DEVICE_VECTOR;

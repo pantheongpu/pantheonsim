@@ -168,6 +168,7 @@
     return true;
   }
   void r29thin_summary() const {
+    r39tm_summary();   // (round 39, patch 0246)
     r37fw_summary();   // (round 37 part G, patch 0201)
     r36cm_summary();   // (round 36 part V7, patch 0185)
     if (r36pf_printq && mode == Mode::Turbo && !r29thin_on)

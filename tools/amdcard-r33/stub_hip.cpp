@@ -16,6 +16,8 @@
 //   STUB_HIP_DEFER=1          a launch does not run until something waits for the queue (a synchronize, a copy, a fill): a caller that forgets to wait reads old bytes
 //   STUB_HIP_FAIL=launch:<n> | h2d:<n> | d2h:<n>   that call returns an error (a launch: after spoiling the start of its output)
 //   STUB_HIP_HOSTPTR=other    hipHostGetDevicePointer gives a registered buffer another address, as on some cards
+// Round 39 part m (docs/amdcard2-r39.md): events, as far as the card path uses them; with STUB_HIP_DEFER=1 launches go on being queued behind one that hangs, as on a
+// real card; and a call after the teardown at exit is reported ("CALL AFTER TEARDOWN"): real ROCm crashes there.
 // Host buffers a kernel uses must be registered (hipHostRegister), once each: anything else is reported ("stub_hip: BAD ...").
 //
 // STUB_HIP_ARCH (default gfx942) is the card's processor. STUB_HIP_LOG=1 prints each copy. At exit: "stub_hip: h2d=<bytes> d2h=<bytes> memset=<bytes>
@@ -53,6 +55,9 @@ bool fail_at(const char* what, uint64_t n) {
   return !h.empty() && h == std::string(what) + ":" + std::to_string(n);
 }
 std::vector<std::function<void()>> g_deferred;   // STUB_HIP_DEFER: launches not yet run
+uint64_t g_run = 0;                              // ... and how many have run
+bool deferring() { static const bool on = *env("STUB_HIP_DEFER") == '1'; return on; }
+std::atomic<bool> g_down{false};                 // the teardown at exit has run
 std::map<uintptr_t, size_t> g_host;              // registered host buffers
 std::map<std::string, void*> g_vars;             // module variables, by name
 std::atomic<uint64_t> g_d2d{0}, g_registered{0};
@@ -71,6 +76,7 @@ void block() {   // waits for the hung card: for ever, or STUB_HIP_LATE_S
   for (;;) std::this_thread::sleep_for(std::chrono::seconds(3600));
 }
 void enter(const char* fn) {   // every call but hipGetErrorString
+  if (g_down) std::fprintf(stderr, "stub_hip: CALL AFTER TEARDOWN %s\n", fn);
   if (!g_blocked) return;
   ++g_late_calls;
   std::fprintf(stderr, "stub_hip: CALL AFTER HANG %s\n", fn);
@@ -79,6 +85,7 @@ void enter(const char* fn) {   // every call but hipGetErrorString
 void queue_wait() {
   if (g_queue_hung) block();
   for (auto& f : g_deferred) f();
+  g_run += g_deferred.size();
   g_deferred.clear();
   while (std::chrono::steady_clock::now() < g_done_at) {
     const auto left = g_done_at - std::chrono::steady_clock::now();
@@ -89,6 +96,7 @@ uint64_t g_n_h2d = 0, g_n_d2h = 0;
 
 struct Report {
   ~Report() {
+    g_down = true;
     if (g_blocked || g_queue_hung) {   // (clr's teardown waits for the last command)
       std::fprintf(stderr, "stub_hip: TEARDOWN AFTER HANG\n");
       for (;;) std::this_thread::sleep_for(std::chrono::seconds(3600));
@@ -263,7 +271,7 @@ int hipModuleLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz, unsign
   if (!a) return 1;
   const uint64_t items = uint64_t{gx} * gy * gz * bx * by * bz;
   enter("hipModuleLaunchKernel");
-  if (g_queue_hung) block();
+  if (g_queue_hung && !deferring()) block();
   ++g_launches;
   const bool hash = reinterpret_cast<uintptr_t>(f) == kHash;
   const uint64_t nth = hash ? g_hashes.load() + 1 : g_launches.load() - g_hashes.load();
@@ -310,8 +318,7 @@ int hipModuleLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz, unsign
       const uint32_t v = arg(0, 0u);
       run = [=] { std::printf("kernel says %u\n", v); };
     }
-    static const bool defer = *env("STUB_HIP_DEFER") == '1';
-    if (defer) g_deferred.push_back(std::move(run));
+    if (deferring()) g_deferred.push_back(std::move(run));
     else run();
     return 0;
   }
@@ -354,6 +361,21 @@ int hipModuleLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz, unsign
     }
   }
   return 1;
+}
+struct StubEvent {
+  uint64_t seq = 0;          // the launches before it
+  bool after_hang = false;
+};
+int hipEventCreate(void** e) { return enter("hipEventCreate"), *e = new StubEvent, 0; }
+int hipEventRecord(void* e, void*) { return enter("hipEventRecord"), *static_cast<StubEvent*>(e) = {g_run + g_deferred.size(), g_queue_hung}, 0; }
+int hipEventSynchronize(void* p) {
+  enter("hipEventSynchronize");
+  const StubEvent e = *static_cast<StubEvent*>(p);
+  if (e.after_hang) block();
+  const uint64_t n = e.seq > g_run ? std::min<uint64_t>(e.seq - g_run, g_deferred.size()) : 0;
+  for (uint64_t i = 0; i < n; ++i) g_deferred[i]();
+  g_deferred.erase(g_deferred.begin(), g_deferred.begin() + static_cast<long>(n)), g_run += n;
+  return std::exchange(g_fail_sync, false) ? 1 : 0;
 }
 int hipDeviceSynchronize() { return enter("hipDeviceSynchronize"), queue_wait(), std::exchange(g_fail_sync, false) ? 1 : 0; }
 const char* hipGetErrorString(int e) { return e ? "stub error" : "no error"; }

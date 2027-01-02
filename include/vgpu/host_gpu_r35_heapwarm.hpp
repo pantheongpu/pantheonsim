@@ -88,6 +88,11 @@ inline Range next_range(uint64_t brk, uint64_t lo, uint64_t warm_hi, uint64_t pa
   return warm_range(brk, std::max(lo, std::min(warm_hi, brk)), pad, page);
 }
 inline constexpr uint64_t kPiece = 4ull << 20;   // (one madvise call: 4 MiB, ~1,000 pages)
+// (round 38 part Z, patch 0235: the first look finds a whole pad to fault in, a fixed time after the start, often in the middle of a request: at full pace
+// it held one driver call of that request up for 4 to 11 ms. It goes in small pieces with a pause after each; a growth found later keeps the full pace)
+inline constexpr uint64_t kFirstPiece = 256ull << 10;
+inline constexpr uint64_t kFirstPauseUs = 200;
+inline uint64_t piece_bytes(bool first) { return first ? kFirstPiece : kPiece; }
 
 struct Stats {
   std::atomic<uint64_t> polls{0}, moves{0}, asked_bytes{0}, populate_ns{0}, failed{0};
@@ -127,17 +132,20 @@ inline void start() {
         ++st.polls;
         const uint64_t brk = reinterpret_cast<uint64_t>(::sbrk(0));
         if (brk == last) continue;
+        const bool first = last == 0;
         last = brk;
         ++st.moves;
         const Range r = next_range(brk, lo, warm_hi, st.pad, page);
         warm_hi = std::min(warm_hi, brk);
         if (!r.bytes()) continue;
         const auto t0 = std::chrono::steady_clock::now();
-        for (uint64_t a = r.begin; a < r.end; a += kPiece) {
-          const uint64_t n = std::min(kPiece, r.end - a);
+        const uint64_t piece = piece_bytes(first);
+        for (uint64_t a = r.begin; a < r.end; a += piece) {
+          const uint64_t n = std::min(piece, r.end - a);
           if (::madvise(reinterpret_cast<void*>(a), n, MADV_POPULATE_WRITE) == 0) {
             st.asked_bytes += n;
             warm_hi = a + n;
+            if (first) std::this_thread::sleep_for(std::chrono::microseconds(kFirstPauseUs));
           } else if (errno == EINVAL) {   // (no MADV_POPULATE_WRITE in this kernel: stop)
             st.state = 2;
             return;

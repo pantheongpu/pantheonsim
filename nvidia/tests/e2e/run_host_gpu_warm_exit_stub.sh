@@ -27,6 +27,8 @@
 #      Status 0 and products=5 every time; no safewarm line without the switch.
 #  11. (round 38 part Y, patch 0234, docs/warmbits-r38.md) VGPU_HOST_GPU_WARMBITS=1: no call of a new shape goes the old way (warm_calls=0) and no warm thread's warm is made; the shapes are in
 #      SAFEWARM's record all the same, so a second run loads them on the start thread and has no first call left. With LIBS_WARM=1 set it does nothing.
+#  12. (round 39, patch 0235 over 0234, docs/round39-base.md) VGPU_HOST_GPU_WARMBITS=1 with VGPU_HOST_GPU_WARMAPPEND=1: a record with 64 refused lines gets the new shapes added
+#      at its end and keeps those lines; one with 65 is written again whole, without them (0234's own append must not take that over).
 set -uo pipefail
 export VGPU_HOST_GPU_DEFAULTS="${VGPU_HOST_GPU_DEFAULTS:-0}"   # (round 28 fold, patch 0090: each step pins its switches against the old defaults; step 90 of run_host_gpu_stub.sh runs the new ones)
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -190,5 +192,20 @@ grep -Eq "^host_gpu_libs: .* warm_calls=0 warmed=$nwb " "$work/wb2.err" && ! gre
   || { echo "FAIL: WARMBITS run 2 (the $nwb recorded shapes loaded on the start thread, no first call left): $(grep -E '^host_gpu_(libs|warmbits):' "$work/wb2.err")"; fails=1; }
 grep -Eq '^host_gpu_libs: .* warm_calls=[1-9]' "$work/wbwarm.err" && ! grep -q '^host_gpu_warmbits' "$work/wbwarm.err" "$work/ret1.err" \
   || { echo "FAIL: WARMBITS did not step aside for LIBS_WARM=1, or acted without the switch: $(grep -E '^host_gpu_(libs|warmbits):' "$work/wbwarm.err")"; fails=1; }
+# 12.
+rec=$(cd "$work/wbroute" 2> /dev/null && ls -- *.warm 2> /dev/null | head -1)
+[[ -n $rec ]] || { echo "FAIL: step 12: no record of step 11 to take the name from"; fails=1; }
+for bad in 64 65; do
+  dir="$work/wbroute-$bad"; rm -rf "$dir"; mkdir -p "$dir"
+  for (( i = 0; i < bad; ++i )); do echo "refused $i"; done > "$dir/${rec:-none.warm}"
+  env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_BLAS_LOG="$work/wa$bad.blas" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=10 STUB_CARD_OK=1 \
+      STUB_KEEP_MEMORY=1 STUB_BLAS_MS=5 VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU=turbo VGPU_HOST_GPU_KEEP=1 \
+      VGPU_HOST_GPU_GEMM=1 VGPU_HOST_GPU_LOG=1 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_SAFEWARM=1 VGPU_HOST_GPU_WARMBITS=1 VGPU_HOST_GPU_WARMAPPEND=1 \
+      VGPU_HOST_GPU_ROUTE_DIR="$dir" timeout 120 "$work/prog" 4 0 > "$work/wa$bad.out" 2> "$work/wa$bad.err" || { echo "FAIL: the WARMAPPEND run with $bad refused lines failed: $(tail -2 "$work/wa$bad.err")"; fails=1; }
+  grep -qx 'products=5' "$work/wa$bad.out" || { echo "FAIL: WARMAPPEND run $bad printed: $(cat "$work/wa$bad.out")"; fails=1; }
+  kept=$(cat "$dir"/*.warm | grep -c '^refused '); shapes=$(cat "$dir"/*.warm | grep -vc '^refused ')
+  want=$(( bad > 64 ? 0 : bad ))
+  (( kept == want && shapes == nwb )) || { echo "FAIL: a record with $bad refused lines: $kept of them left (want $want), $shapes shapes (want $nwb): $(grep -m1 '^host_gpu_safewarm' "$work/wa$bad.err")"; fails=1; }
+done
 if (( fails )); then exit 1; fi
 echo "PASS: 25 exits with the card library's warms running or queued ended with status 0 ($n warm products in the 20 runs from main; $(grep -m1 -o 'warm_calls=[0-9]* warmed=[0-9]*' "$work/ret1.err") in the first; $(grep -m1 '^host_gpu_warmlock' "$work/wl1.err"))"

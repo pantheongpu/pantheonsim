@@ -17,6 +17,7 @@
 #include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: the helper of VGPU_HOST_GPU_CUTGUARD)
 #include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: the helper of VGPU_HOST_GPU_HELPER)
 #include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: the helper of VGPU_HOST_GPU_SECONDRUN)
+#include "vgpu/host_gpu_r39_trialahead.hpp"   // (round 39 part a, patch 0257: the helper of VGPU_HOST_GPU_TRIALAHEAD)
 
 namespace {
 
@@ -366,6 +367,7 @@ int main(int argc, char** argv) {
     if (cmd == "config") return cmd_config({args.begin() + 1, args.end()});
     if (cmd == "shell") return cmd_shell({args.begin() + 1, args.end()});
     if (cmd == "__turbo-secondrun" || cmd == "__turbo-secondrun-load" || cmd == "__turbo-secondrun-lib") return vgpu::hostgpu::r34sr::helper_main(args);   // (patch 0132; not in the usage text)
+    if (cmd == "__turbo-trialahead") return vgpu::hostgpu::r39ta::child_main(args);   // (patch 0257; not in the usage text)
     if (cmd == "__turbo-cutguard") return vgpu::hostgpu::r36cg::helper_main(args);   // (patch 0191; not in the usage text)
     if (cmd == "__turbo-helper") return vgpu::hostgpu::r36h::helper_main(args);   // (patch 0158; not in the usage text)
     if (cmd == "run") return cmd_run({args.begin() + 1, args.end()});

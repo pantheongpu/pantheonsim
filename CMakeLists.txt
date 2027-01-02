@@ -2072,6 +2072,67 @@ if(TARGET test_turbo_oll40_sm120)
   add_test(NAME test_turbo_oll40_sm120_on COMMAND test_turbo_oll40_sm120)
   set_tests_properties(test_turbo_oll40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
 endif()
+# patch 0248 (docs/cpuollama-r39.md): Ollama v0.40.21's one-column attention, its joining kernels, rope and small elementwise ones, and sm_75's 64-thread products as host code
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_on COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_vec40_sm120)
+  add_test(NAME test_turbo_vec40_sm120_on COMMAND test_turbo_vec40_sm120)
+  set_tests_properties(test_turbo_vec40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_on COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_join40_sm120)
+  add_test(NAME test_turbo_join40_sm120_on COMMAND test_turbo_join40_sm120)
+  set_tests_properties(test_turbo_join40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_on COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_elem40_sm120)
+  add_test(NAME test_turbo_elem40_sm120_on COMMAND test_turbo_elem40_sm120)
+  set_tests_properties(test_turbo_elem40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll40_sm75)
+  add_test(NAME test_turbo_oll40_sm75_on COMMAND test_turbo_oll40_sm75)
+  set_tests_properties(test_turbo_oll40_sm75_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_on_scalar COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_on_scalar COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_on_scalar COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_oll40_sm75)
+  add_test(NAME test_turbo_oll40_sm75_on_scalar COMMAND test_turbo_oll40_sm75)
+  set_tests_properties(test_turbo_oll40_sm75_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_oll40)
+  add_test(NAME test_turbo_oll40_pool COMMAND test_turbo_oll40)
+  set_tests_properties(test_turbo_oll40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_pool COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_pool COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_pool COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
 if(TARGET test_turbo_fusion_host_r28_sm120)
   add_test(NAME test_turbo_fusion_host_r28_sm120_on COMMAND test_turbo_fusion_host_r28_sm120)
   set_tests_properties(test_turbo_fusion_host_r28_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
@@ -2326,6 +2387,8 @@ target_include_directories(test_jit_share PRIVATE src)
 # Tier 2, round sp57: a section far from its compile threshold waits for it on the plain loop (State::Waiting) and counts again just before it.
 vgpu_unit_test(test_jit_wait)
 target_include_directories(test_jit_wait PRIVATE src)
+# (Patch 0212) These two check the counting and the waits that VGPU_TURBO_JITEXIT changes (docs/jitexit-r37.md), so they run without it.
+set_property(TEST test_jit_share test_jit_wait APPEND PROPERTY ENVIRONMENT "VGPU_TURBO_JITEXIT=0")
 # Tier 2, round sp63: the wait before the lookup, a compile that did not finish compiled at the next run's lookup, the cache's directory, size cap and
 # age rule, and the notices (once a day; none with VGPU_JIT=auto, none for a compile cancelled at exit: child processes of the test itself).
 vgpu_unit_test(test_jit_cold)
@@ -6040,6 +6103,20 @@ if(TARGET vgpucudart)
   # into an existing graph (run_graph_capture.sh graph_driver "" --card: NVIDIA's driver).
   add_test(NAME e2e_graph_driver COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_graph_capture.sh graph_driver "")
   set_tests_properties(e2e_graph_driver PROPERTIES
+    DEPENDS "vgpucudart;vgpucuda"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
+  # Edges from a kernel's programmatic and launch-order ports by cuGraphAddNode_v2 (CARD=1: NVIDIA's driver).
+  add_test(NAME e2e_graph_port_edges COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_graph_port_edges.sh)
+  set_tests_properties(e2e_graph_port_edges PROPERTIES
+    DEPENDS "vgpucudart;vgpucuda"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
+  # The driver library opens the runtime in its own folder before another version elsewhere.
+  add_test(NAME e2e_runtime_own_folder COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_runtime_own_folder.sh)
+  set_tests_properties(e2e_runtime_own_folder PROPERTIES
     DEPENDS "vgpucudart;vgpucuda"
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"

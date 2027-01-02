@@ -4023,7 +4023,7 @@ static CUresult cuTensorMapEncodeTiled_impl(void* tensorMap, unsigned int dataTy
     std::string why;
     switch (vgpu::exec::encode_tiled(tensorMap, dataType, rank, globalAddress, globalDim, globalStrides,
                                      boxDim, elementStrides, interleave, swizzle, l2Promotion, oobFill,
-                                     &why)) {
+                                     &why, vgpu::hostgpu::r39tm::on() && vgpu::hostgpu::turbo_selected() && vgpu::runtime::shared_runtime()->device(0).profile().cc_major == 12)) {   // (the card's form: round 39, patch 0246)
       case vgpu::exec::TmapResult::Ok: return CUDA_SUCCESS;
       case vgpu::exec::TmapResult::Unsupported:
         throw vgpu::Error::make(vgpu::Err::Unsupported, "cuTensorMapEncodeTiled: ", why);

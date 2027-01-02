@@ -2,6 +2,8 @@
   // (members of Runtime::Impl, included in its body)
   const bool r35st_scan = r35st::settlescan_on();
   const double r35st_floor_s = r35st::simfloor_seconds();
+  const bool r39_floor_again = r35st::flooragain_with([](const char* n) -> const char* { return std::getenv(n); });   // (round 39 part G, patch 0252)
+  uint64_t r39_measured_sent = 0;   // ... launches the cost test let go on that time
   r35st::Stats r35st_stats;
   uint64_t r35st_floor_passed = 0, r35st_ioctls = 0, r35st_walks_timed = 0;
   double r35st_walk_s = 0;   // (settle_keeps_for_launch's judging loop, timed with the switch on or off)
@@ -68,11 +70,11 @@
   }
   void r35st_print() const {
     // (Named host_gpu_keepwalk, not host_gpu_settle*: run_host_gpu_r28_settle_stub.sh wants no line starting host_gpu_settle unless SETTLE2_STAT is set.)
-    std::fprintf(stderr, "host_gpu_keepwalk: settlescan=%d walks=%llu runs=%llu spans=%llu span_ioctls=%llu fallback_runs=%llu changed_ranges=%llu timed_walks=%llu walk_s=%.6f simfloor_ms=%.3f floor_passed=%llu\n",
+    std::fprintf(stderr, "host_gpu_keepwalk: settlescan=%d walks=%llu runs=%llu spans=%llu span_ioctls=%llu fallback_runs=%llu changed_ranges=%llu timed_walks=%llu walk_s=%.6f simfloor_ms=%.3f floor_passed=%llu measured_sent=%llu\n",
                  r35st_scan ? 1 : 0, static_cast<unsigned long long>(r35st_stats.walks), static_cast<unsigned long long>(r35st_stats.runs),
                  static_cast<unsigned long long>(r35st_stats.spans), static_cast<unsigned long long>(r35st_ioctls),
                  static_cast<unsigned long long>(r35st_stats.fallback_runs), static_cast<unsigned long long>(r35st_stats.changed_ranges), static_cast<unsigned long long>(r35st_walks_timed), r35st_walk_s,
-                 r35st_floor_s * 1e3, static_cast<unsigned long long>(r35st_floor_passed));
+                 r35st_floor_s * 1e3, static_cast<unsigned long long>(r35st_floor_passed), static_cast<unsigned long long>(r39_measured_sent));
     if (const r36kh::Marks& m = watch.huge_marks(); watch.keephuge())   // (round 36 part S, patch 0154)
       std::fprintf(stderr, "host_gpu_keephuge: on=1 whole=%llu already=%llu parts=%llu blocks=%zu\n", static_cast<unsigned long long>(m.whole),
                    static_cast<unsigned long long>(m.already), static_cast<unsigned long long>(m.parts), m.armed.size());

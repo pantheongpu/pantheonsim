@@ -40,6 +40,7 @@
 #include "vgpu/host_stats.hpp"
 #include "vgpu/memory_backing.hpp"
 #include "vgpu/exec/lockstep.hpp"
+#include "vgpu/exec/oll40_card.hpp"   // (turbo patch 0248)
 #include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
 #include "vgpu/host_gpu_r36_newlen.hpp"   // (round 36 part R6, patch 0181)
 #include "vgpu/host_gpu_r33_parseahead.hpp"   // (round 33 part B, patch 0122)
@@ -1608,6 +1609,7 @@ void Device::launch(const ptx::EntryFn& fn, const exec::LaunchConfig& in_cfg,
       if (telemetry_) telemetry_->note_kernel(static_cast<uint32_t>(physical_), 0.0);
       return;
     }
+    const exec::HostCardScope r39_card(hg && hg->card_in_use());   // (patch 0248: the simulator has the launch, or a sample of it)
     // Host-GPU mode: the first blocks of a launch nothing is known of are timed in a forked copy of the process, and what they say may send the
     // launch to the card (vgpu/host_gpu.hpp "The first blocks of a launch, timed"). Nothing of the sample exists in this process afterwards.
     if (hostgpu::Runtime::SamplePlan plan; hg && !r28fusion::skip_card() && hg->sample_plan(fn, &plan)) {

@@ -30,6 +30,8 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "vgpu/host_gpu_r39_libstores.hpp"   // (round 39 part f: CARDSTORES for a program its library calls brought to the card)
+
 namespace vgpu::hostgpu::r38sb {
 
 // Off unless the text is exactly "1".

@@ -87,6 +87,7 @@
             std::fprintf(stderr, "host_gpu: VGPU_HOST_GPU_MEMTRACK: no lazy pulls here (this process's userfaultfd answers no touch made by the kernel: vm.unprivileged_userfaultfd=1, "
                                  "CAP_SYS_PTRACE or VGPU_HOST_GPU_MEMTRACK_USER=1 allows them): a launch of the simulator's pulls what the card holds, as before\n");
         } else if (lz->running()) {
+          if (r39fl_sw.on) lz->note_gone();   // (round 39 part b, patch 0242)
           r28memtrack_lazy = std::move(lz);
           backing::set_release_hook(&r28mt::LazyPull::release_hook);
           static std::once_flag once;
@@ -118,14 +119,30 @@
     r28mt::LazyPull& lz = *r28memtrack_lazy;
     std::vector<uint64_t>& valid = r28memtrack_valid;
     std::vector<uint64_t>& eager = r28memtrack_eager;
+    if (r39fl_sw.on) r39fl_take([](Res&, uint64_t) {});
+    std::vector<uint64_t> r39_pull;
     for (auto& [b, a] : res) {
       if (a.slot->load(std::memory_order_relaxed) == 0) continue;
-      valid.clear();
-      if (keep)
+      const bool listed = heap_only && a.flip;   // (round 39 part b, patch 0242: only the chunks that are not live already are looked at)
+      if (listed) {
+        r39fl::out(*a.flip, a.r, Where::Card, Where::Both, &r39_pull, &valid);
+        if (!keep) valid.clear();
+        ++r39fl_outs;
+      } else {
+        a.flip.reset();
+        valid.clear();
+      }
+      if (keep && !listed)
         for (uint64_t c = 0; c < a.r.chunks(); ++c)
           if (a.r.at(c) == Where::Both) valid.push_back(c);
       if (keep && share_keep) unshare_keeps(a);
-      const std::vector<uint64_t> pull = a.r.sim_launch();
+      std::vector<uint64_t> pull;
+      if (listed) {
+        pull.swap(r39_pull);
+        a.r.sim_all();
+      } else {
+        pull = a.r.sim_launch();
+      }
       eager.clear();
       for (const auto& [first, count] : chunk_runs(pull)) {
         r28memtrack_ptrs.resize(count);
@@ -150,7 +167,12 @@
           i = e + 1;
         }
       }
+      if (listed) a.flip->armed(pull, eager), a.flip->parked = true;
       pull_chunks(a, eager);
+      if (r39fl_sw.on && heap_only && !listed) {
+        r39fl_learn(a);
+        r39fl_unlisted = r39fl_unlisted || (!a.flip && eager.size() < pull.size());
+      }
       if (keep) {
         valid.insert(valid.end(), eager.begin(), eager.end());
         std::sort(valid.begin(), valid.end());
@@ -174,6 +196,7 @@
     r28memtrack_sim_side = false;
     if (r28memtrack_test_noside) return;
     if (!r28memtrack_lazy || !r28memtrack_lazy->live() || !gate_mem) return;
+    if (r39fl_back()) return;   // (round 39 part b, patch 0242)
     struct Was {
       Res* a;
       uint64_t idx;

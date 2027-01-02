@@ -138,6 +138,8 @@
     if (launch_shape_empty(cfg.grid.data(), cfg.block.data()) || module_cards.count(f.key)) return nullptr;   // (a made image: the verdict decides now)
     const uint64_t threads = uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2] * cfg.block[0] * cfg.block[1] * cfg.block[2];
     if (policy.admits(threads, 2 * f.sh.instrs, f.sh.loop)) return nullptr;
+    // (round 39 part G, patch 0252: the kernel has been measured since)
+    if (!r35st::keep_stands(r39_floor_again, r35st_floor_s, f.times, uint64_t{cfg.grid[0]} * cfg.grid[1] * cfg.grid[2])) return nullptr;
     return &f;
   }
   bool fast_keep(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args) {

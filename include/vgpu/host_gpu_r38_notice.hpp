@@ -82,12 +82,22 @@ inline Shortage shortage(uint64_t need, uint64_t reserve, uint64_t total, uint64
   if (s.others && need + reserve + kOwnContext <= total) s.cause = Cause::kCardHeld;   // (alone on the card it would have fitted)
   return s;
 }
+// (round 39, patch 0240, docs/fixes-r39.md) Which process a memory line is about: several may write to one log, as the runners of an Ollama server do, one a load.
+// " (llama-server, process 1234)"; a control byte in the name is '?', and 64 bytes of it are enough.
+inline std::string who(const char* name, long pid) {
+  std::string n(name ? name : "");
+  if (n.size() > 64) n.resize(64);
+  for (char& c : n)
+    if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) c = '?';
+  return " (" + (n.empty() ? "" : n + ", ") + "process " + std::to_string(pid) + ")";
+}
+inline std::string who() { return who(program_invocation_short_name, static_cast<long>(::getpid())); }
 inline std::string held_in_part(uint64_t need, uint64_t total, uint64_t others) {
-  return "this program uses " + gib(need) + " of GPU memory so far, and other processes held about " + gib(others) + " of the host GPU's " + gib(total) +
+  return "this program" + who() + " uses " + gib(need) + " of GPU memory so far, and other processes held about " + gib(others) + " of the host GPU's " + gib(total) +
          " when it started, so some or all of its work runs on the CPU, slower; nvidia-smi shows the processes";
 }
 inline std::string no_fit(uint64_t need, uint64_t total, uint64_t free) {
-  return "this program's GPU memory (" + gib(need) + " so far) does not fit the host GPU (" + gib(total) + ", " + gib(free) + " of it free), so some or all of its work runs on the CPU, slower";
+  return "this program's" + who() + " GPU memory (" + gib(need) + " so far) does not fit the host GPU (" + gib(total) + ", " + gib(free) + " of it free), so some or all of its work runs on the CPU, slower";
 }
 
 enum class Route { kNone, kChosen, kComparing, kMeasured };

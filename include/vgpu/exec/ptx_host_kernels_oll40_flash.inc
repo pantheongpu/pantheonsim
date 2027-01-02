@@ -20,21 +20,23 @@ struct FlashInstance {
   int D, n1, nb;   // head size, query rows a block, KV rows a tile
   bool wide_block; // 256 threads
   uint64_t print;
+  uint64_t print75;   // sm_75's (patch 0248): the same with m16n8k8 products, so the f16 ones round after 8 rows, not 16, and a
+                      // column's tiles walked from the first up. <.., 16> is an assert there; <256, 8> takes tiles of 64 rows
 };
-// Canonical prints of the library's sm_86 PTX.
+// Canonical prints of the library's sm_86 PTX, and of its sm_75 PTX.
 constexpr FlashInstance kFlashInstances[] = {
-    {64, 2, 128, false, 0x90d77c3f2731303full},
-    {64, 4, 64, false, 0x40a3189f5f2a14ddull},
-    {64, 8, 64, false, 0x3475dd0cb790ca1dull},
-    {64, 16, 64, false, 0xf1b071c1a4e8f6b0ull},
-    {128, 2, 128, false, 0x99008913cf641ee8ull},
-    {128, 4, 64, false, 0x6af9486d17886900ull},
-    {128, 8, 64, false, 0x04d8641f4fad5537ull},
-    {128, 16, 64, false, 0xa68d3e645a303280ull},
-    {256, 2, 64, false, 0xfa429d0ebbed73eeull},
-    {256, 4, 64, true, 0x6a1c244786625c1cull},
-    {256, 8, 32, false, 0xe0d3affb74f26956ull},
-    {256, 16, 32, false, 0x804e5049baed2035ull},
+    {64, 2, 128, false, 0x90d77c3f2731303full, 0xd5dbe8cf25e8e523ull},
+    {64, 4, 64, false, 0x40a3189f5f2a14ddull, 0x70afb5ce49f53fe9ull},
+    {64, 8, 64, false, 0x3475dd0cb790ca1dull, 0x97e063cac2661a69ull},
+    {64, 16, 64, false, 0xf1b071c1a4e8f6b0ull, 0},
+    {128, 2, 128, false, 0x99008913cf641ee8ull, 0x2130c14ca887ed88ull},
+    {128, 4, 64, false, 0x6af9486d17886900ull, 0x702bf6e50cdbed8aull},
+    {128, 8, 64, false, 0x04d8641f4fad5537ull, 0x81bed0f4d319ec06ull},
+    {128, 16, 64, false, 0xa68d3e645a303280ull, 0},
+    {256, 2, 64, false, 0xfa429d0ebbed73eeull, 0x1ff5d388d89c4f39ull},
+    {256, 4, 64, true, 0x6a1c244786625c1cull, 0xe3c9971aa37cbbf3ull},
+    {256, 8, 32, false, 0xe0d3affb74f26956ull, 0x7e91af0eb5013255ull},
+    {256, 16, 32, false, 0x804e5049baed2035ull, 0},
 };
 inline const FlashInstance* flash_instance(const std::string& n) {
   static const std::unordered_map<std::string, const FlashInstance*> by_name = [] {
@@ -51,8 +53,9 @@ inline const FlashInstance* flash_instance(const std::string& n) {
 struct FlashShape {
   int D, n1, ncols, nb, np, tpw;   // np warps share a column; tpw 16-row tiles a warp
   bool wide;                       // 16 columns a warp (4 lanes a column), else 8 (8 lanes)
-  explicit FlashShape(const FlashInstance& f)
-      : D(f.D), n1(f.n1), ncols(4 * f.n1), nb(f.nb), np(ncols == 64 ? 1 : ncols == 32 ? 2 : 4), tpw(nb / (16 * np)), wide(ncols > 8 && !f.wide_block) {}
+  int deep;                        // rows a product: 8 for sm_75, else 16
+  FlashShape(const FlashInstance& f, bool sm75)
+      : D(f.D), n1(f.n1), ncols(4 * f.n1), nb(sm75 && f.nb == 32 ? 64 : f.nb), np(ncols == 64 ? 1 : ncols == 32 ? 2 : 4), tpw(nb / (16 * np)), wide(ncols > 8 && !f.wide_block), deep(sm75 ? 8 : 16) {}
   int row(int p, int b, int e) const { return 16 * (b * np + p) + e; }
 };
 struct FlashArgs {
@@ -137,6 +140,8 @@ __attribute__((target("avx2,fma,f16c"))) inline void flash_vkq(FlashWork& w, con
         const float* const r = &w.v[i][d0];
         a[0] = _mm256_fmadd_ps(f, _mm256_load_ps(r), a[0]), a[1] = _mm256_fmadd_ps(f, _mm256_load_ps(r + 8), a[1]);
         a[2] = _mm256_fmadd_ps(f, _mm256_load_ps(r + 16), a[2]), a[3] = _mm256_fmadd_ps(f, _mm256_load_ps(r + 24), a[3]);
+        if (c == 7 && s.deep == 8)
+          for (int x = 0; x < 4; ++x) a[x] = _mm256_cvtph_ps(half(vcanon(a[x])));
       }
       for (int x = 0; x < 4; ++x) h[x] = half(vcanon(a[x]));
     }
@@ -274,7 +279,7 @@ inline bool flash_block(const MemoryManager& mem, const FlashArgs& a, const Flas
       if (v < 0) throw Refuse{};
       kmax = v / s.nb;
     }
-    const int64_t start = (kbc - first) % a.iter_k, end = start + len;
+    const int64_t start = s.deep == 8 ? rem : (kbc - first) % a.iter_k, end = start + len;   // (sm_75: from the first tile up, no wrap)
     const int64_t n1 = std::min(end, kmax) - start, n2 = std::min(end - a.iter_k, kmax);
     const int64_t n = std::max<int64_t>(std::max<int64_t>(n1, 0) + std::max<int64_t>(n2, 0), 1);
     if (!flash_tile(mem, a, s, level, bx, seq, kvh, g, jt, n1 < 1 && n2 > 0 ? 0 : start, n, kmax, whole && rem != 0, !whole, w, rd, runs)) return false;
@@ -284,7 +289,7 @@ inline bool flash_block(const MemoryManager& mem, const FlashArgs& a, const Flas
 }
 
 inline Took flash_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
-                         const FlashInstance& in, unsigned nthreads, Runs& runs, std::string& key) {
+                         const FlashInstance& in, bool deep8, unsigned nthreads, Runs& runs, std::string& key) {
   static constexpr uint32_t sizes[39] = {8, 8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4, 4, 12, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 8, 4, 4, 8, 4, 4, 4, 4, 8, 8, 40};
   if (!param_sizes_are(fn, args, sizes)) return VGPU_O40_SHAPE();
   if (eff.block != std::array<uint32_t, 3>{32, in.wide_block ? 8u : 4u, 1} || eff.cluster[0] > 1 || eff.grid[1] != 1 || eff.grid[2] != 1) return VGPU_O40_SHAPE();
@@ -292,7 +297,7 @@ inline Took flash_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const 
   if (level < 2 || !__builtin_cpu_supports("f16c") || !vgpu::mufu::enabled() || !vgpu::exec::tc86::turbo_cpu() ||
       g_directed_rounding.load(std::memory_order_relaxed) != 0)
     return VGPU_O40_SHAPE();
-  const FlashShape s(in);
+  const FlashShape s(in, deep8);
   const auto s32 = [&](size_t i, size_t off = 0) { return static_cast<int64_t>(static_cast<int32_t>(u32_at(args, i, off))); };
   FlashArgs a;
   a.Q = u64_at(args, 0), a.K = u64_at(args, 1), a.V = u64_at(args, 2), a.mask = u64_at(args, 3), a.kvmax = u64_at(args, 5);
@@ -312,7 +317,7 @@ inline Took flash_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const 
     return VGPU_O40_SHAPE();
   a.total = a.iter_k * a.iter_j * a.groups * a.ne12 * a.ne03;
   char k[200];
-  std::snprintf(k, sizeof k, "mma<%d,%d,4> grid=%lld ne01=%lld ne02=%lld ne03=%lld ne12=%lld iter_k=%lld kvmax=%d", s.D, s.n1, (long long)a.gx, (long long)a.ne01,
+  std::snprintf(k, sizeof k, "mma<%d,%d,4>%s grid=%lld ne01=%lld ne02=%lld ne03=%lld ne12=%lld iter_k=%lld kvmax=%d", s.D, s.n1, deep8 ? " k8" : "", (long long)a.gx, (long long)a.ne01,
                 (long long)a.ne02, (long long)a.ne03, (long long)a.ne12, (long long)a.iter_k, a.kvmax != 0);
   key = k;
   const uint64_t blocks = eff.grid[0];

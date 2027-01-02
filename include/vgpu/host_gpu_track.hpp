@@ -12,12 +12,14 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
 
 #include "vgpu/host_gpu.hpp"
+#include "vgpu/host_gpu_r39_fliplist.hpp"
 #include "vgpu/memory.hpp"
 
 namespace vgpu::hostgpu {
@@ -26,6 +28,7 @@ struct Tracked {
   uint64_t base = 0, size = 0;
   Residency r;
   std::atomic<uint32_t>* slot = nullptr;
+  std::shared_ptr<r39fl::Flip> flip;   // (round 39 part b, patch 0242, VGPU_HOST_GPU_FLIPLIST: goes with the entry)
 };
 using TrackedMap = std::map<uint64_t, Tracked>;
 

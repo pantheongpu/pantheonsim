@@ -27,7 +27,7 @@ cc_bin="$(command -v cc || command -v gcc)"
 nvcc_host_compiler_fix
 work="$(mktemp -d "${TMPDIR:-/tmp}/vgpu-host-gpu-r38-bigroute.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
-unset VGPU_HOST_GPU_BIGROUTE VGPU_HOST_GPU_DEFAULTS VGPU_HOST_GPU_SPLIT   # (with SPLIT=1 set for all suites, patch 0218, the launches go to the stand-in card, which computes no kernel)
+unset VGPU_HOST_GPU_BIGROUTE VGPU_HOST_GPU_DEFAULTS VGPU_HOST_GPU_SPLIT   # (with SPLIT=1 set for all suites, patch 0218, the launches go to the stand-in card, which computes no kernel; round 39: run() sets 0247's and 0252's switches to 0 for the same reason)
 e2e="$root/nvidia/tests/e2e"
 "$nvcc_bin" -std=c++17 -arch="sm_$cc" -cudart shared -w -Wno-deprecated-gpu-targets $(shim_sanitizer_nvcc_flags "$shim") "$e2e/host_gpu_r38_bigroute.cu" -L"$shim" -lcublas -o "$work/prog" \
   || { echo "FAIL: host_gpu_r38_bigroute.cu does not compile"; exit 1; }
@@ -47,6 +47,7 @@ run() {   # <tag> <off tag> <arguments> <MiB of the card> [env...]
   env VGPU_GPU="$profile" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" STUB_LOG="$work/$tag.log" STUB_SM="$cc" STUB_MP="$mp" STUB_INIT_MS=0 STUB_KEEP_MEMORY=1 STUB_CARD_OK=1 STUB_GEMM_F32=1 \
       STUB_TOTAL_MIB=$mib VGPU_HOST_GPU_LIBCUDA="$work/libstubcuda.so" VGPU_HOST_GPU_LIBS_DIR="$work/libs" VGPU_HOST_GPU_ROUTE_DIR=off VGPU_HOST_GPU=turbo VGPU_HOST_GPU_NOTICE=1 \
       VGPU_HOST_GPU_MIN_THREADS=1000000000 VGPU_HOST_GPU_MIN_WORK=1000000000000000 VGPU_HOST_GPU_NO_FIRST_LAUNCH=1 VGPU_HOST_GPU_START_COST=0 VGPU_HOST_GPU_SAMPLE=0 VGPU_HOST_GPU_TORCHFIRST=0 \
+      VGPU_HOST_GPU_ROUTE_RENT=0 VGPU_HOST_GPU_FLOORAGAIN=0 \
       "$@" timeout 300 "$work/prog" $args > "$work/$tag.out" 2> "$work/$tag.err" || fail "$tag: the run failed: $(tail -3 "$work/$tag.err")"
   diff -q "$work/off_$ref.out" "$work/$tag.out" > /dev/null || fail "$tag: not the mode-off output: $(diff "$work/off_$ref.out" "$work/$tag.out" | head -4 | tr '\n' ';')"
   ! grep -qE '^(unmap of no mapping|unmap under a launch|map over a mapping|map of a part of a handle|access of .*)$' "$work/$tag.log" || fail "$tag: $(grep -m1 -E '^(unmap of|unmap under|map over|map of|access of)' "$work/$tag.log")"

@@ -107,6 +107,7 @@ struct Config2 {
   // (round 37 part K, patch 0205, docs/helpkeep-r37.md; route3 only) A run planned whole on the card with no reference (a steady run) is ended by nothing. It
   // leaves the card once its copies back alone took this many times the other policy's whole work, and cardback_floor_s; 0: never.
   double cardback_ratio = 1.0, cardback_floor_s = 2.0;
+  bool back_to_card = false;   // (round 39 part G, patch 0254: VGPU_HOST_GPU_ROUTE_CARDOPEN) r3::back_policy
   bool trial_tail = false;     // (round 38 part U, patch 0232, VGPU_HOST_GPU_TRIALBOUND; route3 only) a trial is held by its launches, and runs are compared without what came before them
   bool first_use = false;      // (round 37 part C, patch 0198, VGPU_HOST_GPU_ROUTE_FIRSTUSE; route3 only) a run lost through its one-time loads alone is run once more
   bool lengths = false;        // (round 38 part T, patch 0230, ROUTEKEY) the priced runs may differ in length: whole runs are compared only between runs of about as many units
@@ -413,7 +414,9 @@ class Meter {
       if (idle < 0.5 * gap) idle = 0;   // (a gap is idle or it is not: a busy gap with some sleep in it is the program's own time)
     }
     busy_ += gap - idle;
-    if (fresh_now_) fresh_ += gap - idle;   // (round 38 part U)
+    // (round 38 part U; round 39, patch 0238: less the one-time cost booked in the same launch, a kernel's or a library's load. tail() takes that off as such,
+    // and with both the trial looked less far behind than it was)
+    if (fresh_now_) fresh_ += std::max(0.0, gap - idle - std::max(0.0, onetime + held_out_ - onetime_));
     fresh_now_ = fresh_next_;
     fresh_next_ = false;
     idle_ += idle;
@@ -963,7 +966,7 @@ class Session {
     end_by_ = by;
     end_unit_ = meter_.units();
     end_ratio_ = c_.route3 ? meter_.pace_vs_ref() : 0;
-    r_->fix(static_cast<r27::Policy>(c_.route3 ? r3::back_policy(plan_, rec_) : plan_.ref));
+    r_->fix(static_cast<r27::Policy>(c_.route3 ? r3::back_policy(plan_, rec_, c_) : plan_.ref));
     return true;
   }
   // Turbo refused a kernel of the program for its code (class never, a class switched off, atomics): under the card policy every launch of it pulls
@@ -1005,7 +1008,7 @@ class Session {
     end_by_ = back_s - other * longer;
     end_unit_ = meter_.units();
     end_ratio_ = whole > 0 ? std::max(1.0, wall / (whole * longer)) : 0;
-    r_->fix(static_cast<r27::Policy>(r3::back_policy(plan_, rec_)));
+    r_->fix(static_cast<r27::Policy>(r3::back_policy(plan_, rec_, c_)));
     return true;
   }
   // The record should be stored now: a checkpoint was reached (a server is killed, it never exits), or the run stopped being one policy's.
@@ -1123,7 +1126,7 @@ class Session {
         if (r.p[plan_.policy].aborted > 0) --r.p[plan_.policy].aborted;
         end_undone_ = true;
       }
-      if (!applied_ && r_->past_gate() && !r_->is_fixed()) {   // (a first run past its gate: what its windows settled on)
+      if (!applied_ && r_->settled() && !r_->is_fixed()) {   // (a first run past its gate: what its windows settled on)
         const int steady = r_->incumbent() == r27::kMix ? r_->base() : r_->incumbent();
         if (steady >= 0 && steady < kPure) r.steady = steady;
       }

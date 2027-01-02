@@ -60,6 +60,9 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.skip 2816\n.popsection")
 #include "vgpu/exec/f32x2.hpp"
 #include "vgpu/exec/numerics.hpp"
 #include "vgpu/exec/fp4_turbo.hpp"
+#include "vgpu/exec/mufu_wide.hpp"   // (turbo patch 0248: MUFU.EX2 and RCP eight lanes at a time, the model's bits)
+#include "vgpu/exec/crew.hpp"        // (turbo patch 0248: threads for the small host kernels)
+#include "vgpu/exec/oll40_card.hpp"  // (turbo patch 0248: whether the process uses a card)
 #include "vgpu/exec/sass_atomics.hpp"
 #include "vgpu/exec/tc_ampere.hpp"
 #include "vgpu/exec/tc_fp8.hpp"

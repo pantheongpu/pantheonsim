@@ -59,7 +59,8 @@
     r28route2::Meter& m = r28route2->meter_mut();
     m.note_live(r29r3_live());
     const double net = std::max(0.0, m.busy() - m.onetime());
-    const bool elig = net > 0 &&   // (a refusal does not take eligibility away: rule 1, the trial's bound prices it; Qwen4 has two refused kernels)
+    const bool elig = r27->rent_open() || r27->card_open() ||   // (round 39 part G, patches 0247 and 0254: the simulator's share says little once the launches went to the card)
+                      net > 0 &&   // (a refusal does not take eligibility away: rule 1, the trial's bound prices it; Qwen4 has two refused kernels)
                        stats.sim_seconds >= r28route2_cfg.elig_share * net;
     double sc[r28route2::kPure] = {};
     for (int p = 0; p < r28route2::kPure; ++p) sc[p] = r27->tried(p) ? r27->score(p) : 0;

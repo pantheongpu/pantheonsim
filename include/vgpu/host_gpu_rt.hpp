@@ -76,6 +76,8 @@ class Runtime {
   // first launch still waits for it (to the same 10 s deadline). Does nothing in exact mode, with VGPU_HOST_GPU_FIT=0, or with VGPU_HOST_GPU_PRESTART=0.
   // Whether this is turbo mode: the simulator then makes the launch checks of the simulated profile (Device::check_launch) before the card is asked, as a launch it runs itself would.
   bool turbo() const;
+  // (patch 0248, vgpu/exec/oll40_card.hpp) Turbo mode, and the card has not been found unusable: what the simulator runs then counts for the card's rules.
+  bool card_in_use() const;
   static void prestart(const DeviceProfile& profile, int ordinal, int physical = -1);
   // Round 36 part P6 (patch 0179, VGPU_HOST_GPU_CARDREGS=1, vgpu/host_gpu_r36_cardregs.hpp): before an occupancy question about `fn` is answered. A PTX kernel's
   // register count is taken from the card's driver once and kept in `fn`; nothing happens with the switch off, in exact mode or without a card.

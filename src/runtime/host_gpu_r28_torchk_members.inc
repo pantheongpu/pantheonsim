@@ -56,6 +56,7 @@
     r36cs_card(all_on);   // (round 36 part C4, patch 0166: this is a card policy too, and the router that would have said so is gone)
     if (all_on) r36th_card_helpers();   // (round 36 part Q6, patch 0180: and BIGCARD, MEMTRACK and MEMTRACK_USER, VGPU_HOST_GPU_TORCHHELP)
     steady_epoch = ~0ull;   // (0060's steady path starts from a mark made under this admission)
+    if (r28passthru_state.on) r39ls_state(false);   // (round 39 part f, VGPU_HOST_GPU_LIBSTORES: a program that was in the pass-through state already)
     if (logging()) std::fprintf(stderr, "host_gpu_torchk: a library call ran on the card: the program's launches are admitted card-first from here on (after %llu launches)\n",
                                 static_cast<unsigned long long>(r28torchk_ks.engaged_at));
     return code;

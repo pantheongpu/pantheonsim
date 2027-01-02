@@ -249,6 +249,7 @@ class LazyPull {
     if (::madvise(const_cast<uint8_t*>(host), chunks * kChunk, MADV_DONTNEED) != 0) return ++st_.refused, false;
     for (uint64_t i = 0; i < chunks; ++i) {
       Entry& e = table_[lo + i * kChunk];
+      if (e.live && (e.base != base || e.idx != first + i)) gone(e);
       if (!e.live) live_.fetch_add(1, std::memory_order_relaxed);
       e.live = true;
       e.base = base;
@@ -279,6 +280,7 @@ class LazyPull {
       const auto it = table_.find(at);
       if (it == table_.end() || !it->second.live) continue;
       it->second.live = false;
+      gone(it->second);
       live_.fetch_sub(1, std::memory_order_relaxed);
       zero(at);
       ++n;
@@ -302,6 +304,7 @@ class LazyPull {
     if (it == table_.end()) return;
     if (it->second.live) {
       live_.fetch_sub(1, std::memory_order_relaxed);
+      gone(it->second);
       ++st_.released_live;
     }
     table_.erase(it);
@@ -324,6 +327,21 @@ class LazyPull {
     std::lock_guard<std::mutex> g(mu_);
     for (const auto& [at, e] : table_)
       if (e.live) f(at, e.base, e.idx);
+  }
+  // (round 39 part b, patch 0242, VGPU_HOST_GPU_FLIPLIST) The chunks that stopped being live since the last call, (base, idx); kept only once note_gone() was asked for.
+  void note_gone() { noting_ = true; }   // (before the first arm)
+  void take_gone(std::vector<std::pair<uint64_t, uint64_t>>* out) {
+    std::lock_guard<std::mutex> g(mu_);
+    out->swap(gone_);
+    gone_.clear();
+  }
+  // The chunks of an allocation that are not live (its chunk i is at host[i]).
+  void not_live(const uint8_t* const* host, uint64_t chunks, uint64_t base, std::vector<uint64_t>* out) {
+    std::lock_guard<std::mutex> g(mu_);
+    for (uint64_t i = 0; i < chunks; ++i) {
+      const auto it = host[i] ? table_.find(reinterpret_cast<uintptr_t>(host[i])) : table_.end();
+      if (it == table_.end() || !it->second.live || it->second.base != base || it->second.idx != i) out->push_back(i);
+    }
   }
   // 0: not in the table (given back), 1: live, 2: answered or cancelled.
   int state(const uint8_t* chunk) {
@@ -361,6 +379,11 @@ class LazyPull {
     uint32_t bytes = 0;
     bool live = false;
   };
+  std::vector<std::pair<uint64_t, uint64_t>> gone_;
+  bool noting_ = false;
+  void gone(const Entry& e) {   // (mu_ held)
+    if (noting_) gone_.emplace_back(e.base, e.idx);
+  }
   struct Registry {
     std::mutex mu;
     std::vector<LazyPull*> all;
@@ -452,6 +475,7 @@ class LazyPull {
       std::memset(stage_, 0, kChunk);
     }
     e.live = false;
+    gone(e);
     live_.fetch_sub(1, std::memory_order_relaxed);
     abi::UffdCopy c{at, reinterpret_cast<uintptr_t>(stage_), kChunk, 0, 0};
     if (::ioctl(uffd_, abi::kIoctlCopy, &c) != 0) {

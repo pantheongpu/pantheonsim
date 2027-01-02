@@ -9,6 +9,9 @@
 // buffer, for mul_mat_q_stream_k_fixup (the interpreter's still). Tiled (fused or tiled): block (tx, ty, z) is one whole tile. The fused form's 128 rows
 // are 64 of the matrix and 64 of the gate (eight and eight in turn), and it stores the 64 activations.
 //
+// (patch 0248) Mixture of experts (either launch, ids and a table of tiles given): tile tx is the table's entry: expert wt and columns [lo, hi) of y, whose
+// results go to the columns ids[lo .. hi) of dst; the channel's and sample's shares of the offsets into y and dst are then not added. An empty tile stores nothing, not even a partial result.
+//
 // SAME BITS. For row i, column j, over the superblocks kb of the segment in rising order from sum = +0, s = 0..7 the sub-blocks of 32 values:
 //   Q4_K   sum = fma.ftz(mul.ftz(f32(dx), f32(dy)), float(C), sum); sum = fma.ftz(f32(mx), f32(my), sum), with dx = d * scale[s] and
 //          mx = -dmin * min[s] rounded to f16 (mul.f16x2), {dy, my} the y sub-block's f16 pair, C the exact dot product of the 32 pairs
@@ -364,7 +367,8 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   if (eff.shared_bytes < 4 * (37 * X + 128 * 76)) return VGPU_O40_SHAPE();   // (the tiles the kernel keeps there)
   const uint64_t px = u64_at(args, 0), pgate = u64_at(args, 1), py = u64_at(args, 2), pids = u64_at(args, 3), pdst = u64_at(args, 5), pfix = u64_at(args, 6);
   const uint32_t op = u32_at(args, 8), clamp = u32_at(args, 9);
-  if (pids) return VGPU_O40_SHAPE();   // (the mixture-of-experts form)
+  const uint64_t ptiles = pids ? u64_at(args, 4) : 0;   // (the mixture-of-experts form)
+  if (pids && ((ptiles | pids) & 3 || !ptiles || added_stay_out())) return VGPU_O40_SHAPE();
   if (in.fused && (!vgpu::mufu::enabled() || (clamp & 0x7FFFFFFFu) > 0x7F800000u)) return VGPU_O40_SHAPE();
   const bool stream = !in.fused && !in.tiled;
   if ((px & 3) && in.type == kQ4K) return VGPU_O40_MEMORY();
@@ -386,7 +390,7 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
     uint32_t tx, wt, zt, ty;   // the tile: columns, channel, sample, rows
     uint32_t k0, k1;
     int64_t fix;               // the block whose partial sums these are, or -1: stored to dst
-    uint32_t ytile;
+    uint32_t ytile, lo, cols;  // the tile's first column and how many it has
   };
   std::vector<Segment> segs;
   if (stream) {
@@ -431,6 +435,36 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
         }
   }
   if (segs.empty()) return VGPU_O40_SHAPE();
+  Range r_ids, r_tiles;
+  std::vector<uint32_t> ids;
+  if (pids) {
+    const uint32_t nt = stream ? ntx : gx;
+    if (nt > (1u << 20)) return VGPU_O40_SHAPE();
+    std::vector<std::array<uint32_t, 4>> spec(nt);   // {expert, lo, hi, -}
+    if (!ptxkp::load_split(mem, ptiles, spec.data(), uint64_t{nt} * 16, 4)) return VGPU_O40_MEMORY();
+    uint32_t top = 0;
+    for (const auto& t : spec) {
+      if (t[0] > (1u << 20) || t[1] > t[2] || t[2] - t[1] > X || t[2] > (1u << 24)) return VGPU_O40_SHAPE();
+      top = std::max(top, t[2]);
+    }
+    ids.resize(top);
+    if (!ptxkp::load_split(mem, pids, ids.data(), uint64_t{top} * 4, 4)) return VGPU_O40_MEMORY();
+    for (uint32_t v : ids)
+      if (uint64_t{v} * s_col_dst > 0x7FFFFFFFu) return VGPU_O40_SHAPE();
+    r_ids.add(pids, uint64_t{top} * 4), r_tiles.add(ptiles, uint64_t{nt} * 16);
+    for (Segment& s : segs) {
+      const auto& t = spec[s.tx];
+      s.wt = t[0], s.lo = t[1], s.cols = t[2] - t[1];
+    }
+    segs.erase(std::remove_if(segs.begin(), segs.end(), [](const Segment& s) { return s.cols == 0; }), segs.end());   // (the kernel stores nothing for these)
+    if (segs.empty()) return VGPU_O40_SHAPE();
+  } else {
+    for (Segment& s : segs) {
+      const uint64_t first = uint64_t{s.tx} * X;
+      s.cols = first >= ncols ? 0 : static_cast<uint32_t>(std::min<uint64_t>(X, ncols - first));
+      s.lo = static_cast<uint32_t>(first);
+    }
+  }
 
   // addresses, with every 32-bit sum the kernel makes far from wrapping
   constexpr uint64_t kMax = 0x7FFFFFFFu;
@@ -438,10 +472,11 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   const auto x_sb = [&](const Segment& s) {
     return uint64_t{s.ty} * tile_rows * s_row_x + uint64_t{ptxk::fastdiv(s.zt, sr[0], sr[1])} * s_zt_x + uint64_t{ptxk::fastdiv(s.wt, cr[0], cr[1])} * s_wt_x;
   };
-  const auto y_word = [&](const Segment& s) { return uint64_t{s.tx} * X * 36 + uint64_t{s.wt} * s_wt_y + uint64_t{s.zt} * s_zt_y; };
+  const auto y_word = [&](const Segment& s) { return uint64_t{s.lo} * 36 + (pids ? 0 : uint64_t{s.wt} * s_wt_y + uint64_t{s.zt} * s_zt_y); };
   const auto dst_at = [&](const Segment& s) {
-    return uint64_t{s.zt} * s_zt_dst + uint64_t{s.wt} * s_wt_dst + uint64_t{s.tx} * X * s_col_dst + uint64_t{s.ty} * tile_rows;
+    return (pids ? 0 : uint64_t{s.zt} * s_zt_dst + uint64_t{s.wt} * s_wt_dst) + uint64_t{s.ty} * tile_rows;
   };
+  const auto column = [&](const Segment& s, uint64_t c) { return (pids ? uint64_t{ids[s.lo + c]} : s.lo + c) * s_col_dst; };
   if (uint64_t{ncb} * 72 * s_col_y > kMax || uint64_t{X} * s_col_dst + 128 > kMax) return VGPU_O40_SHAPE();
   Range r_x, r_g, r_y;
   std::vector<std::pair<uint64_t, uint64_t>> outs;
@@ -457,33 +492,31 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
     const auto [it, fresh] = tiles.emplace(yw, static_cast<uint32_t>(tile_words.size()));
     if (fresh) tile_words.push_back(yw);
     s.ytile = it->second;
-    const uint64_t first = uint64_t{s.tx} * X, cols = first >= ncols ? 0 : std::min<uint64_t>(X, ncols - first);
     if (s.fix >= 0) {
       if (uint64_t(s.fix) * X * 128 > kMax) return VGPU_O40_SHAPE();
       outs.emplace_back(pfix + uint64_t(s.fix) * X * 512, uint64_t{X} * 512);
       runs.emplace_back(outs.back().first, std::vector<uint8_t>(outs.back().second));
     } else {
-      for (uint64_t c = 0; c < cols; ++c) {
-        outs.emplace_back(pdst + 4 * (d + c * s_col_dst), uint64_t{tile_rows} * 4);
+      for (uint64_t c = 0; c < s.cols; ++c) {
+        outs.emplace_back(pdst + 4 * (d + column(s, c)), uint64_t{tile_rows} * 4);
         runs.emplace_back(outs.back().first, std::vector<uint8_t>(outs.back().second));
       }
     }
   }
   if (!ptxk::disjoint(outs)) return VGPU_O40_SHAPE();
-  for (const Range* r : {&r_x, &r_g, &r_y})
+  for (const Range* r : {&r_x, &r_g, &r_y, &r_ids, &r_tiles})
     if (ptxk::overlaps_any(outs, *r)) return VGPU_O40_SHAPE();
   std::vector<size_t> run_of(segs.size());   // the segment's first run
   {
     size_t at = 0;
     for (size_t i = 0; i < segs.size(); ++i) {
       run_of[i] = at;
-      const uint64_t first = uint64_t{segs[i].tx} * X;
-      at += segs[i].fix >= 0 ? 1 : first >= ncols ? 0 : std::min<uint64_t>(X, ncols - first);
+      at += segs[i].fix >= 0 ? 1 : segs[i].cols;
     }
   }
   char k[224];
-  std::snprintf(k, sizeof k, "mmq<%d,%u%s> grid=%ux%ux%u ncb=%u rows=%u cols=%u op=%u", in.type, X, in.fused ? ",fused" : in.tiled ? ",tiled" : "", gx, gy, gz, ncb,
-                nrows, ncols, in.fused ? op : 0);
+  std::snprintf(k, sizeof k, "mmq<%d,%u%s> grid=%ux%ux%u ncb=%u rows=%u cols=%u op=%u%s", in.type, X, in.fused ? ",fused" : in.tiled ? ",tiled" : "", gx, gy, gz, ncb,
+                nrows, ncols, in.fused ? op : 0, pids ? " experts" : "");
   key = k;
 
   const int level = isa();
@@ -531,8 +564,7 @@ inline Took mmq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   if (!parallel(segs.size() * per_seg, segs.size() * uint64_t{128} * ncb * X, [&](uint64_t i) {
         const size_t si = static_cast<size_t>(i / per_seg);
         const Segment& s = segs[si];
-        const uint64_t first = uint64_t{s.tx} * X;
-        const uint32_t cols = s.fix >= 0 ? X : first >= ncols ? 0 : static_cast<uint32_t>(std::min<uint64_t>(X, ncols - first));
+        const uint32_t cols = s.fix >= 0 ? X : s.cols;
         const uint32_t nkb = s.k1 - s.k0, len = nkb * bs;
         const uint64_t xb = x_sb(s) + s.k0;
         const YTile::Block* const y = yt[s.ytile].b.data() + uint64_t{s.k0} * groups;

@@ -159,8 +159,13 @@ bool Runtime::Impl::r34mp_policy_keeps(const std::string& kernel, uint64_t block
   const r34mp::Switches& sw = r34mp::process_switches();
   if (!sw.on || !sw.price || !r29m3_endpoint) {
     const bool keep = r29m3_policy_keeps(blocks, threads_per_block, static_instrs, policy_bytes, push_bytes);
+    if (keep && r39_floor_again && !r29m3_endpoint &&   // (round 39 part G, patch 0252: the kernel's measured time)
+        r35st::measured_pays(r35st_floor_s, sim_times.predict(kernel, blocks), policy_bytes, start_sh != nullptr, stats.sim_seconds, costs)) {
+      ++r39_measured_sent;
+      return false;
+    }
     // (round 34 part N, patch 0135: a launch kept here is priced again with its kernel's own rent, VGPU_HOST_GPU_KRENT)
-    return keep && !r29m3_endpoint && r34krent::applies(r34krent::process_scope(), static_instrs) ? r34kr_keeps(kernel, blocks, threads_per_block, static_instrs, policy_bytes, push_bytes)
+    return keep && !r29m3_endpoint && (r34krent::applies(r34krent::process_scope(), static_instrs) || r35st::rents(r39_floor_again, r35st_floor_s, sim_times.predict(kernel, blocks)) /* round 39 part G */) ? r34kr_keeps(kernel, blocks, threads_per_block, static_instrs, policy_bytes, push_bytes)
                                                                                                     : keep;
   }
   const std::optional<double> p = sim_times.predict(kernel, blocks);

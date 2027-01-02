@@ -10,6 +10,9 @@
 //   mul_mat_q<...>, mul_mat_q_few<...>                     mmq.cu, the product of a prompt (ptx_host_kernels_oll40_mmq.inc)
 //   the quantisers, rms_norm, gated_delta_net              what surrounds them (ptx_host_kernels_oll40_misc.inc)
 //   flash_attn_ext_f16<D, D, n1, 4>                        the attention (ptx_host_kernels_oll40_flash.inc)
+//   flash_attn_ext_vec<D, 1>                               the same for one query column (ptx_host_kernels_oll40_vec.inc, patch 0248)
+//   flash_attn_combine_results, ..._stream_k_fixup_uniform, mul_mat_q_stream_k_fixup, rope_norm (ptx_host_kernels_oll40_join.inc, patch 0248)
+//   gated silu and sigmoid, concat_cont, cpy_scalar, ssm_conv_f32, k_bin_bcast  (ptx_host_kernels_oll40_elem.inc, patch 0248)
 //
 // of Ollama v0.40.21's cuda_v13 library (and mul_mat_vec_q<Q4_K> of v0.21.0's; its Q6_K form splits a superblock over 32 threads and
 // is not here), by the mangled name and the canonical print
@@ -25,6 +28,7 @@
 //   Q6_K   bytes 8im..8im+7 of ql with the two high bits from qh, against y block 8i + 4(im / 8) + (im % 8) / 4 and that + 2, minus 32 sum(y);
 //          sum = fma.ftz(d, fma.ftz(dB, float(B * scaleB), fma.ftz(dA, float(A * scaleA), +0)), sum)
 //   Q8_0   0031's row.
+//   sm_75's body of the K-quant forms has 64 threads (patch 0248): i = g, g + 4, g + 8, ... for the four threads groups g, and two warps to add.
 // then 0031's reduction (warps in order per lane, the butterfly 16, 8, 4, 2, 1), the fused bias and the fused gate's activation, whose
 // approximate operations are the engine's model of the unit (Engine), once per row.
 //   No operation of the K-quant sums can make a subnormal: every d and dmin is an f16 (a multiple of 2^-24) and every other factor an
@@ -42,6 +46,7 @@
 //
 // Switches: VGPU_TURBO_PTX_KERNELS=0|check|force (0031's), VGPU_TURBO_OLL40=0 (only this file), VGPU_TURBO_OLL40_CHECK=<n>|all (default 1),
 // VGPU_TURBO_OLL40_TRACE=1 (a tally at exit; 2: why a launch was refused), VGPU_TURBO_OLL40_ISA=scalar|avx2 (tests: a lesser path),
+// VGPU_TURBO_OLL40_CARD=1|0 (vgpu/exec/oll40_card.hpp: patch 0248's kernels also with a card in use, or never),
 // VGPU_TURBO_OLL40_TEST_FLIP=1 (tests: a host result made wrong on purpose).
 
 namespace ptxo40 {
@@ -66,23 +71,23 @@ struct Engine : ptxk::Engine {
   static uint32_t rsqrt_ftz(uint32_t x) { return ptxk::flush32(static_cast<uint32_t>(Interpreter::approx32(ptx::MathOp::Rsqrt, true, ptxk::flush32(x)))); }
 };
 
-enum Which : int { kMmvq = 0, kMmq = 1, kMmqFew = 2, kMisc = 3, kFlash = 4 };
-constexpr int kKinds = 5;
-inline const char* kind_name(int i) { return i == kMmvq ? "mmvq" : i == kMmq ? "mmq" : i == kMmqFew ? "mmq few" : i == kMisc ? "misc" : "flash"; }
+enum Which : int { kMmvq = 0, kMmq = 1, kMmqFew = 2, kMisc = 3, kFlash = 4, kVec = 5, kJoin = 6, kElem = 7 };
+constexpr int kKinds = 8;
+inline const char* kind_name(int i) { return i == kMmvq ? "mmvq" : i == kMmq ? "mmq" : i == kMmqFew ? "mmq few" : i == kMisc ? "misc" : i == kFlash ? "flash" : i == kVec ? "vec" : i == kJoin ? "join" : "elem"; }
 
 struct Tally {
   std::atomic<uint64_t> taken[kKinds]{}, checked_same[kKinds]{}, checked_diff[kKinds]{}, other_build[kKinds]{}, diagnostics[kKinds]{}, shape[kKinds]{},
-      memory[kKinds]{}, off[kKinds]{};
+      memory[kKinds]{}, off[kKinds]{}, card[kKinds]{};
   ~Tally() {
     if (const char* v = std::getenv("VGPU_TURBO_OLL40_TRACE"); v && *v && *v != '0')
       for (int i = 0; i < kKinds; ++i)
         std::fprintf(stderr,
                      "[vgpu][turbo] oll40 %s: %llu taken, %llu checked the same, %llu checked DIFFERENT; left to the interpreter: %llu another "
-                     "build, %llu a diagnostic on, %llu shape, %llu memory, %llu turned off\n",
+                     "build, %llu a diagnostic on, %llu shape, %llu memory, %llu turned off, %llu a card in use\n",
                      kind_name(i), (unsigned long long)taken[i].load(), (unsigned long long)checked_same[i].load(),
                      (unsigned long long)checked_diff[i].load(), (unsigned long long)other_build[i].load(),
                      (unsigned long long)diagnostics[i].load(), (unsigned long long)shape[i].load(), (unsigned long long)memory[i].load(),
-                     (unsigned long long)off[i].load());
+                     (unsigned long long)off[i].load(), (unsigned long long)card[i].load());
   }
 };
 inline Tally& tally() {
@@ -92,6 +97,10 @@ inline Tally& tally() {
 inline bool enabled() {
   const char* v = std::getenv("VGPU_TURBO_OLL40");
   return !(v && v[0] == '0' && v[1] == '\0');
+}
+// (patch 0248) Whether its kernels leave this launch to the interpreter because the process uses a card (vgpu/exec/oll40_card.hpp).
+inline bool added_stay_out() {
+  return vgpu::exec::oll40_added_stay_out(vgpu::hostgpu::r28_env("VGPU_TURBO_OLL40_CARD"), vgpu::exec::t_host_card);
 }
 inline uint64_t check_count() {
   const char* v = std::getenv("VGPU_TURBO_OLL40_CHECK");
@@ -118,6 +127,20 @@ inline Took no(Took why, int line) {
 #define VGPU_O40_MEMORY() no(Took::Memory, __LINE__)
 
 using Runs = std::vector<std::pair<uint64_t, std::vector<uint8_t>>>;
+
+// (patch 0248) These kernels' threads: the crew (crew.hpp), or with VGPU_TURBO_CREW=0 (or VGPU_HOST_GPU_DEFAULTS=0) the interpreter's pool.
+inline bool crew_on() {
+  static const bool on = [] {
+    const char* v = vgpu::hostgpu::r28_env("VGPU_TURBO_CREW");
+    return v && *v && *v != '0';
+  }();
+  return on;
+}
+template <class Body>
+inline void run_parallel(unsigned n, Body&& body) {
+  if (crew_on()) crewns::crew(n, body);
+  else vgpu::exec::run_parallel(n, body);
+}
 struct Pending {
   bool armed = false;
   int which = 0;
@@ -284,13 +307,13 @@ inline void q4k_scales(const uint8_t* x, uint32_t out[4]) {
   out[3] = ((a[2] >> 4) & 0x0F0F0F0Fu) | ((a[1] & 0xC0C0C0C0u) >> 2);
 }
 
-// The 128 threads' sums over the row's n superblocks. (The kernel's operations one by one, with .ftz and canonical NaNs.)
-inline void row_scalar(int type, bool contract, const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t* acc) {
+// The threads' sums over the row's n superblocks, in gm + 1 groups of 16 (8, sm_75: 4). (The kernel's operations one by one, with .ftz and canonical NaNs.)
+inline void row_scalar(int type, bool contract, const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t gm, uint32_t* acc) {
   const auto fb = [](float f) { return std::bit_cast<uint32_t>(f); };
   const auto fi = [](int32_t v) { return std::bit_cast<uint32_t>(static_cast<float>(v)); };
   for (uint32_t i = 0; i < n; ++i, x += type_bytes(type)) {
     const YSuper& y = ys[i];
-    uint32_t* const sum = acc + 16 * (i & 7u);
+    uint32_t* const sum = acc + 16 * (i & gm);
     if (type == kQ4K) {
       uint32_t sc[4];
       q4k_scales(x, sc);
@@ -337,7 +360,7 @@ inline void row_scalar(int type, bool contract, const uint8_t* x, const YSuper* 
 #define VGPU_O40_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define VGPU_O40_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,f16c")))
 
-VGPU_O40_AVX2 inline void row_q4k_avx2(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t* acc) {
+VGPU_O40_AVX2 inline void row_q4k_avx2(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t gm, uint32_t* acc) {
   const __m256i nib = _mm256_set1_epi8(15), one = _mm256_set1_epi16(1);
   for (uint32_t i = 0; i < n; ++i, x += 144) {
     const YSuper& y = ys[i];
@@ -361,13 +384,13 @@ VGPU_O40_AVX2 inline void row_q4k_avx2(const uint8_t* x, const YSuper* ys, uint3
       const __m128 vs = _mm_fmadd_ps(_mm_load_ps(y.db + 4 * v), fbb, _mm_mul_ps(_mm_load_ps(y.da + 4 * v), fa));
       const __m128 vm = _mm_fmadd_ps(_mm_load_ps(y.pb + 4 * v), _mm_set1_ps(s[8 + 2 * v + 1]), _mm_mul_ps(_mm_load_ps(y.pa + 4 * v), _mm_set1_ps(s[8 + 2 * v])));
       const __m128 m = _mm_mul_ps(vm, dmin);
-      float* const sum = reinterpret_cast<float*>(acc + 16 * (i & 7u) + 4 * v);
+      float* const sum = reinterpret_cast<float*>(acc + 16 * (i & gm) + 4 * v);
       _mm_store_ps(sum, _mm_add_ps(_mm_load_ps(sum), _mm_fmsub_ps(vs, d, m)));
     }
   }
 }
 
-VGPU_O40_AVX2 inline void row_q6k_avx2(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t* acc) {
+VGPU_O40_AVX2 inline void row_q6k_avx2(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t gm, uint32_t* acc) {
   const __m256i nib = _mm256_set1_epi8(15), top = _mm256_set1_epi8(0x30), one = _mm256_set1_epi16(1);
   for (uint32_t i = 0; i < n; ++i, x += 210) {
     const YSuper& y = ys[i];
@@ -393,14 +416,14 @@ VGPU_O40_AVX2 inline void row_q6k_avx2(const uint8_t* x, const YSuper* ys, uint3
         const __m128 fa = _mm_mul_ps(_mm_cvtepi32_ps(A), _mm_setr_ps(s[0], s[0], s[1], s[1]));
         const __m128 fbb = _mm_mul_ps(_mm_cvtepi32_ps(B), _mm_setr_ps(s[4], s[4], s[5], s[5]));
         const __m128 vs = _mm_fmadd_ps(_mm_load_ps(y.db + t), fbb, _mm_mul_ps(_mm_load_ps(y.da + t), fa));
-        float* const sum = reinterpret_cast<float*>(acc + 16 * (i & 7u) + t);
+        float* const sum = reinterpret_cast<float*>(acc + 16 * (i & gm) + t);
         _mm_store_ps(sum, _mm_fmadd_ps(d, vs, _mm_load_ps(sum)));
       }
     }
   }
 }
 
-VGPU_O40_AVX512 inline void row_q4k_avx512(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t* acc) {
+VGPU_O40_AVX512 inline void row_q4k_avx512(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t gm, uint32_t* acc) {
   const __m512i nib = _mm512_set1_epi8(15), zero = _mm512_setzero_si512();
   const __m128i ka = _mm_setr_epi8(0, 0, 0, 0, 2, 2, 2, 2, 4, 4, 4, 4, 6, 6, 6, 6), kb = _mm_add_epi8(ka, _mm_set1_epi8(1));
   const __m128i kc = _mm_add_epi8(ka, _mm_set1_epi8(8)), kd = _mm_add_epi8(ka, _mm_set1_epi8(9));
@@ -427,12 +450,12 @@ VGPU_O40_AVX512 inline void row_q4k_avx512(const uint8_t* x, const YSuper* ys, u
     const __m512 vs = _mm512_fmadd_ps(_mm512_load_ps(y.db), fbb, _mm512_mul_ps(_mm512_load_ps(y.da), fa));
     const __m512 vm = _mm512_fmadd_ps(_mm512_load_ps(y.pb), mb, _mm512_mul_ps(_mm512_load_ps(y.pa), ma));
     const __m512 m = _mm512_mul_ps(vm, dmin);
-    float* const sum = reinterpret_cast<float*>(acc + 16 * (i & 7u));
+    float* const sum = reinterpret_cast<float*>(acc + 16 * (i & gm));
     _mm512_store_ps(sum, _mm512_add_ps(_mm512_load_ps(sum), _mm512_fmsub_ps(vs, d, m)));
   }
 }
 
-VGPU_O40_AVX512 inline void row_q6k_avx512(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t* acc) {
+VGPU_O40_AVX512 inline void row_q6k_avx512(const uint8_t* x, const YSuper* ys, uint32_t n, uint32_t gm, uint32_t* acc) {
   const __m512i nib = _mm512_set1_epi8(15), top = _mm512_set1_epi8(0x30), zero = _mm512_setzero_si512();
   const __m512i up = _mm512_setr_epi64(0, 0, 0, 0, 2, 2, 2, 2);
   const __m512i even = _mm512_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30), odd = _mm512_add_epi32(even, _mm512_set1_epi32(1));
@@ -460,7 +483,7 @@ VGPU_O40_AVX512 inline void row_q6k_avx512(const uint8_t* x, const YSuper* ys, u
     const __m512 fa = _mm512_mul_ps(_mm512_cvtepi32_ps(A), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(s, ka))));
     const __m512 fbb = _mm512_mul_ps(_mm512_cvtepi32_ps(B), _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_shuffle_epi8(s, kb))));
     const __m512 vs = _mm512_fmadd_ps(_mm512_load_ps(y.db), fbb, _mm512_mul_ps(_mm512_load_ps(y.da), fa));
-    float* const sum = reinterpret_cast<float*>(acc + 16 * (i & 7u));
+    float* const sum = reinterpret_cast<float*>(acc + 16 * (i & gm));
     _mm512_store_ps(sum, _mm512_fmadd_ps(d, vs, _mm512_load_ps(sum)));
   }
 }
@@ -488,7 +511,8 @@ struct YRow {
   std::vector<uint8_t> raw;     // Q8_0: the blocks and
   std::vector<uint32_t> dy;     // their scales
 };
-inline uint32_t row_sum(int type, int level, bool contract, const uint8_t* x, const YRow& y, uint32_t n) {
+// (with 64 threads the sums of the two warps that are not there stay +0, and no sum is a -0: every one starts at +0; adding them changes nothing)
+inline uint32_t row_sum(int type, int level, bool contract, const uint8_t* x, const YRow& y, uint32_t n, uint32_t gm) {
   alignas(64) uint32_t acc[128];
   std::memset(acc, 0, sizeof acc);
   if (type == kQ8) {
@@ -498,15 +522,15 @@ inline uint32_t row_sum(int type, int level, bool contract, const uint8_t* x, co
 #if defined(__x86_64__) && defined(__GNUC__)
   if (!contract && type == kQ4K) level = 0;   // (mul, mul, sub apart: the compiler would join them again)
   if (level == 5) {
-    type == kQ4K ? row_q4k_avx512(x, y.ks.data(), n, acc) : row_q6k_avx512(x, y.ks.data(), n, acc);
+    type == kQ4K ? row_q4k_avx512(x, y.ks.data(), n, gm, acc) : row_q6k_avx512(x, y.ks.data(), n, gm, acc);
     return reduce_avx512(acc);
   }
   if (level == 2) {
-    type == kQ4K ? row_q4k_avx2(x, y.ks.data(), n, acc) : row_q6k_avx2(x, y.ks.data(), n, acc);
+    type == kQ4K ? row_q4k_avx2(x, y.ks.data(), n, gm, acc) : row_q6k_avx2(x, y.ks.data(), n, gm, acc);
     return ptxk::mmvq_reduce(acc);
   }
 #endif
-  row_scalar(type, contract, x, y.ks.data(), n, acc);
+  row_scalar(type, contract, x, y.ks.data(), n, gm, acc);
   return ptxk::mmvq_reduce_scalar(acc);
 }
 
@@ -540,6 +564,10 @@ struct MmvqInstance {
   bool v40;      // Ollama v0.40.21's form (19 parameters, 80 bytes of fusion arguments), else v0.21.0's (18, 32)
   uint64_t print;
   const char* name;
+  uint64_t print64 = 0;   // sm_75's: 64 threads a block
+  uint32_t cols = 1;      // (patch 0248) y columns (two rows a block): mmvq_columns
+  uint32_t rows = 1;      // (patch 0248) rows a block: mmvq_rows
+  bool moe = false;       // (patch 0248) mul_mat_vec_q_moe: mmvq_moe
 };
 #define VGPU_O40_ARGS "EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjS7_jjjS7_jjj"
 #define VGPU_O40_40(t, f, b) "_Z13mul_mat_vec_qIL9ggml_type" t "ELi1ELb" f "ELb0ELb" b VGPU_O40_ARGS "j"
@@ -550,24 +578,50 @@ constexpr MmvqInstance kMmvqInstances[] = {
     {kQ8, true, true, 0xd9d8d3c477ff8a66ull, VGPU_O40_40("8", "1", "0")},
     {kQ8, false, true, 0x44b3d5b5a2cd5c57ull, VGPU_O40_40("8", "0", "1")},
     {kQ8, true, true, 0x9725a12f0b26ec92ull, VGPU_O40_40("8", "1", "1")},
-    {kQ4K, false, true, 0x353fdce60d9025c2ull, VGPU_O40_40("12", "0", "0")},
-    {kQ4K, true, true, 0x9d8afc88c4378706ull, VGPU_O40_40("12", "1", "0")},
-    {kQ4K, false, true, 0xb4e969557182e5faull, VGPU_O40_40("12", "0", "1")},
-    {kQ4K, true, true, 0x37254a81cd56af7eull, VGPU_O40_40("12", "1", "1")},
-    {kQ6K, false, true, 0xb4267b1671180fd7ull, VGPU_O40_40("14", "0", "0")},
-    {kQ6K, true, true, 0x33c8a22b17001e44ull, VGPU_O40_40("14", "1", "0")},
-    {kQ6K, false, true, 0x74fda10f9bcf322bull, VGPU_O40_40("14", "0", "1")},
-    {kQ6K, true, true, 0x4798391240028a34ull, VGPU_O40_40("14", "1", "1")},
+    {kQ4K, false, true, 0x353fdce60d9025c2ull, VGPU_O40_40("12", "0", "0"), 0x60651aaf6513320aull},
+    {kQ4K, true, true, 0x9d8afc88c4378706ull, VGPU_O40_40("12", "1", "0"), 0x56d5ddf5b69b56b1ull},
+    {kQ4K, false, true, 0xb4e969557182e5faull, VGPU_O40_40("12", "0", "1"), 0x39843d74ffc654f4ull},
+    {kQ4K, true, true, 0x37254a81cd56af7eull, VGPU_O40_40("12", "1", "1"), 0x599d6e1c7169321dull},
+    {kQ6K, false, true, 0xb4267b1671180fd7ull, VGPU_O40_40("14", "0", "0"), 0x258e164f06a4cacaull},
+    {kQ6K, true, true, 0x33c8a22b17001e44ull, VGPU_O40_40("14", "1", "0"), 0x466e433a14fac239ull},
+    {kQ6K, false, true, 0x74fda10f9bcf322bull, VGPU_O40_40("14", "0", "1"), 0x4d9dfd86fc9c12a0ull},
+    {kQ6K, true, true, 0x4798391240028a34ull, VGPU_O40_40("14", "1", "1"), 0x5be0da68fdefc639ull},
     {kQ4K, false, false, 0xaa7eafb1d2596854ull, VGPU_O40_21("12", "0")},
     {kQ4K, true, false, 0xd923905811012649ull, VGPU_O40_21("12", "1")},
 };
 #undef VGPU_O40_21
+// (patch 0248, tests/unit/ggml_mmvqn40.ptx.inc) Two to eight columns of y at once: the last short batch of a prompt.
+// Not Q8_0 over 8: 64 threads a block, and the host code for that order is the K-quants' (the test found other sums).
+#define VGPU_O40_N(t, c) "_Z13mul_mat_vec_qIL9ggml_type" t "ELi" c "ELb0ELb0ELb0" VGPU_O40_ARGS "j"
+constexpr MmvqInstance kMmvqColumns[] = {
+    {kQ8, false, true, 0xf833bbd8ba072afcull, VGPU_O40_N("8", "2"), 0, 2},   {kQ8, false, true, 0x55572c065bd8668full, VGPU_O40_N("8", "4"), 0, 4},
+    {kQ4K, false, true, 0x2a92ca8fa4166816ull, VGPU_O40_N("12", "2"), 0, 2},
+    {kQ4K, false, true, 0xfbfea59e835f4eb9ull, VGPU_O40_N("12", "4"), 0, 4}, {kQ4K, false, true, 0x1bb226ac0533d275ull, VGPU_O40_N("12", "8"), 0, 8},
+    {kQ6K, false, true, 0x4b7218b41f1782d6ull, VGPU_O40_N("14", "2"), 0, 2}, {kQ6K, false, true, 0xf897bf7e2f816055ull, VGPU_O40_N("14", "4"), 0, 4},
+    {kQ6K, false, true, 0x61041fed0ee3a385ull, VGPU_O40_N("14", "8"), 0, 8}};
+#undef VGPU_O40_N
+// (patch 0248) Four rows a block: the experts of a decode step.
+#define VGPU_O40_R(t, f) "_Z13mul_mat_vec_qIL9ggml_type" t "ELi1ELb" f "ELb1ELb0" VGPU_O40_ARGS "j"
+constexpr MmvqInstance kMmvqRows[] = {
+    {kQ8, false, true, 0x05bec0654ee78c67ull, VGPU_O40_R("8", "0"), 0, 1, 4},   {kQ8, true, true, 0xb5751623698ebeebull, VGPU_O40_R("8", "1"), 0, 1, 4},
+    {kQ4K, false, true, 0x7614cb94923ee5c4ull, VGPU_O40_R("12", "0"), 0xf0155ca220994f6bull, 1, 4}, {kQ4K, true, true, 0xdf91ac8454c3d7f0ull, VGPU_O40_R("12", "1"), 0xcc680b8498f94d3full, 1, 4},
+    {kQ6K, false, true, 0x7ecf17af72056e53ull, VGPU_O40_R("14", "0"), 0xeb5feca6e8ad7f34ull, 1, 4}, {kQ6K, true, true, 0x019a090af8bc9f9dull, VGPU_O40_R("14", "1"), 0x45678e3630e24f28ull, 1, 4}};
+#undef VGPU_O40_R
 #undef VGPU_O40_40
 #undef VGPU_O40_ARGS
+// (patch 0248) The product per expert: mmvq_moe.
+constexpr MmvqInstance kMmvqMoe[] = {
+    {kQ4K, false, true, 0x8e4f364f65837df1ull, "_Z17mul_mat_vec_q_moeIL9ggml_type12ELi2ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjjjjjj", 0, 1, 1, true},
+    {kQ4K, true, true, 0xbbc16fb9945dd0caull, "_Z17mul_mat_vec_q_moeIL9ggml_type12ELi2ELb1EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjjjjjj", 0, 1, 1, true},
+    {kQ6K, false, true, 0x5d15a78113345368ull, "_Z17mul_mat_vec_q_moeIL9ggml_type14ELi2ELb0EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjjjjjj", 0, 1, 1, true},
+    {kQ6K, true, true, 0x412d3a1fd8048d0eull, "_Z17mul_mat_vec_q_moeIL9ggml_type14ELi2ELb1EEvPKvS2_PKi31ggml_cuda_mm_fusion_args_devicePfj5uint3jjjjjjjjj", 0, 1, 1, true}};
 inline const MmvqInstance* mmvq_instance(const std::string& n) {
   static const std::unordered_map<std::string, const MmvqInstance*> by_name = [] {
     std::unordered_map<std::string, const MmvqInstance*> m;
     for (const MmvqInstance& f : kMmvqInstances) m.emplace(f.name, &f);
+    for (const MmvqInstance& f : kMmvqColumns) m.emplace(f.name, &f);
+    for (const MmvqInstance& f : kMmvqRows) m.emplace(f.name, &f);
+    for (const MmvqInstance& f : kMmvqMoe) m.emplace(f.name, &f);
     return m;
   }();
   const auto it = by_name.find(n);
@@ -579,83 +633,33 @@ inline bool contracting() {
   return !(e && e[0] == '0');
 }
 
-inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
-                        const MmvqInstance& in, unsigned nthreads, Runs& runs, std::string& key) {
-  static constexpr uint32_t sizes40[19] = {8, 8, 8, 80, 8, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 4};
-  static constexpr uint32_t sizes21[18] = {8, 8, 8, 32, 8, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4};
-  if (!(in.v40 ? param_sizes_are(fn, args, sizes40) : param_sizes_are(fn, args, sizes21))) return VGPU_O40_SHAPE();
-  if (eff.block != std::array<uint32_t, 3>{32, 4, 1} || g_directed_rounding.load(std::memory_order_relaxed) != 0) return VGPU_O40_SHAPE();
-  const uint64_t px = u64_at(args, 0), py = u64_at(args, 1), pids = u64_at(args, 2), pdst = u64_at(args, 4);
-  uint64_t bias = 0, gate = 0, gate_bias = 0, lx = 0, lgate = 0, ldst = 0;
-  uint32_t op = 0, clamp = 0;
-  if (in.fused) {
-    bias = u64_at(args, 3, 0), gate = u64_at(args, 3, 8), gate_bias = gate ? u64_at(args, 3, 16) : 0;
-    op = u32_at(args, 3, in.v40 ? 40 : 24);
-    if (in.v40) clamp = u32_at(args, 3, 44), lx = u64_at(args, 3, 48), lgate = u64_at(args, 3, 56), ldst = u64_at(args, 3, 64);
-    if (gate && op == 6 && (clamp & 0x7FFFFFFFu) > 0x7F800000u) return VGPU_O40_SHAPE();
-    if (gate && op == 6 && !in.v40) op = 0;   // (that form knows 1, 2 and 3)
-    if (gate && !vgpu::mufu::enabled()) return VGPU_O40_SHAPE();   // (the approximate operations are the engine's model of the unit)
-  }
-  const uint32_t ncols = u32_at(args, 5), stride_row = u32_at(args, 7);
-  const uint32_t ny[3] = {u32_at(args, 6, 0), u32_at(args, 6, 4), u32_at(args, 6, 8)};
-  const uint32_t cr[2] = {u32_at(args, 10, 0), u32_at(args, 10, 4)}, sr[2] = {u32_at(args, 14, 0), u32_at(args, 14, 4)};
-  const uint32_t s_chan_x = u32_at(args, 11), s_chan_y = u32_at(args, 12), s_chan_dst = u32_at(args, 13);
-  const uint32_t s_samp_x = u32_at(args, 15), s_samp_y = u32_at(args, 16), s_samp_dst = u32_at(args, 17);
-  const uint32_t gx = eff.grid[0], gy = eff.grid[1], gz = eff.grid[2];
-  const uint64_t nchan = uint64_t{gy} * gz, rows = nchan * gx;
-  if (rows == 0 || rows > (uint64_t{1} << 28) || ncols > (1u << 24)) return VGPU_O40_SHAPE();
-  const uint32_t bs = type_bytes(in.type), n = ncols >> type_shift(in.type), per = in.type == kQ8 ? 1 : 8;   // (y blocks a superblock)
-  const uint32_t xunit = in.type == kQ4K ? 4 : 2;   // the kernel's widest load of x
-  if ((pdst & 3) || (pids & 3) || (py & 3) || (bias & 3) || (gate_bias & 3) || (ldst & 3)) return VGPU_O40_MEMORY();
-  if (((px | gate | lx | lgate) & (xunit - 1))) return VGPU_O40_MEMORY();
-
-  struct Chan {
-    uint64_t x, g, y, dst, bias, gbias;   // addresses of the channel's first row, its vector, its first result, bias and gate bias
-  };
-  std::vector<Chan> chans(nchan);
-  std::vector<std::pair<uint64_t, uint64_t>> outs;
+// A product's channels (patch 0248: split from the launch, for the experts' form too): what each reads and writes, and what they share.
+struct MmvqChan {
+  uint64_t x, g, y, dst, bias, gbias;   // addresses of the channel's first row, its gate's, its vector, its first result, bias and gate bias
+};
+struct MmvqShared {
+  uint32_t op, clamp, gm, n, stride_row, rows;   // rows: of each channel
+  bool gate;
+};
+inline Took mmvq_run(MemoryManager& mem, const MmvqInstance& in, const MmvqShared& sh, const std::vector<MmvqChan>& chans, const Range& r_ids, unsigned nthreads,
+                     Runs& runs) {
+  const uint32_t op = sh.op, clamp = sh.clamp, gm = sh.gm, n = sh.n, stride_row = sh.stride_row, gx = sh.rows;
+  const bool gate = sh.gate;
+  const uint32_t bs = type_bytes(in.type), per = in.type == kQ8 ? 1 : 8, xunit = in.type == kQ4K ? 4 : 2;
+  const uint64_t nchan = chans.size(), rows = nchan * gx, x_bytes = (uint64_t{gx - 1} * stride_row + n) * bs;
+  std::vector<std::pair<uint64_t, uint64_t>> outs, r_bias;
   outs.reserve(nchan);
-  Range r_x, r_g, r_y, r_ids;
-  std::vector<std::pair<uint64_t, uint64_t>> r_bias;
-  if (pids) r_ids.add(pids, uint64_t{4} * gy);
-  const uint64_t x_blocks = uint64_t{gx - 1} * stride_row + n, x_bytes = x_blocks * bs;
-  for (uint32_t z = 0; z < gz; ++z)
-    for (uint32_t yb = 0; yb < gy; ++yb) {
-      Chan& c = chans[uint64_t{z} * gy + yb];
-      const bool last = lx != 0 && yb == gy - 1;   // (the fused pair's second product: its own matrix, gate and result)
-      const uint32_t yy = last ? 0 : yb;
-      uint32_t chan_x = 0, chan_y = yy, chan_b = yy;
-      if (pids) {
-        if (!last && !ptxkp::load_split(mem, pids + uint64_t{4} * yy, &chan_x, 4, 4)) return VGPU_O40_MEMORY();
-        chan_y = yy - ptxk::fastdiv(yy, ny[0], ny[1]) * ny[2];
-        chan_b = chan_x;
-      } else if (!last) {
-        chan_x = ptxk::fastdiv(yy, cr[0], cr[1]);
-      }
-      const uint32_t samp_x = ptxk::fastdiv(z, sr[0], sr[1]);
-      const uint32_t x_off = samp_x * s_samp_x + chan_x * s_chan_x;
-      if (uint64_t{x_off} + x_blocks + 256 > 0x7FFFFFFFull) return VGPU_O40_SHAPE();   // (a signed 32-bit index in the kernel)
-      if (uint64_t{z} * s_samp_dst + uint64_t{yy} * s_chan_dst + gx > (uint64_t{1} << 32)) return VGPU_O40_SHAPE();
-      const uint64_t b_idx = uint64_t{static_cast<uint32_t>(z * s_samp_dst)} + uint64_t{static_cast<uint32_t>(chan_b * s_chan_dst)};
-      c.x = (last ? lx : px) + uint64_t{x_off} * bs;
-      c.g = gate ? (last ? lgate : gate) + uint64_t{x_off} * bs : 0;
-      c.y = py + (uint64_t{static_cast<uint32_t>(chan_y * s_chan_y)} + uint64_t{static_cast<uint32_t>(z * s_samp_y)}) * ptxk::kQ81;
-      c.dst = (last ? ldst : pdst) + uint64_t{4} * (z * s_samp_dst + yy * s_chan_dst);
-      c.bias = bias ? bias + 4 * b_idx : 0;
-      c.gbias = gate_bias ? gate_bias + 4 * b_idx : 0;
-      outs.emplace_back(c.dst, uint64_t{4} * gx);
-      if (n) {
-        r_x.add(c.x, x_bytes);
-        if (gate) r_g.add(c.g, x_bytes);
-        r_y.add(c.y, uint64_t{n} * per * ptxk::kQ81);
-      }
-      for (uint64_t b : {c.bias, c.gbias})
-        if (b && b != c.dst) r_bias.emplace_back(b, uint64_t{4} * gx);   // (b == c.dst: every row's own element, read before it is stored)
-    }
+  Range r_y;
+  for (const MmvqChan& c : chans) {
+    outs.emplace_back(c.dst, uint64_t{4} * gx);
+    if (n) r_y.add(c.y, uint64_t{n} * per * ptxk::kQ81);
+    for (uint64_t b : {c.bias, c.gbias})
+      if (b && b != c.dst) r_bias.emplace_back(b, uint64_t{4} * gx);   // (b == c.dst: every row's own element, read before it is stored)
+  }
   if (!ptxk::disjoint(outs)) return VGPU_O40_SHAPE();
-  for (const Range* r : {&r_y, &r_ids})
+  for (const Range* r : {static_cast<const Range*>(&r_y), &r_ids})
     if (ptxk::overlaps_any(outs, *r)) return VGPU_O40_SHAPE();
-  for (const Chan& c : chans)   // (the matrices channel by channel: a pair's two may lie either side of the results)
+  for (const MmvqChan& c : chans)   // (the matrices channel by channel: a pair's two may lie either side of the results)
     if (n)
       for (uint64_t m : {c.x, c.g}) {
         Range r;
@@ -672,11 +676,6 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
       if (b == chans[i].dst)
         for (size_t k = 0; k < nchan && nchan > 1; ++k)
           if (k != i && (chans[k].bias == b || chans[k].gbias == b)) return VGPU_O40_SHAPE();
-
-  char k[224];
-  std::snprintf(k, sizeof k, "mmvq<%d%s> grid=%ux%ux%u ncols=%u ids=%d bias=%d gate=%d op=%u gbias=%d pair=%d", in.type, in.fused ? ",fused" : "", gx, gy, gz,
-                ncols, pids != 0, bias == 0 ? 0 : bias == pdst ? 2 : 1, gate != 0, op, gate_bias != 0, lx != 0);
-  key = k;
 
   const int level = isa();
   const bool contract = contracting();
@@ -712,7 +711,7 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
   std::atomic<bool> failed{false};
   constexpr uint64_t kChunk = 32;
   const uint64_t chunks = (rows + kChunk - 1) / kChunk;
-  const uint64_t work = rows * (uint64_t{ncols} / 32 + 8) * (gate ? 2 : 1);
+  const uint64_t work = rows * (uint64_t{n} * per + 8) * (gate ? 2 : 1);
   const unsigned threads = static_cast<unsigned>(std::min<uint64_t>({nthreads ? nthreads : 1u, chunks, work / 16384 + 1}));
   const auto body = [&](unsigned) {
     try {
@@ -723,7 +722,7 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
         if (ch >= chunks || failed.load(std::memory_order_relaxed)) return;
         for (uint64_t row = ch * kChunk, end = std::min(rows, row + kChunk); row < end;) {
           const uint64_t ci = row / gx, stop = std::min(end, (ci + 1) * gx);
-          const Chan& c = chans[ci];
+          const MmvqChan& c = chans[ci];
           const uint64_t r0 = row - ci * gx, cnt = stop - row;
           if (c.bias && !ptxkp::load_split(mem, c.bias + 4 * r0, bb, 4 * cnt, 4)) return failed.store(true);
           if (c.gbias && !ptxkp::load_split(mem, c.gbias + 4 * r0, gb, 4 * cnt, 4)) return failed.store(true);
@@ -733,7 +732,7 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
             if (n) {
               const uint8_t* const x = mx[ci].at(mem, c.x + at, uint64_t{n} * bs, buf.data());
               if (!x) return failed.store(true);
-              v = row_sum(in.type, level, contract, x, ys[ci], n);
+              v = row_sum(in.type, level, contract, x, ys[ci], n, gm);
             }
             if (c.bias) v = add_ftz(bb[i], v);
             else if (in.fused) v = add_ftz(0, v);   // (the kernel adds the +0 of an absent bias)
@@ -741,7 +740,7 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
               if (n) {
                 const uint8_t* const x = mg[ci].at(mem, c.g + at, uint64_t{n} * bs, buf.data());
                 if (!x) return failed.store(true);
-                g = row_sum(in.type, level, contract, x, ys[ci], n);
+                g = row_sum(in.type, level, contract, x, ys[ci], n, gm);
               }
               g = add_ftz(c.gbias ? gb[i] : 0, g);
               v = glu(op, clamp, v, g);
@@ -760,11 +759,181 @@ inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const s
   if (failed.load()) return VGPU_O40_MEMORY();
   return Took::Yes;
 }
+inline Took mmvq_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
+                        const MmvqInstance& in, bool half, unsigned nthreads, Runs& runs, std::string& key) {
+  static constexpr uint32_t sizes40[19] = {8, 8, 8, 80, 8, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4, 4};
+  static constexpr uint32_t sizes21[18] = {8, 8, 8, 32, 8, 4, 12, 4, 4, 4, 12, 4, 4, 4, 12, 4, 4, 4};
+  if (!(in.v40 ? param_sizes_are(fn, args, sizes40) : param_sizes_are(fn, args, sizes21))) return VGPU_O40_SHAPE();
+  const uint32_t gm = half ? 3 : 7;
+  if (eff.block != std::array<uint32_t, 3>{32, half ? 2u : 4u, 1} || g_directed_rounding.load(std::memory_order_relaxed) != 0) return VGPU_O40_SHAPE();
+  const uint64_t px = u64_at(args, 0), py = u64_at(args, 1), pids = u64_at(args, 2), pdst = u64_at(args, 4);
+  uint64_t bias = 0, gate = 0, gate_bias = 0, lx = 0, lgate = 0, ldst = 0;
+  uint32_t op = 0, clamp = 0;
+  if (in.fused) {
+    bias = u64_at(args, 3, 0), gate = u64_at(args, 3, 8), gate_bias = gate ? u64_at(args, 3, 16) : 0;
+    op = u32_at(args, 3, in.v40 ? 40 : 24);
+    if (in.v40) clamp = u32_at(args, 3, 44), lx = u64_at(args, 3, 48), lgate = u64_at(args, 3, 56), ldst = u64_at(args, 3, 64);
+    if (gate && op == 6 && (clamp & 0x7FFFFFFFu) > 0x7F800000u) return VGPU_O40_SHAPE();
+    if (gate && op == 6 && !in.v40) op = 0;   // (that form knows 1, 2 and 3)
+    if (gate && !vgpu::mufu::enabled()) return VGPU_O40_SHAPE();   // (the approximate operations are the engine's model of the unit)
+  }
+  const uint32_t ncols = u32_at(args, 5), stride_row = u32_at(args, 7);
+  const uint32_t ny[3] = {u32_at(args, 6, 0), u32_at(args, 6, 4), u32_at(args, 6, 8)};
+  const uint32_t cr[2] = {u32_at(args, 10, 0), u32_at(args, 10, 4)}, sr[2] = {u32_at(args, 14, 0), u32_at(args, 14, 4)};
+  const uint32_t s_chan_x = u32_at(args, 11), s_chan_y = u32_at(args, 12), s_chan_dst = u32_at(args, 13);
+  const uint32_t s_samp_x = u32_at(args, 15), s_samp_y = u32_at(args, 16), s_samp_dst = u32_at(args, 17);
+  const uint32_t gx = eff.grid[0], gy = eff.grid[1], gz = eff.grid[2];
+  const uint64_t nchan = uint64_t{gy} * gz, rows = nchan * gx;
+  if (rows == 0 || rows > (uint64_t{1} << 28) || ncols > (1u << 24)) return VGPU_O40_SHAPE();
+  const uint32_t bs = type_bytes(in.type), n = ncols >> type_shift(in.type), per = in.type == kQ8 ? 1 : 8;   // (y blocks a superblock)
+  const uint32_t xunit = in.type == kQ4K ? 4 : 2;   // the kernel's widest load of x
+  if ((pdst & 3) || (pids & 3) || (py & 3) || (bias & 3) || (gate_bias & 3) || (ldst & 3)) return VGPU_O40_MEMORY();
+  if (((px | gate | lx | lgate) & (xunit - 1))) return VGPU_O40_MEMORY();
+
+  std::vector<MmvqChan> chans(nchan);
+  Range r_ids;
+  if (pids) r_ids.add(pids, uint64_t{4} * gy);
+  const uint64_t x_blocks = uint64_t{gx - 1} * stride_row + n;
+  for (uint32_t z = 0; z < gz; ++z)
+    for (uint32_t yb = 0; yb < gy; ++yb) {
+      MmvqChan& c = chans[uint64_t{z} * gy + yb];
+      const bool last = lx != 0 && yb == gy - 1;   // (the fused pair's second product: its own matrix, gate and result)
+      const uint32_t yy = last ? 0 : yb;
+      uint32_t chan_x = 0, chan_y = yy, chan_b = yy;
+      if (pids) {
+        if (!last && !ptxkp::load_split(mem, pids + uint64_t{4} * yy, &chan_x, 4, 4)) return VGPU_O40_MEMORY();
+        chan_y = yy - ptxk::fastdiv(yy, ny[0], ny[1]) * ny[2];
+        chan_b = chan_x;
+      } else if (!last) {
+        chan_x = ptxk::fastdiv(yy, cr[0], cr[1]);
+      }
+      const uint32_t samp_x = ptxk::fastdiv(z, sr[0], sr[1]);
+      const uint32_t x_off = samp_x * s_samp_x + chan_x * s_chan_x;
+      if (uint64_t{x_off} + x_blocks + 256 > 0x7FFFFFFFull) return VGPU_O40_SHAPE();   // (a signed 32-bit index in the kernel)
+      if (uint64_t{z} * s_samp_dst + uint64_t{yy} * s_chan_dst + gx > (uint64_t{1} << 32)) return VGPU_O40_SHAPE();
+      const uint64_t b_idx = uint64_t{static_cast<uint32_t>(z * s_samp_dst)} + uint64_t{static_cast<uint32_t>(chan_b * s_chan_dst)};
+      c.x = (last ? lx : px) + uint64_t{x_off} * bs;
+      c.g = gate ? (last ? lgate : gate) + uint64_t{x_off} * bs : 0;
+      c.y = py + (uint64_t{static_cast<uint32_t>(chan_y * s_chan_y)} + uint64_t{static_cast<uint32_t>(z * s_samp_y)}) * ptxk::kQ81;
+      c.dst = (last ? ldst : pdst) + uint64_t{4} * (z * s_samp_dst + yy * s_chan_dst);
+      c.bias = bias ? bias + 4 * b_idx : 0;
+      c.gbias = gate_bias ? gate_bias + 4 * b_idx : 0;
+    }
+  char k[224];
+  std::snprintf(k, sizeof k, "mmvq<%d%s%s> grid=%ux%ux%u ncols=%u ids=%d bias=%d gate=%d op=%u gbias=%d pair=%d", in.type, in.fused ? ",fused" : "", half ? ",64 threads" : "", gx, gy, gz,
+                ncols, pids != 0, bias == 0 ? 0 : bias == pdst ? 2 : 1, gate != 0, op, gate_bias != 0, lx != 0);
+  key = k;
+  return mmvq_run(mem, in, {op, clamp, gm, n, stride_row, gx, gate != 0}, chans, r_ids, nthreads, runs);
+}
+
+// (patch 0248) mul_mat_vec_q<type, cols, 0, 0, 0>: gridDim.x blocks of two rows (P9 rows in all), each for every column of y (P8 blocks apart; results P9
+// apart), 128 threads a block for 2 and 4 columns, 64 for 8. A thread's terms and the order of its sums are the one-column form's, so each column is that
+// form's launch. Taken without expert ids, one
+// channel and one sample (what ggml sends), an even number of rows.
+inline Took mmvq_columns(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
+                         const MmvqInstance& in, unsigned nthreads, Runs& runs, std::string& key) {
+  if (args.size() != 19 || args[1].size() != 8 || args[2].size() != 8 || args[4].size() != 8 || args[5].size() != 4 || args[8].size() != 4 || args[9].size() != 4) return VGPU_O40_SHAPE();
+  const uint64_t py = u64_at(args, 1), pd = u64_at(args, 4);
+  const uint32_t ncols = u32_at(args, 5), sy = u32_at(args, 8), rows = u32_at(args, 9);
+  if (u64_at(args, 2) || eff.grid[1] != 1 || eff.grid[2] != 1 || rows != uint64_t{eff.grid[0]} * 2 || sy > (1u << 24) || ncols > (1u << 24)) return VGPU_O40_SHAPE();
+  LaunchConfig one = eff;
+  one.grid[0] = rows;
+  // every column's y against every column's results (each launch below looks at its own)
+  Range ys;
+  ys.add(py, (uint64_t{in.cols - 1} * sy + ncols / 32 + 8) * ptxk::kQ81);
+  if (ptxk::overlaps_any({{pd, uint64_t{4} * rows * in.cols}}, ys)) return VGPU_O40_SHAPE();
+  auto col = args;
+  for (uint32_t c = 0; c < in.cols; ++c) {
+    const uint64_t y = py + uint64_t{c} * sy * ptxk::kQ81, d = pd + uint64_t{4} * rows * c;
+    std::memcpy(col[1].data(), &y, 8), std::memcpy(col[4].data(), &d, 8);
+    Runs r;
+    const Took t = mmvq_launch(fn, one, col, mem, in, in.cols == 8, nthreads, r, key);
+    if (t != Took::Yes) return t;
+    for (auto& x : r) runs.push_back(std::move(x));
+  }
+  key += " cols=" + std::to_string(in.cols);
+  return Took::Yes;
+}
+
+// (patch 0248) mul_mat_vec_q<type, 1, fused, 1, 0>: gridDim.x blocks of four rows (none at or past P9), or of two and 64 threads (sm_75's K-quants); each row's terms and sums are the one-row
+// form's, as are the channels, the expert ids and the fused gate. Taken when every row of every block is stored.
+inline Took mmvq_rows(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
+                      const MmvqInstance& in, bool half, unsigned nthreads, Runs& runs, std::string& key) {
+  const uint32_t per = half ? 2 : in.rows;
+  const uint64_t rows = uint64_t{eff.grid[0]} * per;   // (a row at or past P9, or past the pair's own count, would not be stored)
+  if (args.size() != 19 || args[9].size() != 4 || u32_at(args, 9) < rows) return VGPU_O40_SHAPE();
+  if (in.fused && (args[3].size() != 80 || (u64_at(args, 3, 48) && u32_at(args, 3, 72) < rows))) return VGPU_O40_SHAPE();
+  LaunchConfig one = eff;
+  one.grid[0] = static_cast<uint32_t>(rows);
+  const Took t = mmvq_launch(fn, one, args, mem, in, half, nthreads, runs, key);
+  key += " four rows a block";
+  return t;
+}
+
+// (patch 0248) mul_mat_vec_q_moe<type, 2, fused>: a product per expert that a column of y uses. gridDim = {rows / 2, columns, 1}, block = {32, experts used, 1}:
+// thread row j and block column c take matrix ids[j * P15 + c] and y at j * P9 + (c mod) * P12, and write at j * P10 + c * P13. A warp a row: its 32 sums
+// take the superblocks in turn (gm = 1) and are added by the same butterfly. Fused: bias and gate bias by expert; the pair's second product is the last column.
+inline Took mmvq_moe(const ptx::EntryFn& fn, const LaunchConfig& eff, const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem, const MmvqInstance& in,
+                     unsigned nthreads, Runs& runs, std::string& key) {
+  static constexpr uint32_t sizes[16] = {8, 8, 8, 80, 8, 4, 12, 4, 4, 4, 4, 4, 4, 4, 4, 4};
+  if (!param_sizes_are(fn, args, sizes) || g_directed_rounding.load(std::memory_order_relaxed) != 0) return VGPU_O40_SHAPE();
+  const uint64_t px = u64_at(args, 0), py = u64_at(args, 1), pids = u64_at(args, 2), pdst = u64_at(args, 4);
+  const uint32_t ncols = u32_at(args, 5), rows = u32_at(args, 7), stride_row = u32_at(args, 8), s_col_y = u32_at(args, 9), s_col_dst = u32_at(args, 10);
+  const uint32_t s_chan_x = u32_at(args, 11), s_chan_y = u32_at(args, 12), s_chan_dst = u32_at(args, 13), used = u32_at(args, 14), s_ids = u32_at(args, 15);
+  const uint32_t ny[3] = {u32_at(args, 6, 0), u32_at(args, 6, 4), u32_at(args, 6, 8)};
+  const uint32_t gx = eff.grid[0], gy = eff.grid[1];
+  if (eff.block != std::array<uint32_t, 3>{32, used, 1} || used == 0 || used > 8 || eff.grid[2] != 1 || rows != uint64_t{gx} * 2) return VGPU_O40_SHAPE();
+  if (ncols > (1u << 24) || uint64_t{gy} * used * rows > (uint64_t{1} << 28) || !pids) return VGPU_O40_SHAPE();
+  uint64_t bias = 0, gate = 0, gate_bias = 0, lx = 0, lgate = 0, ldst = 0;
+  uint32_t op = 0, clamp = 0, l_col = 0;
+  if (in.fused) {
+    bias = u64_at(args, 3, 0), gate = u64_at(args, 3, 8), gate_bias = gate ? u64_at(args, 3, 16) : 0, op = u32_at(args, 3, 40), clamp = u32_at(args, 3, 44);
+    lx = u64_at(args, 3, 48), lgate = u64_at(args, 3, 56), ldst = u64_at(args, 3, 64), l_col = u32_at(args, 3, 72);
+    if (gate && ((op == 6 && (clamp & 0x7FFFFFFFu) > 0x7F800000u) || !vgpu::mufu::enabled())) return VGPU_O40_SHAPE();
+  }
+  const uint32_t bs = type_bytes(in.type), n = ncols >> type_shift(in.type);
+  if (((pdst | pids | py | bias | gate_bias | ldst) & 3) || ((px | gate | lx | lgate) & (in.type == kQ4K ? 3 : 1))) return VGPU_O40_MEMORY();
+  const uint64_t x_blocks = uint64_t{rows - 1} * stride_row + n;
+  std::vector<MmvqChan> chans;
+  chans.reserve(uint64_t{gy} * used);
+  Range r_ids;
+  for (uint32_t yb = 0; yb < gy; ++yb) {
+    const bool last = lx != 0 && yb == gy - 1;
+    const uint32_t yy = last ? 0 : yb;
+    for (uint32_t j = 0; j < used; ++j) {
+      uint32_t e = 0;
+      if (!last) {
+        const uint64_t at = pids + uint64_t{4} * static_cast<uint32_t>(j * s_ids + yy);
+        if (!ptxkp::load_split(mem, at, &e, 4, 4)) return VGPU_O40_MEMORY();
+        r_ids.add(at, 4);
+      }
+      const uint64_t x_off = uint64_t{e} * s_chan_x, d_off = uint64_t{j} * (last ? l_col : s_col_dst) + uint64_t{yy} * s_chan_dst;
+      if (e > (1u << 20) || x_off + x_blocks + 256 > 0x7FFFFFFFull || d_off + rows > 0xFFFFFFFFull || uint64_t{e} * s_chan_dst + rows > 0xFFFFFFFFull) return VGPU_O40_SHAPE();
+      MmvqChan c;
+      c.x = (last ? lx : px) + x_off * bs;
+      c.g = gate ? (last ? lgate : gate) + x_off * bs : 0;
+      const uint32_t cy = yy - ptxk::fastdiv(yy, ny[0], ny[1]) * ny[2];
+      c.y = py + (uint64_t{static_cast<uint32_t>(j * s_col_y)} + uint64_t{static_cast<uint32_t>(cy * s_chan_y)}) * ptxk::kQ81;
+      c.dst = (last ? ldst : pdst) + 4 * d_off;
+      c.bias = bias ? bias + uint64_t{4} * e * s_chan_dst : 0;
+      c.gbias = gate_bias ? gate_bias + uint64_t{4} * e * s_chan_dst : 0;
+      chans.push_back(c);
+    }
+  }
+  char k[224];
+  std::snprintf(k, sizeof k, "mmvq moe<%d%s> grid=%ux%u used=%u ncols=%u bias=%d gate=%d op=%u gbias=%d pair=%d", in.type, in.fused ? ",fused" : "", gx, gy, used, ncols, bias != 0,
+                gate != 0, op, gate_bias != 0, lx != 0);
+  key = k;
+  return mmvq_run(mem, in, {op, clamp, 1, n, stride_row, rows, gate != 0}, chans, r_ids, nthreads, runs);
+}
 
 #include "vgpu/exec/ptx_host_kernels_oll40_mmq.inc"
 #include "vgpu/exec/ptx_host_kernels_oll40_misc.inc"
 #if defined(__x86_64__) && defined(__GNUC__)
 #include "vgpu/exec/ptx_host_kernels_oll40_flash.inc"
+#include "vgpu/exec/ptx_host_kernels_oll40_vec.inc"
+#include "vgpu/exec/ptx_host_kernels_oll40_join.inc"
+#include "vgpu/exec/ptx_host_kernels_oll40_elem.inc"
 #endif
 
 // ---- the question ------------------------------------------------------------------------------------------------------------------------
@@ -775,25 +944,45 @@ inline bool try_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   // (every other kernel leaves after a look at a few characters)
   if (n.size() < 39 || n[0] != '_' || n[1] != 'Z') return false;
   const bool q13 = n[2] == '1' && n[3] == '3' && n[4] == 'm';   // _Z13mul_mat_vec_qI, _Z13mul_mat_q_fewI, _Z9mul_mat_qI
-  const MmvqInstance* const mv = q13 && n[16] == 'q' ? mmvq_instance(n) : nullptr;
+  const bool moe = n[2] == '1' && n[3] == '7' && n[4] == 'm' && n[16] == 'q';   // _Z17mul_mat_vec_q_moeI
+  const MmvqInstance* const mv = moe || (q13 && n[16] == 'q') ? mmvq_instance(n) : nullptr;
   const FewInstance* const fw = q13 && n[16] == 'w' ? few_instance(n) : nullptr;
   const MmqInstance* const mq = n[2] == '9' && n[3] == 'm' && n[11] == 'q' ? mmq_instance(n) : nullptr;
   const MiscInstance* const ms = mv || fw || mq ? nullptr : misc_instance(n);
 #if defined(__x86_64__) && defined(__GNUC__)
   const FlashInstance* const fa = n[3] == '8' && n[4] == 'f' ? flash_instance(n) : nullptr;
+  const VecInstance* const ve = n[3] == '8' && n[4] == 'f' && !fa ? vec_instance(n) : nullptr;
+  const JoinInstance* const jo = !mv && !fw && !mq && !ms && !fa && !ve && (n[2] == '2' || n[2] == '3' || n[3] == 'r') ? join_instance(n) : nullptr;
+  const ElemInstance* const el = !mv && !fw && !mq && !ms && !fa && !ve && !jo ? elem_instance(n) : nullptr;
 #else
-  constexpr const MiscInstance* fa = nullptr;
+  constexpr const MiscInstance *fa = nullptr, *ve = nullptr, *jo = nullptr, *el = nullptr;
 #endif
-  if (!mv && !fw && !mq && !ms && !fa) return false;
-  const int which = mv ? kMmvq : mq ? kMmq : fw ? kMmqFew : ms ? kMisc : kFlash;
-  const uint64_t known = mv ? mv->print : mq ? mq->print : fw ? fw->print : ms ? ms->print : fa->print;
+  if (!mv && !fw && !mq && !ms && !fa && !ve && !jo && !el) return false;
+  const int which = mv ? kMmvq : mq ? kMmq : fw ? kMmqFew : ms ? kMisc : fa ? kFlash : ve ? kVec : jo ? kJoin : kElem;
+  const uint64_t known = mv ? mv->print : mq ? mq->print : fw ? fw->print : ms ? ms->print : fa ? fa->print : ve ? ve->print : jo ? jo->print : el->print;
   pending().armed = false;
   if (!vgpu::simd::turbo::cpu_turbo_enabled() || !enabled()) return false;
   const int m = ptxk::mode();
   if (m == 0) return false;
   Tally& t = tally();
+  const bool stay_out = added_stay_out();
+  const bool added = ve || jo || el || (mv && (mv->moe || mv->cols > 1 || mv->rows > 1)) || (ms && (ms->kind == kRmsNorm32 || ms->kind == kRmsScale32));
+  if (added && stay_out) {
+    t.card[which].fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   const uint64_t print = print_of(fn);
-  const bool proved = ptxk::same_kernel(known, print);
+#if defined(__x86_64__) && defined(__GNUC__)
+  const bool deep8 = fa && fa->print75 && print == fa->print75;   // (sm_75: 8-deep products)
+#else
+  constexpr bool deep8 = false;
+#endif
+  const bool proved = ptxk::same_kernel(known, print) || (mv && mv->print64 && print == mv->print64) || deep8;
+  const bool half = mv && mv->print64 && !ptxk::same_kernel(known, print) && eff.block[1] == 2;   // (sm_75: 64 threads a block)
+  if (stay_out && (deep8 || (mv && mv->print64 && print == mv->print64 && !ptxk::same_kernel(known, print)))) {   // (sm_75's bodies)
+    t.card[which].fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
   if (!proved && !ptxk::try_other_builds()) {
     ptxk::note_other_build(n, print);
     t.other_build[which].fetch_add(1, std::memory_order_relaxed);
@@ -816,11 +1005,17 @@ inline bool try_launch(const ptx::EntryFn& fn, const LaunchConfig& eff, const st
   std::string key;
   Took took = Took::Shape;
   try {
-    took = mv   ? mmvq_launch(fn, eff, args, mem, *mv, nthreads, runs, key)
+    took = mv && mv->moe ? mmvq_moe(fn, eff, args, mem, *mv, nthreads, runs, key)
+           : mv && mv->cols > 1 ? mmvq_columns(fn, eff, args, mem, *mv, nthreads, runs, key)
+           : mv && mv->rows > 1 ? mmvq_rows(fn, eff, args, mem, *mv, half, nthreads, runs, key)
+           : mv ? mmvq_launch(fn, eff, args, mem, *mv, half, nthreads, runs, key)
            : mq ? mmq_launch(fn, eff, args, mem, *mq, nthreads, runs, key)
            : fw ? few_launch(fn, eff, args, mem, *fw, nthreads, runs, key)
 #if defined(__x86_64__) && defined(__GNUC__)
-           : fa ? flash_launch(fn, eff, args, mem, *fa, nthreads, runs, key)
+           : fa ? flash_launch(fn, eff, args, mem, *fa, deep8, nthreads, runs, key)
+           : ve ? vec_launch(fn, eff, args, mem, *ve, nthreads, runs, key)
+           : jo ? join_launch(fn, eff, args, mem, *jo, nthreads, runs, key)
+           : el ? elem_launch(fn, eff, args, mem, *el, nthreads, runs, key)
 #endif
                 : misc_launch(fn, eff, args, mem, *ms, nthreads, runs, key);
   } catch (const Refuse&) {
