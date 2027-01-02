@@ -73,6 +73,7 @@ layout:
 # from here. `provenance` gives each value one class (measured | documented | inferred | unknown) and `evidence` what the class
 # rests on. Schema: nvidia/docs/profiles.md. The rule and every card run: docs/matrix-numerics.md.
 numerics:
+  cublas_tf32_ties: even            # an FP32 input half way between two TF32 values goes to the even one
   tensor_sum: hopper               # sequential | ampere | hopper
   tensor_sum_chunk: 16             # products to a chunk, f16 and bf16
   tensor_sum_chunk_tf32: 8         # ... tf32
@@ -83,8 +84,9 @@ numerics:
   tensor_sum_fp8_out_bits: 23      # an f32 result is cut toward zero, keeping all 23 fraction bits
 provenance:
   documented: [layout.gpcs, layout.tpcs, layout.sms_per_tpc]
-  inferred: [numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_fp8, numerics.tensor_sum_fp8_chunk, numerics.tensor_sum_fp8_grid, numerics.tensor_sum_fp8_out_bits]
+  inferred: [numerics.cublas_tf32_ties, numerics.tensor_sum, numerics.tensor_sum_chunk, numerics.tensor_sum_chunk_tf32, numerics.tensor_sum_grid, numerics.tensor_sum_fp8, numerics.tensor_sum_fp8_chunk, numerics.tensor_sum_fp8_grid, numerics.tensor_sum_fp8_out_bits]
 evidence:
+  numerics.cublas_tf32_ties: "not run on this model. Inferred from the same compute capability (12.0) as the card that was run: an RTX PRO 6000 Blackwell Server Edition (nvidia/profiles/rtx-pro-6000-server.yaml), which rounds TF32 ties to even."
   numerics.tensor_sum_fp8: "not run on this model. Inferred from the same compute capability (12.0) as the card that was run on 2026-12-08: an RTX PRO 6000 Blackwell Server Edition (nvidia/profiles/rtx-pro-6000-server.yaml), whose plain e4m3 and e5m2 mma.sync forms sum as one chunk of 32 products and C cut 25 bits below the largest, bit for bit on 20,000 recorded vectors. docs/numerics/fp8-vectors.md"
   numerics.tensor_sum_fp8_chunk: "see numerics.tensor_sum_fp8"
   numerics.tensor_sum_fp8_grid: "see numerics.tensor_sum_fp8"

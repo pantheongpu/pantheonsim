@@ -125,6 +125,11 @@ VTEST(profiles_carry_their_tables) {
     throw vtest::Failure("the sm_89 profiles do not carry numerics.cublas_tf32_min_mnk = 2^18");
   for (const char* other : {"nvidia/a10g", "nvidia/rtx3060", "nvidia/h100"})
     if (vgpu::load_gpu(other).numerics.cublas_tf32_min_mnk != (int64_t(1) << 21)) throw vtest::Failure(std::string(other) + " changed its TF32 boundary");
+  // The TF32 tie rule (issue #860): even on the compute capability 12.0 profiles, away from zero elsewhere.
+  for (const char* even : {"nvidia/rtx-pro-6000-server", "nvidia/rtx-pro-6000", "nvidia/rtx-pro-6000-max-q", "nvidia/rtx-pro-4500", "nvidia/rtx5090"})
+    if (!vgpu::load_gpu(even).numerics.cublas_tf32_ties_even) throw vtest::Failure(std::string(even) + " does not round TF32 ties to even");
+  for (const char* away : {"nvidia/a10g", "nvidia/rtx3060", "nvidia/l4", "nvidia/h100"})
+    if (vgpu::load_gpu(away).numerics.cublas_tf32_ties_even) throw vtest::Failure(std::string(away) + " changed its TF32 tie rule");
   if (l4.cc_major != 8 || l4.cc_minor != 9 || l40s.cc_major != 8 || l40s.cc_minor != 9) throw vtest::Failure("the sm_89 profiles are not compute capability 8.9");
 }
 
