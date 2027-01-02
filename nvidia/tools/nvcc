@@ -13,25 +13,35 @@
 # then works unmodified, which is the point of this directory.
 #
 # Set VGPU_NVCC_PASSTHROUGH=1 to get the unmodified compiler back.
+#
+# Set VGPU_NVCC_PTX_ONLY=1 to embed PTX instead of one card's machine code: sm_XX
+# in -arch, -code and -gencode becomes compute_XX. This is for build systems that
+# hardcode -arch=sm_XX (Kokkos' nvcc_wrapper does, and refuses a second -arch),
+# so that the program runs on whichever GPU is being simulated.
 set -uo pipefail
 self="$(readlink -f "$0")"
 
-# Find the next nvcc on PATH that is not this script.
+# Find the next nvcc on PATH that is not this script. A project's own nvcc wrapper
+# that searches PATH the same way finds this script again, and the two would exec
+# each other forever, so every candidate already handed to is remembered and skipped.
+tried="${VGPU_NVCC_TRIED:-}"
 real=""
 IFS=':' read -ra parts <<< "${PATH:-}"
 for dir in "${parts[@]}"; do
   [[ -n "$dir" && -x "$dir/nvcc" ]] || continue
   cand="$(readlink -f "$dir/nvcc")"
-  [[ "$cand" == "$self" ]] && continue
+  [[ "$cand" == "$self" || ":$tried:" == *":$cand:"* ]] && continue
   real="$cand"
   break
 done
 if [[ -z "$real" ]]; then
   for cand in /usr/local/cuda/bin/nvcc /opt/cuda/bin/nvcc; do
-    [[ -x "$cand" ]] && { real="$cand"; break; }
+    [[ -x "$cand" && ":$tried:" != *":$cand:"* ]] && { real="$cand"; break; }
   done
 fi
 [[ -n "$real" ]] || { echo "vgpu nvcc: no real nvcc found on PATH" >&2; exit 127; }
+
+export VGPU_NVCC_TRIED="${tried:+$tried:}$real"
 
 if [[ "${VGPU_NVCC_PASSTHROUGH:-0}" == "1" ]]; then
   exec "$real" "$@"
@@ -63,6 +73,27 @@ while (( $# )); do
     *) args+=("$a") ;;
   esac
 done
+
+if [[ "${VGPU_NVCC_PTX_ONLY:-0}" == "1" ]]; then
+  # Only the values of the architecture options are rewritten, never a file name or
+  # a macro that happens to contain sm_90.
+  value=0
+  for i in "${!args[@]}"; do
+    a="${args[$i]}"
+    if [[ $value -eq 0 ]]; then
+      case "$a" in
+        -arch|--gpu-architecture|-code|--gpu-code|-gencode|--generate-code) value=1; continue ;;
+        -arch=*|--gpu-architecture=*|-code=*|--gpu-code=*|-gencode=*|--generate-code=*) ;;
+        *) continue ;;
+      esac
+    fi
+    value=0
+    while [[ "$a" =~ (^|[=,\\\"\'[])sm_([0-9]+[a-z]?) ]]; do
+      a="${a/"${BASH_REMATCH[0]}"/"${BASH_REMATCH[1]}compute_${BASH_REMATCH[2]}"}"
+    done
+    args[$i]="$a"
+  done
+fi
 
 if [[ $info -eq 0 && $explicit -eq 0 ]]; then
   exec "$real" -cudart shared "${args[@]}"
