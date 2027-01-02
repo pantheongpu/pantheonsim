@@ -41,8 +41,12 @@ namespace {
 // (target pragmas, not attributes: the lambdas below must be compiled for the same target as the function around them)
 #define VGPU_T_INLINE inline __attribute__((always_inline))
 
+#if defined(__clang__)   // (Clang takes no #pragma GCC target: the fuzz build is the Clang build; as in simd.cpp)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx2,fma,f16c")
+#endif
 // ---- AVX2 -----------------------------------------------------------------------------------------------------
 
 // The f32 `v` rounded to nearest even to bf16, left in the top half of the word (the low half 0). The integer form of the rounding:
@@ -160,10 +164,18 @@ void f2f_widen16_avx2(uint32_t* r, const uint32_t* x, unsigned part, unsigned mo
   }
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 
+#if defined(__clang__)   // (Clang takes no #pragma GCC target: the fuzz build is the Clang build; as in simd.cpp)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c,avx512f,avx512bw,avx512vl"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx2,fma,f16c,avx512f,avx512bw,avx512vl")
+#endif
 // ---- AVX-512 (integer rounding) -------------------------------------------------------------------------------
 
 VGPU_T_INLINE __m512i rne_hi512(__m512 v) {
@@ -190,10 +202,18 @@ void hfma2_bf_avx512(uint32_t* d, const uint32_t* a, const uint32_t* b, const ui
   }
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 
+#if defined(__clang__)   // (Clang takes no #pragma GCC target: the fuzz build is the Clang build; as in simd.cpp)
+#pragma clang attribute push(__attribute__((target("avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512bf16"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512bf16")
+#endif
 // ---- AVX512-BF16 ----------------------------------------------------------------------------------------------
 
 // vcvtne2ps2bf16 flushes a subnormal input to zero (its DAZ is always on). Nonzero values below the smallest normal f32 in either
@@ -250,7 +270,11 @@ void f2fp_pack_bf16(uint32_t* r, const uint32_t* a, const uint32_t* b, bool bf16
   }
 }
 
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 
 }  // namespace
 

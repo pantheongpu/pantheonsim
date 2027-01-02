@@ -1,7 +1,7 @@
   // ---- round 37 part J (patch 0204, docs/qwen4bypass-r37.md; vgpu/host_gpu_r37_lane.hpp): the launch lane, the card's side ------------------
   // Members of Runtime::Impl, included in its body.
   static void r37lane_fold_cb(void* im) { static_cast<Impl*>(im)->r37lane_fold(); }
-  [[noreturn]] static void r37lane_failed_cb(void* im, int r, const std::string* name) { static_cast<Impl*>(im)->r37lane_failed(r, name); }
+  __attribute__((noreturn)) static void r37lane_failed_cb(void* im, int r, const std::string* name) { static_cast<Impl*>(im)->r37lane_failed(r, name); }
 
   // The lane's launches since the last site launch go to the books: what r36lp_try writes for each (mu held, or no other thread left: the process's end).
   // The run is fixed on the card and past everything a unit could change (r36lp_router_ready held when the lane was opened, and nothing has had the lock

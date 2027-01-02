@@ -176,7 +176,7 @@ struct CardHalf {
   std::atomic<const std::string*>* watch_name = nullptr;
   r36lp::LastName* last_name = nullptr;
   bool* trap_queued = nullptr;
-  [[noreturn]] void (*failed)(void* impl, int r, const std::string* name) = nullptr;
+  __attribute__((noreturn)) void (*failed)(void* impl, int r, const std::string* name) = nullptr;
   void* impl = nullptr;
   // One product as `p`, on the card's library (the card's lock held by lane_lock): the library's status, or -1 when this way is not sure of it.
   int (*product)(void* impl, const Product& p, uint64_t a, uint64_t b, uint64_t c) = nullptr;

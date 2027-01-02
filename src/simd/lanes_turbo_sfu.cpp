@@ -22,8 +22,12 @@ std::atomic<MufuFn>& host_slot() { static std::atomic<MufuFn> f{nullptr}; return
 MufuFn host_mufu() { return host_slot().load(std::memory_order_relaxed); }
 
 namespace avx2k {
+#if defined(__clang__)   // (Clang takes no #pragma GCC target: the fuzz build is the Clang build; as in simd.cpp)
+#pragma clang attribute push(__attribute__((target("avx2,fma"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx2,fma")
+#endif
 using VF = __m256;
 using VI = __m256i;
 using M = __m256i;   // all-ones lanes where true
@@ -69,12 +73,20 @@ inline VF abs_f(VF a) { return _mm256_andnot_ps(_mm256_set1_ps(-0.0f), a); }
 inline VI load_i(const uint32_t* p) { return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)); }
 inline void store_i(uint32_t* p, VI v) { _mm256_storeu_si256(reinterpret_cast<__m256i*>(p), v); }
 #include "lanes_turbo_sfu.inc"
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 }  // namespace avx2k
 
 namespace avx512k {
+#if defined(__clang__)   // (Clang takes no #pragma GCC target: the fuzz build is the Clang build; as in simd.cpp)
+#pragma clang attribute push(__attribute__((target("avx512f,avx512vl,avx512bw,avx512dq,avx2,fma"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")
+#endif
 using VF = __m512;
 using VI = __m512i;
 using M = __mmask16;
@@ -120,7 +132,11 @@ inline VF abs_f(VF a) { return _mm512_andnot_ps(_mm512_set1_ps(-0.0f), a); }
 inline VI load_i(const uint32_t* p) { return _mm512_loadu_si512(p); }
 inline void store_i(uint32_t* p, VI v) { _mm512_storeu_si512(p, v); }
 #include "lanes_turbo_sfu.inc"
+#if defined(__clang__)
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 }  // namespace avx512k
 
 }  // namespace
