@@ -19,6 +19,11 @@ lib="$shim/libcuda.so.1"
 echo "programmatic: 1" >> "$work/want86"
 if [[ ${CARD:-0} == 1 ]]; then "$work/prog" | diff "$work/want120" - && echo "PASS: the card's driver" && exit 0; exit 1; fi
 if ! require_shim_libs "$shim" "$work/prog"; then exit 0; fi
+# The driver connects such an edge through the runtime beside it, and a runtime of CUDA 12.0 to 12.2 has no edge data to keep (cudaGraphEdgeData and
+# cudaGraphAddDependencies_v2 are 12.3's): there the edge becomes a plain one (graph_driver.cu, main's test of these edges, needs CUDA 13).
+if [[ -e "$shim/libcudart.so.12" ]] && ! nm -D --defined-only "$shim/libcudart.so.12" | grep -q ' cudaGraphAddDependencies_v2'; then
+  echo "SKIP: the runtime of this toolkit is older than CUDA 12.3 and keeps no data with a graph's edges"; exit 0
+fi
 fails=0
 run() { local n=$1 p=$2 w=$3; VGPU_GPU="$p" VGPU_THREADS=4 LD_LIBRARY_PATH="$shim" "$work/prog" > "$work/$n.out" 2> "$work/$n.err" || { echo "FAIL: the $n run failed"; tail -5 "$work/$n.err"; fails=1; }
   diff "$work/$w" "$work/$n.out" || { echo "FAIL: the $n run's lines"; fails=1; }; }
