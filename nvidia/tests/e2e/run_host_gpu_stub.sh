@@ -1578,7 +1578,9 @@ e2inc="${VGPU_BUILD_DIR:-$root/build}/cudnn_include"
 if (( nvv >= 128 )) && [[ -f "$ec_yaml" && -n "$e2fe" && -d "$e2inc" ]]; then
   "$nvcc_bin" -std=c++17 -cudart shared -w -Wno-deprecated-gpu-targets -gencode arch=compute_120a,code=sm_120a -I"$e2inc" -I"$e2fe" "$root/nvidia/tests/e2e/host_gpu_r29_ergo2.cu" \
     -o "$work/ergo2" -ldl || { echo "FAIL: host_gpu_r29_ergo2.cu does not compile for sm_120a"; fails=1; }
-  e2=(VGPU_GPU=nvidia/rtx-pro-6000-server STUB_SM=120 STUB_MP=188 VGPU_HOST_GPU=turbo "${pol[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE_DIR=off)
+  # (The frontend opens libcudart.so.12 before .13: on a machine with Ubuntu's CUDA 12 as well that is NVIDIA's own runtime, and the plan fails. Name the
+  # shim's, as run_lib_check.sh does.)
+  e2=(CUDNN_FRONTEND_CUDART_LIB_NAME="$(basename "${carts[0]}")" VGPU_GPU=nvidia/rtx-pro-6000-server STUB_SM=120 STUB_MP=188 VGPU_HOST_GPU=turbo "${pol[@]}" STUB_CARD_OK=1 STUB_KEEP_MEMORY=1 VGPU_HOST_GPU_ROUTE_DIR=off)
   e2_line() { grep -m1 '^host_gpu_ergo2:' "$work/$1.err"; }
   PROG=ergo2 run e2_off x "${e2[@]}" VGPU_HOST_GPU_ALL=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ALL=1 failed"; tail -5 "$work/e2_off.err"; tail -5 "$work/e2_off.out"; fails=1; }
   PROG=ergo2 run e2_on x "${e2[@]}" VGPU_HOST_GPU_ALL=1 VGPU_HOST_GPU_ERGO2=1 || { echo "FAIL: step 94, the run with VGPU_HOST_GPU_ERGO2=1 failed"; tail -5 "$work/e2_on.err"; tail -5 "$work/e2_on.out"; fails=1; }
