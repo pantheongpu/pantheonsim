@@ -258,4 +258,26 @@ VTEST(note_lib_keeps_new_shapes_once) {
   std::system(("rm -rf " + d).c_str());
 }
 
+// (round 40) The helpers' program is found beside a library in a build tree, where shim/ holds links to the libraries in the directory above it, and beside one in
+// an installed tree, where the files are in shim/. A directory of that name is not it.
+VTEST(the_cli_is_found_beside_linked_and_real_shim_libraries) {
+  const std::string t = temp_dir();
+  char* rp = ::realpath(t.c_str(), nullptr);   // (the answer is a resolved path)
+  const std::string d = rp ? rp : t;
+  std::free(rp);
+  const auto exe = [](const std::string& p) { VCHECK(r34sr::write_file(p, "x", 1) && ::chmod(p.c_str(), 0755) == 0); };
+  for (const char* s : {"/b", "/b/shim", "/i", "/i/shim", "/i/bin", "/n", "/n/shim", "/n/vgpu", "/e"}) VCHECK(r34sr::mkdir1(d + s));
+  exe(d + "/b/vgpu"), exe(d + "/b/libcudart.so.13.0");
+  VCHECK(::symlink("../libcudart.so.13.0", (d + "/b/shim/libcudart.so.13").c_str()) == 0);
+  VCHECK(r34sr::cli_beside(d + "/b/shim/libcudart.so.13") == d + "/b/vgpu");
+  VCHECK(r34sr::cli_beside(d + "/b/libcudart.so.13.0") == d + "/b/vgpu");   // (loaded by the file's own path)
+  VCHECK(::symlink((d + "/b/shim/libcudart.so.13").c_str(), (d + "/e/libcudart.so.13").c_str()) == 0);
+  VCHECK(r34sr::cli_beside(d + "/e/libcudart.so.13") == d + "/b/vgpu");     // (a link from somewhere else)
+  exe(d + "/i/bin/vgpu"), exe(d + "/i/shim/libcudart.so.13");
+  VCHECK(r34sr::cli_beside(d + "/i/shim/libcudart.so.13") == d + "/i/bin/vgpu");
+  exe(d + "/n/shim/libcudart.so.13");
+  VCHECK(r34sr::cli_beside(d + "/n/shim/libcudart.so.13").empty());         // (n/vgpu is a directory)
+  VCHECK(r34sr::cli_beside("libcudart.so.13").empty());
+}
+
 VTEST_MAIN

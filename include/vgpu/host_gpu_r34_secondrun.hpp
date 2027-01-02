@@ -317,19 +317,32 @@ inline void note_lib(const std::string& dir, const std::string& lib_dir, uint64_
   st.lib_note_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// The CLI beside the shim directory this code was loaded from (<dir>/shim/lib*.so -> <dir>/vgpu or <dir>/bin/vgpu); VGPU_HOST_GPU_SECONDRUN_CLI wins.
+// The CLI that belongs to the library file `so` (empty: none): <dir>/shim/lib*.so -> <dir>/vgpu or <dir>/bin/vgpu. In a build tree shim/ holds links to the
+// libraries in <dir> itself, so the path as it was loaded is asked first, then the file it leads to, each for its own directory too.
+inline std::string cli_beside(const std::string& so) {
+  if (so.find('/') == std::string::npos) return {};   // (a bare name: realpath would look in the program's current directory)
+  std::vector<std::string> paths = {so};
+  if (char* r = ::realpath(so.c_str(), nullptr)) paths.push_back(r), std::free(r);
+  for (const std::string& p : paths) {
+    const size_t slash = p.find_last_of('/');
+    const std::string dir = p.substr(0, slash);
+    for (const std::string& c : {dir + "/../vgpu", dir + "/../bin/vgpu", dir + "/vgpu", dir + "/bin/vgpu"}) {
+      struct stat st {};
+      if (::stat(c.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || ::access(c.c_str(), X_OK) != 0) continue;
+      char* r = ::realpath(c.c_str(), nullptr);
+      const std::string out = r ? r : c;
+      std::free(r);
+      return out;
+    }
+  }
+  return {};
+}
+// The CLI of the library this code was loaded from; VGPU_HOST_GPU_SECONDRUN_CLI wins.
 inline std::string cli_path() {
   if (const char* v = std::getenv("VGPU_HOST_GPU_SECONDRUN_CLI"); v && *v) return v;
   Dl_info info{};
   if (!::dladdr(reinterpret_cast<void*>(&cli_path), &info) || !info.dli_fname) return {};
-  std::string so = info.dli_fname;
-  if (char* r = ::realpath(so.c_str(), nullptr)) { so = r; std::free(r); }
-  const size_t slash = so.find_last_of('/');
-  if (slash == std::string::npos) return {};
-  const std::string shim = so.substr(0, slash), up = shim.substr(0, shim.find_last_of('/'));
-  for (const std::string& c : {up + "/vgpu", up + "/bin/vgpu"})
-    if (::access(c.c_str(), X_OK) == 0) return c;
-  return {};
+  return cli_beside(info.dli_fname);
 }
 
 // At exit: the noted images to the queue, then the helper (detached, low priority, one per history: the lock) when the queue is not empty.
