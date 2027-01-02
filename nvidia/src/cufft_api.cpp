@@ -103,25 +103,37 @@ bool is_c2r(cufftType t) { return t == CUFFT_C2R || t == CUFFT_Z2D; }
 
 // The work area a plan reports. The transforms run on the host and use none, but
 // programs size their memory by this figure (CuPy allocates it from its pool), so
-// it follows what cuFFT 11 reports on an RTX 3080 Ti:
-//  - real transforms: the half spectrum, complex, times the batch (measured
-//    exact for 1D lengths without large prime factors);
-//  - complex transforms: one complex element per batch while every length is
-//    short (4096, or 2048 in double), and the size of the data beyond that. An
-//    approximation: cuFFT's own threshold also depends on the factors.
+// it follows what cuFFT 11 and 12 report on an RTX 3080 Ti: nothing for a short
+// transform, and for a long one the size of the data (the half spectrum, for a
+// real transform), times the batch. Short means:
+//  - complex: every length up to 8192 (in double, 2048 for all but the last),
+//    with no prime factor above 4096 (2048 in double);
+//  - real: every length a power of two up to 8192. The card also reports 0 for
+//    some other short lengths, and this does not.
+// Other cards and large prime factors were not measured this closely.
 // Multi-GPU plans were not measured and report 0.
+size_t largest_prime(size_t n) {
+  size_t largest = 1;
+  for (size_t f = 2; f * f <= n; ++f)
+    for (; n % f == 0; n /= f) largest = f;
+  return n > 1 ? n : largest;
+}
+
 size_t work_bytes(const Plan& p) {
   if (p.gpus.size() > 1 || p.n.empty()) return 0;
-  const size_t element = 2 * (size_t)p.prec / 8, limit = p.prec == 64 ? 2048 : 4096;
+  const size_t element = 2 * (size_t)p.prec / 8;
   size_t total = 1;
-  bool large = false;
+  bool scratch = false;
   for (size_t d = 0; d < p.n.size(); ++d) {
-    const bool halved = d + 1 == p.n.size() && !is_c2c(p.type);
-    total *= halved ? (size_t)p.n[d] / 2 + 1 : (size_t)p.n[d];
-    large = large || (size_t)p.n[d] > limit;
+    const bool last = d + 1 == p.n.size();
+    const size_t len = (size_t)p.n[d];
+    total *= last && !is_c2c(p.type) ? len / 2 + 1 : len;
+    if (is_c2c(p.type))
+      scratch = scratch || len > (p.prec == 64 && !last ? 2048u : 8192u) || largest_prime(len) > (p.prec == 64 ? 2048u : 4096u);
+    else
+      scratch = scratch || len > 8192 || (len & (len - 1)) != 0;
   }
-  if (is_c2c(p.type) && !large) total = 1;
-  return total * element * (size_t)p.batch;
+  return scratch ? total * element * (size_t)p.batch : 0;
 }
 
 size_t logical_elems(const std::vector<int>& n) {

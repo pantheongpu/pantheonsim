@@ -9,12 +9,18 @@ struct Case { cufftType type; int rank, n0, n1, batch; size_t work; };
 
 int main() {
   const Case cases[] = {
-      {CUFFT_R2C, 1, 16, 0, 1, 72},           {CUFFT_R2C, 1, 1024, 0, 16, 65664},
-      {CUFFT_C2R, 1, 2048, 0, 128, 1049600},  {CUFFT_R2C, 1, 1000, 0, 16, 64128},
-      {CUFFT_C2C, 1, 16, 0, 1, 8},            {CUFFT_C2C, 1, 4096, 0, 128, 1024},
-      {CUFFT_C2C, 1, 16384, 0, 1, 131072},    {CUFFT_C2C, 1, 1048576, 0, 1, 8388608},
-      {CUFFT_Z2Z, 1, 2048, 0, 16, 256},       {CUFFT_Z2Z, 1, 16384, 0, 1, 262144},
-      {CUFFT_C2C, 2, 1024, 1024, 1, 8},       {CUFFT_Z2Z, 2, 4096, 64, 1, 4194304},
+      // Short transforms report no work area.
+      {CUFFT_R2C, 1, 16, 0, 1, 0},            {CUFFT_R2C, 1, 1024, 0, 16, 0},
+      {CUFFT_C2R, 1, 2048, 0, 128, 0},        {CUFFT_R2C, 2, 1024, 1024, 1, 0},
+      {CUFFT_C2C, 1, 16, 0, 1, 0},            {CUFFT_C2C, 1, 243, 0, 942, 0},
+      {CUFFT_C2C, 1, 1000, 0, 16, 0},         {CUFFT_C2C, 1, 4096, 0, 128, 0},
+      {CUFFT_C2C, 1, 8192, 0, 4, 0},          {CUFFT_C2C, 1, 4093, 0, 2, 0},
+      {CUFFT_Z2Z, 1, 2048, 0, 16, 0},         {CUFFT_Z2Z, 1, 8192, 0, 4, 0},
+      {CUFFT_C2C, 2, 1024, 1024, 1, 0},       {CUFFT_Z2Z, 2, 64, 4096, 1, 0},
+      // Long ones report the size of the data.
+      {CUFFT_C2C, 1, 13500, 0, 16, 1728000},  {CUFFT_C2C, 1, 16384, 0, 1, 131072},
+      {CUFFT_C2C, 1, 1048576, 0, 1, 8388608}, {CUFFT_Z2Z, 1, 16384, 0, 1, 262144},
+      {CUFFT_C2C, 2, 13500, 64, 1, 6912000},  {CUFFT_Z2Z, 2, 4096, 64, 1, 4194304},
   };
   int failed = 0;
   for (const Case& c : cases) {
