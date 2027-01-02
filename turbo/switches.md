@@ -502,7 +502,7 @@ The settings meant for use are in [docs/config.md](../docs/config.md). This list
 
 ## `src/cli/mode.cpp`
 
-`VGPU_ENTERPRISE_NVIDIA_DEV`, `VGPU_HOST_GPU_HISTORY`, `VGPU_HOST_GPU_MIN_THREADS`, `VGPU_HOST_GPU_MIN_WORK`
+`VGPU_ENTERPRISE_DEV_ROOT`, `VGPU_ENTERPRISE_NVIDIA_DEV`, `VGPU_HOST_GPU_HISTORY`, `VGPU_HOST_GPU_MIN_THREADS`, `VGPU_HOST_GPU_MIN_WORK`
 
 ## `src/core/memory.cpp`
 

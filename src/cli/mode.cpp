@@ -60,10 +60,21 @@ bool quiet() {
 }
 
 // Where the NVIDIA driver shows a card to this process. Turbo only asks the engine to use the card
-// when this exists; VGPU_ENTERPRISE_NVIDIA_DEV names another path (the tests use it).
-bool card_present() {
+// when there is one: /dev/nvidiactl on Linux. WSL2 has no such file; its card is behind /dev/dxg and
+// the Windows driver brings its own libcuda (an AMD or Intel card under WSL has /dev/dxg without it).
+// VGPU_ENTERPRISE_NVIDIA_DEV names the one path to look for instead, and VGPU_ENTERPRISE_DEV_ROOT a
+// directory the default paths are looked for under (both are for the tests).
+enum class Card { None, Linux, Wsl };
+
+Card find_card() {
   const char* dev = std::getenv("VGPU_ENTERPRISE_NVIDIA_DEV");
-  return ::access(dev && *dev ? dev : "/dev/nvidiactl", F_OK) == 0;
+  if (dev && *dev) return ::access(dev, F_OK) == 0 ? Card::Linux : Card::None;
+  const char* r = std::getenv("VGPU_ENTERPRISE_DEV_ROOT");
+  const std::string root = r ? r : "";
+  const auto there = [&](const char* path) { return ::access((root + path).c_str(), F_OK) == 0; };
+  if (there("/dev/nvidiactl")) return Card::Linux;
+  if (there("/dev/dxg") && there("/usr/lib/wsl/lib/libcuda.so.1")) return Card::Wsl;
+  return Card::None;
 }
 
 // Switches of the open engine that change a result, or (the last two) exist to break one on purpose.
@@ -109,7 +120,8 @@ void apply_mode(Mode m) {
   //    host registers. The engine stays on its normal path when the host has no C++ compiler.
   const bool turbo = m == Mode::Turbo;
   if (!turbo) clear_result_switches();
-  const bool offload = turbo && !std::getenv("VGPU_HOST_GPU") && card_present();
+  const Card card = turbo && !std::getenv("VGPU_HOST_GPU") ? find_card() : Card::None;
+  const bool offload = card != Card::None;
   std::string dir;
   if (!offload) {   // the engine drops the cache when VGPU_HOST_GPU is set, so do not ask for it then
     set_default("VGPU_MEMO", "1");
@@ -131,6 +143,9 @@ void apply_mode(Mode m) {
   set_default("VGPU_TC_EXACT", "0");
   if (offload) {
     set_default("VGPU_HOST_GPU", "turbo");
+    // Under WSL2 the engine's own fit-to-the-card step does not return from starting the driver, and with it on the
+    // engine switches offload off; without it the driver starts at the first launch.
+    if (card == Card::Wsl) set_default("VGPU_HOST_GPU_FIT", "0");
     // A small per-program record, kept between runs, so a program that is shorter in the simulator
     // than the card's start-up cost stays there. It only chooses where a launch runs; no result changes.
     set_default("VGPU_HOST_GPU_HISTORY", "1");
