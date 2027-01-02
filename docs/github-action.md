@@ -148,6 +148,13 @@ and which you can check by hand.
   runs on a T4 and every newer card, `compute_90` needs Hopper. On AMD, build
   for the card's target: `gfx942` for the MI300X and MI325X, `gfx950` for the
   MI350X.
+- A build system that hardcodes `-arch=sm_XX` (Kokkos' `nvcc_wrapper` does, and
+  refuses a second `-arch`) compiles machine code for one card. Set
+  `VGPU_NVCC_PTX_ONLY: '1'` in the job's `env` and the action's `nvcc` turns
+  `sm_XX` into `compute_XX`, so only PTX is embedded and it runs on the
+  simulated GPU. A project's own `nvcc` wrapper on `PATH` may call the
+  action's `nvcc`, or be called by it; the two no longer exec each other
+  forever.
 - The simulator's CUDA libraries are built against the job's toolkit, so their
   version always matches the `nvcc` that compiled the program.
 - Test suites run unchanged. With `library-path: true` (the default), a

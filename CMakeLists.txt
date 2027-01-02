@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pantheonsim VERSION 0.2.4 LANGUAGES C CXX)
+project(pantheonsim VERSION 0.2.5 LANGUAGES C CXX)
 
 # The simulator's AMD code uses the compiler's _Float16 (binary16) type. GCC has it on x86-64 from version 12 (GCC 11 stops with
 # "'_Float16' was not declared in this scope"), clang from version 15 on x86 (clang 14: "_Float16 is not supported on this target").
@@ -5111,6 +5111,10 @@ add_test(NAME lint_ci_reservation
 # every hosted-runner apt-get goes through the second.
 add_test(NAME lint_apt_mirror_fallback COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_apt_mirror_fallback.sh)
 set_tests_properties(lint_apt_mirror_fallback PROPERTIES TIMEOUT 60)
+
+# The drop-in nvcc: no loop with a project's own nvcc wrapper, and VGPU_NVCC_PTX_ONLY. Stand-in compilers, no CUDA.
+add_test(NAME lint_nvcc_dropin COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_nvcc_dropin.sh)
+set_tests_properties(lint_nvcc_dropin PROPERTIES TIMEOUT 60)
 
 # The nightly version matrix (CUDA 12.4 to 13.5, ROCm 6.4 to 7.2) covers its whole range and is not per-PR, and docs/install.md,
 # which the clean-install workflow runs step by step, extracts and is complete.

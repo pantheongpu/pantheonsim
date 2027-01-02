@@ -236,7 +236,12 @@ runs:
         elf=libelf1t64; apt-cache policy libelf1t64 2>/dev/null | grep -q 'Candidate: [0-9]' || elf=libelf1
         "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" install -y -qq --no-install-recommends libxml2 libnuma1 "$elf"
         $SUDO mkdir -p /etc/apt/keyrings
-        wget -qO- https://repo.radeon.com/rocm/rocm.gpg.key | gpg --dearmor | $SUDO tee /etc/apt/keyrings/rocm.gpg > /dev/null
+        # Every download is bounded and says what it is doing: a hung one used to hold the
+        # job until its own timeout with nothing in the log (setup-pantheonsim#10).
+        echo "$(date -u +%T) fetching AMD's package signing key"
+        timeout 300 wget -q --tries=3 --timeout=30 -O "$RUNNER_TEMP/rocm.gpg.key" https://repo.radeon.com/rocm/rocm.gpg.key \
+          || { echo "::error::could not download AMD's package signing key from repo.radeon.com"; exit 1; }
+        gpg --dearmor < "$RUNNER_TEMP/rocm.gpg.key" | $SUDO tee /etc/apt/keyrings/rocm.gpg > /dev/null
         echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/$ROCM $VERSION_CODENAME main" \
           | $SUDO tee /etc/apt/sources.list.d/rocm.list > /dev/null
         # AMD's packages, not Ubuntu's hipcc of the same name.
@@ -244,8 +249,15 @@ runs:
         [ ! -x "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh" ] || "${GITHUB_ACTION_PATH}/scripts/apt-mirror-fallback.sh"
         "${GITHUB_ACTION_PATH}/scripts/apt-retry.sh" update -qq
         dir="$RUNNER_TEMP/rocm-debs"; mkdir -p "$dir"
-        (cd "$dir" && apt-get download hipcc hip-dev rocm-llvm rocm-device-libs rocm-core hsa-rocr-dev) \
-          || { echo "::error::could not download ROCm $ROCM for Ubuntu $VERSION_ID from repo.radeon.com"; exit 1; }
+        got=
+        for attempt in 1 2 3; do
+          echo "$(date -u +%T) downloading the ROCm $ROCM compiler packages (attempt $attempt of 3)"
+          (cd "$dir" && timeout 900 apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
+            download hipcc hip-dev rocm-llvm rocm-device-libs rocm-core hsa-rocr-dev) && { got=1; break; }
+          echo "::warning::the ROCm download failed or timed out (attempt $attempt of 3)"
+        done
+        [[ -n "$got" ]] || { echo "::error::could not download ROCm $ROCM for Ubuntu $VERSION_ID from repo.radeon.com"; exit 1; }
+        echo "$(date -u +%T) unpacking"
         for d in "$dir"/*.deb; do $SUDO dpkg-deb -x "$d" /; done
         rm -rf "$dir"
         root=$(ls -d /opt/rocm-"$ROCM"* | sort -V | tail -1)
