@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Round 37 part G (patch 0201, docs/fwspeed-r37.md): VGPU_HOST_GPU_FWSPEED on a card. The program's output is the same natively, in exact mode, and under turbo with
 # VGPU_HOST_GPU_FRAMEWORKS=1 with FWSPEED at 0 and unset (on); then: every delay kernel is queued and released by the program, not by its time limit; events are timed by the card;
-# a program's own spin kernels are not taken for XLA's; zero chunks are left out of the copy back. SKIPs without a card, nvcc or a turbo licence (VGPU_ENTERPRISE_LICENSE).
+# a program's own spin kernels are not taken for XLA's; zero chunks are left out of the copy back. SKIPs without a card or nvcc.
 set -uo pipefail
 unset LD_LIBRARY_PATH
 here="$(cd "$(dirname "$0")" && pwd)"; root="$(cd "$here/../../.." && pwd)"
@@ -12,9 +12,8 @@ name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
 profile="${VGPU_HOST_GPU_TEST_PROFILE:-nvidia/$(echo "$name" | tr 'A-Z' 'a-z' | sed -e 's/^nvidia //' -e 's/^geforce //' -e 's/ //g')}"
 yaml="$root/nvidia/profiles/${profile#nvidia/}.yaml"
 [[ -f "$yaml" ]] || { echo "SKIP: no simulator profile for the card ($name -> $profile)"; exit 0; }
-[[ -f "${VGPU_ENTERPRISE_LICENSE:-}" ]] || { echo "SKIP: no turbo licence (VGPU_ENTERPRISE_LICENSE)"; exit 0; }
-build="${VGPU_BUILD_DIR:-$root/build}"; ent="${VGPU_TEST_VGPU:-$build/../vgpu-enterprise}"
-[[ -x "$ent" ]] || { echo "SKIP: no vgpu-enterprise (VGPU_TEST_VGPU)"; exit 0; }
+build="${VGPU_BUILD_DIR:-$root/build}"; ent="${VGPU_TEST_VGPU:-$build/vgpu}"
+[[ -x "$ent" ]] || { echo "SKIP: no vgpu (VGPU_TEST_VGPU)"; exit 0; }
 nvcc_bin="$(pick_nvcc_for_shim "$build/shim")"
 [[ -n "$nvcc_bin" ]] || { echo "SKIP: no nvcc matching this shim's toolkit"; exit 0; }
 nvcc_host_compiler_fix

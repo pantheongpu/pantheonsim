@@ -2,7 +2,7 @@
 # Round 37 part N (patch 0208, docs/libresolve-r37.md): with the loader's log on, no file of the simulator may be loaded into the namespace of the card's driver, and the
 # programs must give native's results. (1) A C++ program that calls every CUDA library turbo sends to the card and compiles two kernels with NVRTC as it runs; (2) PyTorch, whose cuDNN
 # compiles with NVRTC; (3) the same with CUDA_HOME at a toolkit of the other CUDA major version, when there is one. Needs a card, the toolkit the simulator was built with
-# (VGPU_TEST_CUDA, /usr/local/cuda) and a turbo licence (VGPU_ENTERPRISE_LICENSE, VGPU_TEST_VGPU as run_host_gpu_r36_nsnames_card.sh); SKIPs without. (2) and (3) need a PyTorch
+# (VGPU_TEST_CUDA, /usr/local/cuda) (VGPU_TEST_VGPU as run_host_gpu_r36_nsnames_card.sh); SKIPs without. (2) and (3) need a PyTorch
 # for the same CUDA (VGPU_TEST_PYTHON); (3) VGPU_TEST_CUDA_OTHER.
 set -uo pipefail
 unset LD_LIBRARY_PATH
@@ -12,9 +12,8 @@ name="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
 [[ -n "$name" ]] || { echo "SKIP: nvidia-smi reports no GPU"; exit 0; }
 profile="${VGPU_HOST_GPU_TEST_PROFILE:-nvidia/$(echo "$name" | tr 'A-Z' 'a-z' | sed -e 's/^nvidia //' -e 's/^geforce //' -e 's/ //g')}"
 [[ -f "$root/nvidia/profiles/${profile#nvidia/}.yaml" ]] || { echo "SKIP: no simulator profile for the card ($name -> $profile)"; exit 0; }
-[[ -f "${VGPU_ENTERPRISE_LICENSE:-}" ]] || { echo "SKIP: no turbo licence (VGPU_ENTERPRISE_LICENSE)"; exit 0; }
-ent="${VGPU_TEST_VGPU:-${VGPU_BUILD_DIR:-$root/build}/../vgpu-enterprise}"
-[[ -x "$ent" ]] || { echo "SKIP: no vgpu-enterprise (VGPU_TEST_VGPU)"; exit 0; }
+ent="${VGPU_TEST_VGPU:-${VGPU_BUILD_DIR:-$root/build}/vgpu}"
+[[ -x "$ent" ]] || { echo "SKIP: no vgpu (VGPU_TEST_VGPU)"; exit 0; }
 shim="$(dirname "$ent")/shim"; cuda="${VGPU_TEST_CUDA:-/usr/local/cuda}"
 major="$(basename "$(ls "$shim"/libcudart.so.* 2>/dev/null | head -1)")"; major="${major##*.}"
 [[ -e "$cuda/lib64/libnvrtc.so.$major" ]] || { echo "SKIP: the simulator was built with CUDA $major, $cuda is another (VGPU_TEST_CUDA)"; exit 0; }
