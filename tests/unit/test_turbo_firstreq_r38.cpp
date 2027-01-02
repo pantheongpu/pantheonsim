@@ -185,43 +185,6 @@ VTEST(with_cardkeep_settled_the_routers_first_card_run_compiles_nothing_ahead) {
   VCHECK(!r38fr::kept_ahead(true, true));
 }
 
-// (round 39 part d, patch 0244, VGPU_HOST_GPU_CARDKEEP_QUIET) The driver compiles one module at a time: while it compiles, not only looks up, a kept kernel waits for a quiet moment as a guess does.
-VTEST(kept_kernels_the_driver_has_to_compile_wait_for_a_quiet_moment_with_the_switch) {
-  for (const bool on : {false, true})
-    for (const bool compiles : {false, true}) {
-      std::mutex m;
-      std::vector<std::string> order;
-      r28cold::Compiler q(1, [&](const std::string& t, void** mod) {
-        if (compiles || t == "hold") ::usleep(30000);
-        std::lock_guard<std::mutex> g(m);
-        order.push_back(t);
-        *mod = &order;
-        return 0;
-      }, nullptr, on);
-      const auto hold = q.submit("hold");   // (the kept one is queued by the time the next is done)
-      const auto a = q.submit("a");
-      const auto kept = q.submit_later([] { return std::string("kept"); }, -1);
-      q.launched();
-      q.wait(a);
-      const auto t0 = std::chrono::steady_clock::now();
-      q.wait(kept);
-      const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-      VCHECK((order == std::vector<std::string>{"hold", "a", "kept"}));
-      if (on && compiles) VCHECK(s >= 0.2);   // (kQuiet after the last thing asked for)
-      else VCHECK(s < 0.2);
-      // Asked for by a launch while it waits: compiled at once.
-      const auto b = q.submit("b");
-      const auto kept2 = q.submit_later([] { return std::string("kept2"); }, -1);
-      q.wait(b);
-      q.ask(kept2, 0);
-      const auto t1 = std::chrono::steady_clock::now();
-      q.wait(kept2);
-      VCHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() < 0.2 && kept2->rc == 0);
-      q.finish(1);
-    }
-  VCHECK(!r28_default_on("VGPU_HOST_GPU_CARDKEEP_QUIET"));   // (off: docs/firstreq-r39.md)
-}
-
 VTEST(lines_are_added_at_the_end_and_a_torn_one_costs_only_itself) {
   Dir d;
   const std::string p = d.path + "/x.warm";

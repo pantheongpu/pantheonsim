@@ -121,8 +121,7 @@
             t_internal = true;
             r26_thread_enter();   // (round 26: the driver's namespace's C library on this thread)
             api.cuCtxSetCurrent(ctx);
-          },
-          r28cold::env_on(vgpu::hostgpu::r28_env("VGPU_HOST_GPU_CARDKEEP_QUIET"), false));   // (round 39 part d, patch 0244)
+          });
     }
     return &cm;
   }

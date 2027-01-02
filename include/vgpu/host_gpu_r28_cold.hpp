@@ -316,8 +316,7 @@ inline bool wait_pays(WaitMode m, double sim_s, bool card_holds, double compile_
 class Compiler {
  public:
   using Load = std::function<int(const std::string& text, void** module)>;
-  Compiler(unsigned threads, Load load, std::function<void()> enter, bool keep_quiet = false) : sh_(std::make_shared<Shared>()), max_(threads ? threads : 1) {
-    sh_->keep_quiet = keep_quiet;   // (round 39 part d, patch 0244)
+  Compiler(unsigned threads, Load load, std::function<void()> enter) : sh_(std::make_shared<Shared>()), max_(threads ? threads : 1) {
     sh_->load = std::move(load);
     sh_->enter = std::move(enter);
   }
@@ -430,8 +429,6 @@ class Compiler {
 
  private:
   static constexpr std::chrono::milliseconds kQuiet{250};   // (round 36 part R6, patch 0181)
-  // (round 39 part d, patch 0244) A load that took this long was compiled by the driver, not found in its cache (about 1 ms a kernel from the cache, 15 ms and up compiled).
-  static constexpr double kCompiledS = 0.01;
   struct Shared {
     std::mutex mu;
     std::condition_variable cv, done_cv;
@@ -444,8 +441,6 @@ class Compiler {
     unsigned threads = 0, idle = 0, running = 0;
     double queued_s = 0;
     bool stop = false;
-    bool keep_quiet = false;   // (round 39 part d, patch 0244: VGPU_HOST_GPU_CARDKEEP_QUIET)
-    bool slow = false;         // (the same: the last load was a compile)
     Load load;
     std::function<void()> enter;
   };
@@ -463,8 +458,7 @@ class Compiler {
             sh->cv.wait(lk);
             continue;
           }
-          if (sh->guesses.begin()->first < 0 && !(sh->keep_quiet && sh->slow)) break;   // (round 38 part Z, patch 0235: a kernel the program used the last time waits for no quiet moment;
-                                                                                        //  patch 0244: unless the driver has to compile it, which would hold the request's own kernels up)
+          if (sh->guesses.begin()->first < 0) break;   // (round 38 part Z, patch 0235: a kernel the program used the last time waits for no quiet moment)
           const auto from = std::max(sh->asked_at, std::chrono::steady_clock::time_point(std::chrono::nanoseconds(sh->launch_ns.load(std::memory_order_relaxed)))) + kQuiet;
           if (std::chrono::steady_clock::now() >= from) break;
           sh->cv.wait_until(lk, from);
@@ -499,7 +493,6 @@ class Compiler {
         job->rc = rc;
         job->compile_s = std::chrono::duration<double>(t1 - t0).count();
         job->ready_s = std::chrono::duration<double>(t1 - job->queued_at).count();
-        sh->slow = job->compile_s >= kCompiledS;   // (round 39 part d, patch 0244)
         std::string().swap(job->text);
         --sh->running;
         job->state.store(rc ? Job::kFailed : Job::kDone, std::memory_order_release);
