@@ -1,2 +1,0 @@
-xvendor: unsupported cuBLAS call cublasSetEmulationStrategy: returning CUBLAS_STATUS_NOT_SUPPORTED (15)
-xvendor: unsupported cuBLAS call cublasSetSmCountTarget: returning CUBLAS_STATUS_NOT_SUPPORTED (15)

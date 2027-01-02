@@ -7,7 +7,7 @@ when it comes on that its results may differ from the simulator's, and they can,
 ([rounds/11-rounds-sp36-sp41.md](rounds/11-rounds-sp36-sp41.md)): over 59 programs of PolyBench/GPU, Rodinia
 and HeCBench the geometric mean speed-up is 1.23x against 1.12x for exact mode (summed wall time 1.75x against 1.20x), every program's output is the
 simulator's, and no kernel was refused for an instruction of no class. Sections 5, 8 and 9 say what the card confirmed and what it changed.
-Round sp66 widened what both modes send (section 10; on an A10G the 45 programs it changes go from 1.20x to 1.60x in turbo mode and 1.08x to 1.12x in exact mode). Tracking issue: pantheonsim #587. Rounds sp75 and sp76 (sections 12 and 13) were run on an A10G on 2026-11-15: a kernel's first launch, a block that outlasts the wait and a launch sampled with the driver up; HeCBench aidw 181.57 s to 44.41 s, the three tensor GEMMs of the CUDA Samples 16 to 209 s to 1.3 to 3.8 s, outputs identical ([data/sp75/card.md](data/sp75/card.md), [data/sp76/card.md](data/sp76/card.md)). Read [09-host-gpu-spike.md](09-host-gpu-spike.md) first: this mode is the same machinery with a wider
+Round sp66 widened what both modes send (section 10; on an A10G the 45 programs it changes go from 1.20x to 1.60x in turbo mode and 1.08x to 1.12x in exact mode). Tracking issue: pantheonsim #587. Rounds sp75 and sp76 (sections 12 and 13) were run on an A10G on 2026-11-15: a kernel's first launch, a block that outlasts the wait and a launch sampled with the driver up; HeCBench aidw 181.57 s to 44.41 s, the three tensor GEMMs of the CUDA Samples 16 to 209 s to 1.3 to 3.8 s, outputs identical (data/sp75/card.md, data/sp76/card.md). Read [09-host-gpu-spike.md](09-host-gpu-spike.md) first: this mode is the same machinery with a wider
 door.
 
 ## 1. Why
@@ -408,7 +408,7 @@ which reports its own error. The card's own time for a short launch was 0.014 to
 Until Round sp66 a kernel went to the card only if its *module* (a translation unit's cubin) had no `__device__` or `__constant__` variable, no
 external function and no device-side launch, and only if the device had no live texture object. One `printf` anywhere in a file, one `__constant__`
 table, one texture object anywhere in the program, kept every kernel of it in the simulator, whatever the kernel's own code. The round's census
-([data/sp66/census.md](data/sp66/census.md)) measured what that cost; this section says what replaced each rule and why it is sound.
+(data/sp66/census.md) measured what that cost; this section says what replaced each rule and why it is sound.
 
 **Module variables.** The simulator gives each variable section of a module (`.nv.global`, `.nv.global.init`, the constant bank `.nv.constant3`)
 device memory of its own, in the window the card mirrors, and resolves the module's relocations to it. The real driver, loading the same cubin,
@@ -496,7 +496,7 @@ no program of the integration's keep list is more than 3 % slower, and every out
 
 The summary run of 2026-11-13 left eight programs whose long launches the card never got (pantheonsim #656, #657): the CUDA Samples' three
 tensor-core GEMMs (16 to 208 s, one launch each), HeCBench aidw (365 s in turbo mode, two of its four launches simulated), and four short
-programs. A logged run of each against the stand-in driver ([data/sp75/](data/sp75/README.md)) read what kept every launch, which the mode had
+programs. A logged run of each against the stand-in driver (data/sp75/ (the sp75 notes, in the old Turbo repository)) read what kept every launch, which the mode had
 only ever called "size rule". There were three causes, and this round removes two.
 
 | what kept the launch | launches |
@@ -575,7 +575,7 @@ estimate does not repay the card path and the driver start`, `size rule: the est
 after_s=.. kernels=..` what the mode's own work cost for the launches that stayed (deciding them, of which scanning each kernel's code once,
 and learning from them afterwards).
 
-**On a card** (2026-11-15, one A10G, the summary run's rig and build: [data/sp75/card.md](data/sp75/card.md)). In turbo mode
+**On a card** (2026-11-15, one A10G, the summary run's rig and build: data/sp75/card.md). In turbo mode
 tf32TensorCoreGemm goes from 209 s to 3.0 s, bf16TensorCoreGemm from 157 s to 3.8 s, cudaTensorCoreGemm from 16.1 s to 1.3 s and
 immaTensorCoreGemm from 3.5 s to 1.2 s, each launch sent on a block stopped at its limit (37 to 54 ms) with an estimate 2.4 times what the
 card path needs, and aidw from 360 s to 193 s with 3 of 4 launches on the card. Verify runs found no word of the four GEMMs' results that
@@ -585,7 +585,7 @@ of 30 runs, with the same decisions in both forms).
 
 **On server3** the round had no card. There, against the stand-in driver, the three GEMMs and aidw's first launch are sent at their
 first launch (their estimates: 0.95, 1.37, 1.42 and 1.9 s at the least, against 5.3, 83, 57 and 78 s taken; the card path needs 0.81, 1.14,
-1.15 and 0.5 s of them), so is immaTensorCoreGemm's (which the summary run did not hold), and the stand-in test's steps 38 to 40 pin it. What the card made of them is above ([data/sp75/card-run.sh](data/sp75/card-run.sh) is the run); the numbers, the census over the corpus
+1.15 and 0.5 s of them), so is immaTensorCoreGemm's (which the summary run did not hold), and the stand-in test's steps 38 to 40 pin it. What the card made of them is above (data/sp75/card-run.sh is the run); the numbers, the census over the corpus
 and the tests are in [Round sp75](rounds/11-rounds-sp36-sp41.md).
 
 ## 13. A kernel's first launch once the driver is up (Round sp76; both modes)
@@ -604,7 +604,7 @@ now:
 |---|---|
 | the copy calls the driver. A forked copy of a CUDA process must not: the driver's threads are not in it, and its context is the process's | the copy runs blocks of the launch in the simulator and ends with `_exit`; the one way from there into the driver is the gate, when a block reads a chunk only the card holds (section 3). Before the fork the process pulls every such chunk; the copy then makes every chunk its own, in its own memory, before it runs a block, so that no access of its blocks reaches the gate; and the gate's pull refuses to run in a copy at all |
 | the copy lives long, holding the driver's files and mappings, while the process goes on to launch on the card | since Round sp75 a block's run in the copy is bounded: a copy lives for the wait at most (50 ms and 0.2 ms per MiB of live memory, 120 ms more for a small grid), with or without an answer, as before the start, and the thread that launched waits for it |
-| the fork itself harms the process that holds the driver | nothing in the mode can show this without a card. A forked child that never calls the driver is what every program makes that calls `system()` or `popen()` after its first CUDA call; the copy shares the driver's open files, closes its own descriptors when it ends (which releases nothing while the process holds them) and maps nothing new. **Measured on an A10G, 2026-11-15** ([data/sp76/card.md](data/sp76/card.md)): 20 of 20 runs as expected in exact and in turbo mode (`sampled=2 sent=2 timeouts=0 after_driver=1 copies_left=0`), no new `NVRM` or `Xid` line, no process left; the fork costs 0.13 ms before the driver's start and 5 ms with the driver loaded |
+| the fork itself harms the process that holds the driver | nothing in the mode can show this without a card. A forked child that never calls the driver is what every program makes that calls `system()` or `popen()` after its first CUDA call; the copy shares the driver's open files, closes its own descriptors when it ends (which releases nothing while the process holds them) and maps nothing new. **Measured on an A10G, 2026-11-15** (data/sp76/card.md): 20 of 20 runs as expected in exact and in turbo mode (`sampled=2 sent=2 timeouts=0 after_driver=1 copies_left=0`), no new `NVRM` or `Xid` line, no process left; the fork costs 0.13 ms before the driver's start and 5 ms with the driver loaded |
 
 So the reason no longer holds for the first two, and the third was confirmed on an A10G (above); other cards and drivers were not run.
 
@@ -651,12 +651,12 @@ pull before the fork when the launch is then sent (above), and whatever a fork c
 memory is copied on write like any other): the `host_gpu_sample:` line's `fork_s` of a sample taken with the driver up, against one taken
 before the start, is the card run's to read (0.5 ms against 0.5 ms with the stand-in driver, which holds nothing).
 
-**What it decides** (server3, the stand-in driver; [data/sp76/](data/sp76/README.md)). HeCBench aidw against a stand-in card that keeps memory
+**What it decides** (server3, the stand-in driver; data/sp76/ (the sp76 notes, in the old Turbo repository)). HeCBench aidw against a stand-in card that keeps memory
 and computes nothing: `AIDW_Kernel` is sampled and sent as in Round sp75, and `AIDW_Kernel_Tiled`, which was `not sampled: the driver has
 been started`, is sampled with the driver up: 2.3 MiB pulled in 0.4 ms, the first block stopped at 15 ms, 2.0 s at the least against a card
 path of 0.25 s (its assumed card time, an eighth of the estimate; no start), sent; the sample cost 32 ms. All four launches go, where three
 did. Over the corpus the rule touches eight programs
-([data/sp76/census.md](data/sp76/census.md): 43 programs on the final build, the 29 that start the driver among them): of 49 lines of
+(data/sp76/census.md: 43 programs on the final build, the 29 that start the driver among them): of 49 lines of
 `not sampled: the driver has been started`, 17 launches are now sampled, 12 sent and 5 kept. alignedTypes sends ten first launches (94 to
 592 ms estimated), histogram the second launch of `histogram256Kernel` (0.11 s), mergeSort one (85 ms); the rest stay for the reasons the
 rule keeps (no loop; under the floor of a process with 290 MiB live; an earlier launch that was short). With the switch off against on,
@@ -675,7 +675,7 @@ and `turbod0`). The `host_gpu_sampled:` line's `after_driver=` counts the sample
 sample reads `sampled with the driver up: ... against a card path of ... ms without a start`, and with `VGPU_HOST_GPU_LOG` the pull before a
 sample is said (`... MiB only the card held pulled before a sample`).
 
-**On a card** (2026-11-15, one A10G, driver 595.112.07, CUDA 13.0, every stage of `data/sp76/card-run.sh`; [data/sp76/card.md](data/sp76/card.md); `d0` is `VGPU_HOST_GPU_SAMPLE_STARTED=0`). Measured:
+**On a card** (2026-11-15, one A10G, driver 595.112.07, CUDA 13.0, every stage of `data/sp76/card-run.sh`; data/sp76/card.md; `d0` is `VGPU_HOST_GPU_SAMPLE_STARTED=0`). Measured:
 
 * *The fork.* The card test passes with step 13 (the first fork of a process that holds the real driver). Twenty of twenty runs as expected in exact and in turbo mode, no new `NVRM` or `Xid` line, no process left. The fork costs 0.13 ms before the start and 5 ms with the driver loaded (what the stand-in could not show: it was 0.5 ms there).
 * *Programs changed* (turbo against `turbod0`, median of 10 runs; aidw one run, atomicAggregate 3): aidw 181.57 s to 44.41 s (4 of 4 launches on the card, 3 before); mergeSort 3.18 to 2.12 s (34 of 49 launches on the card to 42); histogram 3.27 to 2.30 s (58 of 68 to 62); segmentationTreeThrust 6.52 to 5.25 s (241 of 514 to 243); atomicAggregate 1.48 to 0.89 s (4 of 6 to 5). Outputs identical (aidw's was not compared).
@@ -711,7 +711,7 @@ followed loop.
 From Round sp76 (which took the first of those another way: the launch is sampled with the driver up, section 13; its card run is done, above): a rerun of
 samples/interval and samples/reduction on a card (`data/sp76/rerun-interval-reduction.sh`); a static count that weighs a loop's body by its
 turns, which needs the flow scan to follow a loop that is left through a call to the kernel's `EXIT` and the census of every kernel it would
-newly have sampled (design with numbers: [data/turbo-left/README.md](data/turbo-left/README.md)); the open turbo issues #660 and #661 have card scripts there (`card-short-launch.sh`, `card-bmma-verify.sh`); what the page faults after a fork cost a program with
+newly have sampled (design with numbers: data/turbo-left/README.md); the open turbo issues #660 and #661 have card scripts there (`card-short-launch.sh`, `card-bmma-verify.sh`); what the page faults after a fork cost a program with
 hundreds of MiB live on the rig (the floor of warpAggregatedAtomicsCG's two kernels); whether the size of a process's environment tilts
 particlefilter's race (the card run's `pf` stage ran, but `data/sp76/card.md` records only that the program's own race moves its time: its group counts per form are not kept).
 
@@ -764,11 +764,11 @@ simulator was given (the fatbin's other images are not kept there). Results of k
 
 Tests: `tests/unit/test_host_gpu_logic.cpp` (class table, `pick_card_image`, `fits_card` boundaries, `scan_ptx_for_card`, `window_fits`, `parse_fit`) and steps 45 to 52 of
 `nvidia/tests/e2e/run_host_gpu_stub.sh` (stand-in driver, no card; steps 10 to 44 run with `VGPU_HOST_GPU_FIT=0`, which pins the rules they were written for). Mutation evidence is in
-[data/turbo-fit/README.md](data/turbo-fit/README.md).
+data/turbo-fit/README.md.
 
 ### Measurements (AWS, 2026-11-17; every number measured, on the card named)
 
-Setup: 2 x A10G (sm_86, 80 SMs) and 1 x L4 (sm_89, 58 SMs), 14 programs built for sm_86 (PolyBench, Rodinia, HeCBench), one run each, `tools/bench/hostgpu/run.py --forms sim,turbo,verify`. Rows: [data/turbo-fit/results.md](data/turbo-fit/results.md).
+Setup: 2 x A10G (sm_86, 80 SMs) and 1 x L4 (sm_89, 58 SMs), 14 programs built for sm_86 (PolyBench, Rodinia, HeCBench), one run each, `tools/bench/hostgpu/run.py --forms sim,turbo,verify`. Rows: data/turbo-fit/results.md.
 
 | case | geometric mean over the simulator | notes |
 |---|---:|---|
@@ -794,7 +794,7 @@ Sending everything the card can run also sends what the simulator would have run
 
 ## 16. Turbo next: what the first measurements said, a driver start that overlaps set-up, PTX retargeting (2026-11-17)
 
-Tags: [M] measured on one A10G (sm_86, 80 SMs, driver 595, CUDA 13.0), one run each unless a number says three; [I] inferred; [U] unknown. Rows: [data/turbo-fit/next-results.md](data/turbo-fit/next-results.md). The before build is turbo-fit fae3230b.
+Tags: [M] measured on one A10G (sm_86, 80 SMs, driver 595, CUDA 13.0), one run each unless a number says three; [I] inferred; [U] unknown. Rows: data/turbo-fit/next-results.md. The before build is turbo-fit fae3230b.
 
 ### 16.1 Programs the first round did not measure [M]
 
@@ -844,7 +844,7 @@ start share of a kernel launched thousands of times was capped at 500 launches (
 ## 18. Turbo refusal census: what still stays in the simulator, and why (2026-11-17)
 
 Tags: [M] measured by `tools/turbo-census` (CPU only, no card) over the files named; [I] inferred; [U] unknown. Data, method and the list of what is the runtime's own code and what the tool wrote again:
-[data/turbo-census/README.md](data/turbo-census/README.md). Nothing in turbo changed.
+data/turbo-census/README.md. Nothing in turbo changed.
 
 For every kernel of 654 corpus binaries (PolyBench, Rodinia, HeCBench, CUDA Samples 13.0: 613 programs, 3,321 kernels) and of libtorch_cuda.so (21,614) and Ollama's two libggml-cuda.so (4,530 each), for hosts sm_75, sm_86, sm_89
 and sm_90 and the profiles a10g and h100, the tool reports the image turbo would give the card and, for a kernel that stays in the simulator, every reason, using `pick_card_image`, `scan_ptx_for_card`, `turbo_class`
@@ -860,7 +860,7 @@ and the other functions of this mode. Its walk over a kernel's code is a copy of
 
 ## 20. Turbo admits assert and trap, and a PTX module whose variables nothing names (2026-11-17)
 
-Tags: [M] measured (A10G, sm_86, driver 595, CUDA 13.0 toolkit, the rig of 2026-11-17: data in [data/turbo-admit/](data/turbo-admit/README.md)); [D] documented; [I] inferred; [U] unknown.
+Tags: [M] measured (A10G, sm_86, driver 595, CUDA 13.0 toolkit, the rig of 2026-11-17: data in data/turbo-admit/ (the turbo-admit notes, in the old Turbo repository)); [D] documented; [I] inferred; [U] unknown.
 Nothing is claimed for Hopper or Blackwell: no sm_90 or sm_100 card was used, and the sm_90 PTX below is run on the sm_86 card after the section 15 retarget.
 Exact mode, the plain simulator and its counters are unchanged: every rule here is turbo only (`mode == Turbo`), and `VGPU_HOST_GPU=exact` is tested to refuse the same kernels as before.
 
@@ -1096,7 +1096,7 @@ origin of this branch (cd30dd20) and 6.3 to 6.4 s on this one; turbo 0.46 to 0.4
 ## 21. Program history, the driver's compile cache, and the fixed cost of a turbo process (2026-11-17)
 
 Tags: [M] measured on one A10G (sm_86, 80 SMs, driver 595.112, CUDA 13.0 toolkit, native Linux, g5.xlarge, 4 vCPUs, `VGPU_THREADS=4`, profile a10g unless said); [D] documented; [I] inferred; [U] unknown. Rows and raw
-outputs: [data/turbo-fit/history-results.md](data/turbo-fit/history-results.md). Wall times are medians of 5 runs (3 for FDTD-2D and LU), the runs of the forms interleaved.
+outputs: data/turbo-fit/history-results.md. Wall times are medians of 5 runs (3 for FDTD-2D and LU), the runs of the forms interleaved.
 
 What this section answers: with `VGPU_HOST_GPU_FIT=1` the card's driver starts in every process (section 16.2), 0.15 to 0.24 s of wall time whatever the program is. A program whose whole simulation takes 14 ms (Rodinia bfs) pays 0.24 s, and
 Rodinia srad_v2, whose kernel faults on the card (error 700) and ends the mode, pays 0.44 s for a launch the simulator runs in 0.06 s. Three things were looked at: a record of what earlier runs of the same program learned (17.1), the driver's own compile cache
@@ -1206,7 +1206,7 @@ have no key. The candidate/long judgement ignores the input. `VGPU_THREADS` is n
 ## 22. Texture and surface offload: what the card needs, what was measured, and why it is not built (2026-11-17)
 
 Tags: [M] measured on one A10G (sm_86, driver 595, nvcc 13.0, native CUDA, no simulator), [D] documented in the simulator's source, [I] inferred, [U] unknown. Experiment source and output:
-[data/turbo-tex/exp.cu](data/turbo-tex/exp.cu), [data/turbo-tex/out.txt](data/turbo-tex/out.txt). **Outcome: nothing is built. Texture and surface instructions stay class `never`, and a launch that
+data/turbo-tex/exp.cu, data/turbo-tex/out.txt. **Outcome: nothing is built. Texture and surface instructions stay class `never`, and a launch that
 has one stays in the simulator exactly as in section 15.** This section is the design that was checked and the reasons it was not shipped.
 
 ### 17.1 What the simulator holds [D]
@@ -1333,7 +1333,7 @@ memory), an exported or imported handle (IPC), a mapping that is not readable an
 CUDA, the offset must be 0). Peer links, the kernel heap and shared files are the blockers they were. A kernel that touches reserved address space with nothing mapped there faults in the
 simulator with a diagnostic and on the card with a context error that ends the mode [inferred: the card's window is backed only where the copy holds a range; not run].
 
-**Default: off** (`kVmmDefault = false`, `VGPU_HOST_GPU_VMM=1` turns it on). The evidence is in [data/vmm/results.md](data/vmm/results.md), A10G, 2026-11-18:
+**Default: off** (`kVmmDefault = false`, `VGPU_HOST_GPU_VMM=1` turns it on). The evidence is in data/vmm/results.md, A10G, 2026-11-18:
 
 * A program whose working memory is a VMM pool (`data/vmm/vmm_pool.cu`) goes from 26.30 s in the simulator and 26.34 s with the old rule to **0.17 s** (81 of 81 launches on the card;
   1.32 s with the size rules, `FIT=0`), the output equal to the simulator's in every form. CUDA Samples `vectorAddMMAP`: its launch goes to the card (6.00 MiB pushed), `Result = PASS`.
@@ -1350,7 +1350,7 @@ simulator with a diagnostic and on the card with a context error that ends the m
 **Tests** (all in CI): `tests/unit/test_card_gate.cpp` (the blockers, `card_ranges`, `card_slot`, the unmap and set-access gate calls, the gate asked for an access through a mapping),
 `tests/unit/test_host_gpu_track.cpp` (a mapping tracked and dropped when unmapped; `Backing`'s bookkeeping against a bitmap, 200 random rounds), and
 `nvidia/tests/e2e/run_host_gpu_vmm_stub.sh` (ctest `e2e_host_gpu_vmm_stub`, the stand-in driver, any machine: the card holds the mapped memory it was sent and the program reads what the card
-wrote, unmap brings bytes back, the five blockers, a 2 GiB reservation on a card told to hold 1 GiB). Nine mutations, each shown failing: [data/vmm/mutations.md](data/vmm/mutations.md).
+wrote, unmap brings bytes back, the five blockers, a 2 GiB reservation on a card told to hold 1 GiB). Nine mutations, each shown failing: data/vmm/mutations.md.
 Real driver: the A10G runs above; the mapped pool's bytes round-trip (the `vmm_pool` checksum equals the simulator's after 80 card launches with host reads between them; `VGPU_HOST_GPU_VERIFY=1` compared 8,388,624 words including the pool, 0 different), and the existing real-card test `run_host_gpu.sh` and the stub-driver suites `run_host_gpu_stub.sh` and `run_host_gpu_multi_stub.sh` pass with the changes.
 
 **Unknown.** How a card of another architecture or a multi-process driver treats `cuMemMap` over a window the mode reserved (only the A10G); whether ggml's VMM pool on a larger model keeps
@@ -1445,7 +1445,7 @@ simulator: the measurements above need the rig (`dumper.cpp`, `sfu_probe.cu`, bu
 
 ## 27. The driver's queue count (`CUDA_DEVICE_MAX_CONNECTIONS`) and the program's children (2026-11-18)
 
-Tags: [M] measured on one A10G (sm_86, driver 595.112, CUDA 13.0 toolkit, native Linux, g5.xlarge, `VGPU_THREADS=4`, profile a10g); [D] documented; [I] inferred; [U] unknown. Rows and scripts: [data/turbo-fit/maxconn/](data/turbo-fit/maxconn/).
+Tags: [M] measured on one A10G (sm_86, driver 595.112, CUDA 13.0 toolkit, native Linux, g5.xlarge, `VGPU_THREADS=4`, profile a10g); [D] documented; [I] inferred; [U] unknown. Rows and scripts: data/turbo-fit/maxconn/.
 
 Question: section 21 (17.3) made turbo set `CUDA_DEVICE_MAX_CONNECTIONS=1` when the library loads, for the card driver's start, 0.07 to 0.09 s per process. Three risks were named: a child process inherits it, the verify mode was never rerun with it, and a program with several streams could lose concurrency. Answer: **keep the setting, narrowed to the driver's `cuInit`** (before: the whole life of the process and its children). The simulated program's streams are not affected; a real-GPU child was (a real, measured loss), and is not any more.
 
@@ -1647,7 +1647,7 @@ switch (all three on the card) the same program takes 2.83 s of GPU time. So the
 * `nvidia/tests/e2e/run_host_gpu_alt_stub.sh` (ctest `e2e_host_gpu_alt_stub`, the stand-in driver, any machine; `host_gpu_alt.cu`): 80 MiB live and 12 rounds: at most 3 launches reach the card,
   output equal to the mode-off output; `ALT=0`: all 12; 1 MiB live: all 12 with the rule on; thresholds of 1 MiB: the 1 MiB program trips; exact mode unchanged.
 * Mutations, each failing (unit failures / e2e failures; rig, A10G host, 2026-11-18): M1 `paying()` always false 3/3; M2 the simulator side not counted 3/0; M3 no per-change floor 1/0;
-  M4 every push counted as a change 3/0; M5 the runtime ignores the rule 0/2; M6 `before_simulated` does not note the launch 0/3; M7 `paying()` only while the last launch was the simulator's (not sticky) 3/0. Where the e2e count is 0 the unit tests catch the mutation (the e2e program's alternation is regular, so counting only one side still trips it); each mutation was applied, rebuilt and run on its own, then reverted, and the restored tree passes 0/0 ([data/altcost/mutations.md](data/altcost/mutations.md)).
+  M4 every push counted as a change 3/0; M5 the runtime ignores the rule 0/2; M6 `before_simulated` does not note the launch 0/3; M7 `paying()` only while the last launch was the simulator's (not sticky) 3/0. Where the e2e count is 0 the unit tests catch the mutation (the e2e program's alternation is regular, so counting only one side still trips it); each mutation was applied, rebuilt and run on its own, then reverted, and the restored tree passes 0/0 (data/altcost/mutations.md).
 
 ### 29.6 What stays slow, and what is not known
 

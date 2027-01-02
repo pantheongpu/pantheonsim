@@ -1,6 +1,0 @@
-ldd vectorAdd (LD_LIBRARY_PATH=lib):
-	libcudart.so.13 => /tmp/xvendor-int/m1/lib/libcudart.so.13 (0x00007347f62c9000)
-	libamdhip64.so.7 => /opt/rocm-7.2.0/lib/libamdhip64.so.7 (0x00007347f4200000)
-  Marketing Name:          AMD Ryzen 9 9950X 16-Core Processor
-  Marketing Name:          AMD Radeon RX 6800                 
-  Marketing Name:          AMD Radeon RX 6700 XT              

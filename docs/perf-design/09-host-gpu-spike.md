@@ -3,7 +3,7 @@
 Status: measured 2026-10-28 on an AWS g5.xlarge (A10G 23 GB, driver 595.112, 4 vCPU, Ubuntu 24.04, host CUDA 13.0 toolkit, simulator built Release with
 gcc 13, not the CI image), branch `sp8-hostgpu`. It follows [07-host-gpu.md](07-host-gpu.md) (the ceiling: card 8x to 26,000x faster on kernels) and
 [08-host-gpu-opt-in-scope.md](08-host-gpu-opt-in-scope.md) (the scope and the user's decisions: opt-in, `exact` first, a per-launch size/cost rule, functional
-results only). Raw outputs and tools: [data/round13](data/round13) (`verify_all.sh`, `bench_exact.sh`, `refusals.sh`, `optrace.sh` and the M1 to M3 tools). Nothing here is on by default: the mode is `VGPU_HOST_GPU=exact`, absent otherwise.
+results only). Raw outputs and tools: data/round13 (`verify_all.sh`, `bench_exact.sh`, `refusals.sh`, `optrace.sh` and the M1 to M3 tools). Nothing here is on by default: the mode is `VGPU_HOST_GPU=exact`, absent otherwise.
 
 ## 0. Result in twelve lines
 
@@ -26,7 +26,7 @@ results only). Raw outputs and tools: [data/round13](data/round13) (`verify_all.
 
 ## 1. M1: the card's virtual address space (standalone probe, no simulator)
 
-Tool: [m1_probe_va.cu](data/round13/m1_probe_va.cu), raw: [raw/raw_m1_sweep.txt](data/round13/raw/raw_m1_sweep.txt), [raw/raw_m1_more.txt](data/round13/raw/raw_m1_more.txt). The simulator's
+Tool: m1_probe_va.cu, raw: raw/raw_m1_sweep.txt, raw/raw_m1_more.txt. The simulator's
 windows are in `include/vgpu/memory.hpp`: device d owns `0x2000'0000'0000 + d x 1 TiB` (16 windows, up to `0x3000'0000'0000`), functions at `0x6ffb'0000'0000`,
 kernels at `0x6ffc'0000'0000`, and the `kShared/kLocal/kParam` generic windows at `0x6ffe..0x6fff'0000'0000` (`include/vgpu/sass/exec.hpp`; the SASS engine's fake
 windows, which the card never sees: they are the engine's own, and the card has its own shared and local windows).
@@ -56,7 +56,7 @@ machine); the native card gave an error or the address every time, so the A10G r
 
 Capture (simulator side, throwaway, env-gated by `VGPU_HOSTGPU_CAPTURE=<dir>` in `Device::launch`): for the first 2 or 3 launches of each kernel, the whole device memory before
 the launch (every live allocation: base, size, bytes), after it, the launch (name, grid, block, dynamic shared, argument bytes) and the simulator's time. Replay
-([m2_replay.cpp](data/round13/m2_replay.cpp), pure driver API, driven by [m2_run.sh](data/round13/m2_run.sh)): the program's own fatbin is read from its `.nv_fatbin` section
+(m2_replay.cpp, pure driver API, driven by m2_run.sh): the program's own fatbin is read from its `.nv_fatbin` section
 and loaded with `cuModuleLoadData`, the allocations are put at their simulator addresses (one reservation over the span, 2 MiB granules backed), the kernel is launched with the
 captured arguments, the memory is read back and compared with the simulator's per 64 KiB chunk. Every launch is replayed twice on the card, so a difference is classed
 "card nondeterministic" when the card disagrees with itself. Programs: the corpora's own builds and arguments (round 12's lists), `nvidia/a10g` profile, `VGPU_THREADS=4`.
@@ -68,10 +68,10 @@ captured arguments, the memory is read back and compared with the simulator's pe
 | HeCBench (33 of the reduced list) | 27 with a capture | 140 | 111 | 22 | 7 |
 | **total** | | **265** | **236 (89%)** | **22** | **7** |
 
-Raw: [raw/m2_polybench.txt](data/round13/raw/m2_polybench.txt), [raw/m2_rodinia.txt](data/round13/raw/m2_rodinia.txt), [raw/m2_hecbench.txt](data/round13/raw/m2_hecbench.txt) (one line per launch: grid, block,
+Raw: raw/m2_polybench.txt, raw/m2_rodinia.txt, raw/m2_hecbench.txt (one line per launch: grid, block,
 memory, changed bytes, chunks differing, 32-bit words differing, the card's kernel time, push and pull times, the simulator's time, verdict, first differing address and values).
 
-**Why the 29 differ.** The instruction mix of each differing kernel (the SASS engine's own trace, `VGPU_SASS_TRACE` on warp 0 of block 0, [optrace.sh](data/round13/optrace.sh)):
+**Why the 29 differ.** The instruction mix of each differing kernel (the SASS engine's own trace, `VGPU_SASS_TRACE` on warp 0 of block 0, optrace.sh):
 
 | program (kernels) | launches | what the kernel holds | what the data show |
 |---|---:|---|---|
@@ -105,7 +105,7 @@ memory, an out-of-bounds read the card tolerates (srad_v2) or an instruction who
 
 ### 3.1 What moving memory costs
 
-[m3_xfer.cpp](data/round13/m3_xfer.cpp), raw: [raw/m3_xfer.txt](data/round13/raw/m3_xfer.txt). The simulator's memory is 64 KiB chunks, each its own host allocation; best of 7 (3 above 256 MiB).
+m3_xfer.cpp, raw: raw/m3_xfer.txt. The simulator's memory is 64 KiB chunks, each its own host allocation; best of 7 (3 above 256 MiB).
 
 | fixed costs | |
 |---|---:|
@@ -127,7 +127,7 @@ contiguous ranges in 32 MiB batches (the simulator's `read` already gathers chun
 
 ### 3.2 When the card path wins
 
-[m3_model.py](data/round13/m3_model.py) ([raw/m3_model.txt](data/round13/raw/m3_model.txt)) applies these costs to the 265 replayed launches, using each launch's measured simulator time, the card kernel
+m3_model.py (raw/m3_model.txt) applies these costs to the 265 replayed launches, using each launch's measured simulator time, the card kernel
 time measured in the replay, and three data scenarios: *cold* (every live byte pushed, the changed bytes pulled: a lone launch between simulator phases; this is what the prototype
 does), *dirty* (only the changed bytes move each way) and *chain* (nothing moves: a run of launches on card-resident data). Rule: offload when `sim > 2 x (7 us + kernel + copies)`.
 
@@ -228,7 +228,7 @@ names are the old 32-bit-size calls: my first version wrote through them and map
 
 ### 5.1 Measurements of the prototype
 
-**Same bits, whole programs, every launch** ([raw/verify_all.txt](data/round13/raw/verify_all.txt)): `VGPU_HOST_GPU_VERIFY=all` over the same three corpora (64 program runs, 60 s each at most, the
+**Same bits, whole programs, every launch** (raw/verify_all.txt): `VGPU_HOST_GPU_VERIFY=all` over the same three corpora (64 program runs, 60 s each at most, the
 size rule bypassed): every launch the card can run ran on both and the memory was compared after each.
 
 | group | launches | identical | different |
@@ -240,7 +240,7 @@ The 280 are the kernels of section 2 (silu, aop, binomial, s3d, bilateral, aoben
 (for example IEEE divisions). No kernel in the set ever differed. (The sample is what those programs launch in 60 s; JACOBI1D alone contributes 20,000 tiny launches.)
 
 **Speed**, process wall time and the programs' own "GPU Time" (the device phase), mode off against `exact`, one run each on the 4-vCPU rig (the simulator at `VGPU_THREADS=4`; the CPU reference
-the PolyBench programs run themselves, 0.3 to 0.4 s, is in the process time), output identical in every row ([raw/bench_exact_default.txt](data/round13/raw/bench_exact_default.txt), [raw/bench_exact_static.txt](data/round13/raw/bench_exact_static.txt)):
+the PolyBench programs run themselves, 0.3 to 0.4 s, is in the process time), output identical in every row (raw/bench_exact_default.txt, raw/bench_exact_static.txt):
 
 | program | process off | on, default rule | on, `VGPU_HOST_GPU_STATIC=1` | device phase off / on (static) | launches on the card |
 |---|---:|---:|---:|---:|---:|
@@ -320,10 +320,10 @@ write-through already offloads) or only FDTD-2D-like cases benefit; otherwise bu
 ### 7.1 Profile, before any code
 
 Method: every corpus program (64 runs, 100 s at most each) ran with `VGPU_HOST_GPU_VERIFY=1` and `VGPU_HOST_GPU_TRACE`, which records every allocation, free, host copy in, out or fill of device memory (`MemoryManager` hook) and every launch
-(kernel, grid, the simulator's own time, whether it is in the exact set, its time on the card, the allocations its arguments name): [raw/traces](data/round13/raw/traces) (gzip). [residency_model.py](data/round13/residency_model.py) replays them under four
+(kernel, grid, the simulator's own time, whether it is in the exact set, its time on the card, the allocations its arguments name): raw/traces (gzip). residency_model.py replays them under four
 policies with the rule of the runtime (two simulator launches per kernel first, margin 2, the ban) and the measured costs: *off*, *write-through* (0.85 ns per live byte, measured on FDTD-2D), *persist* (sound: a launch the simulator runs first pulls everything
-and leaves everything Host; an offloaded launch pushes the Host chunks and leaves every live chunk Card) and *argsonly* (unsound upper bound: only the allocations the arguments name). Output: [raw/residency_model.txt](data/round13/raw/residency_model.txt),
-[raw/residency_summary.txt](data/round13/raw/residency_summary.txt). The simulator times in it are the simulator's alone (a first version of the trace also timed the card path in verify runs and made 3DCONV look 40x slower than it is; found and fixed).
+and leaves everything Host; an offloaded launch pushes the Host chunks and leaves every live chunk Card) and *argsonly* (unsound upper bound: only the allocations the arguments name). Output: raw/residency_model.txt,
+raw/residency_summary.txt. The simulator times in it are the simulator's alone (a first version of the trace also timed the card path in verify runs and made 3DCONV look 40x slower than it is; found and fixed).
 
 * 64 programs, 58 with launches, **34,236 launches**; 25,722 are in the exact set; 21,087 follow another in-set launch with no host copy between (the "chained" case); write-through offloads 4,499 of them, a persistent copy 4,869.
 * Device-phase time over all programs: off 629 s, write-through 439 s, **persistent 358 s** (1.23x over write-through in total: most of the corpus's simulation time is in programs neither mode offloads: CORR and COVAR 36 s each (SFU), SYRK and SYR2K (one launch each)).
@@ -342,7 +342,7 @@ Eight programs gain 1.5x or more over write-through (those five, axpby 9.4x, JAC
 (write-through) to 35 s. In the other 50 programs persistence changes nothing (single-launch programs, SFU kernels, kernels too small). Four of the six large programs gain 4.6x to 32x, so it is not only FDTD-2D; two (the LU and GRAMSCHM shapes, where
 in-set and out-of-set kernels alternate and every simulator launch gives the card copy up) gain 1.4x to 1.55x in the model.
 
-**Cost with data already on the card**, measured ([raw/resident_launch_cost.txt](data/round13/raw/resident_launch_cost.txt), `M2_LOOP`): a launch plus synchronisation 7.9 to 8.2 us for tiny kernels; the real kernels of FDTD-2D 111 us (step 1, 2) and 143 us (step 3) against 98 to 116 ms
+**Cost with data already on the card**, measured (raw/resident_launch_cost.txt, `M2_LOOP`): a launch plus synchronisation 7.9 to 8.2 us for tiny kernels; the real kernels of FDTD-2D 111 us (step 1, 2) and 143 us (step 3) against 98 to 116 ms
 in the simulator: **~900x**; 2DCONV 279 us against 575 ms (2,060x); GEMM 365 us against 902 ms; JACOBI2D 23 us against 20 to 27 ms (~1,000x); bfs and gaussian kernels 8 us against 0.15 to 0.7 ms (20 to 88x). So the "~500x" for FDTD-2D holds for the launch itself (queued launches without a sync each
 2.6 us for tiny kernels, 105 us for FDTD-2D); on the whole program it is lower (section 7.3).
 
@@ -362,7 +362,7 @@ Decision: the rule is not triggered (four large programs gain 4.6x to 32x, and t
 
 Verification and tests:
 * `VGPU_HOST_GPU_VERIFY=1` now exercises the persistent bookkeeping: the card runs the launch on its resident copy, the simulator runs it too on its own memory (which stays the truth), and after each launch the card's whole memory is compared with the simulator's. A missed sync point leaves the card with stale input and shows as a difference.
-  **Corpus: 64 programs, 21,804 launches of kernels in the exact set compared, 21,804 identical, 0 different** ([raw/verify_resident.txt](data/round13/raw/verify_resident.txt), 26 programs launched an in-set kernel in the 100 s each ran).
+  **Corpus: 64 programs, 21,804 launches of kernels in the exact set compared, 21,804 identical, 0 different** (raw/verify_resident.txt, 26 programs launched an in-set kernel in the 100 s each ran).
 * Unit tests (no card): `test_host_gpu_logic` (14: the state machine against a ground-truth model over random histories including simulator launches, `chunk_span`, `chunk_runs`, the rule) passes plain, under ASan+UBSan (leaks on, halt) and under TSan; `test_card_gate` (7: the memory manager's side with a fake gate:
   a remembered allocation is voided, run accesses decline, copies ask with range and direction, free and reset tell the gate, export pulls first, zero cost with no resident allocation, an allocation is ordinary again at zero) passes plain, ASan+UBSan and TSan (built from memory.cpp, memory_backing.cpp, error.cpp).
 * `e2e_host_gpu` extended: between launches on the card the program does a partial write into a resident chunk, a memset over whole chunks, a device-to-device copy, a free and a reallocation, a partial read, and a simulator launch; the printed checksums must equal the mode-off and write-through runs, the persistent run must move under half of write-through's bytes (109 + 95 MiB against 312 + 312), and verify must find 31 in-set launches identical.
@@ -372,7 +372,7 @@ Verification and tests:
 
 ### 7.3 Wall times, same programs, A10G rig (4 vCPU), output compared with timing lines dropped
 
-[raw/bench_resident.txt](data/round13/raw/bench_resident.txt); the "out DIFF" rows differ only in lines that print a measured rate or overlap percentage (checked by hand for base64e and babelstream: the program's own PASS lines and every result line are identical).
+raw/bench_resident.txt; the "out DIFF" rows differ only in lines that print a measured rate or overlap percentage (checked by hand for base64e and babelstream: the program's own PASS lines and every result line are identical).
 
 | program | off | write-through | persistent | persistent vs write-through | vs off | moved (in / out, MiB) wt -> persistent |
 |---|---:|---:|---:|---:|---:|---|

@@ -1,1 +1,0 @@
-configurations with a wrong result: 0 of 240

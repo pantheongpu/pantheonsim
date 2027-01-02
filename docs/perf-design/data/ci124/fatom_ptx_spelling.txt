@@ -1,6 +1,0 @@
-== nvcc 12.4: PTX of host_gpu_fit.cu fatom for compute_75
-211:	red.global.add.f32 	[%rd2], 0f3F800000;
-== nvcc 12.8: PTX of host_gpu_fit.cu fatom for compute_75
-211:	atom.global.add.f32 	%f1, [%rd2], 0f3F800000;
-== nvcc 13.0: PTX of host_gpu_fit.cu fatom for compute_75
-211:	atom.global.add.f32 	%f1, [%rd2], 0f3F800000;

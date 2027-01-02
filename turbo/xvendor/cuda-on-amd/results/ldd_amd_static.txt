@@ -1,5 +1,0 @@
-ldd vectorAdd_static (LD_LIBRARY_PATH=lib):
-(no libcudart/libcuda in the static binary: it dlopens libcuda.so.1 and finds the shim through LD_LIBRARY_PATH)
-  Marketing Name:          AMD Ryzen 9 9950X 16-Core Processor
-  Marketing Name:          AMD Radeon RX 6800                 
-  Marketing Name:          AMD Radeon RX 6700 XT              

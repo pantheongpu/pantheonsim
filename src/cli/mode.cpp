@@ -68,7 +68,7 @@ bool card_present() {
 
 // Switches of the open engine that change a result, or (the last two) exist to break one on purpose.
 // Simple mode is bit accurate whatever the caller's environment holds, so it clears them
-// (turbo/docs/modes.md has the reason for each, and for the switches that are left alone).
+// (each has its reason in the comment beside it).
 const char* const kChangesResults[] = {"VGPU_TC_EXACT", "VGPU_MUFU_EXACT", "VGPU_PTX_CONTRACT", "VGPU_HOST_GPU",
                                        "VGPU_MEMO_TEST_MUTANT", "VGPU_JIT_MUTANT"};
 
@@ -99,7 +99,7 @@ void apply_mode(Mode m) {
   // Always overwritten: the child must see the mode that was asked for.
   ::setenv("VGPU_ENTERPRISE_MODE", mode_name(m), 1);
 
-  // Both modes (see turbo/docs/modes.md): the engine's accelerators that keep every bit, counter and error.
+  // Both modes: the engine's accelerators that keep every bit, counter and error.
   //  * VGPU_MEMO=1: a launch seen before on identical memory is not run again; its stored
   //    writes, counters and errors are applied. The engine switches it off by itself under any
   //    diagnostic that needs the real run, and whenever VGPU_HOST_GPU is set (see turbo below).
@@ -134,7 +134,7 @@ void apply_mode(Mode m) {
     // A small per-program record, kept between runs, so a program that is shorter in the simulator
     // than the card's start-up cost stays there. It only chooses where a launch runs; no result changes.
     set_default("VGPU_HOST_GPU_HISTORY", "1");
-    // The offload policy (turbo/docs/ergo-proxy-offload.md): a launch of fewer than 16384 threads that also has little work (under 2^26 thread
+    // The offload policy: a launch of fewer than 16384 threads that also has little work (under 2^26 thread
     // instructions) stays in the simulator, and a bigger one goes to the card only when the bytes it would move cost less than the simulator's time for it.
     // Decode of a model is thousands of such small launches; without this each one paid the card's bookkeeping (round 11: 3 to 5 times slower than simple).
     // It only chooses where a launch runs. The user's own VGPU_HOST_GPU_MIN_THREADS / VGPU_HOST_GPU_MIN_WORK (0 takes a route away, both 0 is no policy) win.

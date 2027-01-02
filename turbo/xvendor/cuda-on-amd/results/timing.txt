@@ -1,3 +1,0 @@
-vectorAdd cold cache: 0.12s
-vectorAdd warm cache: 0.07s
-streams_events cold cache: 0.13s

@@ -1,9 +1,0 @@
-simpleStreams rc=0/0/0 wall old 4.404744326 new 4.460790751 none 4.510574584 same_text_old_new=yes old_none=yes
-simpleHyperQ rc=0/0/0 wall old .797394269 new .800720712 none .883340766 same_text_old_new=yes old_none=yes
-asyncAPI rc=0/0/0 wall old .253798778 new .253373413 none .326682399 same_text_old_new=yes old_none=yes
-StreamPriorities rc=0/0/0 wall old 1.206639896 new 1.199281612 none 1.252299708 same_text_old_new=yes old_none=yes
-simpleMultiCopy rc=0/0/0 wall old .461011154 new .460796471 none .539173147 same_text_old_new=yes old_none=yes
-cudaOpenMP rc=0/0/0 wall old .161127044 new .160250463 none .243312660 same_text_old_new=yes old_none=yes
-streamOrderedAllocation rc=0/0/0 wall old .249318686 new .247531413 none .328651994 same_text_old_new=yes old_none=yes
-UnifiedMemoryStreams rc=1/1/1 wall old .256242501 new .260439002 none .335732606 same_text_old_new=yes old_none=yes
-simpleCallback rc=0/0/0 wall old .159632046 new .165510343 none .246206246 same_text_old_new=yes old_none=yes

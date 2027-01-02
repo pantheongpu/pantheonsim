@@ -1,7 +1,7 @@
 # Study 7: can the host's real GPU make the simulation faster? (round 12, a measurement)
 
 Status: measured 2026-10-23 on `host-gpu-proto` (= origin/main `480d412f`). **No product code was written**: the scripts, probes and raw data are in
-[data/round12](data/round12). Nothing here is built into the simulator. The question (the user's): the simulator could use the real GPU of the machine it
+data/round12. Nothing here is built into the simulator. The question (the user's): the simulator could use the real GPU of the machine it
 runs on, on by default with an opt-out; "lets prototype and see if running on the real gpu can make the simulation faster; if there is any real benefit we
 can go that route". The parent's prior, which this round tried to disprove with data: default-on changes results from machine to machine and drops the
 simulator's diagnostics, and a simulated H100 cannot be computed by an A10G, so at most an opt-in mode with an equivalence guarantee.
@@ -52,10 +52,10 @@ launch's first blocks (Round sp60b, [12 section 8](12-host-gpu-turbo.md)) assume
   on it except my own jobs (load is stated where it matters). The simulator is `~/hg/build` (Release, CI image CUDA 13.0 / gcc 12) run on the host.
 * **Same program binary on both sides.** Programs are built with a shared cudart (`-cudart shared`, sm_86 SASS plus compute_86 PTX). Simulator side:
   `LD_LIBRARY_PATH=build/shim VGPU_QUIET=1 VGPU_GPU=nvidia/a10g`. Native side: `LD_LIBRARY_PATH=/usr/local/cuda-13.2/lib64` (the host's real libcudart,
-  libcuda, cuBLAS). PTX-JIT side: native plus `CUDA_FORCE_PTX_JIT=1 CUDA_CACHE_DISABLE=1`. [common.py](data/round12/common.py) is the whole launcher.
+  libcuda, cuBLAS). PTX-JIT side: native plus `CUDA_FORCE_PTX_JIT=1 CUDA_CACHE_DISABLE=1`. common.py is the whole launcher.
 * Timing runs are serial and nothing else ran on the rig during them (E1, E5). The E2/E3 corpus passes ran in parallel (functional comparison only, load 15 to
   26), with `VGPU_THREADS=3` or `5` and timeouts of 300 to 1500 s, which is why some heavy programs show as simulator timeouts.
-* Comparison rules ([compare.py](data/round12/compare.py)): stdout+stderr and the new or changed files of the working directory (sha256) are compared.
+* Comparison rules (compare.py): stdout+stderr and the new or changed files of the working directory (sha256) are compared.
   Lines carrying a time or throughput word, a number followed by `s`, a pointer or a pid, and a bare number that follows such a line (PolyBench prints
   `GPU Time in seconds:` and the number on the next line) are dropped. For E3 (`IDENT=1`) lines that only state which device it is (name, capability, SM count,
   driver version) are dropped too, and counted in neither direction. **Anything printed on a dropped line is NOT compared.** Classes: identical (bytes), timing-only
@@ -69,7 +69,7 @@ launch's first blocks (Round sp60b, [12 section 8](12-host-gpu-turbo.md)) assume
 
 7 native runs and 5 simulator runs each, median [min..max]; the simulator at its defaults (default tier, `VGPU_THREADS` = 16); `device phase` is the
 program's own `BENCH device_wall_s`, `process` the whole `time`. Every run of every workload passed its bit-exact host reference on both sides
-(**PASS 7/7 native, 5/5 simulated, for all 16**). Raw: [raw/e1_harness.jsonl](data/round12/raw/e1_harness.jsonl).
+(**PASS 7/7 native, 5/5 simulated, for all 16**). Raw: raw/e1_harness.jsonl.
 
 | workload | native device phase (SASS) | sim device phase (SASS) | native faster by | native process | sim process | PASS native / sim | native PTX-JIT device phase (cold) | sim PTX device phase |
 |---|---:|---:|---:|---:|---:|---|---:|---:|
@@ -100,7 +100,7 @@ Reading it:
 * **Where native is not faster:** `launch` (40,000 one-warp launches, each synchronised: 1.13x on the device phase), `api` (cudaMalloc/Memcpy/Free in a loop:
   the card is **8x slower**, 2.46 s vs 0.30 s), `startup` (0.01x).
 * **Native PTX goes through the driver's JIT**, which compiles the whole module at first use: 150 ms cold (`CUDA_CACHE_DISABLE=1`), and it was not faster
-  with the JIT cache enabled and warm (220 ms median under load from the concurrent simulator runs, [raw/e1_ptxwarm.jsonl](data/round12/raw/e1_ptxwarm.jsonl);
+  with the JIT cache enabled and warm (220 ms median under load from the concurrent simulator runs, raw/e1_ptxwarm.jsonl;
   the cache did not help `CUDA_FORCE_PTX_JIT`). So against the simulator's PTX engine the card is **slower** on 12 of the 13 kernel workloads (0.21x to 0.81x of the simulator's speed; `atomics` is 1.13x faster).
 * Simulator `VGPU_JIT=1` (the tier-2 JIT) on the four ALU workloads (SASS engine, device phase): 0.84x to 1.08x of the tier alone (at these sizes the compile does not pay).
 
@@ -110,7 +110,7 @@ Reading it:
 `pantheon/build-vgpu-86`, built 2026-09-14/25 from an older pantheon). 15 s per run, 3 runs per cell, `--verify` on (the golden-pass check runs outside the
 timed phase), the program's own `Throughput:` line. Two launch geometries: *harness knobs* (`--kernel_loops 2 --grid_size 4`, 1 GB VRAM cap: what the
 simulator can finish, the repo's own runner) on both sides, and the *program's defaults* (auto grid, default loops) natively only. Median [min..max].
-Raw: [raw/e1_pantheon.jsonl](data/round12/raw/e1_pantheon.jsonl).
+Raw: raw/e1_pantheon.jsonl.
 
 | workload | unit | native, harness knobs | native, program defaults | sim sass | sim ptx | sim sass+JIT | verify (all runs) |
 |---|---|---|---|---|---|---|---|
@@ -146,7 +146,7 @@ Raw: [raw/e1_pantheon.jsonl](data/round12/raw/e1_pantheon.jsonl).
 
 164 programs from the four corpora, run natively twice and on the simulator (`nvidia/a10g`) once, then once more for every program that differed. Programs
 and arguments are exactly those of the existing card/sim runners (Rodinia `run.sh`/`run2.sh`, PolyBench with no arguments, HeCBench `reduced.txt`, CUDA
-Samples `exes.txt`), run from [corpus.py](data/round12/corpus.py). Full per-program table: [raw/e2_table_a10g.md](data/round12/raw/e2_table_a10g.md).
+Samples `exes.txt`), run from corpus.py. Full per-program table: raw/e2_table_a10g.md.
 
 ### 3.1 Totals
 
@@ -200,7 +200,7 @@ divergences. The precision of that statement is limited by what the programs pri
 [bench.cu](../../tools/bench/kernels/bench.cu) compiled for `sm_80, 86, 89, 90, 120` (each with the SASS and the PTX of that architecture; the `sm_75` build
 does not compile, `mma.m16n8k16` needs sm_80). Each program has a bit-exact host reference (PASS). Run natively on the A10G (embedded SASS, and
 `CUDA_FORCE_PTX_JIT=1`) and on the simulator with the matching profile and with the sm_86 build on other profiles. `VGPU_SASS_LOG` says which engine ran.
-Raw: [raw/e3_harness.jsonl](data/round12/raw/e3_harness.jsonl).
+Raw: raw/e3_harness.jsonl.
 
 | build (SASS+PTX of) | native A10G, embedded SASS | native A10G, CUDA_FORCE_PTX_JIT=1 | first native failure |
 |---|---|---|---|
@@ -260,7 +260,7 @@ nondeterminism, SFU rounding, cuRAND, the OOB read, printf order).
 | t4 | sm_86-only builds | none: refused | 66 | n/a | n/a | n/a | 0 | n/a | n/a | n/a | **no kernel ran**: every launch fails with 'module targets sm_86 but this device is compute capability 7.5; PTX runs on newer architectures, not older ones'; the programs do not check the error, so 24 of 66 print output that matches or looks plausible (not a comparison) |
 | t4 | CUDA Samples | SASS sm_75 | 98 | 55 | 1 | 12 | 13 | 5 | 9 | 3 | 55 / 68 (81%) |
 
-Programs that run on both and differ on the H100 profile (first differing line; the lists for the other profiles are in [raw/e3_corpora_summary.md](data/round12/raw/e3_corpora_summary.md)):
+Programs that run on both and differ on the H100 profile (first differing line; the lists for the other profiles are in raw/e3_corpora_summary.md):
 
 * **h100** (20)
   * `hecbench/aobench-cuda` differs: output files: ao.ppm
@@ -319,7 +319,7 @@ is also the host's: the real cuBLAS on this A10G would pick sm_86 kernels, not t
 
 `ltrace -f -c` on a native run of all 164 programs counts calls that cross the program's own PLT (`corpus.py ... census`; ltrace slows launch-heavy programs
 but all 164 finished; one program, with a static runtime, shows nothing). Full list with call counts and number of programs using each:
-[raw/e4_census.md](data/round12/raw/e4_census.md).
+raw/e4_census.md.
 
 | family | distinct functions | calls | programs using it |
 | --- | ---: | ---: | ---: |
@@ -338,7 +338,7 @@ the library calls made *inside* NVIDIA's libraries, and the PyTorch-style worklo
 
 ### 5.2 (b) Identity conflicts: what a program reads vs what the card would accept
 
-What the simulator reports for each profile, run with [probe_props.cu](data/round12/probe_props.cu) (raw: [raw/e4_props.txt](data/round12/raw/e4_props.txt)),
+What the simulator reports for each profile, run with probe_props.cu (raw: raw/e4_props.txt),
 and what happens when the program sizes a launch from it:
 
 | profile | SMs | max threads/SM | shared mem opt-in per block | cluster launch | persistent grid (1024-thread blocks x occupancy x SMs) |
@@ -398,8 +398,8 @@ and what happens when the program sizes a launch from it:
 
 ## 6. E5: measured costs of a passthrough's pieces (throwaway probes outside the product tree)
 
-Probes: [e5_launch.cu](data/round12/e5_launch.cu), [e5_driver.cu](data/round12/e5_driver.cu), [e5_gemm.cu](data/round12/e5_gemm.cu),
-[probe_va.cu](data/round12/probe_va.cu). Each is one binary run on both sides. A passthrough layered on the simulator would pay at least the native column
+Probes: e5_launch.cu, e5_driver.cu, e5_gemm.cu,
+probe_va.cu. Each is one binary run on both sides. A passthrough layered on the simulator would pay at least the native column
 plus its own translation (NOT MEASURED: no passthrough was built).
 
 ### 6.1 Per-operation cost, small launches and copies (A10G native vs simulator `a10g`)
@@ -451,8 +451,8 @@ order and, for f16, tensor-core accumulation): **offloading cuBLAS to the card w
 
 ### 6.3 Can the real device hold the simulator's pointer values?
 
-[probe_va.cu](data/round12/probe_va.cu), native only: `cuMemAddressReserve` with the simulator's addresses as hints, then map real memory, run a kernel through
-the same pointer value and read it back (raw output: [raw/probe_va.txt](data/round12/raw/probe_va.txt)).
+probe_va.cu, native only: `cuMemAddressReserve` with the simulator's addresses as hints, then map real memory, run a kernel through
+the same pointer value and read it back (raw output: raw/probe_va.txt).
 
 | hint (what the simulator would use) | result |
 | --- | --- |
@@ -529,7 +529,7 @@ the code base. All speed-ups are the measured ones above; nothing was built. I r
 * **Lost:** nothing; it does not replace the simulation, it audits it. It needs a real card of the same architecture (profile = card) to be meaningful; across
   architectures it compares different machines (section 4).
 * **Integration cost (estimate):** 1 to 2 engineer-weeks for a `vgpu check ./program` or a script (run both ways, timing/identity filter, card-vs-card noise
-  pass, classify), reusing [corpus.py](data/round12/corpus.py), [compare.py](data/round12/compare.py) and [classify_e2.py](data/round12/classify_e2.py); the GPU
+  pass, classify), reusing corpus.py, compare.py and classify_e2.py; the GPU
   runner is the one `ci-card-check.md` proposes.
 * **Worth building: yes, as a separate tool / CI job outside the runtime** (no change to the simulator's launch path), same-architecture only.
 
@@ -577,7 +577,7 @@ with diagnostics is the only form with an equivalence argument, and (4) is the f
 
 ## 9. Reproduce
 
-All of it is in [data/round12](data/round12) (scripts) and [data/round12/raw](data/round12/raw) (outputs). On the rig host (`~/hg` = this branch, simulator built in
+All of it is in data/round12 (scripts) and data/round12/raw (outputs). On the rig host (`~/hg` = this branch, simulator built in
 `~/hg/build`; programs from the corpora under `~/.cache/...`, bench binary built with `tools/bench/bench.sh --cache`):
 
 ```
