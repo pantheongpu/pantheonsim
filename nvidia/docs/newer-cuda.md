@@ -10,7 +10,12 @@ ran, no test ran, and the simulator was not built with any of them (the change s
 compile). A planned run on a CPU host (every toolkit side by side, the ctest set that uses `nvcc`, CUDA Samples, HeCBench,
 the library paths) did not happen: the AWS account had no vCPU headroom in the permitted regions that day. Everything below is
 therefore "the header says", never "measured". The simulator's own nightly checks do cover 13.1 and 13.2 at the level of
-`tests/version-matrix/` (see `.github/workflows/version-matrix.yml`); 13.3, 13.4 and 13.5 are in no workflow.
+`tests/version-matrix/` (see `.github/workflows/version-matrix.yml`); 13.3, 13.4 and 13.5 were in no workflow then.
+
+**Since 2027-01-01** the version matrix also has 13.3, 13.4 and 13.5, and all three passed it: each toolkit's `nvcc`
+built the simulator's libraries and `tests/version-matrix/cuda_libs.cu` (a kernel, cuBLAS, cuFFT, cuRAND), and the program
+ran on a simulated T4. Nothing else in this page has been run with these toolkits, and what is listed as missing below is still
+missing.
 
 ## What can be installed
 
@@ -82,9 +87,11 @@ toolkit is.
 
 ## Still missing (found, not fixed)
 
-* cuSOLVER (8 names), cuSPARSE (20), CUPTI (13) and NVML (28): listed in `newer_cuda_exports.txt` as `open`. A program that
-  names one fails to load or to bind, as the nvJitLink programs did. They need the libraries' own refusal conventions, and
-  cuSPARSE's and cuSOLVER's have generated stubs (`nvidia/src/generated/`), which is where they belong.
+* cuSOLVER (12 names), cuSPARSE (20), CUPTI (13) and NVML (28) are exported since 2027-01-01, so a program that names one
+  loads and binds, but **none of them is implemented**: each answers its library's "not supported" code
+  (`nvidia/src/newer_cuda/`). The one exception is `cuptiGetTimestamp_v2`, which answers as `cuptiGetTimestamp` does. A
+  program that needs one of these results still cannot run. `cusolverDnXpolar` and `cusolverDnXstedc` (with their
+  `_bufferSize`) were not in the 2026-12-08 count.
 * `CUdevice_attribute` 149 to 161: still refused with `CUDA_ERROR_INVALID_VALUE` as a 13.0 driver refuses every number it does
   not know. Answering them is a choice of which driver version the simulator presents, and values for the non-boolean ones
   (locality domains, oversized shared memory, tensor-map large-tensor size) are not in the headers beyond a sentence.
@@ -99,7 +106,6 @@ toolkit (the library reads `CUDART_VERSION`; `runtime_133.inc` and `nvrtc_api.cp
 run the `nvcc` part of ctest, `lint_header_exports`, `lint_driver_proc_versions` and `lint_driver_arg_sizes` against each toolkit's
 `include`; build and run CUDA Samples, the HeCBench subset and `tests/version-matrix/` with each toolkit's `nvcc` for
 `sm_75` to `sm_120` including `sm_100a`; and add nvJitLink, NVRTC, cuSOLVER, cuSPARSE, a graph with `cudaGraphAddNode` and a
-cuGetProcAddress program to the version matrix. In CI that is three more rows in `version-matrix.yml` (`'13.3'`, `'13.4'`, `'13.5'`,
-`ubuntu-24.04`) and a `ci-image` build with `CUDA_VERSION=13.5` if an image is wanted
-(`docs/docker.md`); `tests/lint/check_version_matrix.py` and the range in `docs/install.md` and `docs/ci/ci.md` would follow. None of
-those was changed here, because none of those versions was run.
+cuGetProcAddress program to the version matrix.
+The version matrix rows are in place; the rest is still to do. A `ci-image` build with `CUDA_VERSION=13.5` is needed only if
+an image is wanted (`docs/docker.md`).

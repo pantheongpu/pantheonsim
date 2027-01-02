@@ -1,15 +1,18 @@
 name: Version matrix
 
-# Every CUDA toolkit from 12.4 to 13.2 and every ROCm from 6.4 to 7.2, installed the way the setup action does for a
+# Every CUDA toolkit from 12.4 to 13.5 and every ROCm from 6.4 to 7.2, installed the way the setup action does for a
 # user, with a program built by that toolkit's compiler and run on a simulated GPU: a kernel and the libraries the
 # simulator stands in for (tests/version-matrix/). The heavy suites per version stay where they are: cuda-toolkits.yml
 # (12.4, 12.8, 12.9), rocm-libraries.yml (ROCm's own libraries), ci.yml (12.0 and 13.0). tests/lint/check_version_matrix.py
 # fails when a version of the range is in none of them.
 #
-# Nightly and by hand, not on every pull request; a pull request that changes this file or its programs runs it once.
+# Nightly and by hand, not on every pull request; a pull request that changes this file or its programs runs it once. So does
+# one that changes the NVML sources (nvidia/src/nvml_*): they are compiled against each toolkit's own nvml.h and guard newer
+# entry points by header version, so a wrong guard breaks one toolkit's build and no other job installs that toolkit. A pull
+# request that changes nothing but those sources runs the CUDA rows only (the `scope` job).
 on:
   pull_request:
-    paths: [.github/workflows/version-matrix.yml, tests/version-matrix/**, amd/tests/newlibs/**, action.yml, scripts/apt-retry.sh]
+    paths: [.github/workflows/version-matrix.yml, tests/version-matrix/**, amd/tests/newlibs/**, action.yml, scripts/apt-retry.sh, 'nvidia/src/nvml_*']
   schedule:
     - cron: '47 3 * * *'
   workflow_dispatch:
@@ -22,6 +25,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ROCm rows are skipped only for a pull request whose every file is an NVML source; a list that cannot be read runs them.
+  scope:
+    name: which toolkits this change needs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: { contents: read, pull-requests: read }
+    outputs:
+      rocm: ${{ steps.files.outputs.rocm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
+      - name: Does the change touch anything but the NVML sources
+        id: files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rocm=true
+          if [[ $EVENT_NAME == pull_request ]] && files=$(ci/changed_paths.sh pull "$REPO" "$PR_NUMBER") && [[ -n $files ]] &&
+             ! grep -qvE '^nvidia/src/nvml_[^/]*$' <<<"$files"; then
+            rocm=false
+          fi
+          echo "rocm=$rocm" | tee -a "$GITHUB_OUTPUT"
+
   cuda:
     name: CUDA ${{ matrix.cuda }}
     runs-on: ${{ matrix.os }}
@@ -40,6 +70,9 @@ jobs:
           - { cuda: '13.0', os: ubuntu-24.04 }
           - { cuda: '13.1', os: ubuntu-24.04 }
           - { cuda: '13.2', os: ubuntu-24.04 }
+          - { cuda: '13.3', os: ubuntu-24.04 }
+          - { cuda: '13.4', os: ubuntu-24.04 }
+          - { cuda: '13.5', os: ubuntu-24.04 }
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/pr-guard
@@ -65,6 +98,8 @@ jobs:
 
   rocm:
     name: ROCm ${{ matrix.rocm }}
+    needs: scope
+    if: needs.scope.outputs.rocm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts
@@ -101,6 +136,8 @@ jobs:
   # tests/lint/check_version_matrix.py checks that every release the docs promise is a row here.
   rocm-newer:
     name: ROCm ${{ matrix.release }} (${{ matrix.route }})
+    needs: scope
+    if: needs.scope.outputs.rocm == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: { contents: read, packages: read, actions: write, pull-requests: read }  # pr-guard cancels a run whose PR conflicts

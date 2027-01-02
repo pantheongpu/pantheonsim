@@ -107,14 +107,16 @@ Three scheduled workflows check what a user meets, not what the tests build:
   command of the page.
 - `arm64-nightly.yml` (nightly) builds on Linux ARM and runs the suite there, with CUDA 13.0's compiler for the programs it
   compiles; the results must be x86's bit for bit. Tests of x86-only code and of prebuilt x86-64 programs are disabled on ARM.
-- `version-matrix.yml` (nightly) installs each CUDA from 12.4 to 13.2 and each ROCm from 6.4 to 7.2 through the
+- `version-matrix.yml` (nightly) installs each CUDA from 12.4 to 13.5 and each ROCm from 6.4 to 7.2 through the
   setup action, and ROCm 7.2.4, 7.14.0, 7.14.1, 10.0.0, 10.1.0 and 10.2.0 by the routes AMD gives them (apt, pip and tarball for the
   new stream; `rocm-newer` job), builds the checks in `tests/version-matrix/` (a kernel, cuBLAS, cuFFT and cuRAND; HIP shared
   memory, atomics, streams and events) and runs them under `vgpu run`. The heavy suites stay in
   `cuda-toolkits.yml` (12.4, 12.8, 12.9, nightly), `rocm-libraries.yml` (ROCm's own libraries, weekly) and `ci.yml`;
   `tests/lint/check_version_matrix.py` fails when a version of the range is in none of them.
 
-They also run on a pull request that changes their own files, and by hand (`gh workflow run`). They use
+They also run on a pull request that changes their own files, and by hand (`gh workflow run`). The version matrix also runs on a
+pull request that changes the NVML sources (`nvidia/src/nvml_*`), which are compiled against each toolkit's own `nvml.h`; a pull
+request with nothing but those runs the CUDA rows only. They use
 `scripts/apt-retry.sh` for apt when the repository has it.
 
 ## Packaging (pip and conda)

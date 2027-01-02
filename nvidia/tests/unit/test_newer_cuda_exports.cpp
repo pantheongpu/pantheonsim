@@ -168,6 +168,136 @@ int main() {
     CHECK(sym("cublasLtMatmulAlgoGetHeuristicForStream") != nullptr);
   }
 
+  // cuSOLVER, cuSPARSE, CUPTI and NVML (newer_cuda/): every name resolves, and refuses with the library's own code.
+#ifdef VGPU_TEST_CUSOLVER
+  for (const char* n : {
+           "cusolverDnXhetrf",
+           "cusolverDnXhetrf_bufferSize",
+           "cusolverDnXhetrs",
+           "cusolverDnXhetrs_bufferSize",
+           "cusolverDnXpolar",
+           "cusolverDnXpolar_bufferSize",
+           "cusolverDnXstedc",
+           "cusolverDnXstedc_bufferSize",
+           "cusolverDnXsygvStridedBatched",
+           "cusolverDnXsygvStridedBatched_bufferSize",
+           "cusolverDnXsytrf",
+           "cusolverDnXsytrf_bufferSize",
+       }) {
+    auto f = reinterpret_cast<int (*)()>(sym(n));
+    if (!f) { std::fprintf(stderr, "FAIL: %s does not resolve\n", n); ++failures; continue; }
+    CHECK_EQ(f(), 9);
+  }
+#endif
+#ifdef VGPU_TEST_CUSPARSE
+  for (const char* n : {
+           "cusparseSpGEAM",
+           "cusparseSpGEAM_bufferSize",
+           "cusparseSpGEAM_createDescr",
+           "cusparseSpGEAM_destroyDescr",
+           "cusparseSpGEAM_nnz",
+           "cusparseSpMVDescrGetParam",
+           "cusparseSpMVDescrSetParam",
+           "cusparseSpMVGeneric",
+           "cusparseSpMVGeneric_bufferSize",
+           "cusparseSpMVGeneric_preprocess",
+           "cusparseSpMV_createDescr",
+           "cusparseSpMV_destroyDescr",
+           "cusparseSpMatConvert",
+           "cusparseSpMatConvertDescrCreate",
+           "cusparseSpMatConvertDescrDestroy",
+           "cusparseSpMatConvert_analysis",
+           "cusparseSpMatConvert_bufferSize",
+           "cusparseSpMatGetPointers",
+           "cusparseSpMatGetSizes",
+           "cusparseSpMatSetPointers",
+       }) {
+    auto f = reinterpret_cast<int (*)()>(sym(n));
+    if (!f) { std::fprintf(stderr, "FAIL: %s does not resolve\n", n); ++failures; continue; }
+    CHECK_EQ(f(), 10);
+  }
+#endif
+#ifdef VGPU_TEST_CUPTI
+  for (const char* n : {
+           "cuptiActivityEnableDriverApi_v2",
+           "cuptiActivityEnableRuntimeApi_v2",
+           "cuptiActivityGetNextRecord_v2",
+           "cuptiActivityGetNumDroppedRecords_v2",
+           "cuptiActivityPopExternalCorrelationId_v2",
+           "cuptiActivityPushExternalCorrelationId_v2",
+           "cuptiClockControlGetStatus",
+           "cuptiClockControlLock",
+           "cuptiClockControlUnlock",
+           "cuptiGetCudaEventId",
+           "cuptiProfilerHostSetDevicePartitionInfo",
+           "cuptiRangeProfilerGetDevicePartitionInfo",
+       }) {
+    auto f = reinterpret_cast<int (*)()>(sym(n));
+    if (!f) { std::fprintf(stderr, "FAIL: %s does not resolve\n", n); ++failures; continue; }
+    CHECK_EQ(f(), 27);
+  }
+#endif
+#ifdef VGPU_TEST_CUPTI
+  {
+    auto f = reinterpret_cast<int (*)(void*, unsigned long long*)>(sym("cuptiGetTimestamp_v2"));
+    unsigned long long now = 0;
+    CHECK(f);
+    if (f) { CHECK_EQ(f(nullptr, &now), 0); CHECK(now != 0); }
+  }
+#endif
+#ifdef VGPU_TEST_NVML
+  {
+    auto init = reinterpret_cast<int (*)()>(sym("nvmlInit_v2"));
+    auto handle = reinterpret_cast<int (*)(unsigned, void**)>(sym("nvmlDeviceGetHandleByIndex_v2"));
+    void* device = nullptr;
+    CHECK(init && handle);
+    if (init && handle) {
+      CHECK_EQ(init(), 0);
+      CHECK_EQ(handle(0, &device), 0);
+    }
+    for (const char* n : {
+             "nvmlDeviceGetAccountingStats_v2",
+             "nvmlDeviceGetAdaptiveTgpModeInfo_v1",
+             "nvmlDeviceGetBBXTimeData_v1",
+             "nvmlDeviceGetBankRemapperStatus_v1",
+             "nvmlDeviceGetGpuFabricInfo_v4",
+             "nvmlDeviceGetGpuFabricInfo_v5",
+             "nvmlDeviceGetGpuUptime_v1",
+             "nvmlDeviceGetMemoryLimits_v1",
+             "nvmlDeviceGetNvLinkInfo_v3",
+             "nvmlDeviceGetNvLinkTelemetrySamples_v1",
+             "nvmlDeviceGetNvlinkNvlePrivateInfo_v1",
+             "nvmlDeviceGetNvlinkRemapTableInfo_v1",
+             "nvmlDeviceGetRemappedRows_v2",
+             "nvmlDeviceLockNvlinkRemapTable_v1",
+             "nvmlDevicePerfMetricsGetSamples_v1",
+             "nvmlDeviceSetAdaptiveTgpMode_v1",
+             "nvmlDeviceSetMemoryLimits_v1",
+             "nvmlDeviceSetNvlinkBwModeAsync_v1",
+             "nvmlDeviceSetNvlinkNvleReady_v1",
+             "nvmlDeviceSetupNvlinkNvleEncryptionKey_v1",
+         }) {
+      auto f = reinterpret_cast<int (*)(void*)>(sym(n));
+      if (!f) { std::fprintf(stderr, "FAIL: %s does not resolve\n", n); ++failures; continue; }
+      CHECK_EQ(f(device), 3);   // NVML_ERROR_NOT_SUPPORTED
+      CHECK_EQ(f(nullptr), 2);   // NVML_ERROR_INVALID_ARGUMENT
+    }
+    for (const char* n : {
+             "nvmlEventSetGetContextCount_v1",
+             "nvmlEventSetGetContextData_v1",
+             "nvmlEventSetGetContextInfo_v1",
+             "nvmlEventSetGetGpuOperationalEventContextLegacyXid_v1",
+             "nvmlEventSetRegisterGpuOperationalEvents_v1",
+             "nvmlEventSetWait_v3",
+             "nvmlSystemGetCPER_v1",
+             "nvmlSystemGetConfComputeSettings_v2",
+         }) {
+      auto f = reinterpret_cast<int (*)()>(sym(n));
+      if (!f) { std::fprintf(stderr, "FAIL: %s does not resolve\n", n); ++failures; continue; }
+      CHECK_EQ(f(), 3);
+    }
+  }
+#endif
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);
     return 1;

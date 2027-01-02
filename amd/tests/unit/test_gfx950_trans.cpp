@@ -1,8 +1,8 @@
-// v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 of gfx950 (issue #729) against an MI350X's results over all 2^32 operands, measured with
+// v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32, v_log_f32, v_sin_f32 and v_cos_f32 of gfx950 (issue #729) against an MI350X's results over all 2^32 operands, measured with
 // tools/numerics/amd-trans-card-run.sh (tools/numerics/amd/gfx950.hashes.txt, 64 hashes of 2^26 consecutive operands' results each; the definition of the hash
 // is in tools/numerics/amd_trans_probe.cpp). The card's hashes are the RX 6800's, so the simulator's gfx950 path is the RDNA2 functions through
 // rdna2::on_gfx950 (the NaN operand's quiet bit, the card's rule): this replays that very function, as gcn_exec.cpp calls it, against the card's file.
-// v_sin_f32 and v_cos_f32 are modelled in part (rdna2_trans.hpp): the chunks that lie wholly in the modelled ranges are held to the card.
+// v_sin_f32 and v_cos_f32 (rdna2_sincos.cpp) are held the same way, all 64 chunks of each.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -91,13 +91,8 @@ VTEST(rsq_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operatio
 VTEST(sqrt_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("SQRT", vgpu::amd::rdna2::sqrt), 0); }
 VTEST(exp_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("EXP", vgpu::amd::rdna2::exp2), 0); }
 VTEST(log_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("LOG", vgpu::amd::rdna2::log2), 0); }
-// A chunk is 8 exponent fields of one sign: chunk c holds the fields 8 (c % 32) to 8 (c % 32) + 7.
-VTEST(sin_is_the_mi350xs_where_it_is_modelled) {   // (fields 0 to 111, and 152 up: whole turns, infinities and NaNs)
-  VCHECK_EQ(check_operation("SIN", vgpu::amd::rdna2::sin_turns, [](unsigned c) { return c % 32 <= 13 || c % 32 >= 19; }), 0);
-}
-VTEST(cos_is_the_mi350xs_where_it_is_modelled) {   // (fields 0 to 119, and 152 up)
-  VCHECK_EQ(check_operation("COS", vgpu::amd::rdna2::cos_turns, [](unsigned c) { return c % 32 <= 14 || c % 32 >= 19; }), 0);
-}
+VTEST(sin_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("SIN", vgpu::amd::rdna2::sin_turns), 0); }
+VTEST(cos_is_the_mi350xs_on_all_2_to_the_32_operands) { VCHECK_EQ(check_operation("COS", vgpu::amd::rdna2::cos_turns), 0); }
 
 // The two files are the same operation by operation (the measured fact the gfx950 path rests on), and the simulator's gfx950 path is not gfx1030's by accident.
 VTEST(the_mi350x_hashes_are_the_rx6800s_for_every_operation) {

@@ -167,6 +167,8 @@ tokens) the order was found per card, and the shim uses it for exactly those cal
 | RTX 3060 (`rtx3060`) | head, 151,936 x 1 x 1024 | `gemv2T_kernel_val`'s tree (`cublas_recorded_tree_sm86.inc`) | probe |
 | | MLP down projection, 1024 x 48 x 3072 | 2 slices of 1536, partials in the output type | probe |
 | Tesla T4 (`t4`) | head | the sm_75 GEMV kernel's tree (`cublas_recorded_tree_sm75.inc`) | probe |
+| | FP16 attention scores, n x n x 128; n = 5 and 9 | 16 interleaved lanes (k mod 16), each in order, then added in order | fit |
+| | FP16 attention context, 128 x n x n; n = 5 and 9 | 3 contiguous ranges of ceil(n/3), each in order, then added in order | fit |
 | A10G (`a10g`) | head | the RTX 3060's tree | probe |
 | | k and v (1024 x n x 1024), o (K 2048), down (K 3072); n = 5 and 9 | slices of 256, 448 and 640, partials in the output type | fit |
 | A100 PCIe 40GB (`a100`, on the A100 SXM4 40GB profile: inferred) | q, k, v, gate, up (K 1024) | two warps to a 64-product tile (`sliced1x2`) | fit |
@@ -190,15 +192,17 @@ and `ampere_*_s16816gemm_*_sliced1x2` for the A100's K = 1024 products. Records:
 **How it was checked.** The card's inputs of every operation of the model's first forward pass (537 operations: 28 layers of projections, norms,
 attention, MLP, and the head) were fed to the simulator one at a time on each card's profile, for FP16 and BF16 and for prompts 0 and 2. With the
 table every projection and head output matches the card bit for bit on all six cards; without it, 424 of 537 operations match on the A10G, 345 to
-368 on the A100 and 506 to 508 on the H100s. The ones left are attention products the table does not cover: 15 and 33 on the T4 in FP16 (prompts 0
-and 2), and one or two in BF16 on prompt 2 on the A100, the H100 PCIe and the RTX 3060. Run end to end from the token ids, so that every error
+368 on the A100 and 506 to 508 on the H100s. The T4's FP16 attention rows (added 2027-01-01, from the same saved outputs) take its FP16 replay from
+522 and 504 to 537 of 537 on prompts 0 and 2; end to end the T4 in FP16 then matches on the 6 prompts of 5 or 9 tokens, 4 of which were not used to
+find the orders (0 of 20 without these rows). The ones left are one or two in BF16 on prompt 2 on the A100, the H100 PCIe and the RTX 3060. Run end to end from the token ids, so that every error
 carries forward, the first step's 151,936 logits of 20 prompts match the card bit for bit wherever the prompt's length is one the table holds (6 of
 the 20 prompts, on the A10G, the A100 and the H100s, except prompt 2 on the H100 PCIe and prompt 15 on the A100 and the H100 PCIe in BF16), 20 of 20
 on the RTX 3060 in FP16 and 18 of 20 in BF16, and 14 of 20 on the T4 in BF16; without the table none of the 240 matches, because the head's order is
 different on every card.
 
 **Not known (unchanged, the chain or the split-K table):** the same layers at other prompt lengths (n other than 5 and 9; 48 on the RTX 3060), other
-scalars than `alpha = 1, beta = 0`, batched calls (the attention products), FP32 and TF32, other K, and every card not in the table; the A100 SXM4 card
+scalars than `alpha = 1, beta = 0`, the attention products other than the T4's FP16 ones at 5 and 9 tokens (at batch 4 and 12 tokens the T4's are the
+plain tensor-core chain), FP32 and TF32, other K, and every card not in the table; the A100 SXM4 card
 itself (its profile carries the PCIe card's orders, `inferred`).
 
 **How fast the Hopper-rule chain is (sm_90 and sm_120).** When the chain above came in, the Hopper rule (chunks of 16, cut at 2^(top - 26)) had only the

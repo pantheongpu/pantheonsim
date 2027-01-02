@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pantheonsim VERSION 0.2.3 LANGUAGES C CXX)
+project(pantheonsim VERSION 0.2.4 LANGUAGES C CXX)
 
 # The simulator's AMD code uses the compiler's _Float16 (binary16) type. GCC has it on x86-64 from version 12 (GCC 11 stops with
 # "'_Float16' was not declared in this scope"), clang from version 15 on x86 (clang 14: "_Float16 is not supported on this target").
@@ -270,7 +270,7 @@ add_library(vgpu STATIC
   amd/src/rdna2_trans.cpp
   amd/src/rdna2_exp.cpp
   amd/src/rdna2_log.cpp
-  amd/src/rdna2_cos.cpp
+  amd/src/rdna2_sincos.cpp
   amd/src/gcn_tier_ds.cpp
   amd/src/gcn_blocks.cpp
   amd/src/gcn_matrix_kernels.cpp
@@ -679,7 +679,7 @@ if(CUDA_ABI_INCLUDE)
   # soname and resolves entries by name, so the real nvidia-smi binary reports
   # VirtualGPU's devices when the shim directory is on LD_LIBRARY_PATH.
   # ---------------------------------------------------------------------------
-  add_library(vgpunvml SHARED nvidia/src/nvml_api.cpp)
+  add_library(vgpunvml SHARED nvidia/src/nvml_api.cpp nvidia/src/newer_cuda/nvml.cpp)
   target_link_libraries(vgpunvml PRIVATE vgpu)
   target_include_directories(vgpunvml PRIVATE ${CUDA_ABI_INCLUDE})
   set_target_properties(vgpunvml PROPERTIES OUTPUT_NAME nvidia-ml SOVERSION 1)
@@ -782,7 +782,7 @@ if(CUDA_ABI_INCLUDE)
   execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different "${_dconv_inc}.tmp" "${_dconv_inc}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
                "${CMAKE_SOURCE_DIR}/scripts/gen_cupti_driver_conv.py")
-  add_library(vgpucupti SHARED nvidia/src/cupti_api.cpp)
+  add_library(vgpucupti SHARED nvidia/src/cupti_api.cpp nvidia/src/newer_cuda/cupti.cpp)
   # Against the runtime shim rather than the static core, deliberately. The
   # profiling switch and its event queue are process-global state: linking the
   # static library here would give this library its own copy, so CUPTI would
@@ -859,6 +859,10 @@ if(CUDA_ABI_INCLUDE)
     set(_extra_src "")
     if(EXISTS "${CMAKE_SOURCE_DIR}/nvidia/src/generated/${_lower}_stubs.cpp")
       set(_extra_src "nvidia/src/generated/${_lower}_stubs.cpp")
+    endif()
+    # Entry points new in CUDA 13.3 to 13.5 that refuse (nvidia/docs/newer-cuda.md).
+    if(EXISTS "${CMAKE_SOURCE_DIR}/nvidia/src/newer_cuda/${_lower}.cpp")
+      list(APPEND _extra_src "nvidia/src/newer_cuda/${_lower}.cpp")
     endif()
     add_library(vgpu${_lower} SHARED nvidia/src/${_src}.cpp ${_extra_src})
     if(_lower STREQUAL "nvrtc")
@@ -2346,10 +2350,10 @@ vgpu_unit_test(test_amd_gcn_math amd/tests/unit/test_gcn_math.cpp)
 # v_rcp_f32, v_rsq_f32 and v_sqrt_f32 of gfx1030 against an RX 6800's hashes of all 2^32 operands (amd/src/rdna2_trans.cpp).
 vgpu_unit_test(test_amd_rdna2_trans amd/tests/unit/test_rdna2_trans.cpp)
 target_compile_definitions(test_amd_rdna2_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-# v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32 and v_log_f32 of gfx950 against an MI350X's hashes of all 2^32 operands (tools/numerics/amd/gfx950.hashes.txt).
+# v_rcp_f32, v_rsq_f32, v_sqrt_f32, v_exp_f32, v_log_f32, v_sin_f32 and v_cos_f32 of gfx950 against an MI350X's hashes of all 2^32 operands (tools/numerics/amd/gfx950.hashes.txt).
 vgpu_unit_test(test_amd_gfx950_trans amd/tests/unit/test_gfx950_trans.cpp)
 target_compile_definitions(test_amd_gfx950_trans PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-# v_log_f32 and the tiny-angle v_sin_f32 of gfx1030 against an RX 6800's hash of every binade of both signs (amd/tests/data/gfx1030.trans-binade-hashes.txt).
+# v_log_f32, v_sin_f32 and v_cos_f32 of gfx1030 against an RX 6800's hash of every binade of both signs (amd/tests/data/gfx1030.trans-binade-hashes.txt).
 vgpu_unit_test(test_amd_rdna2_trans_binades amd/tests/unit/test_rdna2_trans_binades.cpp)
 target_compile_definitions(test_amd_rdna2_trans_binades PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 # The same one-instruction kernels on every AMD target and the same edge-case operands: where the targets differ, which side is the
@@ -2455,6 +2459,9 @@ vgpu_unit_test(test_amd_gcn_lds amd/tests/unit/test_gcn_lds.cpp)
 # A dispatch whose host threads the host refuses to start still finishes (it used to die in std::terminate).
 vgpu_unit_test(test_amd_gcn_thread_refused amd/tests/unit/test_gcn_thread_refused.cpp)
 target_compile_definitions(test_amd_gcn_thread_refused PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+# A pool worker about to sleep does not miss the task it is handed (the launch used to wait for ever).
+vgpu_unit_test(test_amd_gcn_pool_wakeup amd/tests/unit/test_gcn_pool_wakeup.cpp)
+set_tests_properties(test_amd_gcn_pool_wakeup PROPERTIES TIMEOUT 120)
 # A scratch access at a negative offset from a zero register is refused, not wrapped past 2^64 (amd/tests/unit/test_gcn_scratch_negative.cpp).
 vgpu_unit_test(test_amd_gcn_scratch_negative amd/tests/unit/test_gcn_scratch_negative.cpp)
 target_compile_definitions(test_amd_gcn_scratch_negative PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
@@ -3680,6 +3687,13 @@ if(TARGET vgpucuda AND TARGET vgpucudart AND TARGET vgpunvjitlink AND TARGET vgp
   if(TARGET vgpucublaslt)
     target_link_libraries(test_newer_cuda_exports PRIVATE -Wl,--no-as-needed vgpucublaslt)
   endif()
+  foreach(_lib cusolver cusparse cupti nvml)
+    if(TARGET vgpu${_lib})
+      string(TOUPPER ${_lib} _upper)
+      target_link_libraries(test_newer_cuda_exports PRIVATE -Wl,--no-as-needed vgpu${_lib})
+      target_compile_definitions(test_newer_cuda_exports PRIVATE VGPU_TEST_${_upper})
+    endif()
+  endforeach()
   add_test(NAME test_newer_cuda_exports COMMAND test_newer_cuda_exports)
   set_tests_properties(test_newer_cuda_exports PROPERTIES
     ENVIRONMENT "VGPU_GPU=nvidia/rtx3060;VGPU_QUIET=1;ASAN_OPTIONS=detect_leaks=1:detect_odr_violation=0")
@@ -5498,7 +5512,7 @@ add_test(NAME lint_ci_reservation
 add_test(NAME lint_apt_mirror_fallback COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_apt_mirror_fallback.sh)
 set_tests_properties(lint_apt_mirror_fallback PROPERTIES TIMEOUT 60)
 
-# The nightly version matrix (CUDA 12.4 to 13.2, ROCm 6.4 to 7.2) covers its whole range and is not per-PR, and docs/install.md,
+# The nightly version matrix (CUDA 12.4 to 13.5, ROCm 6.4 to 7.2) covers its whole range and is not per-PR, and docs/install.md,
 # which the clean-install workflow runs step by step, extracts and is complete.
 add_test(NAME lint_version_matrix COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/lint/check_version_matrix.py)
 add_test(NAME lint_install_steps COMMAND ${CMAKE_SOURCE_DIR}/tests/lint/check_install_steps.sh)

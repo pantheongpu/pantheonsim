@@ -2200,3 +2200,13 @@ VGPU_EXPORT nvmlReturn_t nvmlInternalGetExportTable(const void** table, void* uu
   if (table) *table = nullptr;
   return NVML_ERROR_NOT_SUPPORTED;
 }
+
+// For the entry points in newer_cuda/nvml.cpp, which is built without nvml.h.
+extern "C" int vgpu_nvml_refuse_device(void* device) {
+  NVML_DEV(static_cast<nvmlDevice_t>(device));
+  return NVML_ERROR_NOT_SUPPORTED;
+}
+extern "C" int vgpu_nvml_refuse_system(void) {
+  REQUIRE_INIT();
+  return NVML_ERROR_NOT_SUPPORTED;
+}

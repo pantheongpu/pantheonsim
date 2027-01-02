@@ -9,11 +9,76 @@
 #   kernel <type> <product> <kernels the profiler named for it on this card, ; separated>
 #   out <type> <prompt> <layer> <product> <m> <n> <k> <sha256>   the card's output of that call: SHA-256 of the n x m 16-bit values in the
 #     order PyTorch holds them (row-major, little-endian); layer - for the head. The simulator, fed the card's inputs of each call, gives these bytes.
+# The attention rows (scores, ctx) are FP16 only. PyTorch calls cublasGemmEx for torch.matmul once per head (16 per layer); found: fit = the one layout,
+#   of those evaluated, that reproduced every element of all 28 layers of both prompts in FP16 (BF16 outputs do not tell the layouts from the plain sum,
+#   so BF16 has no row). The context kernel's name was not recorded. out lines of ctx: one per layer, SHA-256 of the 16 calls' n x m outputs in head
+#   order; there are none for scores, because the card's saved tensor is the product after its multiplication by 128^-0.5.
 call f16 1 0 151936 1 1024 tree 1 0 0 probe head
 call bf16 1 0 151936 1 1024 tree 1 0 0 probe head
+call f16 0 0 128 5 5 tree 3 0 0 fit ctx
+call f16 0 0 128 9 9 tree 4 0 0 fit ctx
+call f16 1 0 5 5 128 tree 2 0 0 fit scores
+call f16 1 0 9 9 128 tree 2 0 0 fit scores
 kernel bf16 head std::enable_if<true, void>::type internal::gemvx::kernel<int, int, __nv_bfloat16
 kernel f16 head std::enable_if<true, void>::type internal::gemvx::kernel<int, int, __half, __hal
+kernel f16 scores void gemmSN_TN_kernel<float, 128, 16, 2, 4, 6, 7, false, cublasGemvTensorStridedBatched<__half const>, cublasGemvTensorStridedBatched<__half const>, cublasGemvTensorStridedBatched<__half> >
 out f16 p0 - head 151936 1 1024 82ad62abec7d46c5f9172f45ebddd67b902b9cb5a0ef35fb00ba6dc96630b4ad
 out bf16 p0 - head 151936 1 1024 1dcdb1c8f3d47cdb8332c3073bc43fd2965ba86e38d4a0789ebfaa06e31e3689
 out f16 p2 - head 151936 1 1024 591912957c802a9044f02ce65b1d563f1f244d212229212d9e0578dba08b57ce
 out bf16 p2 - head 151936 1 1024 b1d87b845cbab50188436425c197d67609bf2b4c2ca29b52d009cb45c9a4fecc
+out f16 p0 0 ctx 128 5 5 0cab73e10e38ce51c9b44c47b3d5b564854d0158850238cfd2401ca37b59f927
+out f16 p0 1 ctx 128 5 5 cf17e9a1130354019fcbb63c41285b35cff2110c609b4f90eb1d440bda73d85f
+out f16 p0 2 ctx 128 5 5 e28cf5d9e2057da2a7f6173c4421498c5623e67c8f295e2308ae87871d95af82
+out f16 p0 3 ctx 128 5 5 c85824621ed8cd58819e3d622c23aba5bda6008c71193f008faa734274f20a44
+out f16 p0 4 ctx 128 5 5 4c92e84c92fced96fcdeb5df71a884d25b49c2927eabe11357e80f066630d751
+out f16 p0 5 ctx 128 5 5 1f3a2c52152efc4c17686194b9c7b72353f820f2e580d6093f583f8886052b19
+out f16 p0 6 ctx 128 5 5 36c0ea14f24b2fdadf27ceb763550e8a631997e56350b446546c6b49e25a831b
+out f16 p0 7 ctx 128 5 5 e6494df96e62979fdce9efcc0bcd29a678f2a1c86f5dce413f9922a89ccad0ce
+out f16 p0 8 ctx 128 5 5 99cb382e2617daf16d231671d33a0bd4856417dff937853fca708ce8cbaa0be7
+out f16 p0 9 ctx 128 5 5 df3a744b4a53aef21ca30acc9597bf707bea53acd5ebb386826f308729092665
+out f16 p0 10 ctx 128 5 5 ae77ded4058094178164b3cbb2f2895472c55c351d2ba4e1faaed6de2548e03c
+out f16 p0 11 ctx 128 5 5 2a3fb457b44b97ffdd9325698a63935b2e8a68af34c5db7a8ca59c611f4a4fbc
+out f16 p0 12 ctx 128 5 5 5541c47da001d485c6835cfae3312b8632b5ec2dde8165620480c73ee755daf6
+out f16 p0 13 ctx 128 5 5 379b91a4081ca44ae1b8a4d32c8e7205060f3f9a5efcebf34d125d03e4201420
+out f16 p0 14 ctx 128 5 5 bf74c7a786c47fd6a360d5cd45feb45ffe2c7f154681a3bb501bd7138b9f3652
+out f16 p0 15 ctx 128 5 5 5b3b4113f67c825ee3e9d5835c1c38de17af9b0ad526cd698545d886582a55eb
+out f16 p0 16 ctx 128 5 5 d962b068b96f7a95106ab01d2e6608776acd7ca032417cc7e8e12208ba2b5257
+out f16 p0 17 ctx 128 5 5 30fae8bfe4c08246e750bcb7cddb525299d0961183a0839620591bd607c6e223
+out f16 p0 18 ctx 128 5 5 1946c6a31019746f7ed5e82ca3f88f00494019d74095fbb32fc39efea02ae708
+out f16 p0 19 ctx 128 5 5 fa2a6d0fedcc839d081ed74b949529bb745f9fbbe2d145bffc0c3e9896b47ef2
+out f16 p0 20 ctx 128 5 5 3e77cd3b38b9a83c88ba3cc6db179ff4f2926703dfdbecff6d34048711bd7b8c
+out f16 p0 21 ctx 128 5 5 b8a7c69ffe56ba1539bfe68dde9f5ba4e5c5cd8240eb03ff9f15ba1e3976fa24
+out f16 p0 22 ctx 128 5 5 7b2cb187b7e2d4cb5d406db623751254089a5f1c60d221b2cd523aedcf47179b
+out f16 p0 23 ctx 128 5 5 668a6d63a4c90f4551f9ee63fb56529f59f87f94d1a7ececbacc04809680ef00
+out f16 p0 24 ctx 128 5 5 8d6fdc79cd426b2124b3f2f170e224f7afd5f8a2a69231d09e4c36025644b354
+out f16 p0 25 ctx 128 5 5 09c09225dc8ea44e0b6983e31eb32a89404dc4272f4ce182436e97ff97101bd8
+out f16 p0 26 ctx 128 5 5 abcaa14d55603249eac293ab673afee553408398bb0ea7eb7ccf4b77f18c9771
+out f16 p0 27 ctx 128 5 5 a26f7939b27874a3016a354c8725ff515175f9f9a5e61f6e871f85d81140111a
+out f16 p2 0 ctx 128 9 9 868033038b0400d8de2d3ec9fe85ca903bec55da319b67191fde8b967839050b
+out f16 p2 1 ctx 128 9 9 3c2deffe41f2d4128a8c88c4a026a044dbbd290cd8c680f97dbb4c7bd053387c
+out f16 p2 2 ctx 128 9 9 c34754d43358651c018511601d2ebec06d87b5e93e6d78980595fc161f2d37a8
+out f16 p2 3 ctx 128 9 9 ee676acb8035c4177ae45220beef96d7f440ab747755ef6a958f7b4644991218
+out f16 p2 4 ctx 128 9 9 f1fdb8e8f470f06fff5cd0ced2fee1b82cd996dff11c737d3d36fcbaf136c9e2
+out f16 p2 5 ctx 128 9 9 792e9e54e32d641cc4af5109cd73de8d7e4ce97467221187af2e0aba01e21874
+out f16 p2 6 ctx 128 9 9 4a972072ee2acedac4849d54975b23e23c159ff04d78c0b5ea3c44d2f57c352b
+out f16 p2 7 ctx 128 9 9 b2e07af9cdb667be0d15b2f2a5a432ed53c89074358aea37204e02104b98b6c3
+out f16 p2 8 ctx 128 9 9 b220d5a8d336c77c8d88e6783b6a372c97e2bcddd0c9d4458795b7305ad95dc8
+out f16 p2 9 ctx 128 9 9 7333c31af96bdbfc7f5d00b3e263b4c8ab51b94414186d70e7bc9392431b8be1
+out f16 p2 10 ctx 128 9 9 6316cf9ba6972c38bf2a4cfcd0447405104bf8938990ea0ce9c3f3bada07886c
+out f16 p2 11 ctx 128 9 9 d29e5e84661312e08c4f0b7af72f53cd29016cd06b9b6de3e7e905c7ff22ccdb
+out f16 p2 12 ctx 128 9 9 02396fa501289b6ad011313a19c922ff2c4d91e88c420aac1b32f1362a62ffe3
+out f16 p2 13 ctx 128 9 9 7daadf135c1cd360ded18ef6b25686a630d0e77f17e95adfd4c9f4fccc779774
+out f16 p2 14 ctx 128 9 9 f51f49c16c2b3e204f2b60aa3c5d0f16353bc9a354b4cc12dbe4be9b47ec05f0
+out f16 p2 15 ctx 128 9 9 61fdab5e41099a94c9d8969a07fa5655918d5df9ac62d87f1a3c628ddae67892
+out f16 p2 16 ctx 128 9 9 bd126ff7a7f53850860238d80a7bac0747a1d461e9d05089d9e97e3786dbcc55
+out f16 p2 17 ctx 128 9 9 d81324d8d140fd9a591eff4ce73ae15bb79c8eed8336156cca4d595f47b4d205
+out f16 p2 18 ctx 128 9 9 4829125b82d82924d6d23bcbc950c1c96f3bf0b66325fbfcc2485f6b1a8941f5
+out f16 p2 19 ctx 128 9 9 68b8e6470863653af78ce14f220aeca540907282e45b5424610f74e4d44c4e0a
+out f16 p2 20 ctx 128 9 9 467dedd322026577211039a7fd27ca551ba50d30103ad689dbe9b52e3ab68b0d
+out f16 p2 21 ctx 128 9 9 8034590cdcc6a5cf21dee6f5ef8853fdd116b03bfd1c10f7499e1d595a2469c0
+out f16 p2 22 ctx 128 9 9 36cb37a0148ef8d609ef7711d17331f1712d449c3084106dcd02f0dc5fe47321
+out f16 p2 23 ctx 128 9 9 a10c2d4b15034a86ad6dbd94ded94154665a84ac4ca513549a1141d58e0af476
+out f16 p2 24 ctx 128 9 9 0bd5eba2df1434da880de37401dc9fbefb4849b4f748e608d1beb64f7672a7ae
+out f16 p2 25 ctx 128 9 9 29f39604e800b0cdf82c76f812c44a121dc065dc5042af6432d188d2f9467a2b
+out f16 p2 26 ctx 128 9 9 e476c92a010d9de3d84148a195fe989374acba27414d81c7e78a1972861ccd1e
+out f16 p2 27 ctx 128 9 9 1483e908753a5c60929a2c4245247220417d65ee96eebf13828bed20a0c6132c

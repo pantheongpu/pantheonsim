@@ -1,4 +1,4 @@
-// v_rcp_f32, v_rsq_f32, v_sqrt_f32, (rdna2_exp.cpp) v_exp_f32, (rdna2_log.cpp) v_log_f32 and the sine of a tiny angle as an RX 6800 and an RX 6700 XT (gfx1030, gfx1031) compute them, bit for bit over all 2^32 operands
+// v_rcp_f32, v_rsq_f32, v_sqrt_f32, (rdna2_exp.cpp) v_exp_f32, (rdna2_log.cpp) v_log_f32 and (rdna2_sincos.cpp) v_sin_f32 and v_cos_f32 as an RX 6800 and an RX 6700 XT (gfx1030, gfx1031) compute them, bit for bit over all 2^32 operands
 // (docs/numerics/math-functions.md, "AMD"; issues #729 and #741). The card's results are not the correctly rounded ones (10.7, 11.0 and
 // 15.4 percent of the operands differ by one unit in the last place); no closed form is known, so each function is a cubic per 2^18
 // mantissas, the card's squarer operand with its low bits cleared, plus the list of the mantissas where the card is one unit away from the
@@ -19,15 +19,13 @@ float sqrt(float x);
 float exp2(float x);
 // v_log_f32 (log2 x): rdna2_log.cpp, one function of the mantissa (a cubic per 2^16 and corrections) and two tables for the results near zero (tools/numerics/amd_log_table_fit.py).
 float log2(float x);
-// v_sin_f32 (the angle in turns): the card's bits for |x| < 3 * 2^-13 (the float product x * 6.2831826, 0x40c90fd5; 230 binades and two half binades, measured, tests/unit/test_rdna2_trans_binades.cpp), the host's
-// turns_trig above (the card's sine of a larger angle is a function of the operand truncated to 2^-31, not modelled: docs/numerics/math-functions.md).
+// v_sin_f32 and v_cos_f32 (the angle in turns): rdna2_sincos.cpp, the card's fixed-point cubic over 128 segments a turn (two tables of 16 rows), bit for bit over all 2^32 operands
+// (tests/unit/test_rdna2_trans_binades.cpp); an infinity is the host's turns_trig (the NaN 0xffc00000).
 float sin_turns(float x);
-// v_cos_f32 (the angle in turns): the card's bits for exponent fields 111 to 123 (|x| in [2^-16, 2^-3)), one range coded run-length table a binade (rdna2_cos.cpp); the host's turns_trig elsewhere, which the card's results
-// confirm (1.0 below exponent field 111 and for a whole number of turns); exponent fields 124 to 149 are not modelled.
 float cos_turns(float x);
 
 // An MI350X (gfx950) returns the RX 6800's bits for all seven functions over all 2^32 operands (measured on the card, tools/numerics/amd/gfx950.hashes.txt,
-// test_amd_gfx950_trans), so gfx950 uses the functions above; where sin_turns and cos_turns are not modelled they give the host's result, as every other target does.
+// test_amd_gfx950_trans), so gfx950 uses the functions above.
 // A NaN operand comes back with its quiet bit set (the card's rule, as in test_rdna2_trans); the function itself is not asked to make NaNs.
 inline float on_gfx950(float x, float (*fn)(float)) {
   const uint32_t b = std::bit_cast<uint32_t>(x);

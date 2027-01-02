@@ -11,13 +11,14 @@
 // How they are put on links. A pair of N links carries a copy of B bytes as B / N bytes on each of its links, the
 // first (B mod N) links one byte more. An 8 x V100 SXM2 machine
 // (NVLink 2) does the same: copies and kernel accesses of 1 KiB to 1 GiB over a two-link pair put exactly half on each link
-// (docs/design/nvlink-traffic.md). Not measured on a machine with an NVSwitch.
+// (docs/design/nvlink-traffic.md). Two H100s behind an NVSwitch spread a copy over their 18 links evenly to within 0.1 %.
 // Which links are a pair's. Where the VGPU_TOPOLOGY file joins GPUs directly and a device's pairs fit on its links together, each
 // pair has links of its own (first_link), as on that machine; which number a pair gets is the board's wiring, so here they are
 // given in the order of the peers. Behind an NVSwitch, or without a file, every pair uses the device's links from link 0 on.
 //
-// RAW is DATA from NVLink 3 on. A real card's raw counters include protocol overhead (header flits), which is not known without a
-// measurement there, so the raw figures are the data figures, and say so here and in docs/telemetry.md. NVLink 2 has no raw
+// RAW is DATA from NVLink 3 on. A real card's raw counters include protocol overhead: on an H100 6 % over DATA for a copy and 13 to
+// 26 % for kernel accesses, with traffic in the other direction too (docs/design/nvlink-traffic.md). The ratio depends on what
+// moved the bytes, which is not kept apart here, so the raw figures are the data figures. NVLink 2 has no raw
 // counters: a V100 answers NOT_SUPPORTED (has_raw).
 //
 // Kernel accesses. A kernel's load, store or atomic through a pointer into another device's memory (peer access enabled, or

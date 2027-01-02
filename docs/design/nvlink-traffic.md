@@ -2,7 +2,8 @@
 
 Status on main: steps 1 to 4 of the plan in pantheonsim #787 are done. The per-run topology is the `VGPU_TOPOLOGY` file
 (docs/telemetry.md, "Topology file"), so the question of profile or per-run option is settled by the code. Step 5
-(calibration) is done for directly wired GPUs, on an 8 x V100 machine; an NVSwitch machine is what remains.
+(calibration) is done for directly wired GPUs, on an 8 x V100 machine, and for two H100s behind an NVSwitch; the raw counters' overhead is
+measured there and not modelled.
 
 ## Step 3: per-link TX/RX bytes (done)
 
@@ -103,8 +104,34 @@ warp's addresses together where the count is made one lane at a time.
 Each pair has its own links on that board (GPU 0: link 0 to GPU 1, 1 and 5 to GPU 3, 2 and 4 to GPU 4, 3 to GPU 2). The simulator also
 gives each pair its own, numbered in the order of the peers.
 
-### An NVSwitch machine (left)
+### An NVSwitch machine (measured on two H100s of an HGX board, 2027-01-01)
 
-Needs one p4d.24xlarge (A100) or p5.48xlarge (H100): the raw-over-data overhead, the spread over 12 or 18 links behind a switch,
-what `ncclCommQueryProperties` reports for `multimemSupport` and `nLsaTeams` there, and whether forcing `nvls` succeeds. None of it is
-known here, so none of it is guessed. (p4d.24xlarge had no capacity in us-east-1 on 2026-12-23.)
+Two H100 SXM5 of an eight-GPU HGX board, in a virtual machine (driver 570 series, CUDA 12.8). `nvidia-smi topo -m` says NV18 for the
+pair, all 18 links of each GPU are up at 26.562 GB/s, the fabric state is Completed / Success, and `nvidia-smi nvlink -R` and `-p`
+print `FFFFFFFF:FF:FF.0`, link 0, for the far end of every link. The same copies and kernels as on the V100 machine, read through
+NVML fields 138 to 141 before and after.
+
+What it settles:
+
+- The data counters are in KiB and count the bytes moved, as on NVLink 2: a 1 GiB copy adds 1,048,576 to the sender's DATA_TX and to
+  the receiver's DATA_RX (4 GiB: 4,194,302), nothing to the other two. A 4-byte copy adds nothing, 1 KiB adds 1.
+- The spread over the 18 links is even to within 0.1 %: 58,209 to 58,300 KiB per link for 1 GiB (an exact eighteenth is 58,254).
+  The simulator's exact split is inside that band. The links come in nine pairs that read the same.
+- Kernel accesses through a peer pointer count as the copies do: a kernel that loads 1 GiB adds it to the owner's DATA_TX and the
+  kernel device's DATA_RX, a store the other way, and an atomic add counts the operand one way only (1,048,572 KiB for 1 GiB of adds).
+- A pair the machine does not have (GPU 3, GPU 5) adds nothing.
+
+What it measured and the simulator does not model. RAW is not DATA. Over DATA, per direction of a copy:
+
+| what | sender RAW_TX | receiver RAW_RX | receiver RAW_TX | sender RAW_RX |
+|---|---|---|---|---|
+| peer copy, 1 GiB and 4 GiB | 1.064 | 1.065 | 0.643 | 0.741 |
+| kernel load | 1.129 | 1.130 | 0.809 | 0.907 |
+| kernel store | 1.133 | 1.136 | 0.807 | 0.905 |
+| kernel atomic add | 1.258 | 1.261 | 0.783 | 0.989 |
+
+An idle link's RAW_RX also grows, by a few counts per second, with DATA at rest. The ratios depend on what moved the bytes, which the
+counters of the publisher do not keep apart, so RAW stays equal to DATA and that is a known difference on NVLink 3 and later.
+
+Still not known: `ncclCommQueryProperties` (the image's NCCL 2.26 does not have the call; with two GPUs it opens 0 NVLS channels),
+whether forcing `nvls` works with all eight GPUs, and an A100 board (NVLink 3, 12 links).

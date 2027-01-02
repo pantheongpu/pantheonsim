@@ -138,7 +138,9 @@ class Pool {
     std::thread thread;
     void start(Task t) {
       task = std::move(t);
-      go.store(1, std::memory_order_release);
+      // seq_cst, not release: notify_one() makes no system call when it sees no sleeper, and after a release store that look can come before
+      // the store is visible to a worker about to sleep: it slept with its task waiting, and the launch waited for ever.
+      go.store(1, std::memory_order_seq_cst);
       go.notify_one();
     }
     void loop() {

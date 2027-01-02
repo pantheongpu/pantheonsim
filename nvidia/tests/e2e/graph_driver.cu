@@ -374,7 +374,86 @@ int main() {
     cuGraphExecDestroy(exec);
     cuGraphDestroy(g);
   }
+  {
+    // A programmatic edge between two kernels, as XLA's command buffers add them: compute capability 9.0 and
+    // later takes it, and an earlier card refuses it and adds no node.
+    int major = 0;
+    CK(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev));
+    CUgraph g;
+    CK(cuGraphCreate(&g, 0));
+    float v = 2.0f, u = 3.0f;
+    int n = N;
+    void* first_args[] = {&y, &x, &v, &n};
+    void* second_args[] = {&z, &y, &u, &n};
+    CUgraphNodeParams np;
+    std::memset(&np, 0, sizeof np);
+    np.type = CU_GRAPH_NODE_TYPE_KERNEL;
+    np.kernel.func = addv, np.kernel.gridDimX = 2, np.kernel.gridDimY = 1, np.kernel.gridDimZ = 1;
+    np.kernel.blockDimX = 32, np.kernel.blockDimY = 1, np.kernel.blockDimZ = 1, np.kernel.kernelParams = first_args;
+    np.kernel.ctx = ctx;
+    CUgraphNode first, second = nullptr;
+    CK(cuGraphAddNode(&first, g, nullptr, nullptr, 0, &np));
+    np.kernel.kernelParams = second_args;
+    CUgraphEdgeData edge;
+    std::memset(&edge, 0, sizeof edge);
+    edge.from_port = CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC, edge.type = CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC;
+    const CUresult r = cuGraphAddNode(&second, g, &first, &edge, 1, &np);
+    size_t nodes = 0;
+    CK(cuGraphGetNodes(g, nullptr, &nodes));
+    if (major >= 9) {
+      expect("cuGraphAddNode takes a programmatic edge between kernels", r == CUDA_SUCCESS && nodes == 2, r);
+      CUgraphEdgeData got;
+      std::memset(&got, 0, sizeof got);
+      CUgraphNode from, to;
+      size_t count = 1;
+      CK(cuGraphGetEdges(g, &from, &to, &got, &count));
+      expect("the edge keeps its data", count == 1 && from == first && to == second &&
+             got.from_port == edge.from_port && got.type == edge.type);
+      CK(cuMemsetD32(x, 0x3f800000u, N));   // 1.0f
+      CUgraphExec exec;
+      CK(cuGraphInstantiateWithFlags(&exec, g, 0));
+      CK(cuGraphLaunch(exec, stream));
+      CK(cuStreamSynchronize(stream));
+      expect("the kernels it joins run in order", all_equal(get(z), 6.0f));
+      cuGraphExecDestroy(exec);
+    } else {
+      expect("cuGraphAddNode refuses a programmatic edge, and adds no node",
+             r == CUDA_ERROR_INVALID_VALUE && nodes == 1, r);
+    }
+    cuGraphDestroy(g);
+  }
 
+  {
+    // A child graph moved into its parent, as XLA's command buffers do: the child's node handles stay good,
+    // and an executable graph of the parent is updated through them.
+    CUgraph parent, child;
+    CK(cuGraphCreate(&parent, 0));
+    CK(cuGraphCreate(&child, 0));
+    CUgraphNodeParams np;
+    std::memset(&np, 0, sizeof np);
+    np.type = CU_GRAPH_NODE_TYPE_MEMSET;
+    np.memset.dst = w, np.memset.value = 0x3f800000u, np.memset.elementSize = 4, np.memset.width = N, np.memset.height = 1;   // 1.0f
+    np.memset.ctx = ctx;
+    CUgraphNode inner, outer;
+    CK(cuGraphAddNode(&inner, child, nullptr, nullptr, 0, &np));
+    CUgraphNodeParams cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.type = CU_GRAPH_NODE_TYPE_GRAPH;
+    cp.graph.graph = child, cp.graph.ownership = CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE;
+    CK(cuGraphAddNode(&outer, parent, nullptr, nullptr, 0, &cp));
+    CUgraph held = nullptr;
+    CK(cuGraphChildGraphNodeGetGraph(outer, &held));
+    expect("a moved child graph keeps its handle", held == child);
+    CUgraphExec exec;
+    CK(cuGraphInstantiateWithFlags(&exec, parent, 0));
+    np.memset.value = 0x40000000u;   // 2.0f
+    CK(cuGraphExecNodeSetParams(exec, inner, &np));
+    CK(cuGraphLaunch(exec, stream));
+    CK(cuStreamSynchronize(stream));
+    expect("a node of a moved child is updated through its own handle", all_equal(get(w), 2.0f));
+    cuGraphExecDestroy(exec);
+    cuGraphDestroy(parent);
+  }
   /* ---- capture into a graph, dependencies, capture info -------------------------------- */
   {
     CUgraph g;

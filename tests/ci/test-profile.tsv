@@ -782,6 +782,7 @@ test_amd_gcn_packed_gfx1201	yes	no	yes	yes	1	2	no	no			unit	0.0	0.05	0.02	0.0	0.
 test_amd_gcn_packed_gfx1250	yes	no	yes	yes	2	1	no	no			unit	0.0	0.05	0.02	0.0	0.01	amd-code-objects,asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_amd_gcn_packed_same_bits	no	no	yes	no		1	yes	no			digest	2.63	56.67		3.39	5.22	amd-code-objects,asan,build+unit,ml			pure computation or lint: not looked for	
 test_amd_gcn_packed_same_bits_simd_base	no	no	yes	yes		2	yes	no			digest	2.63	56.23		3.11	4.29	amd-code-objects,asan,build+unit,ml			pure computation or lint: not looked for	
+test_amd_gcn_pool_wakeup	yes	yes	yes	yes	2	1	no	yes			unit									amd/tests/unit/test_gcn_pool_wakeup.cpp: std::thread	
 test_amd_gcn_probe_forms	yes	no	yes	yes	2	3	no	no			unit	0.04	1.05	0.33	0.16	0.07	amd-code-objects,asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_amd_gcn_register_pool	yes	no	yes	yes	3	3	no	no			unit	0.01	0.22	0.12	0.02	0.02	amd-code-objects,asan,build+unit,ml,tsan			1 file(s) read, none starts a thread	
 test_amd_gcn_same_bits	no	no	yes	no		1	yes	no			digest	43.13	511.37		78.11	59.59	amd-code-objects,asan,build+unit,ml			pure computation or lint: not looked for	

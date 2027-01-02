@@ -112,9 +112,9 @@ printf '%s\n' "${jobs[@]}" | xargs -P "${VGPU_TIER_JOBS:-$("$root/ci/jobs.sh" -p
 
 [[ -n ${VGPU_TIER_BUILD_ONLY:-} ]] && { echo "built in $work"; exit 0; }
 
-# The limit on one program's run: 900 s, or 2400 s under a sanitizer, which makes the interpreter
+# The limit on one program's run: 900 s, or 3300 s under a sanitizer (below the shard's ctest TIMEOUT of 3600), which makes the interpreter
 # side of sass_tier_steps (1.7 billion warp instructions) several times slower on a busy machine.
-run_limit="${VGPU_TIER_TIMEOUT:-$([[ -n $(shim_sanitizer "$shim") ]] && echo 2400 || echo 900)}"
+run_limit="${VGPU_TIER_TIMEOUT:-$([[ -n $(shim_sanitizer "$shim") ]] && echo 3300 || echo 900)}"
 
 # run_to NAME COMMAND...: the command's output and exit status into $rundir/NAME and NAME.rc, run in $work.
 run_to() { local name=$1; shift; ( cd "$work" && "$@" > "$rundir/$name" 2>&1; echo $? > "$rundir/$name.rc" ); }

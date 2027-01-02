@@ -908,6 +908,12 @@ CUresult add_child(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, siz
           reinterpret_cast<const void* const*>(deps), n, child);
 }
 
+// The child graph becomes the node's own: its handle and its nodes' handles stay good.
+CUresult add_moved_child(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, size_t n, CUgraph child) {
+  FORWARD("vgpu_graph_add_moved_child_v1", int (*)(void**, void*, const void* const*, size_t, void*), reinterpret_cast<void**>(out), graph,
+          reinterpret_cast<const void* const*>(deps), n, child);
+}
+
 CUresult add_empty(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, size_t n) {
   FORWARD("cudaGraphAddEmptyNode", int (*)(void**, void*, const void* const*, size_t), reinterpret_cast<void**>(out), graph,
           reinterpret_cast<const void* const*>(deps), n);
@@ -1190,18 +1196,29 @@ VGPU_EXPORT CUresult cuGraphMemFreeNodeGetParams(CUgraphNode node, CUdeviceptr* 
 
 /* ---- the tagged-union forms -------------------------------------------------------------------- */
 
-VGPU_EXPORT CUresult cuGraphAddNode_v2(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, const CUgraphEdgeData* edges,
-                                       size_t n, CUgraphNodeParams* params) {
-  if (!params || !out) return kInvalidValue;
-  if (edges)
-    for (size_t i = 0; i < n; ++i)
-      if (edges[i].from_port || edges[i].to_port || edges[i].type) return kNotSupported;   // only plain edges here
+namespace {
+// CUDA_CHILD_GRAPH_NODE_PARAMS::ownership, read by offset: older headers lack the field, and a program built
+// against newer ones still passes it.
+int child_ownership(const CUgraphNodeParams& p) {
+  int v = 0;
+  std::memcpy(&v, reinterpret_cast<const char*>(&p.graph) + sizeof(CUgraph), sizeof v);
+  return v;   // 0 clone, 1 move
+}
+}  // namespace
+
+namespace {
+
+// cuGraphAddNode's node, joined to its dependencies by plain edges.
+CUresult add_node(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, size_t n, CUgraphNodeParams* params) {
   switch (params->type) {
     case CU_GRAPH_NODE_TYPE_KERNEL: return add_kernel(out, graph, deps, n, &params->kernel);
     case CU_GRAPH_NODE_TYPE_MEMCPY: return add_memcpy(out, graph, deps, n, &params->memcpy.copyParams, params->memcpy.copyCtx);
     case CU_GRAPH_NODE_TYPE_MEMSET: return add_memset(out, graph, deps, n, &params->memset);
     case CU_GRAPH_NODE_TYPE_HOST: return add_host(out, graph, deps, n, &params->host);
-    case CU_GRAPH_NODE_TYPE_GRAPH: return add_child(out, graph, deps, n, params->graph.graph);
+    case CU_GRAPH_NODE_TYPE_GRAPH:
+      if (child_ownership(*params) == 1) return add_moved_child(out, graph, deps, n, params->graph.graph);
+      if (child_ownership(*params) != 0) return kInvalidValue;
+      return add_child(out, graph, deps, n, params->graph.graph);
     case CU_GRAPH_NODE_TYPE_EMPTY: return add_empty(out, graph, deps, n);
     case CU_GRAPH_NODE_TYPE_WAIT_EVENT: return add_event_node("cudaGraphAddEventWaitNode", out, graph, deps, n, params->eventWait.event);
     case CU_GRAPH_NODE_TYPE_EVENT_RECORD:
@@ -1211,6 +1228,30 @@ VGPU_EXPORT CUresult cuGraphAddNode_v2(CUgraphNode* out, CUgraph graph, const CU
     case CU_GRAPH_NODE_TYPE_BATCH_MEM_OP: return add_memops(out, graph, deps, n, &params->memOp);
     default: return kNotSupported;   // external semaphores and conditional nodes
   }
+}
+
+}  // namespace
+
+VGPU_EXPORT CUresult cuGraphAddNode_v2(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, const CUgraphEdgeData* edges,
+                                       size_t n, CUgraphNodeParams* params) {
+  if (!params || !out) return kInvalidValue;
+  bool plain = true;
+  if (edges)
+    for (size_t i = 0; i < n; ++i)
+      if (edges[i].from_port || edges[i].to_port || edges[i].type) plain = false;
+  if (plain) return add_node(out, graph, deps, n, params);
+  // A refused edge must leave the caller its graph, so a moved child takes plain edges only.
+  if (params->type == CU_GRAPH_NODE_TYPE_GRAPH && child_ownership(*params) == 1) return kNotSupported;
+  // An edge with data (XLA joins kernels with programmatic ones): the node is added on its own and the
+  // runtime, which knows which edges each node takes, connects it. A refused edge leaves no node behind.
+  if (const CUresult r = add_node(out, graph, nullptr, 0, params)) return r;
+  const std::vector<CUgraphNode> to(n, *out);
+  if (const CUresult r = res(rt_edit_dependencies("cudaGraphAddDependencies", graph, deps, to.data(), edges, n))) {
+    cuGraphDestroyNode(*out);
+    *out = nullptr;
+    return r;
+  }
+  return CUDA_SUCCESS;
 }
 VGPU_EXPORT CUresult cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNode* deps, size_t n, CUgraphNodeParams* params) {
   return cuGraphAddNode_v2(out, graph, deps, nullptr, n, params);

@@ -4,7 +4,7 @@
 # 13.2.x, 13.3.x, 13.4.x and 13.5.x (libcublas-dev and libcufft-dev of 13.2 and 13.5 only). Nothing was built or run against
 # NVIDIA's libraries; the header is the only source, and it gives parameter lists, not results.
 # columns: library | name | first CUDA version whose header declares it | what this repository does (see nvidia/docs/newer-cuda.md)
-# refuse = exported, answers NOT_SUPPORTED once on stderr; forward = same as the earlier form; open = still missing from the shim
+# refuse = exported, answers NOT_SUPPORTED once on stderr; forward = same as the earlier form
 driver|cuLogicalEndpointAddDevice|13.3|refuse
 driver|cuLogicalEndpointBindAddr|13.3|refuse
 driver|cuLogicalEndpointBindMem|13.3|refuse
@@ -37,19 +37,76 @@ nvjitlink|nvJitLinkGetLinkedLTOIR|13.3|answered (no LTO-IR output)
 nvjitlink|__nvJitLink*_13_1 .. _13_5 (the versioned names every 13.x nvJitLink.h imports)|13.1|exported
 cublasLt|cublasLtMatmulAlgoGetHeuristicForStream|13.5|forward
 cublasLt|cublasLtMatmulAlgoCheckForStream|13.5|forward
-cusolver|cusolverDnXsytrf_bufferSize|13.4|open
-cusolver|cusolverDnXsytrf|13.4|open
-cusolver|cusolverDnXhetrf_bufferSize|13.4|open
-cusolver|cusolverDnXhetrf|13.4|open
-cusolver|cusolverDnXhetrs_bufferSize|13.4|open
-cusolver|cusolverDnXhetrs|13.4|open
-cusolver|cusolverDnXsygvStridedBatched_bufferSize|13.5|open
-cusolver|cusolverDnXsygvStridedBatched|13.5|open
-cusparse|cusparseSpGEAM, _bufferSize, _createDescr, _destroyDescr, _nnz|13.3|open
-cusparse|cusparseSpMVGeneric, _bufferSize, _preprocess, cusparseSpMV_createDescr, _destroyDescr, cusparseSpMVDescrGetParam, cusparseSpMVDescrSetParam|13.5|open
-cusparse|cusparseSpMatConvert, _analysis, _bufferSize, cusparseSpMatConvertDescrCreate, cusparseSpMatConvertDescrDestroy, cusparseSpMatGetPointers, cusparseSpMatGetSizes, cusparseSpMatSetPointers|13.5|open
-cupti|cuptiActivityEnableDriverApi_v2, cuptiActivityEnableRuntimeApi_v2, cuptiActivityGetNextRecord_v2, cuptiActivityGetNumDroppedRecords_v2, cuptiActivityPopExternalCorrelationId_v2, cuptiActivityPushExternalCorrelationId_v2, cuptiGetTimestamp_v2, cuptiProfilerHostSetDevicePartitionInfo, cuptiRangeProfilerGetDevicePartitionInfo|13.3|open
-cupti|cuptiClockControlGetStatus, cuptiClockControlLock, cuptiClockControlUnlock, cuptiGetCudaEventId|13.4|open
-nvml|nvmlDeviceGetAccountingStats_v2, nvmlDeviceGetBBXTimeData_v1, nvmlSystemGetCPER_v1|13.3|open
-nvml|15 names (adaptive TGP, bank remapper, fabric info v4, memory limits, NVLink telemetry, perf metrics samples, NVLink BW mode, event-set context and operational events, nvmlEventSetWait_v3)|13.4|open
-nvml|nvmlDeviceGetGpuFabricInfo_v5, nvmlDeviceGetGpuUptime_v1, nvmlDeviceGetNvLinkInfo_v3, five NVLink NVLE and remap-table names, nvmlSystemGetConfComputeSettings_v2|13.5|open
+cusolver|cusolverDnXhetrf|13.4|refuse
+cusolver|cusolverDnXhetrf_bufferSize|13.4|refuse
+cusolver|cusolverDnXhetrs|13.4|refuse
+cusolver|cusolverDnXhetrs_bufferSize|13.4|refuse
+cusolver|cusolverDnXpolar|13.3+|refuse
+cusolver|cusolverDnXpolar_bufferSize|13.3+|refuse
+cusolver|cusolverDnXstedc|13.3+|refuse
+cusolver|cusolverDnXstedc_bufferSize|13.3+|refuse
+cusolver|cusolverDnXsygvStridedBatched|13.5|refuse
+cusolver|cusolverDnXsygvStridedBatched_bufferSize|13.5|refuse
+cusolver|cusolverDnXsytrf|13.4|refuse
+cusolver|cusolverDnXsytrf_bufferSize|13.4|refuse
+cusparse|cusparseSpGEAM|13.3|refuse
+cusparse|cusparseSpGEAM_bufferSize|13.3+|refuse
+cusparse|cusparseSpGEAM_createDescr|13.3+|refuse
+cusparse|cusparseSpGEAM_destroyDescr|13.3+|refuse
+cusparse|cusparseSpGEAM_nnz|13.3+|refuse
+cusparse|cusparseSpMVDescrGetParam|13.5|refuse
+cusparse|cusparseSpMVDescrSetParam|13.5|refuse
+cusparse|cusparseSpMVGeneric|13.5|refuse
+cusparse|cusparseSpMVGeneric_bufferSize|13.3+|refuse
+cusparse|cusparseSpMVGeneric_preprocess|13.3+|refuse
+cusparse|cusparseSpMV_createDescr|13.5|refuse
+cusparse|cusparseSpMV_destroyDescr|13.3+|refuse
+cusparse|cusparseSpMatConvert|13.5|refuse
+cusparse|cusparseSpMatConvertDescrCreate|13.5|refuse
+cusparse|cusparseSpMatConvertDescrDestroy|13.5|refuse
+cusparse|cusparseSpMatConvert_analysis|13.3+|refuse
+cusparse|cusparseSpMatConvert_bufferSize|13.3+|refuse
+cusparse|cusparseSpMatGetPointers|13.5|refuse
+cusparse|cusparseSpMatGetSizes|13.5|refuse
+cusparse|cusparseSpMatSetPointers|13.5|refuse
+cupti|cuptiActivityEnableDriverApi_v2|13.3|refuse
+cupti|cuptiActivityEnableRuntimeApi_v2|13.3|refuse
+cupti|cuptiActivityGetNextRecord_v2|13.3|refuse
+cupti|cuptiActivityGetNumDroppedRecords_v2|13.3|refuse
+cupti|cuptiActivityPopExternalCorrelationId_v2|13.3|refuse
+cupti|cuptiActivityPushExternalCorrelationId_v2|13.3|refuse
+cupti|cuptiClockControlGetStatus|13.4|refuse
+cupti|cuptiClockControlLock|13.4|refuse
+cupti|cuptiClockControlUnlock|13.4|refuse
+cupti|cuptiGetCudaEventId|13.4|refuse
+cupti|cuptiGetTimestamp_v2|13.3|forward
+cupti|cuptiProfilerHostSetDevicePartitionInfo|13.3|refuse
+cupti|cuptiRangeProfilerGetDevicePartitionInfo|13.3|refuse
+nvml|nvmlDeviceGetAccountingStats_v2|13.3|refuse
+nvml|nvmlDeviceGetAdaptiveTgpModeInfo_v1|13.3+|refuse
+nvml|nvmlDeviceGetBBXTimeData_v1|13.3|refuse
+nvml|nvmlDeviceGetBankRemapperStatus_v1|13.3+|refuse
+nvml|nvmlDeviceGetGpuFabricInfo_v4|13.3+|refuse
+nvml|nvmlDeviceGetGpuFabricInfo_v5|13.5|refuse
+nvml|nvmlDeviceGetGpuUptime_v1|13.5|refuse
+nvml|nvmlDeviceGetMemoryLimits_v1|13.3+|refuse
+nvml|nvmlDeviceGetNvLinkInfo_v3|13.5|refuse
+nvml|nvmlDeviceGetNvLinkTelemetrySamples_v1|13.3+|refuse
+nvml|nvmlDeviceGetNvlinkNvlePrivateInfo_v1|13.3+|refuse
+nvml|nvmlDeviceGetNvlinkRemapTableInfo_v1|13.3+|refuse
+nvml|nvmlDeviceGetRemappedRows_v2|13.3+|refuse
+nvml|nvmlDeviceLockNvlinkRemapTable_v1|13.3+|refuse
+nvml|nvmlDevicePerfMetricsGetSamples_v1|13.3+|refuse
+nvml|nvmlDeviceSetAdaptiveTgpMode_v1|13.3+|refuse
+nvml|nvmlDeviceSetMemoryLimits_v1|13.3+|refuse
+nvml|nvmlDeviceSetNvlinkBwModeAsync_v1|13.3+|refuse
+nvml|nvmlDeviceSetNvlinkNvleReady_v1|13.3+|refuse
+nvml|nvmlDeviceSetupNvlinkNvleEncryptionKey_v1|13.3+|refuse
+nvml|nvmlEventSetGetContextCount_v1|13.3+|refuse
+nvml|nvmlEventSetGetContextData_v1|13.3+|refuse
+nvml|nvmlEventSetGetContextInfo_v1|13.3+|refuse
+nvml|nvmlEventSetGetGpuOperationalEventContextLegacyXid_v1|13.3+|refuse
+nvml|nvmlEventSetRegisterGpuOperationalEvents_v1|13.3+|refuse
+nvml|nvmlEventSetWait_v3|13.4|refuse
+nvml|nvmlSystemGetCPER_v1|13.3|refuse
+nvml|nvmlSystemGetConfComputeSettings_v2|13.5|refuse
