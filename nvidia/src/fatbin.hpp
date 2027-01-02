@@ -10,19 +10,15 @@
 // flags bit 0x2000 = LZ4-compressed payload, bit 0x8000 = zstd-compressed.
 #pragma once
 
-#include <algorithm>
-#include <cctype>
-#include <cmath>
 #include <cstdint>
-#include <map>
+#include <functional>
 #include <memory>
-#include <optional>
-#include <set>
 #include <string>
 #include <cstddef>
 #include <utility>
 #include <vector>
 
+#include "vgpu/host_gpu_source.hpp"
 
 namespace vgpu::cuda {
 
@@ -115,6 +111,11 @@ std::vector<FatbinPtx> extract_elf(const void* data);
 // architecture no newer than cc): the others are skipped without being decompressed. What pick_cubin
 // needs, since a fatbin of a PyTorch build holds a cubin per architecture and the pick uses one.
 std::vector<FatbinPtx> extract_elf_for(const void* data, uint32_t cc);
+// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): the newest architecture extract_elf_for would return a cubin of, from the entry headers
+// alone (0: none, or a header it does not trust), and the cubins of exactly that architecture (the arch-specific one too, when there is one),
+// decompressing nothing else. A PyTorch fatbin holds sm_80 and sm_86 cubins of every module; an sm_86 device runs only the sm_86 one.
+uint32_t best_elf_arch(const void* data, uint32_t cc);
+std::vector<FatbinPtx> extract_elf_best_for(const void* data, uint32_t arch);
 
 // The cubin a device of compute capability `cc` runs from a fatbin, as the
 // driver picks it: SASS built for exactly this architecture, or else the
@@ -126,6 +127,37 @@ std::vector<FatbinPtx> extract_elf_for(const void* data, uint32_t cc);
 // regardless). In fatbin_sass.cpp, apart from the rest: it needs the SASS
 // executor, which nvJitLink and nvFatbin, built from this file, do not carry.
 std::string pick_cubin(const void* fatbin, uint32_t cc);
+// Round 28 part AE (patch 0084, VGPU_HOST_GPU_PARSE1=1 in turbo mode): pick_cubin and extract_registered_ptx keep what they decompressed for the card's
+// fill (CardSource::list), which takes it instead of decompressing the same images again (vgpu/host_gpu_r28_parse1.hpp). In fatbin_sass.cpp.
+bool parse1_keeping();
+void parse1_keep_ptx(const void* fatbin, const std::vector<FatbinPtx>& ptxs);
+// The card's fill came first (VGPU_HOST_GPU_LOAD's worker): the PTX images it kept that run on `cc`, for extract_registered_ptx (true), or false.
+bool parse1_take_ptx_for_sim(const void* fatbin, uint32_t cc, std::vector<FatbinPtx>* out);
+
+// Host-GPU turbo mode (src/runtime/host_gpu.cpp): every image of a fatbin the card could be given, linked cubins and PTX, for the card to choose from
+// once it knows its own architecture (vgpu/host_gpu_source.hpp pick_card_image). Null when VGPU_HOST_GPU is not turbo (the exact mode and the
+// plain simulator pay nothing), when the fatbin cannot be read, and when it holds nothing. In fatbin_sass.cpp, with pick_cubin.
+std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_fatbin(const void* fatbin);
+// Round 34 (patch 0144, docs/pickkeep-r34.md): the card's fill of a registered fatbin for a card of `host_sm` (CardSource::fill's work). With `pick`
+// (VGPU_HOST_GPU_PARSEAHEAD's _PICK in turbo mode) and no list kept by PARSE1, only the PTX image pick_card_image takes from the whole list is
+// decompressed, and the list holds the cubins and that image (or the cubins alone when a cubin wins): pick_card_image gives the same image as on the
+// whole list. When nothing in the whole list runs on the card (the retarget and wide fallbacks read every image), or the fatbin is not one
+// extract_ptx_picked_by reads, every image, as before. In fatbin_sass.cpp; the unit test calls it with `pick` both ways.
+void card_fill_from_fatbin(const void* fatbin, int host_sm, bool pick, std::vector<vgpu::hostgpu::CardCandidate>* out);
+// Round 18: the same for a fatbin the program registered, read lazily (vgpu/host_gpu_source.hpp CardSource::fill).
+std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_registered_fatbin(const void* fatbin);
+// Round 30 part H (patch 0107, vgpu/host_gpu_r30_firstfwd.hpp): the card's images for one kernel's cut of a registered module. The cut itself
+// when the card is of the simulated device's compute capability and the fatbin's best cubin for it is of the cut's architecture (the card's pick
+// is then the simulator's); else the fatbin's images, as card_source_from_registered_fatbin. `ctx` must live as long as the process.
+struct CutCardCtx {
+  const void* fatbin = nullptr;        // nvcc's wrapper, as registered
+  const std::string* image = nullptr;  // the cut the simulator loaded
+  uint32_t sim_cc = 0;                 // the simulated device's compute capability
+};
+std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_for_cut(const CutCardCtx* ctx);
+// The same for a cubin or PTX text loaded on its own (cuModuleLoadData of a bare image, a library).
+std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_cubin(const void* cubin, size_t bytes);
+std::shared_ptr<const vgpu::hostgpu::CardSource> card_source_from_ptx(const std::string& ptx);
 
 // Every entry of one fatbin container, not only the PTX: what nvJitLink and
 // nvFatbin need to tell a SASS-only or LTO-IR-only input from one they can
@@ -189,6 +221,14 @@ bool cubin_linked(const void* data, size_t bytes);
 // image qualifies, the newest of all, which the load then refuses with the
 // reason.
 size_t pick_ptx(const std::vector<FatbinPtx>& ptxs, uint32_t cc);
+// Round 33 part B (patch 0122, VGPU_HOST_GPU_PARSEAHEAD): the image pick_ptx(extract_ptx(data), cc) gives, with only that image decompressed in
+// full (the others' first 16 KiB are read for their .target line). False when the fatbin is not one this reads simply (an LZ4 image, a .target
+// past the first bytes, no PTX, anything odd): the caller then takes extract_ptx's way.
+bool extract_ptx_picked(const void* data, uint32_t cc, FatbinPtx* out);
+// Round 34 (patch 0144, docs/pickkeep-r34.md): the same walk with the choice made by `pick`, which is given every PTX image's header architecture and
+// first bytes (as extract_ptx returns them, in order, the .target line included) and returns the index to decompress, or a negative number for none.
+// True: `*index` is pick's answer and, when it is an index, `*out` is that image in full (extract_ptx's bytes for it). False as extract_ptx_picked.
+bool extract_ptx_picked_by(const void* data, const std::function<long(const std::vector<FatbinPtx>& heads)>& pick, FatbinPtx* out, long* index);
 
 // Whether one PTX image can be JIT-compiled for a device of compute capability `cc` (pick_ptx's rule:
 // a PTX image runs on its own architecture and newer ones, never on an older one).

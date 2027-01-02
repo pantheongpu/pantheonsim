@@ -3,11 +3,13 @@
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/mman.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <atomic>
 #include <cstring>
@@ -31,6 +33,10 @@
 #endif
 
 namespace vgpu::backing {
+std::atomic<uint64_t>& refusals() {   // (turbo patch 0211)
+  static std::atomic<uint64_t> n{0};
+  return n;
+}
 namespace {
 std::atomic<uint64_t> g_madvise_dontneed{0};   // see kernel_calls()
 std::atomic<uint64_t> g_arena_maps{0};
@@ -284,7 +290,27 @@ bool host_is_short(State& s) {
   return s.low;
 }
 
+uint64_t settings_id(const Config& c) {
+  uint64_t h = 1469598103934665603ull;
+  const auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ull; };
+  mix(c.ram_limit_bytes), mix(c.host_guard), mix(c.host_reserve_bytes);
+  for (const char ch : c.spill_dir) mix(static_cast<unsigned char>(ch));
+  return h;
+}
+
+Shortage g_shortage;   // (under the state's lock)
+void note_refusal(const State& s, bool host) {
+  uint64_t own = s.ram;
+  char buf[256];
+  unsigned long long size = 0, resident = 0, shared = 0;
+  if (host && read_small("/proc/self/statm", buf, sizeof buf) && std::sscanf(buf, "%llu %llu %llu", &size, &resident, &shared) == 3 && resident > shared)
+    own = std::max<uint64_t>(own, (resident - shared) * static_cast<uint64_t>(::sysconf(_SC_PAGESIZE)));   // (not the files it has mapped: the kernel drops those)
+  g_shortage = Shortage{own + s.spill, settings_id(s.config), !host};
+  refusals().fetch_add(1, std::memory_order_relaxed);
+}
+
 [[noreturn]] void host_out_of_memory(const State& s) {
+  note_refusal(s, true);
   const State::Look& l = s.last;
   constexpr uint64_t kMB = 1024 * 1024;
   std::string have;
@@ -357,6 +383,7 @@ void adopt_after_fork(State& s) {
 
 [[noreturn]] void cannot_spill(const State& s, const char* what) {
   const int err = errno;
+  note_refusal(s, s.spilling_for_host);
   if (s.spilling_for_host) {
     constexpr uint64_t kMB = 1024 * 1024;
     throw Error::make(Err::OutOfMemory, "device out of memory: the host has ", s.last.headroom / kMB,
@@ -445,6 +472,26 @@ uint8_t* arena_chunk(State& s) {
 }
 #endif
 
+Shortage last_shortage() {
+  State& s = state();
+  std::lock_guard<std::mutex> lock(s.mu);
+  return g_shortage;
+}
+bool shortage_over(const Shortage& was, uint64_t* room) {
+  constexpr uint64_t kAny = std::numeric_limits<uint64_t>::max();
+  State& s = state();
+  std::lock_guard<std::mutex> lock(s.mu);
+  configure_from_env(s);
+  look_at_host(s);
+  const Config& c = s.config;
+  uint64_t r = !c.host_guard || !(s.last.have_available || s.last.have_cgroup) ? kAny : s.last.headroom > s.last.reserve ? s.last.headroom - s.last.reserve : 0;
+  if (was.limited) r = std::min(r, c.ram_limit_bytes);
+  struct statvfs fs;
+  if (!c.spill_dir.empty() && ::statvfs(c.spill_dir.c_str(), &fs) == 0 && r != kAny) r += static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize;
+  if (room) *room = r;
+  return settings_id(c) != was.settings || (r > was.got && r - was.got > std::max<uint64_t>(was.got / 10, 256ull << 20));
+}
+
 uint8_t* acquire() {
   State& s = state();
   std::unique_lock<std::mutex> lock(s.mu);
@@ -509,8 +556,14 @@ void give_back(State& s, uint8_t* chunk) {
 #endif
 }
 
+namespace {
+std::atomic<void (*)(uint8_t*)> g_release_hook{nullptr};   // (patch 0072)
+}
+void set_release_hook(void (*hook)(uint8_t* chunk)) { g_release_hook.store(hook, std::memory_order_release); }
+
 void release(uint8_t* chunk, uint64_t dirty_bytes) {
   if (!chunk) return;
+  if (const auto hook = g_release_hook.load(std::memory_order_acquire)) hook(chunk);
   State& s = state();
   bool keep = false;
   {

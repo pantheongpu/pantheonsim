@@ -23,6 +23,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include "jit_exit.hpp"   // (patch 0169)
 
 namespace vgpu::sass::tier {
 struct Program;
@@ -235,6 +236,7 @@ struct Config {
   unsigned mem_mb = 4096;           // RLIMIT_AS of the compiler
   uint64_t max_bytes = uint64_t{256} << 20;   // the cache's size cap over its directories (Engine::trim; from_env: VGPU_JIT_CACHE_MAX_MB, 0: none)
   unsigned stale_days = 14;         // another build's directory none of whose files changed for this long is removed (0: never)
+  r36je::Cfg exit;                  // (patch 0169) what becomes of a compile the process does not outlive (from_env: VGPU_TURBO_JITEXIT; off)
   bool trim_siblings = false;       // (tests) trim the cache directory's siblings as with the default directory
   // For tests: replaces dlopen (returns null and fills the error on a failure), and the ISA level the key and flags use.
   std::function<void*(const char* path, std::string* err)> dlopen_fn;
@@ -269,6 +271,10 @@ struct Result {
   bool replaced_corrupt = false;    // a file of the key was damaged and has been removed
   bool pending = false;             // lookup_selected(): a miss of a section that has a selection on record (a compile of an earlier run that did not finish)
   bool cancelled = false;           // obtain(): the compile was cancelled (the process is ending)
+  bool detached = false;            // (patch 0169) obtain(): the process is ending and the compile goes on without it
+  bool too_long = false;            // (patch 0212) obtain(): not started, for the process is ending and it would not be done within the cap
+  uint64_t need_ms = 0;             // (patch 0212) obtain(), with `cap`: the predicted time of the whole compile
+  r36je::Note note;                 // (patch 0169) lookup_selected(): the attempts that did not finish
   double compile_ms = 0, lookup_ms = 0;
   uint64_t source_bytes = 0;        // obtain(): the size of the generated source it compiled (the compile log of VGPU_JIT_STATS, round sp64)
   bool pch = false;                 // obtain(): the compile read the precompiled runtime header (round sp64)
@@ -304,6 +310,9 @@ class Engine {
   std::string section_key(const UnitSpec& full, std::string* why = nullptr);
   uint64_t compiles() const { return compiles_.load(); }
   void cancel();                                   // kills a compile in progress (process exit)
+  void let_go();                                   // (patch 0169) lets a compile in progress, and any started after it, go on without this process
+  void note_unfinished(const UnitSpec& full, uint64_t ms, uint64_t need = 0);   // (patch 0169) an attempt at the section's compile was cut off `ms` after it was asked for (need: Result::need_ms)
+  void record_selected(const UnitSpec& full, const std::vector<uint32_t>& sel);   // names the selection of a section (what obtain_selected does first)
   const Config& config() const { return cfg_; }
   std::string cache_path() const;                  // the directory in use (created on demand)
   std::string object_path(const std::string& key) const;
@@ -319,6 +328,7 @@ class Engine {
   std::unique_ptr<Impl> p_;
   std::atomic<uint64_t> compiles_{0};
   Result load_(const UnitSpec& spec, const std::string& key, bool fresh);
+  void adopt_(const std::string& key, bool locked = false);             // (patch 0169) installs the object a compile that outlived its process left
 };
 
 // ---- the executor's side ---------------------------------------------------------------------------------------------
@@ -386,6 +396,12 @@ struct Unit : std::enable_shared_from_this<Unit> {
   std::atomic<uint64_t> wait_for{0};   // ... and how many of them end the wait
   std::atomic<uint64_t> wait_batch{1}; // ... and how many a thread adds up before it brings them to `waited` (set with wait_for)
   std::atomic<uint64_t> credit{0};     // what the waits count for towards the lookup and the threshold once over (their wait_for; Unit::note adds it to the regions' counts)
+  // (patch 0169) With `late` a program is given a stub: a unit that only waits. The regions are looked for when the wait is over (wait_over), so a section that never runs that
+  // long does not pay for that either. Until then nothing but the wait is read (hook() is false).
+  std::atomic<bool> stub{false};
+  const tier::Program* late_prog = nullptr;   // the program that owns this unit
+  int late_sm = 0;
+  bool thin_wait = false;              // (patch 0169) step_warp brings one warp in eight to wait_note, for eight (set by make_unit)
   std::atomic<int> wait_then{static_cast<int>(State::Counting)};   // the state a wait ends in: Counting (after a miss of the lookup), Idle (a wait before the lookup)
   // Merging (linking): `regions` has one more element than spec.regions, a placeholder until a merged selection is published; then it is the merged region
   // (its spec is `merged`), the only one with entries in active_at and a function.
@@ -398,7 +414,7 @@ struct Unit : std::enable_shared_from_this<Unit> {
   // and not while its compile runs (round sp64: Queued counts nothing, and its regions have no functions yet; the hook loop cost the section 3 to 8 % for
   // as long as the compile took, a whole run when the compile started at the lookup and did not finish before the end).
   bool hook() const {
-    const int s = state.load(std::memory_order_relaxed);
+    const int s = state.load(std::memory_order_acquire);   // (patch 0169: what a stub was filled with is read after this)
     return s <= static_cast<int>(State::Counting) || s == static_cast<int>(State::Ready);
   }
   // Waiting: the plain loop is used, and step_warp tells wait_note what each call of it ran.
@@ -449,6 +465,7 @@ struct Stats {
   std::atomic<uint64_t> history{0};                 // lookups that found a selection without its object and compiled it at once (round sp63)
   std::atomic<uint64_t> evicted{0};                 // objects and directories the cache's size cap and age rule removed (Engine::trim)
   std::atomic<uint64_t> pch_used{0}, pch_built{0};  // compiles that read the precompiled runtime header, and headers made (round sp64)
+  std::atomic<uint64_t> put_off{0}, detached{0}, adopted{0};   // (patch 0169) compiles that waited, that were left to finish after the process, objects of such compiles installed
   std::atomic<uint64_t> continued{0};   // branches and register-only ops the generated code went on past (the loop's chain steps it took over)
   // Why generated code was left (round sp52), per reason (ExitWhy): [0] the group was every runnable lane of the warp, [1] other runnable lanes stood elsewhere
   // (a diverged warp: the loop's chain conditions do not hold), [2] the calls of these that left at their entry with nothing run.

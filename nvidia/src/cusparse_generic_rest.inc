@@ -129,7 +129,12 @@ int64_t count_products(const SpMat& A, const SpMat& B) {
 
 VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_getNumProducts(cusparseSpGEMMDescr_t d, int64_t* num) {
   if (!known(d) || !num) return CUSPARSE_STATUS_INVALID_VALUE;
-  *num = reinterpret_cast<const SpGEMMDescr*>(d)->products;
+  auto& g = *reinterpret_cast<SpGEMMDescr*>(d);
+  if (g.uncounted) {   // (round 36 part W7, patch 0186): counted when asked for
+    g.products = count_products(g.uncounted->first, g.uncounted->second);
+    g.uncounted.reset();
+  }
+  *num = g.products;
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpGEMM_estimateMemory(cusparseHandle_t h, cusparseOperation_t unused1,
@@ -238,7 +243,7 @@ VGPU_EXPORT cusparseStatus_t cusparseSpGEMMreuse_workEstimation(cusparseHandle_t
   (void)g;
   if (!bytes1) return CUSPARSE_STATUS_INVALID_VALUE;
   if (!buffer1) *bytes1 = 16;
-  else g.products = count_products(A, B);
+  else g.uncounted.reset(), g.products = count_products(A, B);
   return CUSPARSE_STATUS_SUCCESS;
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpGEMMreuse_nnz(cusparseHandle_t h, cusparseOperation_t opA,
@@ -332,7 +337,7 @@ VGPU_EXPORT cusparseStatus_t cusparseSpMMOp_destroyPlan(cusparseSpMMOpPlan_t pla
 /* ---- SpSV and SpSM: replacing the analysed matrix's values ---- */
 
 namespace {
-cusparseStatus_t update_matrix(cusparseHandle_t h, void* d_p, void* values, int part) {
+cusparseStatus_t update_matrix(cusparseHandle_t h, void* d_p, void* values, int part, bool mm) {
   if (!known(h)) return CUSPARSE_STATUS_NOT_INITIALIZED;
   if (!known(d_p) || !values || (part != 0 && part != 1)) return CUSPARSE_STATUS_INVALID_VALUE;
   auto* d = static_cast<TriDescr*>(d_p);
@@ -347,6 +352,7 @@ cusparseStatus_t update_matrix(cusparseHandle_t h, void* d_p, void* values, int 
   if (!slot && bytes && cudaMalloc(&slot, bytes) != cudaSuccess) return CUSPARSE_STATUS_ALLOC_FAILED;
   if (bytes && cudaMemcpy(slot, values, bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
     return CUSPARSE_STATUS_EXECUTION_FAILED;
+  r36sk_tri_update(h, mm, A, values, part, &d->card);   // (round 36 part W7, patch 0186)
   return CUSPARSE_STATUS_SUCCESS;
 }
 }  // namespace
@@ -362,12 +368,12 @@ using vgpu_spsm_update_t = int;
 VGPU_EXPORT cusparseStatus_t cusparseSpSV_updateMatrix(cusparseHandle_t h, cusparseSpSVDescr_t d, void* values,
                                                        vgpu_spsv_update_t part) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpSV_updateMatrix, h, d, values, part);
-  return update_matrix(h, d, values, (int)part);
+  return update_matrix(h, d, values, (int)part, false);
 }
 VGPU_EXPORT cusparseStatus_t cusparseSpSM_updateMatrix(cusparseHandle_t h, cusparseSpSMDescr_t d, void* values,
                                                        vgpu_spsm_update_t part) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusparseSpSM_updateMatrix, h, d, values, part);
-  return update_matrix(h, d, values, (int)part);
+  return update_matrix(h, d, values, (int)part, true);
 }
 
 /* ---- the CSC sort: row indices ascending within each column ---- */

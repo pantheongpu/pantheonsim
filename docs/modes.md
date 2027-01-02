@@ -10,6 +10,18 @@
 
 There is nothing to switch on for Simple mode: every command in these documents uses it.
 
+## Choosing a mode
+
+```
+vgpu run ./app                  # as always: Simple mode, nothing changed in the environment
+vgpu --mode simple run ./app    # Simple mode with the accelerators that keep every bit (result cache, SASS JIT)
+vgpu --mode turbo run ./app     # Turbo mode; says so on stderr unless VGPU_QUIET=1
+```
+
+`--mode` comes before the command (and before or after `--config`). A `--mode` after the command belongs to the command or to the
+program it runs. `--mode simple` also ignores the switches of the environment that change a result (`VGPU_TC_EXACT`,
+`VGPU_MUFU_EXACT`, `VGPU_PTX_CONTRACT`, `VGPU_HOST_GPU`) and says which it ignored.
+
 ## Where the code is
 
 Both modes share one simulator, so the simulator is not split in two:

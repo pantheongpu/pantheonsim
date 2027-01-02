@@ -38,6 +38,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
 
 #include "capture_defer.hpp"
 #include "complex_linalg.hpp"
@@ -321,8 +322,16 @@ VGPU_EXPORT cusolverStatus_t cusolverGetVersion(int* v) {
   return CUSOLVER_STATUS_SUCCESS;
 }
 
+#include "cusolver_r36_flat.inc"   // (round 36 part J5, patch 0174)
+
 /* ---- Cholesky ---- */
 
+#include "vgpu/host_gpu_r37_fwspeed.hpp"   // (round 37 part G, patch 0201)
+namespace {
+bool r28_potrf(R28Try& t, cusolverDnHandle_t h, cudaDataType type, cublasFillMode_t uplo, int64_t n, void* A, int64_t lda, int* info);   // (cusolver_r28_libs2.inc, below)
+bool r28_syev(R28Try& t, cusolverDnHandle_t h, cudaDataType ta, cudaDataType tw, cusolverEigMode_t jobz, cublasFillMode_t uplo, int64_t n, void* A, int64_t lda, void* W, int* info,
+              int64_t batch);
+}
 #define VGPU_POTRF(P, T)                                                                       \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrf_bufferSize(                                \
       cusolverDnHandle_t h, cublasFillMode_t, int n, T*, int, int* lwork) {                    \
@@ -337,6 +346,8 @@ VGPU_EXPORT cusolverStatus_t cusolverGetVersion(int* v) {
     if (const cusolverStatus_t bad = refuse(info, {{!known_uplo(uplo), -1}, {n < 0, -2},       \
                                                    {lda < std::max(1, n), -4}}))               \
       return uplo == CUBLAS_FILL_MODE_FULL ? CUSOLVER_STATUS_EXECUTION_FAILED : bad;            \
+    R28Try r28; /* (round 37 part G, patch 0201: as cusolverDnXpotrf) */                        \
+    if (vgpu::hostgpu::r37fw::parts().solver && r28_potrf(r28, h, sizeof(T) == 8 ? CUDA_R_64F : CUDA_R_32F, uplo, n, A, lda, info)) return CUSOLVER_STATUS_SUCCESS; \
     Mat a;                                                                                     \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;        \
     const int rc = potrf_as_card(a, n, uplo == CUBLAS_FILL_MODE_LOWER);                        \
@@ -357,6 +368,8 @@ VGPU_EXPORT cusolverStatus_t cusolverGetVersion(int* v) {
       set_info(info, 0);                                                                       \
       return CUSOLVER_STATUS_SUCCESS;                                                          \
     }                                                                                          \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                            \
+    if (r36_potrs<T>(r28, h, uplo, n, nrhs, A, lda, B, ldb, info)) return CUSOLVER_STATUS_SUCCESS; \
     Mat a, b;                                                                                  \
     if (!load<T>(A, (size_t)lda * n, &a, lda) || !load<T>(B, (size_t)ldb * nrhs, &b, ldb))     \
       return CUSOLVER_STATUS_EXECUTION_FAILED;                                                 \
@@ -375,6 +388,8 @@ VGPU_POTRF(D, double)
 
 /* ---- LU ---- */
 
+#include "cusolver_r28_libs2.inc"   // (round 28 part Q, patch 0073: r28_getrf, r28_potrf, r28_syev, r28_gesvdj)
+
 #define VGPU_GETRF(P, T)                                                                        \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##getrf_bufferSize(cusolverDnHandle_t h, int m,     \
                                                                int n, T*, int, int* lwork) {    \
@@ -392,6 +407,8 @@ VGPU_POTRF(D, double)
       set_info(info, -4);                                                                       \
       return CUSOLVER_STATUS_SUCCESS;                                                           \
     }                                                                                           \
+    R28Try r28; /* (round 28 part Q, patch 0073) */                                             \
+    if (r28_getrf(r28, h, sizeof(T) == 8 ? 1 : 0, m, n, A, lda, devIpiv, info)) return CUSOLVER_STATUS_SUCCESS; \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<int> ipiv;                                                                      \
@@ -413,6 +430,8 @@ VGPU_POTRF(D, double)
         nrhs < 0 || lda < std::max(1, n) || ldb < std::max(1, n))                               \
       return CUSOLVER_STATUS_INVALID_VALUE;                                                     \
     if (n == 0 || nrhs == 0) return CUSOLVER_STATUS_SUCCESS;                                    \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_getrs<T>(r28, h, trans, n, nrhs, A, lda, devIpiv, B, ldb, info)) return CUSOLVER_STATUS_SUCCESS; \
     Mat a, b;                                                                                   \
     if (!load<T>(A, (size_t)lda * n, &a, lda) || !load<T>(B, (size_t)ldb * nrhs, &b, ldb))      \
       return CUSOLVER_STATUS_EXECUTION_FAILED;                                                  \
@@ -452,6 +471,8 @@ VGPU_GETRF(D, double)
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##geqrf, h, m, n, A, lda, tau, unused6, unused7, info);      \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;           \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_geqrf<T>(r28, h, m, n, A, lda, tau, info)) return CUSOLVER_STATUS_SUCCESS;           \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<double> t;                                                                      \
@@ -471,6 +492,8 @@ VGPU_GETRF(D, double)
                                                     int* info) { \
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##orgqr, h, m, n, k, A, lda, tau, unused7, unused8, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_orgqr<T>(r28, h, m, n, k, A, lda, tau, info)) return CUSOLVER_STATUS_SUCCESS;        \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     Mat t;                                                                                      \
@@ -491,6 +514,8 @@ VGPU_GETRF(D, double)
       const T* A, int lda, const T* tau, T* C, int ldc, T* unused11, int unused12, int* info) { \
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##ormqr, h, side, trans, m, n, k, A, lda, tau, C, ldc, unused11, unused12, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                      \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_ormqr<T>(r28, h, side, trans, m, n, k, A, lda, tau, C, ldc, info)) return CUSOLVER_STATUS_SUCCESS; \
     const int arows = side == CUBLAS_SIDE_LEFT ? m : n;                                         \
     Mat a, c, t;                                                                                \
     if (!load<T>(A, (size_t)lda * k, &a, lda) || !load<T>(C, (size_t)ldc * n, &c, ldc) ||       \
@@ -524,6 +549,8 @@ VGPU_GEQRF(D, double)
                                                    {!known_uplo(uplo), -2}, {n < 0, -3},       \
                                                    {lda < std::max(1, n), -5}}))               \
       return bad;                                                                               \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_syevd<T>(r28, h, jobz, uplo, n, A, lda, W, info)) return CUSOLVER_STATUS_SUCCESS;    \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     /* Only one triangle is meaningful; mirror it so the solver sees a full     \
@@ -574,6 +601,8 @@ VGPU_SYEVD(D, double)
     }                                                                                           \
     if (const cusolverStatus_t bad = refuse(info, {{n < 0, -4}, {lda < std::max(1, m), -6}}))   \
       return bad;                                                                               \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                             \
+    if (r36_gesvd<T>(r28, h, jobu, jobvt, m, n, A, lda, S, U, ldu, VT, ldvt, info)) return CUSOLVER_STATUS_SUCCESS; \
     Mat a;                                                                                      \
     if (!load<T>(A, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<double> packed((size_t)m * n);                                                  \
@@ -836,6 +865,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXpotrf(cusolverDnHandle_t h, cusolverDnPa
     return by_ctype(type, [&](auto t) {
       return c_potrf<decltype(t)>(A, (int)n, (int)lda, uplo == CUBLAS_FILL_MODE_LOWER, info);
     });
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_potrf(r28, h, type, uplo, n, A, lda, info)) return CUSOLVER_STATUS_SUCCESS;
   return by_type(type, [&](auto t) {
     using T = decltype(t);
     Mat a;
@@ -852,6 +883,10 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXpotrs(cusolverDnHandle_t h, cusolverDnPa
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDnXpotrs, h, unused1, uplo, n, nrhs, ta, A, lda, tb, B, ldb, info);
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (ta != tb) return CUSOLVER_STATUS_NOT_SUPPORTED;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (ta == CUDA_R_32F ? r36_xpotrs<float>(r28, h, uplo, n, nrhs, ta, A, lda, B, ldb, info) : ta == CUDA_R_64F ? r36_xpotrs<double>(r28, h, uplo, n, nrhs, ta, A, lda, B, ldb, info)
+      : ta == CUDA_C_32F ? r36_xpotrs<cuComplex>(r28, h, uplo, n, nrhs, ta, A, lda, B, ldb, info) : ta == CUDA_C_64F && r36_xpotrs<cuDoubleComplex>(r28, h, uplo, n, nrhs, ta, A, lda, B, ldb, info))
+    return CUSOLVER_STATUS_SUCCESS;
   if (is_complex(ta))
     return by_ctype(ta, [&](auto t) {
       return c_potrs<decltype(t)>(A, (int)n, (int)lda, uplo == CUBLAS_FILL_MODE_LOWER, B, (int)nrhs, (int)ldb, info);
@@ -888,6 +923,10 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgeqrf(cusolverDnHandle_t h, cusolverDnPa
   if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;
   if (m < 0 || n < 0 || lda < std::max<int64_t>(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;
   if (ta != ttau) return CUSOLVER_STATUS_NOT_SUPPORTED;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (ta == CUDA_R_32F ? r36_xgeqrf<float>(r28, h, m, n, ta, A, lda, tau, info) : ta == CUDA_R_64F ? r36_xgeqrf<double>(r28, h, m, n, ta, A, lda, tau, info)
+      : ta == CUDA_C_32F ? r36_xgeqrf<cuComplex>(r28, h, m, n, ta, A, lda, tau, info) : ta == CUDA_C_64F && r36_xgeqrf<cuDoubleComplex>(r28, h, m, n, ta, A, lda, tau, info))
+    return CUSOLVER_STATUS_SUCCESS;
   if (is_complex(ta))
     return by_ctype(ta, [&](auto t) { return c_geqrf<decltype(t)>(A, (int)m, (int)n, (int)lda, tau, info); });
   return by_type(ta, [&](auto t) {
@@ -924,6 +963,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevd(cusolverDnHandle_t h, cusolverDnPa
     return by_ctype(ta, [&](auto t) { return c_heev<decltype(t)>(A, (int)n, (int)lda, W, jobz, uplo, info); });
   }
   if (ta != tw) return CUSOLVER_STATUS_NOT_SUPPORTED;
+  R28Try r28;   // (patch 0201: on the card, as cusolverDnXsyevBatched is)
+  if (vgpu::hostgpu::r37fw::parts().solver && r28_syev(r28, h, ta, tw, jobz, uplo, n, A, lda, W, info, 1)) return CUSOLVER_STATUS_SUCCESS;
   return by_type(ta, [&](auto t) { return eig_into<decltype(t)>(A, n, lda, W, jobz, uplo, info); });
 }
 
@@ -970,6 +1011,12 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##gesvdj, h, jobz, econ, m, n, A, lda, S, U, ldu, V, ldv, unused12, unused13, info, jp); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                                \
+    R28Try r28; /* (round 28 part Q, patch 0073) */                                                                  \
+    if (known(jp) && r28_gesvdj(r28, h, sizeof(T) == 8 ? 1 : 0, jobz, econ, m, n, A, lda, S, U, ldu, V, ldv, info,   \
+                                reinterpret_cast<const JacobiInfo*>(jp)->sweeps, reinterpret_cast<const JacobiInfo*>(jp)->tol)) { \
+      jacobi_note(jp, false);                                                                                        \
+      return CUSOLVER_STATUS_SUCCESS;                                                                                \
+    }                                                                                                                \
     const cusolverStatus_t st = svd_into<T>(jobz, !econ, m, n, A, lda, S, U, ldu, V, ldv, info);                     \
     jacobi_note(jp, false);                                                                                          \
     return st;                                                                                                       \
@@ -989,6 +1036,9 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < 0 || n < 0 || batch < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                   \
     jacobi_note(jp, true);                                                                                           \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                                                             \
+    if (known(jp) && r36_gesvdj_batched<T>(r28, h, jobz, m, n, A, lda, S, U, ldu, V, ldv, info, reinterpret_cast<const JacobiInfo*>(jp)->tol,    \
+                                           reinterpret_cast<const JacobiInfo*>(jp)->sweeps, reinterpret_cast<const JacobiInfo*>(jp)->sort, batch)) return CUSOLVER_STATUS_SUCCESS; \
     const int k = std::min(m, n);                                                                                    \
     for (int b = 0; b < batch; ++b) {                                                                                \
       const cusolverStatus_t st = svd_into<T>(jobz, true, m, n, A + (size_t)b * lda * n, lda, S + (size_t)b * k,     \
@@ -1014,6 +1064,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##gesvdaStridedBatched, h, jobz, rank, m, n, A, lda, sA, S, sS, U, ldu, sU, V, ldv, sV, unused16, unused17, info, nrm, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (m < n || rank < 1 || rank > n) return CUSOLVER_STATUS_INVALID_VALUE;                                         \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                                 \
+    if (r36_gesvda<T>(r28, h, jobz, rank, m, n, A, lda, sA, S, sS, U, ldu, sU, V, ldv, sV, info, nrm, batch)) return CUSOLVER_STATUS_SUCCESS; \
     for (int b = 0; b < batch; ++b) {                                                                                \
       Mat a;                                                                                                         \
       if (!load<T>(A + b * sA, (size_t)lda * n, &a, lda)) return CUSOLVER_STATUS_EXECUTION_FAILED;                   \
@@ -1074,6 +1126,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXgesvdjSetSortEig(gesvdjInfo_t info, int 
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrfBatched, h, uplo, n, Aarray, lda, infos, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                           \
     if (n < 0 || batch < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                            \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                                 \
+    if (r36_potrf_batched<T>(r28, h, uplo, n, Aarray, lda, infos, batch)) return CUSOLVER_STATUS_SUCCESS;            \
     const auto ptrs = pointers<T>(Aarray, batch);                                                                    \
     for (int b = 0; b < batch; ++b) {                                                                                \
       Mat a;                                                                                                         \
@@ -1151,6 +1205,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched(cusolverDnHandle_t h, cusolv
     return by_ctype(ta, [&](auto t) {
       using T = decltype(t);
       using R = SolReal<T>;
+      R28Try r28;   // (round 36 part J5, patch 0174)
+      if (r36_xsyev_batched(r28, h, jobz, uplo, n, ta, static_cast<T*>(A), lda, tw, static_cast<R*>(W), info, batch)) return CUSOLVER_STATUS_SUCCESS;
       for (int64_t b = 0; b < batch; ++b) {
         const cusolverStatus_t st = c_heev<T>(static_cast<T*>(A) + (size_t)(b * lda * n), (int)n, (int)lda,
                                               static_cast<R*>(W) + (size_t)(b * n), jobz, uplo,
@@ -1161,6 +1217,8 @@ VGPU_EXPORT cusolverStatus_t cusolverDnXsyevBatched(cusolverDnHandle_t h, cusolv
     });
   }
   if (ta != tw) return CUSOLVER_STATUS_NOT_SUPPORTED;
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_syev(r28, h, ta, tw, jobz, uplo, n, A, lda, W, info, batch)) return CUSOLVER_STATUS_SUCCESS;
   return by_type(ta, [&](auto t) {
     using T = decltype(t);
     for (int64_t b = 0; b < batch; ++b) {

@@ -17,6 +17,9 @@ namespace {
 
 constexpr uint32_t kWrapperMagic = 0x466243B1;
 constexpr uint32_t kFatbinMagic = 0xBA55ED50;
+// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): set by extract_elf_best_for while it walks, so that extract_images's cubin filter
+// keeps the one architecture it names (elf_for_cc) instead of every one of the same major no newer than it.
+thread_local bool r29_elf_exact = false;
 constexpr uint64_t kFlagLz4 = 0x2000;
 constexpr uint64_t kFlagZstd = 0x8000;
 
@@ -51,6 +54,10 @@ struct Zstd {
   size_t (*decompress)(void*, size_t, const void*, size_t) = nullptr;
   unsigned long long (*content_size)(const void*, size_t) = nullptr;
   unsigned (*is_error)(size_t) = nullptr;
+  // (round 33 part B, patch 0122: the streaming API, for the first bytes of a frame; optional)
+  void* (*create_dctx)() = nullptr;
+  size_t (*free_dctx)(void*) = nullptr;
+  size_t (*decompress_stream)(void*, void*, void*) = nullptr;   // (ZSTD_DStream*, ZSTD_outBuffer*, ZSTD_inBuffer*)
 };
 
 const Zstd* zstd() {
@@ -67,6 +74,9 @@ const Zstd* zstd() {
       z.content_size = reinterpret_cast<unsigned long long (*)(const void*, size_t)>(
           dlsym(h, "ZSTD_getFrameContentSize"));
       z.is_error = reinterpret_cast<unsigned (*)(size_t)>(dlsym(h, "ZSTD_isError"));
+      z.create_dctx = reinterpret_cast<void* (*)()>(dlsym(h, "ZSTD_createDCtx"));
+      z.free_dctx = reinterpret_cast<size_t (*)(void*)>(dlsym(h, "ZSTD_freeDCtx"));
+      z.decompress_stream = reinterpret_cast<size_t (*)(void*, void*, void*)>(dlsym(h, "ZSTD_decompressStream"));
     }
   });
   return (z.decompress && z.content_size && z.is_error) ? &z : nullptr;
@@ -254,6 +264,108 @@ std::vector<FatbinPtx> extract_ptx(const void* data) {
   return extract_ptx(data, std::numeric_limits<size_t>::max());
 }
 
+// ---- round 33 part B (patch 0122, VGPU_HOST_GPU_PARSEAHEAD): the PTX image pick_ptx picks, decompressing only it ------------------------------
+namespace {
+// The first `want` bytes of a zstd frame (all of it when shorter). False: no streaming API in this libzstd, or the frame does not decode.
+bool zstd_prefix(const uint8_t* src, size_t n, size_t want, std::string* out) {
+  const Zstd* z = zstd();
+  if (!z || !z->create_dctx || !z->free_dctx || !z->decompress_stream) return false;
+  void* dctx = z->create_dctx();
+  if (!dctx) return false;
+  struct In { const void* src; size_t size, pos; } in{src, n, 0};
+  out->assign(want, '\0');
+  struct Out { void* dst; size_t size, pos; } o{out->data(), want, 0};
+  bool ok = true;
+  for (int guard = 0; o.pos < o.size; ++guard) {
+    const size_t r = z->decompress_stream(dctx, &o, &in);
+    if (z->is_error(r)) { ok = false; break; }
+    if (r == 0) break;                                       // the frame ended
+    if (in.pos >= in.size && o.pos < o.size) { ok = false; break; }   // (truncated: more input wanted)
+    if (guard > (1 << 20)) { ok = false; break; }
+  }
+  z->free_dctx(dctx);
+  out->resize(o.pos);
+  return ok;
+}
+}  // namespace
+
+bool extract_ptx_picked(const void* data, uint32_t cc, FatbinPtx* out) {
+  long index = -1;
+  return extract_ptx_picked_by(data, [cc](const std::vector<FatbinPtx>& heads) { return static_cast<long>(pick_ptx(heads, cc)); }, out, &index) &&
+         index >= 0;
+}
+
+// (round 34, patch 0144: extract_ptx_picked's walk with the choice given; extract_ptx_picked is pick_ptx's)
+bool extract_ptx_picked_by(const void* data, const std::function<long(const std::vector<FatbinPtx>& heads)>& pick, FatbinPtx* out, long* index) {
+  constexpr size_t kPrefix = 16 << 10;   // (a PTX image's .target line is in its first lines)
+  if (!data) return false;
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  uint32_t magic = 0;
+  std::memcpy(&magic, p, 4);
+  if (magic == kWrapperMagic) {
+    const uint8_t* inner = nullptr;
+    std::memcpy(&inner, p + 8, 8);
+    if (!inner) return false;
+    p = inner;
+    std::memcpy(&magic, p, 4);
+  }
+  if (magic != kFatbinMagic) return false;
+  ContainerHeader ch{};
+  std::memcpy(&ch, p, sizeof ch);
+  if (ch.header_size < sizeof(ContainerHeader) || ch.size > kMaxFatbinBytes) return false;
+  const uint8_t* e = p + ch.header_size;
+  const uint8_t* const end = e + ch.size;
+  struct Img { const uint8_t* payload; uint64_t size, flags; };
+  std::vector<Img> imgs;
+  std::vector<FatbinPtx> heads;   // (arch from the header, text: the image's first bytes, enough for pick_ptx's .target reading)
+  while (e < end) {
+    if (static_cast<uint64_t>(end - e) < sizeof(EntryHeader)) break;
+    EntryHeader eh{};
+    std::memcpy(&eh, e, sizeof eh);
+    if (eh.header_size < sizeof(EntryHeader) || static_cast<uint64_t>(end - e) < eh.header_size) return false;
+    const uint8_t* payload = e + eh.header_size;
+    if (eh.padded_payload_size > static_cast<uint64_t>(end - payload)) return false;
+    const uint8_t* next = payload + eh.padded_payload_size;
+    if (next <= e) return false;
+    if (is_ptx_kind(eh.kind)) {
+      const uint64_t size = eh.payload_size ? eh.payload_size : eh.padded_payload_size;
+      if (size > eh.padded_payload_size) return false;
+      if (eh.flags & kFlagLz4) return false;   // (extract_ptx's way)
+      FatbinPtx h;
+      h.arch = eh.arch;
+      if (eh.flags & kFlagZstd) {
+        if (!zstd_prefix(payload, static_cast<size_t>(size), kPrefix, &h.text)) return false;
+      } else {
+        h.text.assign(reinterpret_cast<const char*>(payload), static_cast<size_t>(std::min<uint64_t>(size, kPrefix)));
+      }
+      // pick_ptx reads the first ".target" and its line: both must be in the prefix (or the prefix is the whole image).
+      const bool whole = (eh.flags & kFlagZstd) ? h.text.size() < kPrefix : size <= kPrefix;
+      if (!whole) {
+        const size_t at = h.text.find(".target");
+        if (at == std::string::npos || h.text.find('\n', at) == std::string::npos) return false;
+      }
+      while (whole && !h.text.empty() && h.text.back() == '\0') h.text.pop_back();
+      heads.push_back(std::move(h));
+      imgs.push_back({payload, size, eh.flags});
+    }
+    e = next;
+  }
+  if (heads.empty()) return false;
+  const long chosen = pick(heads);
+  *index = chosen;
+  if (chosen < 0) return true;
+  if (static_cast<size_t>(chosen) >= heads.size()) return false;
+  const size_t i = static_cast<size_t>(chosen);
+  const Img& im = imgs[i];
+  FatbinPtx px;
+  px.arch = heads[i].arch;
+  if (im.flags & kFlagZstd) px.text = decompress_zstd(im.payload, static_cast<size_t>(im.size));
+  else px.text.assign(reinterpret_cast<const char*>(im.payload), static_cast<size_t>(im.size));
+  while (!px.text.empty() && px.text.back() == '\0') px.text.pop_back();
+  *out = std::move(px);
+  return true;
+}
+
 std::vector<FatbinPtx> extract_ptx(const void* data, size_t bytes) {
   std::vector<FatbinPtx> out;
   for (FatbinImage& im : extract_images(data, bytes, nullptr, kFatbinPtx | kFatbinRelocPtx)) {
@@ -361,7 +473,9 @@ std::vector<FatbinImage> extract_images(const void* data, size_t bytes, size_t* 
     }
     // With elf_for_cc set, a cubin the device of that capability cannot run is skipped the same way (a
     // cubin that did not decompress was dropped by the caller anyway, so no result changes).
-    if (elf_for_cc && eh.kind == kFatbinElf && !(eh.arch / 10 == elf_for_cc / 10 && eh.arch <= elf_for_cc)) {
+    // (round 29 part E, patch 0095: extract_elf_best_for asks for one architecture exactly, r29_elf_exact)
+    if (elf_for_cc && eh.kind == kFatbinElf &&
+        !(r29_elf_exact ? eh.arch == elf_for_cc : (eh.arch / 10 == elf_for_cc / 10 && eh.arch <= elf_for_cc))) {
       e = next;
       continue;
     }
@@ -431,6 +545,54 @@ std::vector<FatbinImage> extract_images(const void* data, size_t bytes, size_t* 
 std::vector<FatbinPtx> extract_elf(const void* data, size_t bytes) {
   std::vector<FatbinPtx> out;
   for (FatbinImage& im : extract_images(data, bytes, nullptr, kFatbinElf))
+    if (!im.stored) out.push_back({im.arch, std::move(im.data)});
+  return out;
+}
+
+// Round 29 part E (patch 0095, VGPU_HOST_GPU_START): the newest cubin architecture of the fatbin a device of capability `cc` could run (the same
+// major, no newer than cc), read from the entry headers alone (nothing is decompressed); 0 when there is none or the walk finds anything
+// odd (the caller then takes extract_elf_for's way). The checks are extract_images's, without its messages.
+uint32_t best_elf_arch(const void* data, uint32_t cc) {
+  if (!data || !cc) return 0;
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  uint32_t magic = 0;
+  std::memcpy(&magic, p, 4);
+  if (magic == kWrapperMagic) {
+    const uint8_t* inner = nullptr;
+    std::memcpy(&inner, p + 8, 8);
+    if (!inner) return 0;
+    p = inner;
+    std::memcpy(&magic, p, 4);
+  }
+  if (magic != kFatbinMagic) return 0;
+  ContainerHeader ch{};
+  std::memcpy(&ch, p, sizeof ch);
+  if (ch.header_size < sizeof(ContainerHeader) || ch.size > kMaxFatbinBytes) return 0;
+  const uint8_t* e = p + ch.header_size;
+  const uint8_t* const end = e + ch.size;
+  uint32_t best = 0;
+  while (e < end) {
+    if (static_cast<uint64_t>(end - e) < sizeof(EntryHeader)) break;
+    EntryHeader eh{};
+    std::memcpy(&eh, e, sizeof eh);
+    if (eh.header_size < sizeof(EntryHeader) || static_cast<uint64_t>(end - e) < eh.header_size) return 0;
+    const uint8_t* payload = e + eh.header_size;
+    if (eh.padded_payload_size > static_cast<uint64_t>(end - payload)) return 0;
+    const uint8_t* next = payload + eh.padded_payload_size;
+    if (next <= e) return 0;
+    if (eh.kind == kFatbinElf && eh.arch / 10 == cc / 10 && eh.arch <= cc && eh.arch > best) best = eh.arch;
+    e = next;
+  }
+  return best;
+}
+
+std::vector<FatbinPtx> extract_elf_best_for(const void* data, uint32_t arch) {
+  std::vector<FatbinPtx> out;
+  struct Exact {
+    Exact() { r29_elf_exact = true; }
+    ~Exact() { r29_elf_exact = false; }
+  } exact;
+  for (FatbinImage& im : extract_images(data, std::numeric_limits<size_t>::max(), nullptr, kFatbinElf, arch))
     if (!im.stored) out.push_back({im.arch, std::move(im.data)});
   return out;
 }

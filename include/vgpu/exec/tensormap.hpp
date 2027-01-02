@@ -14,6 +14,8 @@
 #include <cstring>
 #include <string>
 
+#include "vgpu/host_gpu_r39_tmap.hpp"   // (round 39, patch 0246: the card's form)
+
 namespace vgpu::exec {
 
 // The encodings of CUtensorMapDataType, CUtensorMapInterleave,
@@ -49,6 +51,9 @@ struct TensorMap {
   std::array<int32_t, 3> lower{}, upper{};
   uint32_t channels = 0;                    // 1..256
   uint32_t pixels = 0;                      // 1..1024
+  // (patch 0246) The bytes are the card's form (vgpu/host_gpu_r39_tmap.hpp), with what only the card reads: the L2 promotion and dimension 0's element stride.
+  bool card = false;
+  uint8_t l2 = 0, es0 = 1;
 
   // Bits per bounding-box corner value, which is what the hardware keeps
   // (cuTensorMapEncodeIm2col): 16 for a 3D tensor, 8 for 4D, 5 for 5D.
@@ -144,7 +149,23 @@ struct TensorMap {
       }
       put64(0x70, q);
     }
-    put64(0x78, kMagic);
+    put64(0x78, card ? 0 : kMagic);
+    if (card) {   // (patch 0246)
+      uint32_t w8;
+      std::memcpy(&w8, b + 0x08, 4);
+      put32(0x08, w8 | (uint32_t{l2} & 3) << 17);
+      uint64_t bytes = type_bytes(type);   // (0 for a packed type, as the driver has it)
+      w34 = (less_one(box[0]) & 0xFF) << 24;
+      for (uint32_t i = 0; i < 5; ++i) {
+        const uint32_t es = i == 0 ? es0 : elem_stride[i] ? elem_stride[i] : 1;
+        w34 |= ((es - 1) & 7) << (3 * i);
+        if (i < rank) bytes *= box[i] / es;
+      }
+      put32(0x34, w34);
+      put32(0x40, static_cast<uint32_t>(bytes));
+      const uint32_t span = swizzle_bytes(swizzle);
+      put32(0x48, span ? 8 * span : 16);
+    }
     std::memcpy(out, b, sizeof b);
   }
 
@@ -163,7 +184,8 @@ struct TensorMap {
       std::memcpy(&v, b + at, 8);
       return v;
     };
-    if (get64(0x78) != kMagic) return false;
+    card = get64(0x78) != kMagic;
+    if (card && !(hostgpu::r39tm::on() && hostgpu::r39tm::card_form(b))) return false;   // (patch 0246)
     address = get64(0x00);
     const uint32_t w8 = get32(0x08);
     rank = ((w8 >> 4) & 7) + 1;
@@ -188,6 +210,13 @@ struct TensorMap {
     for (int i = 0; i < 5; ++i) {
       elem_stride[i] = (w34 >> (3 * i)) & 7;
       if (!elem_stride[i]) elem_stride[i] = 8;
+    }
+    l2 = 0, es0 = 1;
+    if (card) {   // (patch 0246: less one; a copy has no stride along dimension 0)
+      l2 = (w8 >> 17) & 3;
+      for (int i = 0; i < 5; ++i) elem_stride[i] = ((w34 >> (3 * i)) & 7) + 1;
+      es0 = static_cast<uint8_t>(elem_stride[0]);
+      elem_stride[0] = 1;
     }
     const uint64_t q = get64(0x70);
     im2col = q & 1;
@@ -265,7 +294,7 @@ enum class TmapResult { Ok, Invalid, Unsupported };
 inline TmapResult encode_tiled(void* tensorMap, unsigned dataType, unsigned rank, void* globalAddress,
                                const unsigned long long* globalDim, const unsigned long long* globalStrides,
                                const unsigned* boxDim, const unsigned* elementStrides, unsigned interleave,
-                               unsigned swizzle, unsigned l2Promotion, unsigned oobFill, std::string* why) {
+                               unsigned swizzle, unsigned l2Promotion, unsigned oobFill, std::string* why, bool card = false) {   // (card: patch 0246)
   auto bad = [&](std::string w) { *why = std::move(w); return TmapResult::Invalid; };
   auto unsupported = [&](std::string w) { *why = std::move(w) + " is not implemented"; return TmapResult::Unsupported; };
   if (!tensorMap || !globalDim || !boxDim || !elementStrides || (rank > 1 && !globalStrides))
@@ -344,6 +373,12 @@ inline TmapResult encode_tiled(void* tensorMap, unsigned dataType, unsigned rank
   if (swz && inner_shared > swz)
     return bad("the box's inner dimension (" + std::to_string(inner_shared) +
                " bytes) is wider than the " + std::to_string(swz) + "-byte swizzle");
+  if (card) {   // (patch 0246)
+    m.card = true;
+    m.l2 = static_cast<uint8_t>(l2Promotion);
+    m.es0 = static_cast<uint8_t>(elementStrides[0]);
+    m.alloc_large = hostgpu::r39tm::large_class(rank, m.dim.data(), m.stride.data());
+  }
   m.encode(tensorMap);
   return TmapResult::Ok;
 }

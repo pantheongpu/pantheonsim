@@ -43,6 +43,12 @@ namespace fs = std::filesystem;
 using namespace vgpu::sass;
 using tier::Form;
 
+// Nothing here is about how long a compile takes, and the compiler runs at a low priority: beside a test that keeps every core busy the larger units take
+// more than the engine's two minutes.
+struct TestConfig : jit::Config {
+  TestConfig() { timeout_s = 900; }
+};
+
 namespace {
 
 constexpr unsigned kRegs = 16;   // rows of the register file
@@ -436,7 +442,7 @@ VTEST(jit_residence_random_regions_equal_the_register_file_code) {
         }
         spec.regions.push_back(std::move(rs));
       }
-      jit::Config on, off;
+      TestConfig on, off;
       on.cache_dir = dir + "/on";
       off.cache_dir = dir + "/off";
       off.residence = false;
@@ -504,7 +510,7 @@ VTEST(jit_residence_random_regions_equal_the_register_file_code) {
 // must be identical. The test also holds the generator to making runs at all (a generator that never fuses would pass the comparison).
 VTEST(jit_fused_runs_equal_the_op_by_op_code) {
   if (VJ_SAN) return;
-  jit::Config on, off;
+  TestConfig on, off;
   on.residence = off.residence = false;
   on.specialize = off.specialize = false;
   on.fuse = true;
@@ -915,7 +921,7 @@ VTEST(jit_graph_regions_equal_the_model_of_the_run_loop) {
         const bool lng = r % 6 == 5;   // a long region with few branches: the 256-op bound comes into play
         spec.regions.push_back(graph_region(g, lng ? 150 + static_cast<unsigned>(g.u(70)) : 4 + static_cast<unsigned>(g.u(40)), false, lng ? 3 : 25));
       }
-      jit::Config cfg;
+      TestConfig cfg;
       cfg.cache_dir = dir + "/u" + std::to_string(unit);
       jit::Engine eng(cfg);
       const jit::Result res = eng.obtain(spec);
@@ -996,7 +1002,7 @@ VTEST(jit_graph_regions_with_residence_equal_the_register_file_code) {
         spec.regions.push_back(graph_region(g, 8 + static_cast<unsigned>(g.u(50)), true, 10));
         for (const auto& o : spec.regions.back().ops) gen_ops += o.form ? 1u : 0u;
       }
-      jit::Config on, off;
+      TestConfig on, off;
       on.cache_dir = dir + "/on" + std::to_string(unit);
       off.cache_dir = dir + "/off" + std::to_string(unit);
       off.residence = false;
@@ -1267,7 +1273,7 @@ VTEST(jit_linked_regions_equal_the_unlinked_code_and_the_run_loop_between_its_ca
       jit::UnitSpec spec;
       spec.sm = 80;
       regions(g, spec);
-      jit::Config on, off;
+      TestConfig on, off;
       on.cache_dir = dir + "/on" + std::to_string(unit);
       off.cache_dir = dir + "/off" + std::to_string(unit);
       on.link = true;
@@ -1455,7 +1461,7 @@ VTEST(jit_every_combination_of_linking_fusing_residence_and_specialisation_equal
       bool ok = true;
       for (unsigned link = 0; link < 2 && ok; ++link)
         for (unsigned f = 0; f < 8 && ok; ++f) {
-          jit::Config cfg;
+          TestConfig cfg;
           cfg.cache_dir = dir + "/u" + std::to_string(unit) + "l" + std::to_string(link) + "f" + std::to_string(f);
           cfg.link = link;
           cfg.residence = f & 1;
@@ -1653,7 +1659,7 @@ VTEST(jit_generated_code_copies_rows_with_vector_moves_not_string_instructions) 
   const std::string dir = tmp_dir("rows");
   unsigned total = 0, outlined = 0;
   for (const bool link : {true, false}) {
-    jit::Config cfg;
+    TestConfig cfg;
     cfg.cache_dir = dir + (link ? "/link" : "/plain");
     cfg.link = link;
     cfg.residence = false;

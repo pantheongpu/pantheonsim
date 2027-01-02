@@ -28,6 +28,7 @@ struct KernelArg {
   uint32_t size = 0;
   std::string kind;
   std::string address_space;   // "global", "generic", ... where the ABI gives one
+  std::string name;            // the metadata's .name, where it gives one (turbo patch 0133: the AMD card gate reads a GEMM's sizes by name)
   bool hidden() const { return kind.rfind("hidden_", 0) == 0; }
 };
 

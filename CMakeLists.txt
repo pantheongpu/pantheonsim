@@ -292,6 +292,7 @@ add_library(vgpu STATIC
   src/core/telemetry.cpp
   src/core/profiling.cpp
   src/core/faults.cpp
+  src/core/env_r37.cpp
   src/core/ras.cpp
   src/core/mig.cpp
   src/ptx/ast.cpp
@@ -314,6 +315,7 @@ add_library(vgpu STATIC
   src/runtime/memo.cpp
   src/runtime/host_stats.cpp
   src/runtime/leak_check.cpp
+  src/runtime/host_gpu.cpp
   src/runtime/shared_runtime.cpp
   src/runtime/visible_devices.cpp
   nvidia/src/device_attributes.cpp
@@ -338,7 +340,37 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   set_source_files_properties(amd/src/gcn_exec.cpp PROPERTIES COMPILE_OPTIONS "-fno-fp-int-builtin-inexact;-falign-loops=32")
 endif()
 target_include_directories(vgpu PUBLIC include nvidia/include amd/include "${_gen_dir}")
+# CPU turbo (turbo/, docs/turbo-cpu.md): every src/simd/lanes_turbo*.cpp is in the library, so a new file needs no edit here. lanes_turbo.cpp
+# defines a no-op for each of the four hooks that has no lanes_turbo_<name>.cpp yet (a weak default would keep the real one out of this archive).
+# The bf16 file is written under AVX512-BF16 target pragmas: a compiler that rejects them builds the library without it (the no-op hook, null
+# conversion entry points), and its test and error cases are left out.
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+#pragma GCC target(\"avx2,fma,f16c,avx512f,avx512bw,avx512vl,avx512bf16\")
+#include <immintrin.h>
+__m256bh f(__m512 x, __m512 y, __m512bh a, __m512bh b) { (void)y; (void)_mm512_dpbf16_ps(y, a, b); return _mm512_cvtneps_pbh(x); }
+int main() { return 0; }" VGPU_TURBO_CC_AVX512BF16)
+file(GLOB _turbo_cpu_srcs CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/simd/lanes_turbo*.cpp")
+if(NOT VGPU_TURBO_CC_AVX512BF16)
+  list(FILTER _turbo_cpu_srcs EXCLUDE REGEX "lanes_turbo_bf16\\.cpp$")
+endif()
+target_sources(vgpu PRIVATE ${_turbo_cpu_srcs})
+foreach(_hook tensor half bf16 sfu)
+  if("${_hook}" STREQUAL "bf16" AND NOT VGPU_TURBO_CC_AVX512BF16)
+    continue()
+  endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/simd/lanes_turbo_${_hook}.cpp")
+    string(TOUPPER ${_hook} _hook_u)
+    set_property(SOURCE src/simd/lanes_turbo.cpp APPEND PROPERTY COMPILE_DEFINITIONS VGPU_TURBO_HAVE_${_hook_u})
+  endif()
+endforeach()
 target_link_libraries(vgpu PUBLIC ${CMAKE_DL_LIBS})
+# Round 37 part M (patch 0207, docs/setenv-r37.md): every getenv of what links this library is vgpu/env_r37.hpp's, which a setenv on another of the program's threads cannot crash.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(vgpu INTERFACE "LINKER:--wrap=getenv")
+  # (Machine code, never LTO bytecode: link-time optimization sees no caller of __wrap_getenv, the linker makes them, and drops it.)
+  set_source_files_properties(src/core/env_r37.cpp PROPERTIES COMPILE_OPTIONS "-fno-lto")
+endif()
 
 # With LTO on, every executable that links this archive re-optimises all of it
 # at link time. The ~90 unit tests did that on CI: 11 of the 16 minutes of a
@@ -1392,10 +1424,22 @@ else()
   message(STATUS "CUDA ABI headers not found: skipping libvgpucudart (core unaffected)")
 endif()
 
+# Round 37 part M (patch 0207): the shim libraries that carry no simulator (not linked to `vgpu`) get the environment's reader on its own.
+# nvidia/tests/e2e/run_host_gpu_r37_setenv_stub.sh fails on a library in shim/ that still takes getenv from the C library.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  foreach(_t vgpucustatevec vgpucutensor vgpucutensornet vgpucupti vgpunvjitlink vgpunvfatbin vgpunvrtc vgpunvcomp vgpunvcomp_cpu vgpunvshmem vgpucudss vgpucudss1 vgpucufile vgpucusparselt vgpurocprof vgpuhiprtc)
+    if(TARGET ${_t})
+      target_sources(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core/env_r37.cpp)
+      target_include_directories(${_t} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_options(${_t} PRIVATE "LINKER:--wrap=getenv")
+    endif()
+  endforeach()
+endif()
+
 # CLI
 add_executable(vgpu_cli src/cli/main.cpp src/cli/demo.cpp src/cli/smi.cpp src/cli/serve.cpp src/cli/shell.cpp src/cli/shell_rootfs.cpp src/cli/run.cpp src/cli/debug.cpp src/cli/test.cpp src/cli/check.cpp src/cli/ncu.cpp
                src/cli/fault.cpp src/cli/amdsmi.cpp src/cli/regs.cpp src/cli/lspci.cpp
-               src/cli/config.cpp src/cli/config_cmd.cpp)
+               src/cli/config.cpp src/cli/config_cmd.cpp src/cli/mode.cpp)
 target_link_libraries(vgpu_cli PRIVATE vgpu)
 # The one place the version is written is project() above; `vgpu --version` and `rocm-smi --version` print it.
 target_compile_definitions(vgpu_cli PRIVATE VGPU_VERSION="${PROJECT_VERSION}")
@@ -1484,6 +1528,27 @@ endfunction()
 
 vgpu_unit_test(test_yamlish)
 vgpu_unit_test(test_check_compare)
+vgpu_unit_test(test_host_gpu_logic)
+# The turbo refusal census (tools/turbo-census, docs/perf-design/data/turbo-census/README.md): which image turbo gives the card and why a kernel stays in the simulator, over built
+# binaries, CPU only. The unit test holds its walk to turbo's own classifier on hand-made modules.
+vgpu_unit_test(test_turbo_census)
+target_include_directories(test_turbo_census PRIVATE tools/turbo-census)
+add_executable(turbo_census tools/turbo-census/turbo_census.cpp nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
+target_link_libraries(turbo_census PRIVATE vgpu ${CMAKE_DL_LIBS})
+target_include_directories(turbo_census PRIVATE tools/turbo-census nvidia/src)
+vgpu_unit_test(test_host_gpu_ref)
+# The square root idiom of host-GPU exact mode (include/vgpu/host_gpu_idiom.hpp), on real nvcc SASS (tests/unit/host_gpu_idiom_sass.inc): no card.
+vgpu_unit_test(test_host_gpu_idiom)
+# Turbo host-GPU mode's compare by tolerance (include/vgpu/host_gpu_tol.hpp): header-only, no card.
+vgpu_unit_test(test_host_gpu_tol)
+# PantheonSim Enterprise hook (enterprise turbo/): host-GPU offload only under `vgpu-enterprise --mode turbo`.
+vgpu_unit_test(test_enterprise_turbo_gate)
+# Turbo host-GPU mode on a machine with several cards (include/vgpu/host_gpu_cards.hpp): which card a simulated device uses, no card needed.
+vgpu_unit_test(test_host_gpu_cards)
+vgpu_unit_test(test_card_gate)
+vgpu_unit_test(test_host_gpu_track)
+# Turbo host-GPU mode's program history (include/vgpu/host_gpu_history.hpp): header-only, no card.
+vgpu_unit_test(test_host_gpu_history)
 target_include_directories(test_check_compare PRIVATE src/cli)
 vgpu_unit_test(test_profile)
 # What every shim call does around its body: ApiCall's reports, depth and argument hand-over, the inline flags.
@@ -1509,6 +1574,8 @@ vgpu_unit_test(test_ptx_forms)
 vgpu_unit_test(test_ptx_indirect_shared)
 # 16-bit signed integer forms on registers with zero upper bits (abs.s16 and its siblings).
 vgpu_unit_test(test_ptx_int16)
+# Mixed-precision add/sub/fma.f32.{f16,bf16} (PTX ISA 8.6, sm_100+; Triton's fma.rn.f32.bf16): every form against a correctly rounded reference.
+vgpu_unit_test(test_ptx_mixed_f32)
 # The approximate math instructions as ptxas expands them (sin/cos scaling, ex2 and lg2 without .ftz, the double-precision
 # rcp/rsqrt forms): a kernel's PTX gives the bits its SASS gives.
 vgpu_unit_test(test_ptx_approx_forms)
@@ -1585,6 +1652,9 @@ vgpu_unit_test(test_gather_sp10)
 vgpu_unit_test(test_load_batch16)
 # A warp's load of one address (load_broadcast) and store on a stride (store_strided) against load_scalar / store_scalar, over every kind of chunk, the edges of chunks and of the allocation, and every decline.
 vgpu_unit_test(test_warp_stride_access)
+# A warp's load on a stride (MemoryManager::load_strided) against load_scalar and load_batch, and a SASS and a PTX kernel that load on one against
+# the same kernels lane by lane (VGPU_FASTPATH=0): bytes, counters, and the error of a warp that runs off its allocation.
+vgpu_unit_test(test_warp_stride_load)
 # A device-to-device copy made chunk to chunk (MemoryManager::copy_to) against the read-into-a-buffer-then-write pair it replaces: bytes, chunk state, declines.
 vgpu_unit_test(test_memcopy_direct)
 # The warp's local memory, interleaved by words, against the per-lane layout it replaced.
@@ -1796,6 +1866,301 @@ endforeach()
 # An empty VGPU_SIMD is no setting at all: the default table.
 add_test(NAME test_simd_dispatch_simd_empty COMMAND test_simd_dispatch)
 set_tests_properties(test_simd_dispatch_simd_empty PROPERTIES ENVIRONMENT "VGPU_SIMD=")
+# CPU turbo (turbo/, docs/turbo-cpu.md): one executable per tests/unit/test_turbo_*.cpp (the census test above is not one of them), each building its own
+# make_turbo table, and tools/turbo-error, which runs every case of tools/turbo-error/cases_*.cpp at every level this CPU has.
+file(GLOB _turbo_cpu_tests CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_turbo_*.cpp")
+list(FILTER _turbo_cpu_tests EXCLUDE REGEX "test_turbo_census\\.cpp$")
+if(NOT VGPU_TURBO_CC_AVX512BF16)
+  list(FILTER _turbo_cpu_tests EXCLUDE REGEX "test_turbo_bf16\\.cpp$")
+endif()
+foreach(_f ${_turbo_cpu_tests})
+  get_filename_component(_n ${_f} NAME_WE)
+  vgpu_unit_test(${_n})
+  # These tests came from the pantheonsim-turbo repository, which did not build with VGPU_WERROR. Their warnings (most of them GCC's
+  # -O3 array-bounds and dangling-pointer reports inside the standard library) are still printed; they stop being errors here until each
+  # test is cleaned (issue 849). The simulator's own sources and every other test keep -Werror.
+  if(VGPU_WERROR)
+    target_compile_options(${_n} PRIVATE -Wno-error)
+  endif()
+endforeach()
+if(TARGET test_turbo_firstfwd_r30)   # patch 0107 (docs/firstfwd-r30.md): VGPU_HOST_GPU_FIRSTFWD unset (the glob's test; on by default from the round 30 fold), =1, and VGPU_HOST_GPU_DEFAULTS=0 (_off)
+  add_test(NAME test_turbo_firstfwd_r30_on COMMAND test_turbo_firstfwd_r30)
+  set_tests_properties(test_turbo_firstfwd_r30_on PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD=1")
+  add_test(NAME test_turbo_firstfwd_r30_off COMMAND test_turbo_firstfwd_r30)
+  set_tests_properties(test_turbo_firstfwd_r30_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_DEFAULTS=0")
+  add_test(NAME test_turbo_firstfwd_r30_merc COMMAND test_turbo_firstfwd_r30)   # patch 0163 (docs/cut120-r36.md): Mercury cubins cut too
+  set_tests_properties(test_turbo_firstfwd_r30_merc PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FIRSTFWD_MERC=1")
+endif()
+if(TARGET test_turbo_frameworks_r36)   # patch 0192 (docs/frameworks-r36.md)
+  add_test(NAME test_turbo_frameworks_r36_on COMMAND test_turbo_frameworks_r36)
+  set_tests_properties(test_turbo_frameworks_r36_on PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FRAMEWORKS=1")
+endif()
+if(TARGET test_turbo_cutver_r36)   # patch 0182 (docs/cutver-r36.md): what the loader and the router are told, by driver version (CUTVER_WANT: the answer for sm_120)
+  add_test(NAME test_turbo_cutver_r36_at COMMAND test_turbo_cutver_r36)
+  set_tests_properties(test_turbo_cutver_r36_at PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_CUTVER_DRIVER=620.85.02;CUTVER_WANT=1")
+  add_test(NAME test_turbo_cutver_r36_above COMMAND test_turbo_cutver_r36)
+  set_tests_properties(test_turbo_cutver_r36_above PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_CUTVER_DRIVER=620.85.03;CUTVER_WANT=0")
+  add_test(NAME test_turbo_cutver_r36_unknown COMMAND test_turbo_cutver_r36)
+  set_tests_properties(test_turbo_cutver_r36_unknown PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_CUTVER=1;VGPU_HOST_GPU_LIBCUDA=/nonexistent/libcuda.so.1;CUTVER_WANT=0" ENVIRONMENT_MODIFICATION "VGPU_HOST_GPU_CUTVER_DRIVER=unset:")
+  add_test(NAME test_turbo_cutver_r36_defaults0 COMMAND test_turbo_cutver_r36)
+  set_tests_properties(test_turbo_cutver_r36_defaults0 PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_DEFAULTS=0;VGPU_HOST_GPU_CUTVER_DRIVER=620.70.10;CUTVER_WANT=0" ENVIRONMENT_MODIFICATION "VGPU_HOST_GPU_CUTVER=unset:")
+endif()
+if(TARGET test_turbo_pick_r33)   # patch 0122 (docs/parseahead-r33.md): extract_ptx_picked against pick_ptx(extract_ptx); the fatbin walk is the shim's
+  target_include_directories(test_turbo_pick_r33 PRIVATE nvidia/src)
+  target_sources(test_turbo_pick_r33 PRIVATE nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
+  target_link_libraries(test_turbo_pick_r33 PRIVATE ${CMAKE_DL_LIBS})
+endif()
+if(TARGET test_turbo_start_r29)   # patch 0095 (docs/start-r29.md): VGPU_HOST_GPU_START unset (the glob's test; on by default from the round 29 fold) and =0; the fatbin walk and pick_cubin are the shim's
+  target_include_directories(test_turbo_start_r29 PRIVATE nvidia/src)
+  target_sources(test_turbo_start_r29 PRIVATE nvidia/src/fatbin.cpp nvidia/src/fatbin_sass.cpp)
+  target_link_libraries(test_turbo_start_r29 PRIVATE ${CMAKE_DL_LIBS})
+  add_test(NAME test_turbo_start_r29_off COMMAND test_turbo_start_r29)
+  set_tests_properties(test_turbo_start_r29_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_START=0")
+endif()
+if(TARGET test_turbo_fusion_r28)   # patch 0076 (docs/fusion-r28.md): the switch off (nothing copied), and a verify run's order (the copy before the card)
+  add_test(NAME test_turbo_fusion_r28_off COMMAND test_turbo_fusion_r28)
+  set_tests_properties(test_turbo_fusion_r28_off PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FUSION=0")
+  add_test(NAME test_turbo_fusion_r28_verify COMMAND test_turbo_fusion_r28)
+  set_tests_properties(test_turbo_fusion_r28_verify PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_FUSION=1;VGPU_HOST_GPU_VERIFY=1")
+endif()
+if(TARGET test_turbo_fusion_host_r28)   # patch 0076: ggml-cuda's fused F16 product as host code; simple (the interpreter twice) and turbo
+  add_test(NAME test_turbo_fusion_host_r28_on COMMAND test_turbo_fusion_host_r28)
+  set_tests_properties(test_turbo_fusion_host_r28_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_core)   # the infrastructure test: simple mode, turbo mode, and turbo with the level lowered to AVX2
+  add_test(NAME test_turbo_core_simple COMMAND test_turbo_core)
+  set_tests_properties(test_turbo_core_simple PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=simple")
+  add_test(NAME test_turbo_core_on COMMAND test_turbo_core)
+  set_tests_properties(test_turbo_core_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_core_on_avx2 COMMAND test_turbo_core)
+  set_tests_properties(test_turbo_core_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
+endif()
+if(TARGET test_turbo_amd)   # the AMD tier's hook (docs/turbo-amd.md): the test's own registration is simple mode; turbo, and turbo lowered to AVX2
+  add_test(NAME test_turbo_amd_on COMMAND test_turbo_amd)
+  set_tests_properties(test_turbo_amd_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_amd_on_avx2 COMMAND test_turbo_amd)
+  set_tests_properties(test_turbo_amd_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CPU_LEVEL=avx2")
+endif()
+if(TARGET test_turbo_counters)   # patch 0066 (docs/turbo-jit-r27.md): memory counters skipped in turbo without a reader, kept in simple and with each reader
+  set_tests_properties(test_turbo_counters PROPERTIES ENVIRONMENT "TEST_COUNTERS=kept")
+  add_test(NAME test_turbo_counters_simple COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_simple PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=simple;TEST_COUNTERS=kept")
+  add_test(NAME test_turbo_counters_turbo COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;TEST_COUNTERS=skipped")
+  add_test(NAME test_turbo_counters_turbo_tier0 COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo_tier0 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TIER=0;TEST_COUNTERS=skipped")
+  add_test(NAME test_turbo_counters_turbo_jit COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo_jit PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_JIT=1;VGPU_JIT_THRESHOLD=1;VGPU_JIT_HOT_PERMILLE=0;VGPU_JIT_SYNC=1;TEST_COUNTERS=skipped")
+  add_test(NAME test_turbo_counters_turbo_counters COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo_counters PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_COUNTERS=1;TEST_COUNTERS=kept")
+  add_test(NAME test_turbo_counters_turbo_counters_file COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo_counters_file PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_COUNTERS_FILE=${CMAKE_CURRENT_BINARY_DIR}/test_turbo_counters.jsonl;TEST_COUNTERS=kept")
+  add_test(NAME test_turbo_counters_turbo_keep COMMAND test_turbo_counters)
+  set_tests_properties(test_turbo_counters_turbo_keep PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_COUNTERS=1;TEST_COUNTERS=kept")
+endif()
+if(TARGET test_turbo_launch_setup)   # round 15 (docs/ergo-launch.md): the same checks with the interpreter's LDC, and with the launch set-up worked out by every launch
+  add_test(NAME test_turbo_launch_setup_tier0 COMMAND test_turbo_launch_setup)
+  set_tests_properties(test_turbo_launch_setup_tier0 PROPERTIES ENVIRONMENT "VGPU_TIER=0")
+  add_test(NAME test_turbo_launch_setup_off COMMAND test_turbo_launch_setup)
+  set_tests_properties(test_turbo_launch_setup_off PROPERTIES ENVIRONMENT "VGPU_LAUNCH_SETUP=0")
+endif()
+if(TARGET test_turbo_mapped_lookup)   # patch 0028 (docs/ergo-ptx.md): the test's own registration is simple mode (the default is off there); turbo (on)
+  add_test(NAME test_turbo_mapped_lookup_on COMMAND test_turbo_mapped_lookup)
+  set_tests_properties(test_turbo_mapped_lookup_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_ptx_mixed_f32)   # patch 0043 (docs/triton-mixed.md): the mixed-precision forms under turbo give simple mode's bits
+  add_test(NAME test_ptx_mixed_f32_turbo COMMAND test_ptx_mixed_f32)
+  set_tests_properties(test_ptx_mixed_f32_turbo PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_ops)   # patch 0028: the pre-decoded PTX instructions (in simple mode they are not decoded and the test checks the general path)
+  add_test(NAME test_turbo_ptx_ops_on COMMAND test_turbo_ptx_ops)
+  set_tests_properties(test_turbo_ptx_ops_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_kernels)   # patch 0031 (docs/ergo-ptxjit.md): the PTX kernels run as host code. The test's own registration is simple mode (the
+  # interpreter both times); turbo with the AVX2 path and with the scalar one.
+  add_test(NAME test_turbo_ptx_kernels_on COMMAND test_turbo_ptx_kernels)
+  set_tests_properties(test_turbo_ptx_kernels_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_ptx_kernels_on_scalar COMMAND test_turbo_ptx_kernels)
+  set_tests_properties(test_turbo_ptx_kernels_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
+endif()
+if(TARGET test_turbo_ptx_dec)   # patch 0039 (docs/ergo-llamadec.md): more decode kernels as host code; simple (its own registration), turbo, turbo scalar
+  add_test(NAME test_turbo_ptx_dec_on COMMAND test_turbo_ptx_dec)
+  set_tests_properties(test_turbo_ptx_dec_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_ptx_dec_on_scalar COMMAND test_turbo_ptx_dec)
+  set_tests_properties(test_turbo_ptx_dec_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
+endif()
+if(TARGET test_turbo_ptx_prefill)   # patch 0040 (docs/ergo-ptxpre.md): llama.cpp's prefill kernels as host code; simple, turbo (AVX-512 where there), turbo scalar
+  add_test(NAME test_turbo_ptx_prefill_on COMMAND test_turbo_ptx_prefill)
+  set_tests_properties(test_turbo_ptx_prefill_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_ptx_prefill_on_scalar COMMAND test_turbo_ptx_prefill)
+  set_tests_properties(test_turbo_ptx_prefill_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTX_KERNELS_SCALAR=1")
+endif()
+if(TARGET test_turbo_ptx_elem)   # patch 0040: the element-wise prefill kernels as host code; simple, turbo
+  add_test(NAME test_turbo_ptx_elem_on COMMAND test_turbo_ptx_elem)
+  set_tests_properties(test_turbo_ptx_elem_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_fp8_grouped)   # patch 0046 (docs/qwen4-fp8.md): the Triton FP8 grouped expert matmul as host code; simple (its own
+  # registration: the simulator both times), turbo (AVX-512 where there), turbo scalar
+  add_test(NAME test_turbo_fp8_grouped_on COMMAND test_turbo_fp8_grouped)
+  set_tests_properties(test_turbo_fp8_grouped_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_fp8_grouped_on_scalar COMMAND test_turbo_fp8_grouped)
+  set_tests_properties(test_turbo_fp8_grouped_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_FP8_GROUPED_SCALAR=1")
+endif()
+if(TARGET test_turbo_fp8_batched)   # patch 0047 (docs/qwen4-fp8b.md): the Triton FP8 batched expert matmul (generate()'s decode) as host
+  # code; simple (its own registration: the simulator both times), turbo (AVX-512 where there), turbo scalar
+  add_test(NAME test_turbo_fp8_batched_on COMMAND test_turbo_fp8_batched)
+  set_tests_properties(test_turbo_fp8_batched_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_fp8_batched_on_scalar COMMAND test_turbo_fp8_batched)
+  set_tests_properties(test_turbo_fp8_batched_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_FP8_BATCHED_SCALAR=1")
+endif()
+# patch 0233 (docs/cpubig-r38.md): the same two kernels as Triton builds them for sm_120, on the RTX PRO 6000's profile (VGPU_TC_EXACT=0 as
+# vgpu-enterprise sets it for turbo)
+if(TARGET test_turbo_fp8_grouped_sm120)
+  add_test(NAME test_turbo_fp8_grouped_sm120_on COMMAND test_turbo_fp8_grouped_sm120)
+  set_tests_properties(test_turbo_fp8_grouped_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0")
+  add_test(NAME test_turbo_fp8_grouped_sm120_on_scalar COMMAND test_turbo_fp8_grouped_sm120)
+  set_tests_properties(test_turbo_fp8_grouped_sm120_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0;VGPU_TURBO_FP8_GROUPED_SCALAR=1")
+endif()
+if(TARGET test_turbo_fp8_batched_sm120)
+  add_test(NAME test_turbo_fp8_batched_sm120_on COMMAND test_turbo_fp8_batched_sm120)
+  set_tests_properties(test_turbo_fp8_batched_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0")
+  add_test(NAME test_turbo_fp8_batched_sm120_on_scalar COMMAND test_turbo_fp8_batched_sm120)
+  set_tests_properties(test_turbo_fp8_batched_sm120_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TC_EXACT=0;VGPU_TURBO_FP8_BATCHED_SCALAR=1")
+endif()
+if(TARGET test_turbo_flash)   # patch 0049 (docs/ergo-flash.md): llama.cpp's one-column flash attention as host code; simple, turbo
+  add_test(NAME test_turbo_flash_on COMMAND test_turbo_flash)
+  set_tests_properties(test_turbo_flash_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll)   # patch 0057 (docs/ollama-dec.md): more of Ollama's decode kernels as host code; simple, turbo
+  add_test(NAME test_turbo_oll_on COMMAND test_turbo_oll)
+  set_tests_properties(test_turbo_oll_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll40)   # patch 0228 (docs/cpuollama-r38.md): the K-quant kernels of Ollama as host code; simple, turbo, turbo without AVX-512, turbo scalar
+  add_test(NAME test_turbo_oll40_on COMMAND test_turbo_oll40)
+  set_tests_properties(test_turbo_oll40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+  add_test(NAME test_turbo_oll40_on_avx2 COMMAND test_turbo_oll40)
+  set_tests_properties(test_turbo_oll40_on_avx2 PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=avx2")
+  add_test(NAME test_turbo_oll40_on_scalar COMMAND test_turbo_oll40)
+  set_tests_properties(test_turbo_oll40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+# patch 0228: the host kernels on the libraries' sm_120 PTX, under turbo too
+if(TARGET test_turbo_ptx_kernels_sm120)
+  add_test(NAME test_turbo_ptx_kernels_sm120_on COMMAND test_turbo_ptx_kernels_sm120)
+  set_tests_properties(test_turbo_ptx_kernels_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_prefill_sm120)
+  add_test(NAME test_turbo_ptx_prefill_sm120_on COMMAND test_turbo_ptx_prefill_sm120)
+  set_tests_properties(test_turbo_ptx_prefill_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_dec_sm120)
+  add_test(NAME test_turbo_ptx_dec_sm120_on COMMAND test_turbo_ptx_dec_sm120)
+  set_tests_properties(test_turbo_ptx_dec_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_elem_sm120)
+  add_test(NAME test_turbo_ptx_elem_sm120_on COMMAND test_turbo_ptx_elem_sm120)
+  set_tests_properties(test_turbo_ptx_elem_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_flash_sm120)
+  add_test(NAME test_turbo_flash_sm120_on COMMAND test_turbo_flash_sm120)
+  set_tests_properties(test_turbo_flash_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll_sm120)
+  add_test(NAME test_turbo_oll_sm120_on COMMAND test_turbo_oll_sm120)
+  set_tests_properties(test_turbo_oll_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll40_sm120)
+  add_test(NAME test_turbo_oll40_sm120_on COMMAND test_turbo_oll40_sm120)
+  set_tests_properties(test_turbo_oll40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+# patch 0248 (docs/cpuollama-r39.md): Ollama v0.40.21's one-column attention, its joining kernels, rope and small elementwise ones, and sm_75's 64-thread products as host code
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_on COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_vec40_sm120)
+  add_test(NAME test_turbo_vec40_sm120_on COMMAND test_turbo_vec40_sm120)
+  set_tests_properties(test_turbo_vec40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_on COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_join40_sm120)
+  add_test(NAME test_turbo_join40_sm120_on COMMAND test_turbo_join40_sm120)
+  set_tests_properties(test_turbo_join40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_on COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_elem40_sm120)
+  add_test(NAME test_turbo_elem40_sm120_on COMMAND test_turbo_elem40_sm120)
+  set_tests_properties(test_turbo_elem40_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_oll40_sm75)
+  add_test(NAME test_turbo_oll40_sm75_on COMMAND test_turbo_oll40_sm75)
+  set_tests_properties(test_turbo_oll40_sm75_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_on_scalar COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_on_scalar COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_on_scalar COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_oll40_sm75)
+  add_test(NAME test_turbo_oll40_sm75_on_scalar COMMAND test_turbo_oll40_sm75)
+  set_tests_properties(test_turbo_oll40_sm75_on_scalar PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_OLL40_ISA=scalar")
+endif()
+if(TARGET test_turbo_oll40)
+  add_test(NAME test_turbo_oll40_pool COMMAND test_turbo_oll40)
+  set_tests_properties(test_turbo_oll40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_vec40)
+  add_test(NAME test_turbo_vec40_pool COMMAND test_turbo_vec40)
+  set_tests_properties(test_turbo_vec40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_join40)
+  add_test(NAME test_turbo_join40_pool COMMAND test_turbo_join40)
+  set_tests_properties(test_turbo_join40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_elem40)
+  add_test(NAME test_turbo_elem40_pool COMMAND test_turbo_elem40)
+  set_tests_properties(test_turbo_elem40_pool PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_CREW=0")
+endif()
+if(TARGET test_turbo_fusion_host_r28_sm120)
+  add_test(NAME test_turbo_fusion_host_r28_sm120_on COMMAND test_turbo_fusion_host_r28_sm120)
+  set_tests_properties(test_turbo_fusion_host_r28_sm120_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo")
+endif()
+if(TARGET test_turbo_ptx_hybrid AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")   # patch 0051 (docs/ptx-hybrid.md): the PTX hybrid against
+  # the interpreter; simple (vgpu_unit_test's), turbo with a pack of the test's kernels built here (no compiler at run time), turbo with the JIT
+  # (not under ThreadSanitizer: the pack is written by running the test at build time, which TSan refuses without `setarch -R`)
+  if(NOT CMAKE_CXX_FLAGS MATCHES "fsanitize=thread")
+  set(_hyb_src ${CMAKE_CURRENT_BINARY_DIR}/ptxhyb_test_pack.cpp)
+  add_custom_command(OUTPUT ${_hyb_src} COMMAND ${CMAKE_COMMAND} -E env VGPU_ENTERPRISE_MODE=turbo $<TARGET_FILE:test_turbo_ptx_hybrid> pack ${_hyb_src}
+                     DEPENDS test_turbo_ptx_hybrid VERBATIM)
+  add_library(ptxhyb_test_pack MODULE ${_hyb_src})
+  set_target_properties(ptxhyb_test_pack PROPERTIES PREFIX "" CXX_STANDARD 20)
+  target_compile_options(ptxhyb_test_pack PRIVATE -O2 -march=x86-64-v3 -ffp-contract=off -fno-math-errno -fno-tree-loop-distribute-patterns -w)
+  add_test(NAME test_turbo_ptx_hybrid_on COMMAND test_turbo_ptx_hybrid)
+  set_tests_properties(test_turbo_ptx_hybrid_on PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTXHYB_PACK=$<TARGET_FILE:ptxhyb_test_pack>")
+  endif()
+  add_test(NAME test_turbo_ptx_hybrid_jit COMMAND test_turbo_ptx_hybrid)
+  set_tests_properties(test_turbo_ptx_hybrid_jit PROPERTIES ENVIRONMENT "VGPU_ENTERPRISE_MODE=turbo;VGPU_TURBO_PTXHYB_JIT=sync;VGPU_TURBO_PTXHYB_PACK=/nonexistent")
+endif()
+file(GLOB _turbo_error_cases CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/turbo-error/cases_*.cpp")
+if(NOT VGPU_TURBO_CC_AVX512BF16)
+  list(FILTER _turbo_error_cases EXCLUDE REGEX "cases_bf16\\.cpp$")
+endif()
+add_executable(turbo_error tools/turbo-error/main.cpp tools/turbo-error/metrics.cpp tools/turbo-error/gen.cpp ${_turbo_error_cases})
+target_link_libraries(turbo_error PRIVATE vgpu)
+add_test(NAME turbo_error_selftest COMMAND turbo_error --self-test)
+add_test(NAME turbo_error COMMAND turbo_error --force-level all)
 # The binary64 lane kernel of the AVX-512 table (dop_m, src/simd/lanes512.inc) against the AVX2 table's, bit for bit, on a host that runs both; on
 # any other host the executable prints "SKIP: ..." and the test is reported as skipped, not as passed.
 vgpu_unit_test(test_lanes512)
@@ -1910,6 +2275,8 @@ target_include_directories(test_nvcomp_codecs PRIVATE nvidia/src)
 add_executable(print_host_cpus tests/host_cpus/print_host_cpus.cpp)
 target_include_directories(print_host_cpus PRIVATE include)
 add_test(NAME host_cpus COMMAND ${CMAKE_SOURCE_DIR}/tests/host_cpus/run_host_cpus.sh $<TARGET_FILE:print_host_cpus>)
+# `vgpu --mode simple|turbo` (src/cli/mode.cpp).
+add_test(NAME cli_mode COMMAND ${CMAKE_SOURCE_DIR}/tests/cli/run_mode.sh $<TARGET_FILE:vgpu_cli>)
 # ... and the physical cores among them, which is what the AMD engine spreads a dispatch over (vgpu/host_cores.hpp): topology trees
 # made by the test, so it says the same on any host.
 # The hiprtc compile cache against a stand-in for ROCm's libhiprtc (tests/hiprtc): what a program gets back is what the real
@@ -2003,6 +2370,7 @@ target_compile_definitions(test_unsupported_memo PRIVATE VGPU_SOURCE_DIR="${CMAK
 # not work or not be trusted: no home, read-only or foreign directories, symlinks and FIFOs, a full disk, cut files, forked first runs, the key cap.
 vgpu_unit_test(test_sass_ok_cache tests/unit/test_sass_ok_cache.cpp)
 target_compile_definitions(test_sass_ok_cache PRIVATE VGPU_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+set_tests_properties(test_sass_ok_cache PROPERTIES ENVIRONMENT "VGPU_HOST_GPU_START=0")   # (round 29 fold, patch 0095: START is on by default; this test is of the old place)
 # FFMA2/FMUL2/FADD2 (sm_100's packed fp32): the corpora's lines decode and are run, a cubin of them is supported, the forms of unknown
 # meaning are refused, and the arithmetic the PTX and SASS engines share.
 vgpu_unit_test(test_f32x2_sass tests/unit/test_f32x2_sass.cpp)
@@ -2019,6 +2387,8 @@ target_include_directories(test_jit_share PRIVATE src)
 # Tier 2, round sp57: a section far from its compile threshold waits for it on the plain loop (State::Waiting) and counts again just before it.
 vgpu_unit_test(test_jit_wait)
 target_include_directories(test_jit_wait PRIVATE src)
+# (Patch 0212) These two check the counting and the waits that VGPU_TURBO_JITEXIT changes (docs/jitexit-r37.md), so they run without it.
+set_property(TEST test_jit_share test_jit_wait APPEND PROPERTY ENVIRONMENT "VGPU_TURBO_JITEXIT=0")
 # Tier 2, round sp63: the wait before the lookup, a compile that did not finish compiled at the next run's lookup, the cache's directory, size cap and
 # age rule, and the notices (once a day; none with VGPU_JIT=auto, none for a compile cancelled at exit: child processes of the test itself).
 vgpu_unit_test(test_jit_cold)
@@ -4721,6 +5091,117 @@ vgpu_shard_tests(e2e_sass_tier ENV_VAR VGPU_SASS_TIER_SHARD LIST_ENV VGPU_SASS_T
 # the script's whole list.)
 set_property(TEST e2e_sass_tier_shards_partition APPEND PROPERTY ENVIRONMENT "VGPU_TIER_ARCHS=" "VGPU_TIER_PROGRAMS=")
 
+# Host-GPU mode (include/vgpu/host_gpu.hpp, docs/perf-design/09-host-gpu-spike.md): VGPU_HOST_GPU=exact runs eligible launches on the machine's
+# real GPU. Registered only where nvidia-smi is installed: a machine without an NVIDIA driver (every hosted runner) has nothing for it to run
+# on, and a test that can only skip there would be one more entry in ci/skip-budget.txt. It still skips when the card is of a model the
+# simulator does not know. card-host-gpu.yml runs it on a card.
+# (These suites are Turbo mode's: they run with VGPU_ENTERPRISE_MODE=turbo, which `vgpu --mode turbo` sets, as the Turbo repository's CI ran them.)
+find_program(VGPU_NVIDIA_SMI nvidia-smi)
+if(VGPU_NVIDIA_SMI)
+  add_test(NAME e2e_host_gpu
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu.sh)
+  set_tests_properties(e2e_host_gpu PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 900)
+endif()
+
+# The same mode's start-up on any machine, with a stand-in driver (nvidia/tests/e2e/host_gpu_stub_driver.c): lazy, off the launch path, failing cleanly.
+add_test(NAME e2e_host_gpu_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_stub.sh)
+set_tests_properties(e2e_host_gpu_stub PROPERTIES
+  DEPENDS vgpucudart
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 1500)
+
+# Turbo mode with memory the program maps itself (cuMemMap; docs/perf-design/12-host-gpu-turbo.md section 25), with the stand-in driver: any machine.
+add_test(NAME e2e_host_gpu_vmm_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_vmm_stub.sh)
+set_tests_properties(e2e_host_gpu_vmm_stub PROPERTIES
+  DEPENDS "vgpucudart;vgpucuda"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 600)
+
+# Turbo mode with launches that alternate between the card and the simulator while much memory is live (section 29), with the stand-in driver: any machine.
+add_test(NAME e2e_host_gpu_alt_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_alt_stub.sh)
+set_tests_properties(e2e_host_gpu_alt_stub PROPERTIES
+  DEPENDS "vgpucudart;vgpucuda"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 600)
+
+# Turbo mode on a machine with several cards (docs/perf-design/12-host-gpu-turbo.md section 17), with the stand-in driver told to show several: any machine.
+add_test(NAME e2e_host_gpu_multi_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_multi_stub.sh)
+set_tests_properties(e2e_host_gpu_multi_stub PROPERTIES
+  DEPENDS vgpucudart
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 600)
+
+# Round 26 (patch 0062, docs/card-graph-r26.md): CUDA graphs and queued launches on the card in turbo mode; with the stand-in driver (any machine) and on a card.
+add_test(NAME e2e_host_gpu_fusion_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_fusion_stub.sh)
+set_tests_properties(e2e_host_gpu_fusion_stub PROPERTIES
+  DEPENDS "vgpucudart;vgpucuda"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 600)
+add_test(NAME e2e_host_gpu_graph_stub
+         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph_stub.sh)
+set_tests_properties(e2e_host_gpu_graph_stub PROPERTIES
+  DEPENDS "vgpucudart;vgpucuda"
+  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+  SKIP_REGULAR_EXPRESSION "^SKIP:"
+  TIMEOUT 600)
+# These three need a real NVIDIA card too, and are registered as e2e_host_gpu is: only where nvidia-smi is installed.
+if(VGPU_NVIDIA_SMI)
+  add_test(NAME e2e_host_gpu_r36_setenv_card
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_setenv_card.sh)
+  set_tests_properties(e2e_host_gpu_r36_setenv_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 3600)
+  add_test(NAME e2e_host_gpu_r36_train_card
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_train_card.sh)
+  set_tests_properties(e2e_host_gpu_r36_train_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 7200)
+  add_test(NAME e2e_host_gpu_graph
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph.sh)
+  set_tests_properties(e2e_host_gpu_graph PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 900)
+endif()
+
+# The host-GPU benchmark harness (tools/bench/hostgpu/run.py, docs/perf-design/12-host-gpu-turbo.md): its self-test parses canned summary lines, classes
+# canned outputs, builds the table and kills a child that hangs. No card, no simulator, no nvcc.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME hostgpu_bench_selftest
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/bench/hostgpu/run.py --dry-run)
+  set_tests_properties(hostgpu_bench_selftest PROPERTIES TIMEOUT 120)
+endif()
+
+# Section 26 (numerics) of docs/perf-design/12-host-gpu-turbo.md: the comparison scripts of data/numerics, on synthetic inputs, and the same test
+# against six damaged copies of the scripts (each must fail). No card, no simulator, no nvcc.
+if(Python3_Interpreter_FOUND)
+  add_test(NAME numerics_selftest
+           COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/docs/perf-design/data/numerics/selftest.py)
+  add_test(NAME numerics_mutations
+           COMMAND bash ${CMAKE_SOURCE_DIR}/docs/perf-design/data/numerics/mutations.sh)
+  set_tests_properties(numerics_selftest numerics_mutations PROPERTIES TIMEOUT 120)
+endif()
+
 # Tier 2 (src/sass/jit.hpp, VGPU_JIT=1) against the tier, on the same programs: results and every counter, with the JIT forced on at once, one
 # and four host threads, a warm cache, the faults of sass_tier_steps, and every way the JIT can fail (the output must not change).
 # Seven shards (VGPU_JIT_SHARD, run_sass_jit.sh): sass_tier's variants, jit_loops' (loops and branches in generated code), sass_tier_steps' faults and region caps, its two step-limit
@@ -5644,6 +6125,20 @@ if(TARGET vgpucudart)
     ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 600)
+  # Edges from a kernel's programmatic and launch-order ports by cuGraphAddNode_v2 (CARD=1: NVIDIA's driver).
+  add_test(NAME e2e_graph_port_edges COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_graph_port_edges.sh)
+  set_tests_properties(e2e_graph_port_edges PROPERTIES
+    DEPENDS "vgpucudart;vgpucuda"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
+  # The driver library opens the runtime in its own folder before another version elsewhere.
+  add_test(NAME e2e_runtime_own_folder COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_runtime_own_folder.sh)
+  set_tests_properties(e2e_runtime_own_folder PROPERTIES
+    DEPENDS "vgpucudart;vgpucuda"
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR}"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 600)
   # NCCL's collectives and point-to-point operations recorded into captured graphs, a rank per thread on
   # two devices, launched together (run_graph_capture_nccl.sh --card: NVIDIA's NCCL on two GPUs).
   add_test(NAME e2e_graph_capture_nccl COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_graph_capture_nccl.sh)
@@ -6042,6 +6537,14 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vgpu_profile}
 if(EXISTS "${_vgpu_profile}")
   file(STRINGS "${_vgpu_profile}" _vgpu_profile_rows)
   list(REMOVE_AT _vgpu_profile_rows 0)
+  # (patch 0210) The turbo layer's tests have their rows in a file of their own (scripts/ci/turbo-test-profile.py writes it).
+  set(_vgpu_profile_turbo "${CMAKE_SOURCE_DIR}/tests/ci/test-profile-turbo.tsv")
+  if(EXISTS "${_vgpu_profile_turbo}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_vgpu_profile_turbo}")
+    file(STRINGS "${_vgpu_profile_turbo}" _vgpu_profile_turbo_rows)
+    list(REMOVE_AT _vgpu_profile_turbo_rows 0)
+    list(APPEND _vgpu_profile_rows ${_vgpu_profile_turbo_rows})
+  endif()
   foreach(_row IN LISTS _vgpu_profile_rows)
     # The fields are tab separated and none of them holds a ; or a bracket (tests/ci/ci_profile.py writes them so), so the row is a list; empty fields stay.
     string(REPLACE "\t" ";" _f "${_row}")

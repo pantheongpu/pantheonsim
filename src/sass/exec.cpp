@@ -17,11 +17,16 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 #include "vgpu/exec/global_race.hpp"
 #include "vgpu/clock_model.hpp"
 #include "vgpu/exec/devrt.hpp"
+#include "vgpu/exec/fp4_turbo.hpp"
 #include "vgpu/exec/host_fp.hpp"
 #include "vgpu/exec/launch_env.hpp"
 #include "vgpu/exec/lockstep.hpp"
 #include "vgpu/exec/worker_pool.hpp"
 #include "vgpu/sass/exec.hpp"
+#include "vgpu/sass/block_order.hpp"
+#include "vgpu/sass/fp4_direct.hpp"
+#include "vgpu/sass/small_direct.hpp"
+#include "vgpu/sass/fp4_gemm_direct.hpp"
 #include "tier.hpp"
 #include "jit.hpp"
 
@@ -54,6 +59,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 
 #include "vgpu/error.hpp"
 #include "vgpu/exec/device_printf.hpp"
+#include "vgpu/exec/turbo_counters.hpp"
 #include "vgpu/exec/f32x2.hpp"
 #include "vgpu/exec/host_atomic.hpp"
 #include "vgpu/exec/ldmatrix.hpp"
@@ -65,6 +71,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 #include "vgpu/exec/imma_frag.hpp"
 #include "vgpu/exec/ldsm.hpp"
 #include "vgpu/exec/mufu_model.hpp"
+#include "vgpu/exec/fchk_turbo.hpp"
 #include "vgpu/exec/window_check.hpp"
 #include "vgpu/exec/numerics.hpp"
 #include "vgpu/exec/tc_ampere.hpp"
@@ -77,6 +84,7 @@ asm(".pushsection .text,\"ax\",@progbits\n.p2align 12\n.popsection");
 #include "vgpu/exec/wgmma.hpp"
 #include "vgpu/simd/fp16.hpp"
 #include "vgpu/simd/simd.hpp"
+#include "vgpu/simd/turbo_bf16.hpp"
 #if __has_include("vgpu/host_cpus.hpp")
 #include "vgpu/host_cpus.hpp"
 #define VGPU_HAVE_HOST_CPUS 1
@@ -444,7 +452,7 @@ uint64_t sass_max_steps(uint64_t configured) {
 // ---- kernels whose blocks wait on one another (vgpu/exec/lockstep.hpp) ----------------------------
 //
 // A kernel polls global memory when it has a loop with an atomic that returns its old value, or a
-// strong load (a volatile or relaxed one, CTA scope aside), whose address and operands are the same
+// strong load (a volatile or turbo one, CTA scope aside), whose address and operands are the same
 // on every turn of the loop, and no store to global memory anywhere in the loop: `while (atomicCAS(lock,
 // 0, 1)) {}`, `while (*(volatile int*)flag != n) {}`. A compare-and-swap retry loop is not one: the value
 // it swaps in comes from the old value, which changes. The test is cheap and errs towards "no": a
@@ -704,6 +712,14 @@ std::unique_ptr<Module::KernelStatics> compute_statics(const Module& m, const Cu
   ks->bank0_template = m.cubin.section(".nv.constant0." + k.name);
   const auto it = m.code_index.find(k.text_section);
   ks->entry = m.code[it->second].base;
+  // (round 15: the module's names are read here, once a kernel, and not by every launch)
+  if (m.sm >= 100) {
+    for (const CubinSymbol& sym : m.cubin.symbols)
+      if (sym.name == ".nv.reservedSmem.offset0") ks->alloc_handshake = static_cast<uint32_t>(sym.value);
+      else if (sym.name == "__nv_reservedSMEM_tmem_allocation_pipeline_mbarrier") ks->alloc_mbar = static_cast<uint32_t>(sym.value);
+  }
+  for (const std::string& e : m.cubin.externs)
+    if (e == "malloc" || e == "free") ks->heap_externs = true;
   return ks;
 }
 
@@ -745,7 +761,13 @@ class Runner {
                                       static_cast<uint32_t>(std::min<uint64_t>(cfg.stack_bytes, 1u << 24))});
     local_size_ = (local_size_ + 15) & ~15u;
     shared_size_ = static_cast<uint64_t>(k.shared_bytes) + cfg.shared_bytes;
-    if (m.sm >= 100) {
+    // The kernel's statics first: they hold what the module's names say (round 15), which used to be read here by every launch.
+    kept_ = Module::launch_setup_kept();
+    ks_ = kernel_statics(m, k, own_statics_);
+    if (kept_) {
+      alloc_handshake_ = ks_->alloc_handshake;
+      alloc_mbar_ = ks_->alloc_mbar;
+    } else if (m.sm >= 100) {
       for (const CubinSymbol& sym : m.cubin.symbols)
         if (sym.name == ".nv.reservedSmem.offset0") alloc_handshake_ = static_cast<uint32_t>(sym.value);
         else if (sym.name == "__nv_reservedSMEM_tmem_allocation_pipeline_mbarrier") alloc_mbar_ = static_cast<uint32_t>(sym.value);
@@ -793,13 +815,27 @@ class Runner {
       const char* tc = env_.tier_chain;
       tier_chain_ = !(tc && tc[0] == '0');
     }
-    ks_ = kernel_statics(m, k, own_statics_);
     entry_ = ks_->entry;
     build_bank0(args);
   }
 
   exec::LaunchStats run();
   void set_launches(Launches* dl) { dl_ = dl; }
+  void keep_memory_counts() { memskip_ = false; }   // a launch whose counters are read (patch 0066)
+  // kernel_poll_kinds and kernel_sees_block_order, from the kernel's statics once a launch has asked (round 15): each used to take the
+  // module's lock and look the kernel's name up in a map for every launch.
+  unsigned poll_kinds_kept() {
+    if (!kept_) return kernel_poll_kinds(m_, k_);
+    int v = ks_->poll_kinds.load(std::memory_order_relaxed);
+    if (v < 0) ks_->poll_kinds.store(v = static_cast<int>(kernel_poll_kinds(m_, k_)), std::memory_order_relaxed);
+    return static_cast<unsigned>(v);
+  }
+  bool sees_block_order_kept() {
+    if (!kept_) return kernel_sees_block_order(m_, k_);
+    int v = ks_->block_order.load(std::memory_order_relaxed);
+    if (v < 0) ks_->block_order.store(v = kernel_sees_block_order(m_, k_) ? 1 : 0, std::memory_order_relaxed);
+    return v != 0;
+  }
   // For the tier's handlers (tier_ops.inc): the memory the launch runs on, and the interpreter's memory
   // instructions for the cases a handler leaves to it.
   MemoryManager& memory() { return mem_; }
@@ -849,6 +885,15 @@ class Runner {
   void init_block(Block& blk, uint64_t linear);
   bool step_warp(Block& blk, Warp& w);
   void restore_uniforms(Warp& w, Mask group);
+  // Progress inside a block (exec::LaunchPart::probe, Round sp61): the block run until its warps stand in a followed loop, read there, and in the first
+  // block (`measure`) one warp run alone to time a turn of its loop. The block is left where it stands: the run is a copy's, thrown away.
+  void probe_block(Block& blk, exec::LaunchPart& part, bool measure);
+  // A block of a sample with bounded blocks (exec::LaunchPart::block_limit_s, Round sp75): true when the block was stopped at the limit (the
+  // sample ends there).
+  bool bounded_part_block(Block& blk, uint64_t unit, unsigned t, exec::LaunchPart& part, std::chrono::steady_clock::time_point part_t0);
+  double part_block_limit_s_ = 0;
+  int probe_loop_at(const exec::BlockProbe& p, uint64_t pc) const;
+  bool probe_value(const Warp& w, const exec::ProbeOperand& o, unsigned lane, uint32_t* v) const;
   // A warp's turn: up to `limit` calls of step_warp, ending early when it cannot run or yields. With the tier, a call may do the work
   // of several (the chain, tier_ops.inc): `budget` tells it how many calls the turn has left, `extra` how many it took over.
   template <bool Tier>
@@ -988,6 +1033,8 @@ class Runner {
   void race_global(const Block& blk, const Warp& w, unsigned lane, uint64_t a, uint32_t n, bool is_write, const void* data);
   exec::LaunchEnv env_;   // the launch's environment variables, read once at its start
   bool fast_ = true;   // VGPU_FASTPATH, sampled at launch
+  bool kept_ = true;   // Module::launch_setup_kept(), sampled at launch
+  bool memskip_ = exec::turbo_counters::skip_memory_counts();   // turbo without a reader: no memory counters (patch 0066)
   bool fastcount_ = exec::memcount::fast();   // VGPU_FASTCOUNT, sampled at launch (the tier asks it for every global access: the function-static answer is two loads through the GOT)
   // The pre-decoded tier (src/sass/tier.hpp): on unless VGPU_TIER=0, with the fast paths and the SIMD kernels it is held to on and
   // no per-instruction trace. tier_stats_: VGPU_TIER_STATS=1 counts what ran where.
@@ -1689,6 +1736,7 @@ void Runner::init_block(Block& blk, uint64_t linear) {
   blk.st.inst_by_opcode.clear();
   const uint32_t nwarps = (block_threads_ + 31) / 32;
   blk.st.warps = nwarps;
+  blk.st.skip_memory_counts = memskip_;
   blk.warps.resize(nwarps);
   const uint32_t nregs = std::max<uint32_t>(k_.regs + 8, 16);
   // The uniform registers an instruction of this module can write: a 6-bit field (UR63 is URZ) before sm_100, and 8 bits (UR255)
@@ -1742,6 +1790,17 @@ exec::LaunchStats Runner::run() {
   const uint64_t units = clustered_ ? blocks / csize_ : blocks;
   units_ = cfg_.cooperative ? 0 : units;   // a cooperative launch has every block running already
   std::atomic<uint64_t>& next = next_unit_;
+  // The first blocks only (exec::LaunchPart, host-GPU mode's sample): the one-thread loop below stops at the part's limit or budget.
+  exec::LaunchPart* const part = cfg_.part;
+  const auto part_t0 = std::chrono::steady_clock::now();
+  if (part) {
+    part->total = units;
+    part->next = 0;
+    if (cfg_.cooperative || clustered_) {   // not run in parts: no block is run
+      stats_.blocks = blocks;
+      return stats_;
+    }
+  }
   std::exception_ptr failure;
   std::mutex fail_mu;
   // A launch on one host thread has no one to wait for: nothing else sets `failure`, adds to the launch's counts or takes
@@ -1751,7 +1810,13 @@ exec::LaunchStats Runner::run() {
     PooledBlock held;
     Block& blk = *held.block;
     for (;;) {
+      if (part) {
+        const uint64_t taken = next.load(std::memory_order_relaxed);
+        if (taken >= part->limit) return;
+        if (part->budget_s > 0 && taken >= 1 && (part->timed_s >= part->budget_s || part->run_s >= 5 * part->budget_s)) return;
+      }
       uint64_t i = next.fetch_add(1);
+      if (part) i *= std::max<uint64_t>(part->stride, 1);
       if (i >= units) return;
       if (!solo) {
         std::lock_guard<std::mutex> g(fail_mu);
@@ -1762,11 +1827,33 @@ exec::LaunchStats Runner::run() {
           run_cluster(i, t);
           continue;
         }
+        if (part && part->probe) {   // progress inside the block, not the whole block (solo: a part runs on one thread)
+          init_block(blk, i);
+          blk.worker = t;
+          probe_block(blk, *part, part->next == 0);
+          continue;
+        }
+        if (part && part_block_limit_s_ > 0) {   // bounded blocks (exec::LaunchPart::block_limit_s, Round sp75): only in a sample's copy
+          if (bounded_part_block(blk, i, t, *part, part_t0)) return;
+          continue;
+        }
         init_block(blk, i);
         blk.worker = t;
         run_block(blk);
         if (solo) {
           stats_.add(blk.st);
+          if (part) {
+            // The block again, timed: its first run paid what the launch pays once.
+            const auto again = std::chrono::steady_clock::now();
+            if (part->first_block_s < 0) part->first_block_s = std::chrono::duration<double>(again - part_t0).count();
+            init_block(blk, i);
+            blk.worker = t;
+            run_block(blk);
+            const auto end = std::chrono::steady_clock::now();
+            part->timed_s += std::chrono::duration<double>(end - again).count();
+            part->run_s = std::chrono::duration<double>(end - part_t0).count();
+            ++part->next;
+          }
         } else {
           std::lock_guard<std::mutex> g(stats_mu_);
           stats_.add(blk.st);
@@ -1792,11 +1879,21 @@ exec::LaunchStats Runner::run() {
     // A kernel that can allocate while it runs (malloc/free) runs on one
     // host thread: the allocator's table is read unlocked by every access, so
     // an allocation in one block beside a load in another is a data race.
-    for (const std::string& e : m_.cubin.externs)
-      if (e == "malloc" || e == "free") threads = 1;
+    if (kept_) {
+      if (ks_->heap_externs) threads = 1;
+    } else {
+      for (const std::string& e : m_.cubin.externs)
+        if (e == "malloc" || e == "free") threads = 1;
+    }
     // So does one that can launch kernels: its parameter buffers are
     // allocations too.
     if (m_.device_launches) threads = 1;
+    // Enterprise turbo: a kernel that can see the order of its blocks runs them in order, so that a turbo run gives the same output every
+    // time and at every thread count (vgpu/sass/block_order.hpp). Every other kernel keeps the host threads.
+    if (threads > 1 && turbo_orders_blocks() && sees_block_order_kept()) {
+      threads = 1;
+      turbo_ordered_launches().fetch_add(1, std::memory_order_relaxed);
+    }
     // No more threads than the device has SMs for their clusters, so the
     // blocks resident at once can all have distinct SM numbers (sreg 0x43),
     // as the PTX engine caps its own.
@@ -1810,13 +1907,20 @@ exec::LaunchStats Runner::run() {
       if (const uint32_t sms = profile_.limits.multiprocessors) exact = std::min<unsigned>(exact, sms);
     }
   }
+  if (part) {   // a part runs on the calling thread alone
+    part->threads = threads;
+    part_block_limit_s_ = exec::part_block_limit(*part, units, threads);
+    part->block_limit_used_s = part_block_limit_s_;
+    if (part->block_limit_s > 0 && part->need_s > 0 && !(part_block_limit_s_ > 0)) part->limit = 0;   // (no stopped block could show the launch is long: none is run)
+    threads = 1;
+  }
   // Blocks that may wait on one another (vgpu/exec/lockstep.hpp): a kernel with a loop that polls
   // global memory runs the blocks the device holds at once together, taking turns.
   bool lockstep = false, loads_only = false;
   uint64_t capacity = 0;
   if (!cfg_.cooperative && !clustered_) {
     const exec::LockstepMode mode = exec::lockstep_mode(env_.lockstep);
-    const unsigned kinds = mode == exec::LockstepMode::Auto && cfg_.resident_blocks ? kernel_poll_kinds(m_, k_) : 0;
+    const unsigned kinds = mode == exec::LockstepMode::Auto && cfg_.resident_blocks ? poll_kinds_kept() : 0;
     if (mode == exec::LockstepMode::All || kinds != 0) {
       lockstep = true;
       // Waits on loads only (a chain of look-back flags) give the same answer whichever thread runs a block, so a small grid
@@ -1866,6 +1970,8 @@ exec::LaunchStats Runner::run() {
       }
     }
     for (Block& blk : all) stats_.add(blk.st);
+  } else if (lockstep && part) {
+    // Blocks that take turns are not run in parts: no block is run.
   } else if (lockstep) {
     const exec::LockstepShape shape = exec::lockstep_shape(units, capacity, threads, /*ranges=*/false, /*small_grid_spreads=*/loads_only);
     exec::lockstep_note(k_.name.c_str(), units, shape);
@@ -2531,7 +2637,11 @@ bool Runner::step_warp(Block& blk, Warp& w) {
       // is told what the call ran.)
       const uint64_t steps0 = w.steps;
       const bool r = tier_run(blk, w, group, pick, *code, *tp);
-      if (ju && ju->waiting()) [[unlikely]] ju->wait_note(w.steps - steps0);
+      if (ju && ju->waiting()) [[unlikely]] {
+        // (Patch 0169, jit_exit.hpp: with `batch` one warp in eight tells it, for eight; the call was 1 to 2 % of a program of short calls.)
+        if (!ju->thin_wait) ju->wait_note(w.steps - steps0);
+        else if (((w.index + blk.ctaid[0] + blk.ctaid[1]) & 7u) == 0) ju->wait_note(8 * (w.steps - steps0));
+      }
       return r;
     }
   }
@@ -2568,6 +2678,187 @@ bool Runner::step_warp(Block& blk, Warp& w) {
     execute(blk, w, *ins, group);
     return true;
   }
+}
+
+// ---- progress inside a block (vgpu/exec/block_progress.hpp; host-GPU mode's sample, Round sp61) ------------------------------------------
+
+int Runner::probe_loop_at(const exec::BlockProbe& p, uint64_t pc) const {
+  for (unsigned i = 0; i < p.count && i < exec::kProbeLoops; ++i)
+    if (pc >= p.loops[i].lo && pc <= p.loops[i].hi) return static_cast<int>(i);
+  return -1;
+}
+
+// What a compare's operand holds for a lane at a pause; false for a register past the warp's file.
+bool Runner::probe_value(const Warp& w, const exec::ProbeOperand& o, unsigned lane, uint32_t* v) const {
+  switch (o.kind) {
+    case exec::ProbeOperand::Reg:
+      if (o.reg == kRZ) {
+        *v = 0;
+        return true;
+      }
+      if (o.reg >= w.nregs) return false;
+      *v = w.r[o.reg * 32 + lane];
+      return true;
+    case exec::ProbeOperand::UReg:
+      if (o.reg >= (m_.sm >= 100 ? 255u : 63u)) {
+        *v = 0;
+        return true;
+      }
+      *v = w.ur[o.reg];
+      return true;
+    case exec::ProbeOperand::Imm:
+      *v = static_cast<uint32_t>(o.imm);
+      return true;
+    case exec::ProbeOperand::CBank:
+      *v = cbank32(o.reg, static_cast<uint64_t>(o.imm));
+      return true;
+    default:
+      return false;
+  }
+}
+
+// A whole block as the part loop of run() runs it (twice, the second run timed), but its first run is stopped once it has lasted the limit.
+// The clock is read between rounds of short turns (kBoundedSlice steps a warp: a round of 4096, run_block's, can last longer than the limit
+// itself in a block of many warps). A block that ended in its first run is then run again whole and timed, exactly as an unbounded sample
+// times it. One that was stopped is run again from its start for as many rounds, and that run is the timed one: what the block did before it
+// was stopped, without what a launch pays once (decode, set-up, the copy's page faults), which is less than the block takes.
+bool Runner::bounded_part_block(Block& blk, uint64_t unit, unsigned t, exec::LaunchPart& part, std::chrono::steady_clock::time_point part_t0) {
+  constexpr int kBoundedSlice = 64;
+  const auto since = [](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
+  init_block(blk, unit);
+  blk.worker = t;
+  uint64_t rounds = 0;
+  bool ended = true;
+  const auto first = std::chrono::steady_clock::now();
+  while (block_round(blk, kBoundedSlice)) {
+    ++rounds;
+    if (since(first) >= part_block_limit_s_) {
+      ended = false;
+      break;
+    }
+  }
+  stats_.add(blk.st);
+  const auto again = std::chrono::steady_clock::now();
+  if (part.first_block_s < 0) part.first_block_s = std::chrono::duration<double>(again - part_t0).count();
+  init_block(blk, unit);
+  blk.worker = t;
+  if (ended) {
+    run_block(blk);
+  } else {
+    for (uint64_t made = 0; made < rounds && block_round(blk, kBoundedSlice); ++made) {
+    }
+  }
+  const auto end = std::chrono::steady_clock::now();
+  part.timed_s += std::chrono::duration<double>(end - again).count();
+  part.run_s = std::chrono::duration<double>(end - part_t0).count();
+  ++part.next;
+  part.unfinished = !ended;
+  return !ended;
+}
+
+void Runner::probe_block(Block& blk, exec::LaunchPart& part, bool measure) {
+  const exec::BlockProbe& p = *part.probe;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto since = [&](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(std::chrono::steady_clock::now() - a).count(); };
+  const auto live = [](const Warp& w) { return (w.alive & ~w.exited) != 0; };
+  const auto in_loop = [&](const Warp& w) {
+    for (Mask m = w.alive & ~w.exited; m; m &= m - 1)
+      if (probe_loop_at(p, w.pc[std::countr_zero(m)]) >= 0) return true;
+    return false;
+  };
+  // The turns a warp has left: the most of any lane standing in a followed loop.
+  const auto turns_left = [&](const Warp& w) {
+    double most = 0;
+    for (Mask m = w.alive & ~w.exited; m; m &= m - 1) {
+      const unsigned l = static_cast<unsigned>(std::countr_zero(m));
+      const int li = probe_loop_at(p, w.pc[l]);
+      if (li < 0) continue;
+      const exec::ProbeLoop& lp = p.loops[li];
+      uint32_t x = 0, b = 0;
+      if (!probe_value(w, lp.iv, l, &x) || !probe_value(w, lp.bound, l, &b)) continue;
+      most = std::max(most, exec::lane_turns_left(x, b, lp));
+    }
+    return most;
+  };
+  // 1. Every warp to the loop: rounds of short turns, so that they go together.
+  for (;;) {
+    if (!block_round(blk, 256)) break;   // (the block ended)
+    bool all = true;
+    for (const Warp& w : blk.warps)
+      if (live(w) && !in_loop(w)) {
+        all = false;
+        break;
+      }
+    if (all || since(t0) >= p.enter_s) break;
+  }
+  // 2. Read.
+  exec::BlockReading r;
+  Warp* most = nullptr;
+  double most_turns = -1;
+  for (Warp& w : blk.warps) {
+    r.steps += static_cast<double>(w.steps);
+    if (!live(w)) continue;
+    if (!in_loop(w)) {
+      ++part.warps_unfollowed;
+      continue;
+    }
+    ++part.warps_followed;
+    const double t = turns_left(w);
+    r.turns += t;
+    if (t > most_turns) {
+      most_turns = t;
+      most = &w;
+    }
+  }
+  // 3. The first block: its warp with the most turns left runs alone, and the turns its induction register moves time one turn.
+  if (measure && most) {
+    Warp& w = *most;
+    uint32_t before[32] = {};
+    int loop_of[32];
+    for (unsigned l = 0; l < 32; ++l) {
+      loop_of[l] = -1;
+      if (!(((w.alive & ~w.exited) >> l) & 1)) continue;
+      const int li = probe_loop_at(p, w.pc[l]);
+      if (li >= 0 && probe_value(w, p.loops[li].iv, l, &before[l])) loop_of[l] = li;
+    }
+    const uint64_t steps0 = w.steps;
+    const auto t1 = std::chrono::steady_clock::now();
+    bool left = false;
+    while (since(t1) < p.measure_s) {
+      bool progress = false;
+      if (tier_) turn<true>(blk, w, 4096, progress);
+      else turn<false>(blk, w, 4096, progress);
+      w.yield = false;
+      if (!live(w) || !in_loop(w)) {
+        left = true;
+        break;
+      }
+      if (!progress) break;   // (it waits for warps that are not running: what it ran is the measure)
+    }
+    exec::TurnMeasure& m = part.measure;
+    m.seconds = since(t1);
+    m.steps = w.steps - steps0;
+    m.left = left;
+    if (left) {
+      m.turns = most_turns;
+    } else {
+      double turns = 0;
+      for (unsigned l = 0; l < 32; ++l) {
+        uint32_t after = 0;
+        if (loop_of[l] < 0 || !(((w.alive & ~w.exited) >> l) & 1) || probe_loop_at(p, w.pc[l]) != loop_of[l] ||
+            !probe_value(w, p.loops[loop_of[l]].iv, l, &after))
+          continue;
+        turns = std::max(turns, exec::turns_between(before[l], after, p.loops[loop_of[l]]));
+      }
+      m.turns = turns;
+    }
+  }
+  if (part.next < exec::LaunchPart::kReadings) part.readings[part.next] = r;
+  const double took = since(t0);
+  if (part.first_block_s < 0) part.first_block_s = took;
+  part.timed_s += took;
+  part.run_s = part.timed_s;
+  ++part.next;
 }
 
 // Whether an instruction leaves every lane's pc to its caller (see step_warp).
@@ -2640,7 +2931,7 @@ const tier::Program* Code::tier_program() const {
         prog->max_reg = std::max(prog->max_reg, op.maxreg);
       }
       op.cont = op.fn && !op.straight &&
-                (op.form == tier::Form::S2r || op.form == tier::Form::Uldc || op.form == tier::Form::Umov || op.form == tier::Form::Usel ||
+                (op.form == tier::Form::S2r || op.form == tier::Form::Uldc || op.form == tier::Form::Ldcu || op.form == tier::Form::Iadd64 || op.form == tier::Form::S2ur || op.form == tier::Form::Umov || op.form == tier::Form::Usel ||
                  op.form == tier::Form::Plop3 || op.form == tier::Form::Sel);
     }
     prog->const_index.clear();
@@ -2696,6 +2987,14 @@ void ChildRunner::operator()(Child& c, Launches& out) {
 
 }  // namespace
 
+bool Module::launch_setup_kept() {
+  static const bool on = [] {
+    const char* v = std::getenv("VGPU_LAUNCH_SETUP");
+    return !(v && v[0] == '0');
+  }();
+  return on;
+}
+
 ExactCounts exact_counts() {
   return {g_exact_trials.load(std::memory_order_relaxed), g_exact_committed.load(std::memory_order_relaxed),
           g_exact_stopped.load(std::memory_order_relaxed), g_exact_again.load(std::memory_order_relaxed)};
@@ -2704,17 +3003,50 @@ ExactCounts exact_counts() {
 exec::LaunchStats launch(const Module& m, const std::string& kernel, const exec::LaunchConfig& cfg,
                          const std::vector<std::vector<uint8_t>>& args, MemoryManager& mem,
                          const DeviceProfile& profile) {
-  const auto it = m.kernel_index.find(kernel);
-  if (it == m.kernel_index.end()) throw Error(Err::NotFound, "no kernel " + kernel + " in the module");
+  // The kernel's place in the module (round 15): the launch before this one on this host thread most often named the same module and the same
+  // name string (a runtime hands in its own record's name), so its answer is tried first and checked by the name itself -- a slot that is
+  // stale in any way (another module at the address, another name) fails the check and the map is asked, as it always was.
+  struct Last {
+    const Module* m = nullptr;
+    const std::string* name = nullptr;
+    size_t index = 0;
+  };
+  constexpr size_t kLast = 256;
+  thread_local Last last[kLast];
+  Last& slot = last[(reinterpret_cast<uintptr_t>(&kernel) * 0x9e3779b97f4a7c15ull) >> 56];
+  size_t index;
+  if (slot.m == &m && slot.name == &kernel && slot.index < m.cubin.kernels.size() && m.cubin.kernels[slot.index].name == kernel &&
+      Module::launch_setup_kept()) {
+    index = slot.index;
+  } else {
+    const auto it = m.kernel_index.find(kernel);
+    if (it == m.kernel_index.end()) throw Error(Err::NotFound, "no kernel " + kernel + " in the module");
+    index = it->second;
+    slot = Last{&m, &kernel, index};
+  }
   const exec::DeviceFpScope fp;   // host FP traps do not reach the kernel, nor its flags the host (vgpu/exec/host_fp.hpp, #605)
+  // Enterprise turbo (round 17, vgpu/sass/fp4_direct.hpp): the MXFP4 decode kernel on the host, once the simulator's own run of the same
+  // code and shape has given the same bits. Does nothing in simple mode, and nothing for any other kernel but look at its parameter sizes.
+  fp4_direct::Attempt fp4(m, m.cubin.kernels[index], cfg, args, mem, profile);
+  if (exec::LaunchStats direct; fp4.run(&direct)) return direct;
+  // Round 19 (vgpu/sass/small_direct.hpp): the small kernels around an Ergo layer's experts and attention, the same way.
+  small_direct::Attempt small(m, m.cubin.kernels[index], cfg, args, mem);
+  if (exec::LaunchStats direct; small.run(&direct)) return direct;
+  // Round 19 (vgpu/sass/fp4_gemm_direct.hpp): the MXFP4 prefill kernel (tiles in shared memory, wmma) the same way, with turbo's tensor-core sum.
+  fp4_gemm_direct::Attempt fp4g(m, m.cubin.kernels[index], cfg, args, mem, profile);
+  if (exec::LaunchStats direct; fp4g.run(&direct)) return direct;
   Launches dl;
   dl.mem = &mem;
   exec::LaunchStats stats;
   {
-    Runner r(m, m.cubin.kernels[it->second], cfg, args, mem, profile);
+    Runner r(m, m.cubin.kernels[index], cfg, args, mem, profile);
     r.set_launches(&dl);
+    if (fp4.reads_stats() || small.reads_stats() || fp4g.reads_stats()) r.keep_memory_counts();   // their checks read the counters (patch 0066)
     stats = r.run();
   }
+  fp4.check(stats);
+  small.check(stats);
+  fp4g.check(stats);
   if (!dl.queue.empty() || !dl.by_buffer.empty() || dl.extra.blocks) {
     ChildRunner runner{m, cfg, mem, profile, &stats};
     exec::devrt::complete_children(dl, mem, runner);

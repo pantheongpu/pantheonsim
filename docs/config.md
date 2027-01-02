@@ -140,6 +140,13 @@ story of each one.
 | `quiet` | `true` or `false` | `VGPU_QUIET` | `false` | Silence every simulator message on stderr, errors included. |
 | `trace` | `true` or `false` | `VGPU_TRACE` | `false` | Log every runtime and driver entry point. |
 
+**Host GPU** (Turbo mode's card path, see [modes](modes.md))
+
+| Key | Accepts | Sets | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `host_gpu` | `off`, `exact` or `turbo` | `VGPU_HOST_GPU` | `off` | Run launches on this machine's real NVIDIA GPU, which must be the simulated model; everything else stays simulated. `exact` sends only kernels whose results are defined bit for bit. `turbo` also sends kernels whose result is the card's and close to the simulator's, not its bits. `vgpu --mode simple` turns it off. |
+| `host_gpu_log` | `true` or `false` | `VGPU_HOST_GPU_LOG` | `false` | Print each host GPU decision (sent to the card, kept in the simulator and why) with its numbers. |
+
 Switching a key off (`false`, `off`, `auto`) means "as if the key were not
 there": the variable is left unset, not set to `0`. So `strict: false` does not
 switch off a `VGPU_STRICT=1` you exported, because the environment is above the

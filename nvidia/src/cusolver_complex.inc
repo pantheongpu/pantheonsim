@@ -156,6 +156,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
                                                     int* info) { \
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##getrs, h, t, n, nrhs, A, lda, devIpiv, B, ldb, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_getrs<T>(r28, h, t, n, nrhs, A, lda, devIpiv, B, ldb, info)) return CUSOLVER_STATUS_SUCCESS;           \
     CMat a, b;                                                                                                    \
     if (!cload<T>(A, lda, n, &a) || !cload<T>(B, ldb, nrhs, &b)) return CUSOLVER_STATUS_EXECUTION_FAILED;         \
     std::vector<int> ipiv;                                                                                        \
@@ -185,6 +187,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
                                                     const T* A, int lda, T* B, int ldb, int* info) { \
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrs, h, uplo, n, nrhs, A, lda, B, ldb, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_potrs<T>(r28, h, uplo, n, nrhs, A, lda, B, ldb, info)) return CUSOLVER_STATUS_SUCCESS;                 \
     return c_potrs<T>(A, n, lda, uplo == CUBLAS_FILL_MODE_LOWER, B, nrhs, ldb, info);                             \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##potrfBatched(cusolverDnHandle_t h, cublasFillMode_t uplo, int n,   \
@@ -192,6 +196,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##potrfBatched, h, uplo, n, Aarray, lda, infos, batch);        \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (n < 0 || batch < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                         \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_potrf_batched<T>(r28, h, uplo, n, Aarray, lda, infos, batch)) return CUSOLVER_STATUS_SUCCESS;          \
     const auto ptrs = pointers<T>(Aarray, batch);                                                                 \
     for (int b = 0; b < batch; ++b) {                                                                             \
       const cusolverStatus_t st = c_potrf<T>(ptrs[b], n, lda, uplo == CUBLAS_FILL_MODE_LOWER, infos + b);         \
@@ -226,6 +232,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##geqrf, h, m, n, A, lda, tau, unused6, unused7, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (m < 0 || n < 0 || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;                             \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_geqrf<T>(r28, h, m, n, A, lda, tau, info)) return CUSOLVER_STATUS_SUCCESS;                             \
     return c_geqrf<T>(A, m, n, lda, tau, info);                                                                   \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##ungqr_bufferSize(cusolverDnHandle_t h, int m, int n, int,          \
@@ -239,6 +247,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##ungqr, h, m, n, k, A, lda, tau, unused7, unused8, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (m < 0 || n < 0 || n > m || k < 0 || k > n || lda < std::max(1, m)) return CUSOLVER_STATUS_INVALID_VALUE;  \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_orgqr<T>(r28, h, m, n, k, A, lda, tau, info)) return CUSOLVER_STATUS_SUCCESS;                          \
     CMat a, t;                                                                                                    \
     if (!cload<T>(A, lda, n, &a) || !cload<T>(tau, std::max(k, 1), 1, &t)) return CUSOLVER_STATUS_EXECUTION_FAILED; \
     vgpu_la::ungqr(a, m, n, k, t.v.data());                                                                       \
@@ -258,6 +268,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_DEFER_CALL(g_reg, stream_of(h), cusolverDn##P##unmqr, h, side, trans, m, n, k, A, lda, tau, C, ldc, unused11, unused12, info);  \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (trans == CUBLAS_OP_T) return CUSOLVER_STATUS_INVALID_VALUE; /* complex Q takes N or C */                  \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_ormqr<T>(r28, h, side, trans, m, n, k, A, lda, tau, C, ldc, info)) return CUSOLVER_STATUS_SUCCESS;     \
     const bool left = side == CUBLAS_SIDE_LEFT;                                                                   \
     CMat a, t, c;                                                                                                 \
     if (!cload<T>(A, lda, k, &a) || !cload<T>(tau, std::max(k, 1), 1, &t) || !cload<T>(C, ldc, n, &c))           \
@@ -280,6 +292,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##heevd, h, jobz, uplo, n, A, lda, W, unused7, unused8, info); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (n < 0 || lda < std::max(1, n)) return CUSOLVER_STATUS_INVALID_VALUE;                                      \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_syevd<T>(r28, h, jobz, uplo, n, A, lda, W, info)) return CUSOLVER_STATUS_SUCCESS;                      \
     return c_heev<T>(A, n, lda, W, jobz, uplo, info);                                                             \
   }                                                                                                               \
   VGPU_EXPORT cusolverStatus_t cusolverDn##P##heevj_bufferSize(cusolverDnHandle_t h, cusolverEigMode_t,          \
@@ -334,6 +348,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (m < n) return CUSOLVER_STATUS_NOT_SUPPORTED;                                                              \
     if (jobu == 'O' || jobvt == 'O') return CUSOLVER_STATUS_NOT_SUPPORTED;                                        \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_gesvd<T>(r28, h, jobu, jobvt, m, n, A, lda, S, U, ldu, VT, ldvt, info)) return CUSOLVER_STATUS_SUCCESS; \
     CMat a;                                                                                                       \
     if (!cload<T>(A, lda, n, &a)) return CUSOLVER_STATUS_EXECUTION_FAILED;                                        \
     std::vector<double> s;                                                                                        \
@@ -406,6 +422,8 @@ template <class F> cusolverStatus_t by_ctype(cudaDataType t, F&& body) {
   VGPU_REFUSE_CALL(stream_of(h), CUSOLVER_STATUS_INTERNAL_ERROR, cusolverDn##P##gesvdaStridedBatched, h, jobz, rank, m, n, A, lda, sA, S, sS, U, ldu, sU, V, ldv, sV, unused16, unused17, info, nrm, batch); \
     if (!known(h)) return CUSOLVER_STATUS_NOT_INITIALIZED;                                                        \
     if (m < n || rank < 1 || rank > n) return CUSOLVER_STATUS_INVALID_VALUE;                                      \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (r36_gesvda<T>(r28, h, jobz, rank, m, n, A, lda, sA, S, sS, U, ldu, sU, V, ldv, sV, info, nrm, batch)) return CUSOLVER_STATUS_SUCCESS; \
     for (int b = 0; b < batch; ++b) {                                                                             \
       CMat a;                                                                                                     \
       if (!cload<T>(A + b * sA, lda, n, &a)) return CUSOLVER_STATUS_EXECUTION_FAILED;                             \

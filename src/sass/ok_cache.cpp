@@ -9,6 +9,7 @@
 // same kind; a short tail (a torn append) is ignored and never appended to. It is on by default; `VGPU_SASS_CACHE=0` turns it off.
 #include "vgpu/exec/launch.hpp"
 #include "ok_cache.hpp"
+#include "vgpu/host_gpu_r29_start.hpp"   // (round 29 part E, patch 0095)
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -135,6 +136,8 @@ std::string cache_path() {
   const std::string& id = build_id();
   const std::string root = cache_root();
   if (id.empty() || root.empty()) return {};
+  // (round 29 part E, patch 0095, VGPU_HOST_GPU_START=1: a directory of the cache's own, made 0700, vgpu/host_gpu_r29_start.hpp)
+  if (vgpu::hostgpu::r29_start_on()) return root + "/pantheonsim/sass-ok/sass-ok-v1-" + id;
   return root + "/pantheonsim/sass-ok-v1-" + id;
 }
 
@@ -228,6 +231,7 @@ bool known(const Key& k) {
 }
 
 void remember(const Key& k) {
+  if (exec::g_sample_copy.load(std::memory_order_relaxed)) return;   // (a sample's copy of the process writes no cache)
   const std::string path = cache_path();
   if (path.empty()) return;
   State& s = state();

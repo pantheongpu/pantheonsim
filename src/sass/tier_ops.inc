@@ -508,13 +508,14 @@ TIER_HANDLER(h_mufu) {
   TIER_PRELUDE
   const unsigned fn = op.a;
   // Every function while the card's unit is modelled (vgpu/exec/mufu_model.hpp), and with VGPU_MUFU_EXACT=0 the libm functions
-  // (SIN, COS, EX2, LG2, TANH): the interpreter's own code.
-  if ((fn != 4 && fn != 5 && fn != 8) || vgpu::mufu::enabled()) {
+  // (SIN, COS, EX2, LG2, TANH): the interpreter's own code. Turbo has a kernel for every single-precision one.
+  const bool turbo = vgpu::mufu::has_turbo(fn) && !op.ins->f[1] && !op.ins->f[2] && vgpu::mufu::turbo();
+  if (!turbo && ((fn != 4 && fn != 5 && fn != 8) || vgpu::mufu::enabled())) {
     c.r->tier_float_op(*c.blk, *c.w, *op.ins, ex);
     return;
   }
   alignas(32) uint32_t t[32], r[32];
-  c.sk->mufu(fn, r, tier_src<true>(c, op.s[0], t));   // RCP, RSQ, SQRT: the kernel the interpreter's fast path uses
+  c.sk->mufu(turbo ? vgpu::mufu::kTurboKind + fn : fn, r, tier_src<true>(c, op.s[0], t));   // RCP, RSQ, SQRT: the kernel the interpreter's fast path uses
   tier_store(c, op.dst, ex, r);
 }
 
@@ -662,6 +663,49 @@ TIER_HANDLER(h_ldc) {
   const uint32_t* base = ra != kRZ ? c.R + ra * 32u : nullptr;
   uint32_t* d = op.dst == tier::kNoReg ? nullptr : c.R + op.dst * 32u;
   const bool wide = size == 5;   // mem_bytes(size) == 8
+  // Bank 0 (the kernel's parameters and the launch's fields: almost every LDC a framework's kernels run) is the launch's own buffer, read
+  // here as Runner::cbank32 reads it (zero past its end) without a call for every lane. And when every lane that runs has the same index
+  // (or the load has no index register) they all read the same words, which are then read once and stored as a row (round 15,
+  // docs/ergo-launch.md). Same values in the same lanes as the loop at the end.
+  if (bank == 0 && ex) {
+    uint32_t idx = 0;
+    bool uniform = true;
+    if (base) {
+      idx = base[std::countr_zero(ex)];
+      uint32_t diff = 0;
+      for (unsigned l = 0; l < 32; ++l) diff |= (base[l] ^ idx) & (0u - ((ex >> l) & 1u));
+      uniform = diff == 0;
+    }
+    if (uniform) {
+      const uint64_t o = static_cast<uint64_t>((base ? static_cast<int64_t>(static_cast<int32_t>(idx)) : 0) + op.imm) & 0xffff;
+      if (!d) return;
+      alignas(32) uint32_t row[32];
+      const uint32_t v = wide ? tier_b0(c, o) : tier_extend(size, tier_b0(c, o & ~3ull) >> (8 * (o & 3)));
+      for (unsigned l = 0; l < 32; ++l) row[l] = v;
+      tier_store(c, op.dst, ex, row);
+      if (wide && op.dst + 1u != kRZ) {
+        const uint32_t hi = tier_b0(c, o + 4);
+        for (unsigned l = 0; l < 32; ++l) row[l] = hi;
+        tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, row);
+      }
+      return;
+    }
+    for (Mask m = ex; m; m &= m - 1) {
+      const unsigned l = static_cast<unsigned>(std::countr_zero(m));
+      const uint64_t o = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(base[l])) + op.imm) & 0xffff;
+      if (wide) {
+        const uint32_t lo = tier_b0(c, o), hi = tier_b0(c, o + 4);
+        if (d) {
+          d[l] = lo;
+          if (op.dst + 1u != kRZ) d[32 + l] = hi;
+        }
+      } else {
+        const uint32_t v = tier_extend(size, tier_b0(c, o & ~3ull) >> (8 * (o & 3)));
+        if (d) d[l] = v;
+      }
+    }
+    return;
+  }
   for (Mask m = ex; m; m &= m - 1) {
     const unsigned l = static_cast<unsigned>(std::countr_zero(m));
     const uint64_t o = static_cast<uint64_t>((base ? static_cast<int64_t>(static_cast<int32_t>(base[l])) : 0) + op.imm) & 0xffff;
@@ -729,6 +773,120 @@ TIER_HANDLER(h_uldc) {
   // A narrow load takes its bytes out of the aligned word: c[0x3][0x59] is a byte of the word at 0x58.
   const uint32_t v = size < 4 ? c.r->tier_cbank32(bank, off & ~3ull) >> (8 * (off & 3)) : c.r->tier_cbank32(bank, off);
   tier_wur(c, op.dst, tier_extend(size, v));
+}
+
+// LDCU: exec_int's ULDC with f[1] == 2. The address is the index register's word (none for URZ) plus the offset, not wrapped in the bank.
+TIER_HANDLER(h_ldcu) {
+  TIER_PRELUDE
+  const unsigned bank = op.a, size = op.b;
+  const uint64_t o = (op.dst2 != tier::kNoReg ? static_cast<uint64_t>(c.w->ur[op.dst2]) : 0) + static_cast<uint64_t>(op.imm);
+  if (size >= 5) {   // two or four words, into consecutive URs (the ones at and after URZ are dropped, as write32_slow drops them)
+    const unsigned words = size == 6 ? 4 : 2;
+    for (unsigned i = 0; i < words; ++i) {
+      const uint32_t v = c.r->tier_cbank32(bank, o + 4 * i);
+      if (op.dst != tier::kNoReg && op.dst + i < op.c) c.w->ur[op.dst + i] = v;
+    }
+    return;
+  }
+  const uint32_t v = c.r->tier_cbank32(bank, o & ~3ull) >> (8 * (o & 3));
+  tier_wur(c, op.dst, tier_extend(size, v));
+}
+
+// IADD.64: exec_int's sum in 128 bits of a and b (a source with ~ is complemented; a negated one is added as its complement and a one, so that the carry
+// out is the sum's overflow), plus the carry in, the low 64 bits into a pair and bit 64 into a predicate. aux: bit 0 the carry in; the bits (neg, not)
+// of source i are bits 1 + 2i and 2 + 2i.
+TIER_HANDLER(h_iadd64) {
+  TIER_PRELUDE
+  alignas(32) uint32_t tl[2][32], th[2][32], rlo[32], rhi[32];
+  const uint32_t *lo[2], *hi[2];
+  tier_src64(c, op.s[0], tl[0], th[0], lo[0], hi[0]);
+  tier_src64(c, op.s[1], tl[1], th[1], lo[1], hi[1]);
+  if (!(op.aux & 0x1f)) {   // the plain sum (no carry in, nothing complemented or negated): 64-bit adds, the carry out where a predicate takes it
+    uint64_t r[32];
+    for (unsigned l = 0; l < 32; ++l)
+      r[l] = (lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32)) + (lo[1][l] | (static_cast<uint64_t>(hi[1][l]) << 32));
+    for (unsigned l = 0; l < 32; ++l) {
+      rlo[l] = static_cast<uint32_t>(r[l]);
+      rhi[l] = static_cast<uint32_t>(r[l] >> 32);
+    }
+    if (op.dst != tier::kNoReg) {
+      tier_store(c, op.dst, ex, rlo);
+      if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, rhi);
+    }
+    if (op.dst2 != tier::kNoReg) {
+      Mask carry = 0;   // (the sum is under an operand exactly when it wrapped)
+      for (unsigned l = 0; l < 32; ++l)
+        carry |= static_cast<Mask>(r[l] < (lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32))) << l;
+      tier_setp(c, op.dst2, ex, carry);
+    }
+    return;
+  }
+  const Mask cin = (op.aux & 1) ? tier_pmask(c, op.p) : 0;
+  Mask carry = 0;
+  for (unsigned l = 0; l < 32; ++l) {
+    unsigned __int128 sum = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+      uint64_t v = lo[i][l] | (static_cast<uint64_t>(hi[i][l]) << 32);
+      if ((op.aux >> (2 + 2 * i)) & 1) v = ~v;
+      if ((op.aux >> (1 + 2 * i)) & 1) {
+        sum += ~v;
+        sum += 1;
+      } else {
+        sum += v;
+      }
+    }
+    sum += (cin >> l) & 1;
+    rlo[l] = static_cast<uint32_t>(sum);
+    rhi[l] = static_cast<uint32_t>(sum >> 32);
+    carry |= static_cast<Mask>((sum >> 64) != 0) << l;
+  }
+  if (op.dst != tier::kNoReg) {   // write64: R254's partner is RZ
+    tier_store(c, op.dst, ex, rlo);
+    if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, rhi);
+  }
+  if (op.dst2 != tier::kNoReg) tier_setp(c, op.dst2, ex, carry);
+}
+
+// ISETP with a 64-bit compare (S64 or U64): h_isetp's predicates from a lane-by-lane compare of the pairs.
+TIER_HANDLER(h_isetp64) {
+  TIER_PRELUDE
+  alignas(32) uint32_t tl[2][32], th[2][32];
+  const uint32_t *lo[2], *hi[2];
+  tier_src64(c, op.s[0], tl[0], th[0], lo[0], hi[0]);
+  tier_src64(c, op.s[1], tl[1], th[1], lo[1], hi[1]);
+  const unsigned cmp = op.a;
+  const bool sgn = op.c != 0;
+  Mask r = 0;
+  for (unsigned l = 0; l < 32; ++l) {
+    const uint64_t a = lo[0][l] | (static_cast<uint64_t>(hi[0][l]) << 32), b = lo[1][l] | (static_cast<uint64_t>(hi[1][l]) << 32);
+    const bool v = sgn ? int_cmp(cmp, static_cast<int64_t>(a), static_cast<int64_t>(b)) : int_cmp(cmp, a, b);
+    r |= static_cast<Mask>(v) << l;
+  }
+  r &= ex;
+  const Mask acc = tier_pmask(c, op.p);
+  tier_setp(c, op.dst, ex, tier_combine(op.b, r, acc));
+  tier_setp(c, op.dst2, ex, tier_combine(op.b, ~r, acc));
+}
+
+// MOV.64: the pair is read whole before either row is written (the source may overlap the destination).
+TIER_HANDLER(h_mov64) {
+  TIER_PRELUDE
+  alignas(32) uint32_t tl[32], th[32], a[32], b[32];
+  const uint32_t *lo, *hi;
+  tier_src64(c, op.s[0], tl, th, lo, hi);
+  if (op.dst == tier::kNoReg) return;
+  tier_copy_row(a, lo);
+  tier_copy_row(b, hi);
+  tier_store(c, op.dst, ex, a);
+  if (op.dst + 1u != kRZ) tier_store(c, static_cast<uint16_t>(op.dst + 1), ex, b);
+}
+
+// S2UR: exec_int runs a uniform instruction on the lowest executing lane.
+TIER_HANDLER(h_s2ur) {
+  TIER_PRELUDE
+  if (!ex) return;
+  if (op.a == 0x52) c.w->timer_extra += kGlobalTimerReadNs;   // (the global timer's read, as exec_ops.inc charges it)
+  tier_wur(c, op.dst, c.r->tier_sreg(*c.blk, *c.w, op.a, static_cast<unsigned>(std::countr_zero(ex))));
 }
 
 TIER_HANDLER(h_uiadd3) {
@@ -994,6 +1152,37 @@ static inline bool tier_all_equal(const uint64_t* a, unsigned n) {
   return differ == 0;
 }
 
+// A full warp's loaded values (one zero-extended word a lane, as the memory manager's batch calls give them) to the destination register's rows: what
+// d[l] = tier_extend(ext, fv[l]) does for a sub-word load, with the kind of widening read once and not once a lane (`ext` is the instruction's, which the
+// compiler could not prove the stores to the row leave alone: the loop reloaded it and branched on it for every lane), so each loop is a few vector steps.
+[[gnu::always_inline]] inline void tier_loaded_rows(uint32_t* d, const uint64_t* fv, unsigned bytes, unsigned ext) {
+  if (bytes == 8) {
+    for (unsigned l = 0; l < 32; ++l) {
+      d[l] = static_cast<uint32_t>(fv[l]);
+      d[32 + l] = static_cast<uint32_t>(fv[l] >> 32);
+    }
+    return;
+  }
+  if (bytes == 4) ext = 4;   // (a word: as it is)
+  switch (ext) {
+    case 0:
+      for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(fv[l]) & 0xff;
+      break;
+    case 1:
+      for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(static_cast<int8_t>(fv[l]));
+      break;
+    case 2:
+      for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(fv[l]) & 0xffff;
+      break;
+    case 3:
+      for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(static_cast<int16_t>(fv[l]));
+      break;
+    default:
+      for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(fv[l]);
+      break;
+  }
+}
+
 // Global loads and stores of 1, 2, 4 or 8 bytes, as exec_mem does them: a coalesced run in one call, or the lanes'
 // accesses together when the memory manager can make them as one-by-one would; anything else (a constant-window
 // address, a misaligned or faulting access, an armed fault) is exec_mem's own, which has not been started.
@@ -1034,6 +1223,21 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
   // warps had last time first (`op.shape`, only ever a place to start: a warp of another shape is one the kernel answers "no" to). When it says yes
   // the 32 addresses and the window and stride answers are made only if the access does not go through below (the memory manager declines it, or it
   // is in the constant window): then the kernel above runs, as if this had not been tried.
+  // A fragment tile (what the last warp of this instruction was, kShapeTile): checked on the registers' rows alone, then read straight into the destination
+  // register's rows and counted by its closed form, with no address made at all. A warp that is not the tile, or that the memory manager declines, goes on
+  // as if this had not been tried (nothing was written, and the registers' rows are as they were).
+  if (!Store && bytes == 4 && ex == kAll && blo && dreg && __atomic_load_n(&op.shape, __ATOMIC_RELAXED) == tier::MOp::kShapeTile) {
+    if (const simd::WarpTileFn tile_kernel = simd::warp_tile_kernel()) {
+      uint32_t pitch;
+      if (tile_kernel(blo, bhi, pitch)) {
+        const uint64_t a0 = (bhi ? (static_cast<uint64_t>(bhi[0]) << 32) | blo[0] : uint64_t{blo[0]}) + urv + imm;
+        if (tier::tile_ok(a0, pitch, kConstWindow) && !mem.host_map_possible(a0) && mem.load_tile_rows(a0, pitch, c.R + op.dst * 32u, &op.way)) {
+          count_global(blk.st, false, 32, 4, tier::tile_sectors_at(a0, pitch));
+          return;
+        }
+      }
+    }
+  }
   unsigned fast = 0;   // 1: a run, 2: one address
   uint64_t fast_a0 = 0;
   if (ex == kAll && blo) {
@@ -1057,7 +1261,9 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
                             : ri.stride == bytes ? tier::MOp::kShapeRun
                             : (ri.stride == 0 && !Store) ? tier::MOp::kShapeOne
                                                          : tier::MOp::kShapeOther;
-      __atomic_store_n(&op.shape, shape, __ATOMIC_RELAXED);
+      // (stored only when it changes: an instruction's warps keep their shape, and a store of the same value would still take the
+      // record's cache line away from the other host threads that run the kernel)
+      if (__atomic_load_n(&op.shape, __ATOMIC_RELAXED) != shape) __atomic_store_n(&op.shape, shape, __ATOMIC_RELAXED);
     }
   };
   if (ex == kAll && !fast) make_rows();
@@ -1125,19 +1331,7 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
     // Every lane loads one address: one load (MemoryManager::load_broadcast), the same as the batch below would do for it (a load declined falls through).
     uint64_t fv[32];
     if (mem.load_broadcast(fast_a0, 32, bytes, fv, &op.way)) {
-      if (dreg) {
-        uint32_t* d = c.R + op.dst * 32u;
-        if (bytes == 4) {
-          for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(fv[l]);
-        } else if (bytes < 4) {
-          for (unsigned l = 0; l < 32; ++l) d[l] = tier_extend(op.b, static_cast<uint32_t>(fv[l]));
-        } else {
-          for (unsigned l = 0; l < 32; ++l) {
-            d[l] = static_cast<uint32_t>(fv[l]);
-            d[32 + l] = static_cast<uint32_t>(fv[l] >> 32);
-          }
-        }
-      }
+      if (dreg) tier_loaded_rows(c.R + op.dst * 32u, fv, bytes, op.b);
       if (!count_global_progression(blk.st, false, fast_a0, 0, bytes, c.r->fastcount())) {
         for (unsigned l = 0; l < 32; ++l) addrs[l] = fast_a0;   // (the registers may be written over by now: the addresses are the one)
         count_access(blk.st, 0, false, addrs, ex, bytes);
@@ -1161,24 +1355,21 @@ static void h_global(void* vc, const tier::MOp& op, Mask ex) {
                (rows && ri.progression && mem.store_strided(ri.a0, static_cast<int64_t>(ri.stride), 32, bytes, fv, nullptr, &op.way)) ||
                mem.store_batch(addrs, 32, bytes, fv, nullptr, &op.way);
       } else {
+        // A fragment's tile (8 rows of 16 bytes on one pitch, in one chunk): stored to the register's rows as they are, counted by its closed form.
+        uint64_t tile_stride;
+        if (bytes == 4 && dreg && rows && !ri.progression && tier::tile_rows(addrs, tile_stride) && !mem.host_map_possible(addrs[0]) &&
+            mem.load_tile_rows(addrs[0], tile_stride, c.R + op.dst * 32u, &op.way)) {
+          count_global(blk.st, false, 32, 4, tier::tile_sectors(addrs));
+          if (__atomic_load_n(&op.shape, __ATOMIC_RELAXED) != tier::MOp::kShapeTile) __atomic_store_n(&op.shape, tier::MOp::kShapeTile, __ATOMIC_RELAXED);
+          return;
+        }
         // (every lane the same address: one load)
         // (A load of one address is read once by exec_mem: it keeps that.)
         done = (mem.host_map_possible(addrs[0]) && !tier_all_equal(addrs, 32) && mem.host_load_batch(addrs, 32, bytes, fv)) ||
-               (rows && ri.progression && ri.stride == 0 && mem.load_broadcast(ri.a0, 32, bytes, fv, &op.way)) ||
+               (rows && ri.progression && (ri.stride == 0 ? mem.load_broadcast(ri.a0, 32, bytes, fv, &op.way)
+                                                          : mem.load_strided(ri.a0, static_cast<int64_t>(ri.stride), 32, bytes, fv, &op.way))) ||
                mem.load_batch(addrs, 32, bytes, fv, &op.way);
-        if (done && dreg) {
-          uint32_t* d = c.R + op.dst * 32u;
-          if (bytes == 4) {
-            for (unsigned l = 0; l < 32; ++l) d[l] = static_cast<uint32_t>(fv[l]);
-          } else if (bytes < 4) {
-            for (unsigned l = 0; l < 32; ++l) d[l] = tier_extend(op.b, static_cast<uint32_t>(fv[l]));
-          } else {
-            for (unsigned l = 0; l < 32; ++l) {
-              d[l] = static_cast<uint32_t>(fv[l]);
-              d[32 + l] = static_cast<uint32_t>(fv[l] >> 32);
-            }
-          }
-        }
+        if (done && dreg) tier_loaded_rows(c.R + op.dst * 32u, fv, bytes, op.b);
       }
       if (done) {
         if (!(rows && ri.progression && count_global_progression(blk.st, Store, ri.a0, ri.stride, bytes, c.r->fastcount())))
@@ -1566,10 +1757,20 @@ TIER_HANDLER(h_plop3) {
   tier_setp(c, op.dst2, ex, r1);
 }
 
-// FCHK: whether a / b needs the division's slow path. Always: the slow path is exact for every input (exec_float's rule).
+// FCHK: whether a / b needs the division's slow path. Always: the slow path is exact for every input (exec_float's rule). Turbo: from the
+// operands' exponents (vgpu/exec/fchk_turbo.hpp), by exec_float for a form whose sources the tier does not read (op.a clear).
 TIER_HANDLER(h_fchk) {
   TIER_PRELUDE
-  tier_setp(c, op.dst, ex, kAll);
+  if (!vgpu::mufu::turbo()) {
+    tier_setp(c, op.dst, ex, kAll);
+    return;
+  }
+  if (!op.a) {
+    c.r->tier_float_op(*c.blk, *c.w, *op.ins, ex);
+    return;
+  }
+  alignas(32) uint32_t t[2][32];
+  tier_setp(c, op.dst, ex, vgpu::mufu::fchk_slow_mask(tier_src<false>(c, op.s[0], t[0]), tier_src<false>(c, op.s[1], t[1])));
 }
 
 TIER_HANDLER(h_s2r) {
@@ -1757,6 +1958,15 @@ TIER_HANDLER(h_match) {
 TIER_HANDLER(h_atom) {
   TIER_PRELUDE
   c.r->tier_exec_mem(*c.blk, *c.w, *op.ins, ex);
+}
+
+// MOVM.16.MT88: lane 4g+t's register holds row g of an 8x8 matrix of halves; the answer is the transpose in the same layout. Every lane's
+// source is read, the executing lanes write (exec_mma's rule).
+TIER_HANDLER(h_movm) {
+  TIER_PRELUDE
+  alignas(32) uint32_t out[32];
+  tier::movm_mt88(tier_src<false>(c, op.s[0], nullptr), out);
+  tier_store(c, op.dst, ex, out);
 }
 
 TIER_HANDLER(h_ldsm) {
@@ -2057,8 +2267,14 @@ tier::MOp::Fn tier_handler_for(tier::Form f) {
     case F::Atom: return &h_atom;
     case F::Fchk: return &h_fchk;
     case F::Ldsm: return &h_ldsm;
+    case F::Movm: return &h_movm;
     case F::Umov: return &h_umov;
     case F::Uldc: return &h_uldc;
+    case F::Ldcu: return &h_ldcu;
+    case F::Iadd64: return &h_iadd64;
+    case F::Isetp64: return &h_isetp64;
+    case F::Mov64: return &h_mov64;
+    case F::S2ur: return &h_s2ur;
     case F::Uiadd3: return &h_uiadd3;
     case F::Uimad: return &h_uimad;
     case F::Uisetp: return &h_uisetp;

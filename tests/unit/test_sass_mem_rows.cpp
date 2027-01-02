@@ -302,4 +302,65 @@ VTEST(warp_run_kernel_is_the_definition) {
   VCHECK(kernel(zero, zero, 0) && kernel(zero, nullptr, 0));
 }
 
+// simd::warp_tile_kernel: whether the 32 lanes' base rows are a fragment tile (lane 4g + t at lane 0's pair + g * pitch + 4 t, pitch = lane 4's low word less lane 0's, 64 to 2^20).
+// Held to the definition on the rows over tiles that start anywhere in the low word (the carry into the high word at every lane and at none), tiles whose high word is all ones, rows
+// with no high row, pitches under 64, over 2^20 and not a multiple of 4 (the kernel does not judge alignment: the caller does), and one lane off by a bit of either word, by 4 bytes or
+// by the carry alone.
+VTEST(warp_tile_kernel_is_the_definition) {
+  const simd::WarpTileFn kernel = simd::warp_tile_kernel();
+  if (simd::level() == simd::Level::Avx2) VCHECK(kernel != nullptr);
+  if (!kernel) return;
+  std::mt19937_64 rng(4242);
+  unsigned tiles = 0, nontiles = 0, carried = 0;
+  const auto definition = [](const uint32_t* lo, const uint32_t* hi, uint32_t& pitch) {
+    const auto pair = [&](unsigned l) { return hi ? (static_cast<uint64_t>(hi[l]) << 32) | lo[l] : uint64_t{lo[l]}; };
+    pitch = lo[4] - lo[0];
+    if (pitch < 64 || pitch > (1u << 20)) return false;
+    for (unsigned l = 0; l < 32; ++l)
+      if (pair(l) != pair(0) + uint64_t{l / 4} * pitch + 4 * (l % 4)) return false;
+    return true;
+  };
+  for (int round = 0; round < 400000; ++round) {
+    uint32_t lo[32], hi[32];
+    uint64_t pitch = 64 + rng() % (rng() % 2 ? 4096 : (1u << 20) - 63);
+    switch (rng() % 8) {
+      case 0: pitch = rng() % 80; break;                       // too small (and zero)
+      case 1: pitch = (1u << 20) + rng() % 8; break;           // past the top, and one just on it
+      case 2: pitch |= 3; break;                               // not a multiple of 4
+      default: break;
+    }
+    const bool pair = rng() % 4 != 0;
+    uint64_t start = rng();
+    switch (rng() % 5) {
+      case 0: start = (start & ~uint64_t{0xffff'ffff}) | (0x1'0000'0000ull - (rng() % (8 * pitch + 20))); break;   // the carry starts inside the tile
+      case 1: start = (start & ~uint64_t{0xffff'ffff}) | (rng() % 260); break;
+      case 2: start = ~uint64_t{0} - (rng() % (8 * pitch + 20)); break;   // wraps the 64-bit sum
+      case 3: start = rng() % 3 == 0 ? 0 : start & 0xffff'ffffull; break;
+      default: break;
+    }
+    if (!pair) start &= 0xffff'ffffull;
+    for (unsigned l = 0; l < 32; ++l) {
+      const uint64_t a = start + uint64_t{l / 4} * pitch + 4 * (l % 4);
+      lo[l] = static_cast<uint32_t>(a);
+      hi[l] = pair ? static_cast<uint32_t>(a >> 32) : 0u;
+    }
+    carried += pair && hi[31] != hi[0];
+    switch (rng() % 7) {   // most rows stay tiles; the rest are a lane off
+      case 0: lo[rng() % 32] ^= 1u << (rng() % 32); break;
+      case 1: if (pair) hi[rng() % 32] ^= 1u << (rng() % 32); break;
+      case 2: lo[rng() % 32] += 4; break;
+      case 3: { const unsigned l = rng() % 32; hi[l] = pair ? hi[l] - 1 : hi[l]; break; }
+      case 4: { const unsigned l = rng() % 32; if (pair) hi[l] += 1; break; }
+      case 5: { const unsigned l = 1 + rng() % 31; std::swap(lo[l], lo[l ^ 1]); break; }   // two lanes swapped (equal ones leave the tile as it is)
+      default: break;
+    }
+    uint32_t want_pitch = 0, got_pitch = 0xdeadbeef;
+    const bool want = definition(lo, pair ? hi : nullptr, want_pitch);
+    VCHECK_EQ(kernel(lo, pair ? hi : nullptr, got_pitch), want);
+    if (want) VCHECK_EQ(got_pitch, want_pitch);
+    (want ? tiles : nontiles) += 1;
+  }
+  VCHECK(tiles > 50000 && nontiles > 50000 && carried > 20000);
+}
+
 VTEST_MAIN

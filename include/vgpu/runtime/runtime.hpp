@@ -20,6 +20,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "vgpu/host_gpu_r36_launchpath.hpp"   // (patch 0184)
 #include "vgpu/exec/launch.hpp"
 #include "vgpu/memo.hpp"
 #include "vgpu/memory.hpp"
@@ -27,6 +28,14 @@
 #include "vgpu/ptx/ast.hpp"
 #include "vgpu/telemetry.hpp"
 
+namespace vgpu::hostgpu {
+class Runtime;       // (vgpu/host_gpu_rt.hpp)
+struct CardSource;   // (vgpu/host_gpu_source.hpp)
+struct CardOp;       // (vgpu/host_gpu_cardops.hpp, round 17)
+struct LibCall;      // (vgpu/host_gpu_r26_libs.hpp, round 26 part D)
+struct Lib2Call;     // (vgpu/host_gpu_r28_libs2.hpp, round 28 part Q)
+namespace r36cp { struct Query; }   // (round 36 part N6, patch 0178)
+}
 namespace vgpu::memo {
 class DeviceMemo;
 struct Config;
@@ -98,6 +107,13 @@ class Device {
   // Loads a PTX module; returns a module handle valid for this device.
   // PTX errors are augmented with the device's profile id.
   uint64_t load_module(const std::string& ptx_src);
+  // (round 36 part R6, patch 0181, docs/newlen-r36.md) load_module's work up to the module's addresses, for a worker (it reads the device's profile and
+  // nothing else of it; throws what load_module throws), and the rest of it. `digest`: the module's fatbin, for VGPU_HOST_GPU_PARSEKEEP's record;
+  // note_module_digest tells it of a module load_module loaded.
+  struct PreparedModule;
+  std::shared_ptr<PreparedModule> prepare_module(const std::string& ptx_src, uint64_t digest = 0) const;
+  uint64_t load_prepared(std::shared_ptr<PreparedModule> prepared);
+  void note_module_digest(uint64_t module_id, uint64_t digest);
   // Loads a module a frontend built without PTX text (ptx::KernelBuilder and
   // ptx::ModuleBuilder, vgpu/ptx/builder.hpp): its globals are given device
   // memory, its kernels and device functions addresses, and the module a
@@ -109,6 +125,31 @@ class Device {
   // Loads a cubin (the SASS a fatbin carries for this architecture). Its
   // kernels are looked up and launched like a PTX module's.
   uint64_t load_cubin(const uint8_t* image, size_t size);
+  // Records the images of a module's fatbin that the host GPU could run (turbo mode, vgpu/host_gpu_source.hpp): every kernel of the module, parsed now
+  // or when first looked up, carries it as ptx::EntryFn::card. The module the simulator runs is unchanged.
+  void set_card_source(uint64_t module_id, std::shared_ptr<const hostgpu::CardSource> source);
+  // Round 15 (enterprise turbo, docs/ergo-card.md): C = alpha * op(A) * op(B) + beta * C with half (bf16 = 0) or bfloat16 operands on the host GPU, when turbo
+  // mode has one and the product is worth it. False: nothing was done; the caller computes it.
+  bool card_gemm(bool ta, bool tb, bool bf16, int m, int n, int k, uint64_t a, int64_t lda, uint64_t b, int64_t ldb, uint64_t c, int64_t ldc, float alpha, float beta);
+  // Round 17 (enterprise turbo, docs/ergo-cardops.md): attention or the sums of a 16-bit product on the host GPU. False: nothing was done.
+  bool card_op(const hostgpu::CardOp& op);
+  // Round 18 (enterprise turbo, docs/card-rule.md): the time a shim's host path took for work the host GPU did not take (the measured card rule).
+  void note_host(int path, int64_t rows, double work, double seconds);
+  // Round 26 part D (enterprise turbo, docs/card-libs-r26.md): a library shim's call on the host GPU's own cuBLAS / cuBLASLt (hostgpu::Runtime::lib_call's
+  // codes; -1 when there is no host GPU), and what the host path then took or wrote (lib_done).
+  int lib_call(const hostgpu::LibCall& c);
+  void lib_done(int code, int path, int64_t rows, double work, double seconds);
+  // Round 28 part Q (enterprise turbo, docs/libs2-r28.md): the same for a cuDNN / cuFFT / cuSOLVER / cuSPARSE call.
+  int lib2_call(const hostgpu::Lib2Call& c);
+  int lib2_engines(hostgpu::r36cp::Query* q, int64_t plan);   // (round 36 part N6, patch 0178)
+  void lib2_done(int code, int family, int64_t rows, double work, double seconds);
+  // Round 26 (enterprise turbo, docs/card-home-r26.md): the program waits for the device (a synchronize of the context, a stream or an event): launches
+  // turbo queued on the host GPU end first, and a failure of one is thrown here (vgpu::Error). Nothing when there is none.
+  void card_settle();
+  int64_t card_stamp(int64_t ticket, bool* spinning);   // (round 37 part G, patch 0201: hostgpu::Runtime's; 0, false and nothing without a card)
+  void card_unstamp(int64_t ticket);
+  bool card_elapsed(int64_t a, int64_t b, float* ms);
+  void card_module_unloaded(uint64_t module_id);   // (patch 0193, docs/modkey-r36.md: before unload_module, when it is the program that unloads)
   void unload_module(uint64_t module_id);
 
   // Looks up a kernel. The returned pointer lives as long as the module.
@@ -166,6 +207,16 @@ class Device {
   void launch(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
               const std::vector<std::vector<uint8_t>>& args,
               const exec::SymbolTable* syms = nullptr);
+  // Round 36 part M5 (patch 0177, VGPU_HOST_GPU_LAUNCHREP): a launch prepared before (the same kernel, plain), sent by host-GPU pass-through. False:
+  // nothing was done, call launch().
+  bool launch_repeat(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms);
+  // Round 36 part U7, patch 0184 (VGPU_HOST_GPU_LAUNCHPATH, vgpu/host_gpu_r36_launchpath.hpp): the card's half of a launch site, and a launch of it.
+  bool learn_site(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args, hostgpu::r36lp::CardSite* c);
+  hostgpu::r36lp::Sent launch_site(hostgpu::r36lp::Site& s, void** args);
+  // Round 37 part J, patch 0204 (VGPU_HOST_GPU_LAUNCHLANE, vgpu/host_gpu_r37_lane.hpp): nothing of the device's own bars the lane; its launches' telemetry.
+  // Another number once a module was unloaded or the texture table was asked for to change it (a launch site needs an empty one; read here without the API lock).
+  uint64_t r37lane_epoch() const { return unload_epoch() + (textures_asked_.load(std::memory_order_acquire) << 40); }
+  void r37lane_kernels(uint32_t n) { if (telemetry_) telemetry_->note_kernels_later(static_cast<uint32_t>(physical_), n, hostgpu::r36lp::kTelemetryBatch); }
   // The checks launch() makes on the configuration before anything runs (grid, block, cluster, shared memory,
   // registers), throwing Err::LaunchConfig and the like exactly as launch() would. A caller that runs the
   // launch later (the runtime's asynchronous launches) calls this first, so those refusals stay the launch's own.
@@ -174,7 +225,10 @@ class Device {
   // Texture and surface objects live for as long as the device, not the
   // module: the host creates them, kernels receive them as parameters, and
   // nothing ties them to the code that reads them.
-  exec::TextureTable& textures() { return textures_; }
+  exec::TextureTable& textures() {
+    textures_asked_.fetch_add(1, std::memory_order_release);   // (patch 0204)
+    return textures_;
+  }
   const exec::TextureTable& textures() const { return textures_; }
 
  private:
@@ -182,6 +236,10 @@ class Device {
   // accesses, and a hang to its next launch. It also logs the Xid a kernel's
   // own fault raises.
   void install_fault_hook();
+  // Host-GPU mode's sample (runtime.cpp): the launch's first blocks in a forked copy of the process. False: the copy did not answer.
+  bool sample_in_copy(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg, const std::vector<std::vector<uint8_t>>& args,
+                      const exec::SymbolTable* syms, uint64_t limit, uint64_t stride, double budget_s, double timeout_s, const exec::BlockProbe* probe,
+                      exec::LaunchPart* part, double* wall_s, double* fork_s, hostgpu::Runtime* driver_up = nullptr);
   void run_kernel(const ptx::EntryFn& fn, const exec::LaunchConfig& cfg,
                   const std::vector<std::vector<uint8_t>>& args, const exec::SymbolTable* syms, exec::LaunchStats* stats_out = nullptr);
   struct LoadedModule;
@@ -196,6 +254,7 @@ class Device {
   uint64_t next_module_id_ = 1;
   uint64_t next_kernel_va_ = kKernelVaBase;   // every kernel ever loaded has its own
   exec::TextureTable textures_;
+  std::atomic<uint64_t> textures_asked_{0};   // (patch 0204)
   // A large module is not parsed whole (see load_module): its kernels are
   // parsed one at a time, the first time each is looked up.
   struct LazyModule;
@@ -209,6 +268,7 @@ class Device {
     std::vector<std::pair<uint64_t, const ptx::EntryFn*>> kernels;
     std::shared_ptr<LazyModule> lazy;
     std::shared_ptr<sass::Module> sass;   // a cubin's: its code, banks and variables
+    std::shared_ptr<const hostgpu::CardSource> card;   // turbo mode: the images the host GPU could run (set_card_source)
     // A cubin's kernels by name, to the first entry of that name (ptx::Module::find_entry's answer).
     // A cubin can carry thousands, and looking one up by name was a search of all of them.
     std::unordered_map<std::string, size_t> entry_index;
@@ -252,6 +312,7 @@ class Device {
   std::mutex memo_modules_mu_;
   // Last: destroyed first, while the memory it reports on is whole.
   std::unique_ptr<memo::DeviceMemo> memo_;
+  bool r36_hostmemo_ = false;   // (round 36 part L, patch 0161: the cache of a run planned on the CPU side, VGPU_HOST_GPU_HOSTMEMO)
 };
 
 // A range of host memory CUDA knows about, and the device that was current

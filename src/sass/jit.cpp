@@ -1,4 +1,5 @@
 // Tier 2 of the SASS executor, milestone 1: see jit.hpp.
+#include "vgpu/env_r37.hpp"
 #include "vgpu/exec/launch.hpp"
 #include "jit.hpp"
 
@@ -8,6 +9,8 @@
 #include <fcntl.h>
 #include <link.h>
 #include <poll.h>
+#include <sched.h>
+#include <sys/syscall.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/resource.h>
@@ -30,6 +33,9 @@
 #include "tier.hpp"
 #include "vgpu/simd/simd.hpp"
 #include "vgpu/sass/sass.hpp"
+#include "vgpu/memory_backing.hpp"
+#include "vgpu/host_gpu_r28_defaults.hpp"
+#include "vgpu/host_cpus.hpp"
 
 namespace vgpu::sass::jit {
 
@@ -151,25 +157,66 @@ struct Proc {
   bool timed_out = false;
   bool cancelled = false;
   bool spawn_failed = false;
+  bool detached = false;     // (patch 0169) left running: this process is ending
+  bool no_slot = false;      // (patch 0212) ended because as many compiles as may be left are at work
   std::string out;           // stdout and stderr, the first 64 KB
 };
 
 // Runs argv with its output captured, under a wall limit and an address-space limit (mem_mb 0: none), in a process group of its own so that
 // a timeout or a cancel kills the compiler's children too. The child does only async-signal-safe work between fork and exec.
-Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsigned mem_mb, const std::atomic<bool>* cancel) {
+// (Patch 0169) How a compile that may outlive this process is run: once *let_go is set it is left alone. The child keeps no descriptor but its standard ones and `keep_fd`
+// (the lock file: its lock lasts as long as the compile), so nobody who waits for the end of a file the program held waits for a compiler.
+struct Outlive {
+  const std::atomic<bool>* let_go = nullptr;
+  int keep_fd = -1;
+  bool idle = false;
+  // (Patch 0212, `cap`: args is r36je::bounded_script's shell.)
+  unsigned cap_s = 0;
+  uint64_t whole_ms = 0;          // the compile's predicted time
+  const r36je::Cfg* cfg = nullptr;
+  int slots[r36je::kMostMax] = {-1, -1, -1, -1};   // lock files, one a compile that may be left at a time
+  const char* dir = nullptr;      // where it runs (null: where the program runs)
+};
+// (Patch 0212) One of the slots, held for as long as a process has the descriptor: none when as many compiles as may be left are at work.
+bool take_slot(const Outlive& live) {
+  for (int fd : live.slots)
+    if (fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+  return false;
+}
+Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsigned mem_mb, const std::atomic<bool>* cancel, const Outlive& live = {}) {
   Proc r;
   std::vector<char*> argv;
   for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
   argv.push_back(nullptr);
+  // (Patch 0169: a compiler that may outlive this process runs without the program's preloaded libraries. One that writes a file as it ends, a profiler's for
+  // example, wrote it again when the compiler ended, over the program's own.)
+  std::vector<char*> envp;
+  {
+    const vgpu::r37env::Walk walk;
+    for (char** e = vgpu::r37env::entries(); *e; ++e)
+      if (live.keep_fd < 0 || (std::strncmp(*e, "LD_PRELOAD=", 11) != 0 && std::strncmp(*e, "LD_AUDIT=", 9) != 0)) envp.push_back(*e);
+  }
+  envp.push_back(nullptr);
   int pfd[2];
   if (::pipe2(pfd, O_CLOEXEC) != 0) {
     r.spawn_failed = true;
     return r;
   }
+  int go[2] = {-1, -1};   // (patch 0212: what the shell hears of this process's end; see r36je::bounded_script)
+  if (live.cap_s && ::pipe2(go, O_CLOEXEC) != 0) {
+    ::close(pfd[0]);
+    ::close(pfd[1]);
+    r.spawn_failed = true;
+    return r;
+  }
+  vgpu::backing::t_fork_execs = true;   // (patch 0072: the child only execs the compiler)
+  const int max_fd = live.keep_fd >= 0 ? static_cast<int>(std::min<long>(std::max<long>(::sysconf(_SC_OPEN_MAX), 256), 65536)) : 0;
   const pid_t pid = ::fork();
+  vgpu::backing::t_fork_execs = false;
   if (pid < 0) {
     ::close(pfd[0]);
     ::close(pfd[1]);
+    if (live.cap_s) ::close(go[0]), ::close(go[1]);
     r.spawn_failed = true;
     return r;
   }
@@ -184,11 +231,58 @@ Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsi
       rl.rlim_cur = rl.rlim_max = static_cast<rlim_t>(mem_mb) << 20;
       ::setrlimit(RLIMIT_AS, &rl);
     }
-    ::setpriority(PRIO_PROCESS, 0, 10);
-    ::execv(argv[0], argv.data());
+    if (!live.cap_s) ::setpriority(PRIO_PROCESS, 0, 10);   // (patch 0212: with `cap` the shell gives the compiler, and only it, its priority)
+    if (live.idle) {
+      const sched_param sp{};
+      ::sched_setscheduler(0, SCHED_IDLE, &sp);
+    }
+    if (live.keep_fd >= 0) {
+      rlimit rl;   // (nobody is left to time it once this process is gone)
+      rl.rlim_cur = rl.rlim_max = timeout_ms / 1000u + 1u;
+      ::setrlimit(RLIMIT_CPU, &rl);
+      int keep[1 + r36je::kMostMax], nkeep = 0;   // (patch 0212: the locks above 9, the pipe at 3, no signal of the program's choice ignored or blocked)
+      if (live.cap_s) {
+        for (int f : {live.keep_fd, live.slots[0], live.slots[1], live.slots[2], live.slots[3]})
+          if (f >= 0) keep[nkeep++] = ::fcntl(f, F_DUPFD, 10);
+        ::dup2(go[0], 3);
+        for (int s = 1; s < 32; ++s) ::signal(s, SIG_DFL);
+        sigset_t none;
+        ::sigemptyset(&none);
+        ::sigprocmask(SIG_SETMASK, &none, nullptr);
+        if (live.dir && ::chdir(live.dir) != 0) {
+        }
+      }
+      if (::syscall(SYS_close_range, 3u, ~0u, 4u /* CLOSE_RANGE_CLOEXEC */) != 0)
+        for (int f = 3; f < max_fd; ++f) ::fcntl(f, F_SETFD, FD_CLOEXEC);
+      if (live.cap_s) {
+        ::fcntl(3, F_SETFD, 0);
+        for (int i = 0; i < nkeep; ++i) ::fcntl(keep[i], F_SETFD, 0);
+      } else {
+        ::fcntl(live.keep_fd, F_SETFD, 0);
+      }
+    }
+    ::execve(argv[0], argv.data(), envp.data());
     ::_exit(127);
   }
   ::close(pfd[1]);
+  if (live.cap_s) ::close(go[0]);
+  struct Go {   // (patch 0212)
+    int fd;
+    ~Go() {
+      if (fd >= 0) ::close(fd);
+    }
+    void say(const char* w) const {   // (the shell holds the other end: nobody there means it has ended, and the signal would be the program's)
+      sigset_t pipe, was, got;
+      ::sigemptyset(&pipe);
+      ::sigaddset(&pipe, SIGPIPE);
+      ::sigpending(&got);
+      const bool had = ::sigismember(&got, SIGPIPE) == 1;
+      ::pthread_sigmask(SIG_BLOCK, &pipe, &was);
+      const timespec zero{0, 0};
+      if (::write(fd, w, 3) < 0 && errno == EPIPE && !had) ::sigtimedwait(&pipe, nullptr, &zero);
+      ::pthread_sigmask(SIG_SETMASK, &was, nullptr);
+    }
+  } tell{go[1]};
   ::setpgid(pid, pid);   // (also done by the child: whichever runs first wins, the other is harmless)
   const int fl = ::fcntl(pfd[0], F_GETFL);
   ::fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
@@ -208,6 +302,22 @@ Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsi
     }
   };
   while (!reaped) {
+    if (live.let_go && live.let_go->load()) {
+      if (live.cap_s) {   // (patch 0212)
+        const bool fits = r36je::fits(*live.cfg, live.whole_ms, static_cast<uint64_t>(ms_since(t0)));
+        r.no_slot = fits && !take_slot(live);
+        if (!fits || r.no_slot) {   // (the shell ends the compiler and removes its files; nobody waits for that)
+          tell.say("no\n");
+          ::close(pfd[0]);
+          r.cancelled = true;
+          return r;
+        }
+        tell.say("go\n");
+      }
+      ::close(pfd[0]);
+      r.detached = true;
+      return r;
+    }
     pollfd p{pfd[0], POLLIN, 0};
     ::poll(&p, 1, 10);
     const bool eof = drain();
@@ -218,7 +328,7 @@ Proc run_process(const std::vector<std::string>& args, unsigned timeout_ms, unsi
     }
     (void)eof;
     const bool late = ms_since(t0) > timeout_ms;
-    const bool stop = cancel && cancel->load();
+    const bool stop = cancel && cancel->load() && !(live.let_go && live.let_go->load());   // (patch 0169: let go of at the top of the loop)
     if (late || stop) {
       r.timed_out = late;
       r.cancelled = stop && !late;
@@ -263,6 +373,8 @@ Config Config::from_env() {
   c.cache_dir = env("VGPU_JIT_CACHE");
   c.cxx = env("VGPU_JIT_CXX");
   c.extra_flags = env("VGPU_JIT_FLAGS");
+  c.exit = r36je::parse(r36je::value(std::getenv("VGPU_TURBO_JITEXIT"), vgpu::hostgpu::r28_defaults_off(std::getenv("VGPU_HOST_GPU_DEFAULTS"))));   // (patches 0169, 0212)
+  if (c.exit.ask) c.exit = r36je::in_place(c.exit, r36je::stays_out([](const char* n) -> const char* { return std::getenv(n); }, ::getpid(), ::getppid()));   // (patch 0212)
   // The product's defaults are the cheap form of the generated code (round sp38: the compile is 22 to 48 % shorter, the run time is the same
   // or better); the members' own defaults stay the full form, which is what the generator's tests compare the cheap form against.
   c.residence = false;
@@ -905,6 +1017,7 @@ struct Engine::Impl {
   std::string rt_dir, rt_err;
   std::atomic<uint64_t> seq{0};
   std::atomic<bool> cancel{false};
+  std::atomic<bool> let_go{false};   // (patch 0169)
   // The precompiled runtime header (round sp64): what the next build_pch() makes (the header's path, its text, the command), once a process.
   bool pch_tried = false;
   std::string pch_h, pch_text;
@@ -914,6 +1027,7 @@ struct Engine::Impl {
 Engine::Engine(Config cfg) : cfg_(std::move(cfg)), p_(new Impl) {}
 Engine::~Engine() = default;
 void Engine::cancel() { p_->cancel.store(true); }
+void Engine::let_go() { p_->let_go.store(true); }
 
 namespace {
 std::string ensure_dir(const std::string& dir);   // (below)
@@ -1033,12 +1147,12 @@ int find_build_id(struct dl_phdr_info* info, size_t, void* data) {
 // directory of its own, never removed: server3 had 33). Without a build id the date and time, as before. libcuda and libcudart both contain the JIT
 // (a runtime program runs libcudart's), so each has its directory.
 static const std::string& cache_tag() {
-  static const std::string tag = [] {
+  static const std::string& tag = *new std::string([] {   // (never destroyed: patch 0169, as rt_hash)
     IdSearch s{reinterpret_cast<uintptr_t>(&find_build_id), {}};
     dl_iterate_phdr(find_build_id, &s);
     const std::string id = mutant("cachedir_date") || s.id.empty() ? std::string("date " __DATE__ " " __TIME__) : "build-id " + s.id;
     return hash_text(id + " abi" + std::to_string(kAbiVersion)).substr(0, 12);
-  }();
+  }());
   return tag;
 }
 
@@ -1211,7 +1325,8 @@ std::string ensure_dir(const std::string& dir) {
 
 namespace {
 std::string key_suffix(const Config& cfg, const std::string& cid, const std::string& isa) {
-  static const std::string rt_hash = hash_text(std::string(kEmbeddedRuntime)) + hash_text(std::string(kEmbeddedKernels));
+  // (never destroyed, patch 0169: the manager works out keys as the process ends, after the statics made later than it are gone)
+  static const std::string& rt_hash = *new std::string(hash_text(std::string(kEmbeddedRuntime)) + hash_text(std::string(kEmbeddedKernels)));
   return "\n//key: " + cid + " | isa " + isa + " | flags " + isa_flags(isa) + " | " + cfg.extra_flags + " | abi " + std::to_string(kAbiVersion) + " | gen " +
          std::to_string(kGeneratorVersion) + " | rt " + rt_hash + (cfg.link ? " | link" : "");   // (linking: its own objects and its own selections)
 }
@@ -1334,15 +1449,19 @@ Result Engine::lookup_selected(const UnitSpec& full, std::vector<uint32_t>* sel)
   if (sel && (l.found || l.status == Status::Ok)) *sel = idx;
   // (round sp63) A selection without its object: an earlier run chose these regions and its compile did not finish (cancelled at its exit, or the
   // object was evicted); the caller may compile them now rather than count to the threshold again.
-  if (!l.found && l.status == Status::Ok) l.pending = true;
+  if (l.found && cfg_.exit.skip) ::unlink((cache_path() + "/" + skey + ".try").c_str());   // (patch 0169: it finished; its attempts are forgotten)
+  if (!l.found && l.status == Status::Ok) {
+    l.pending = true;
+    if (std::string t; cfg_.exit.skip && read_file(cache_path() + "/" + skey + ".try", t)) l.note = r36je::note_parse(t);   // (patch 0169)
+  }
   return l;
 }
 
 // The selection is recorded before the compile (round sp63): a compile that does not finish -- the process ends first, and its compile is cancelled --
 // leaves it behind, so that the next run of the program finds it at its lookup and compiles at once (Result::pending) instead of counting to the
 // threshold again, and is warm from the run after. (Until then a program shorter than its compile never became warm: asyncAllocation, 3.2 s.)
-Result Engine::obtain_selected(const UnitSpec& full, const std::vector<uint32_t>& sel) {
-  const auto record = [&] {
+void Engine::record_selected(const UnitSpec& full, const std::vector<uint32_t>& sel) {
+  {
     std::string why;
     const std::string skey = section_key(full, &why);
     {
@@ -1364,11 +1483,42 @@ Result Engine::obtain_selected(const UnitSpec& full, const std::vector<uint32_t>
       const std::string tmp = dir + "/" + skey + "." + std::to_string(::getpid()) + "." + std::to_string(g_seq.fetch_add(1)) + ".seltmp";
       if (!write_file(tmp, text) || ::rename(tmp.c_str(), selp.c_str()) != 0) ::unlink(tmp.c_str());   // (a failure only costs the next run its lookup)
     }
-  };
+  }
+}
+Result Engine::obtain_selected(const UnitSpec& full, const std::vector<uint32_t>& sel) {
+  const auto record = [&] { record_selected(full, sel); };
   if (!mutant("history_after")) record();
   Result r = obtain(selected_spec(full, sel));
   if (r.found) record();
+  if (r.found && cfg_.exit.skip) ::unlink((cache_path() + "/" + section_key(full) + ".try").c_str());   // (patch 0169: it finished; its attempts are forgotten)
   return r;
+}
+
+// (Patch 0169) See jit_exit.hpp.
+void Engine::note_unfinished(const UnitSpec& full, uint64_t ms, uint64_t need) {
+  if (!cfg_.exit.skip) return;
+  const std::string skey = section_key(full);
+  if (skey.empty() || !p_->dir_err.empty()) return;
+  const std::string path = cache_path() + "/" + skey + ".try", tmp = path + "." + std::to_string(::getpid()) + "." + std::to_string(g_seq.fetch_add(1));
+  std::string have;
+  const r36je::Note was = read_file(path, have) ? r36je::note_parse(have) : r36je::Note{};
+  if (!write_file(tmp, r36je::note_text(r36je::note_add(was, ms, need))) || ::rename(tmp.c_str(), path.c_str()) != 0) ::unlink(tmp.c_str());
+}
+
+void Engine::adopt_(const std::string& key, bool locked) {   // (locked: the caller holds the key's lock)
+  const std::string stem = cache_path() + "/" + key, fin = stem + ".fin";
+  if (::access(fin.c_str(), F_OK) != 0) return;
+  const int fd = locked ? -1 : ::open((stem + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (fd < 0 && !locked) return;
+  std::string bytes;
+  // (Renamed there by the shell that saw the compiler succeed, so it is whole. The object, then its checksum, as obtain() installs one; load_ then checks what is inside.)
+  if ((locked || ::flock(fd, LOCK_EX | LOCK_NB) == 0) && read_file(fin, bytes) && !bytes.empty()) {
+    const std::string sum = hash_text(bytes) + " " + std::to_string(bytes.size()) + "\n", tmp = stem + "." + std::to_string(::getpid()) + "." + std::to_string(g_seq.fetch_add(1)) + ".sum";
+    ::unlink((stem + ".sum").c_str());
+    if (::rename(fin.c_str(), (stem + ".so").c_str()) != 0 || !write_file(tmp, sum) || ::rename(tmp.c_str(), (stem + ".sum").c_str()) != 0) ::unlink(tmp.c_str());
+    else stats().adopted.fetch_add(1);
+  }
+  if (fd >= 0) ::close(fd);
 }
 
 // The two headers the generated code includes, in a directory of their own inside the cache, named by their hash: written (temp file and
@@ -1482,6 +1632,7 @@ Result Engine::lookup(const UnitSpec& spec) {
       return r;
     }
   }
+  if (cfg_.exit.adopt) adopt_(key);   // (patch 0169)
   r = load_(spec, key, false);
   r.lookup_ms = ms_since(t0);
   return r;
@@ -1500,15 +1651,30 @@ Result Engine::obtain(const UnitSpec& spec) {
     r.message = "cannot create a lock file in " + dir + ": " + std::strerror(errno);
     return r;
   }
-  ::flock(lockfd, LOCK_EX);
+  if (!cfg_.exit.on()) {
+    ::flock(lockfd, LOCK_EX);
+  } else {   // (patch 0169: another process's compile may hold it for seconds, and this process may end meanwhile)
+    while (::flock(lockfd, LOCK_EX | LOCK_NB) != 0) {
+      if (p_->cancel.load() || p_->let_go.load()) {
+        ::close(lockfd);
+        r.status = Status::CompileFailed;
+        r.cancelled = true;   // (the other's compile goes on: no attempt of this process was cut off)
+        r.message = "the compile was cancelled";
+        return r;
+      }
+      ::poll(nullptr, 0, 10);
+    }
+  }
   struct Unlock {
     int fd;
+    bool leave = false;   // (patch 0169: the lock is the compile's, which goes on; unlocking here would take it from it)
     ~Unlock() {
-      ::flock(fd, LOCK_UN);
+      if (!leave) ::flock(fd, LOCK_UN);
       ::close(fd);
     }
   } unlock{lockfd};
   // Another thread or process may have built it while this one waited.
+  if (cfg_.exit.adopt) adopt_(key, true);   // (patch 0169)
   Result again = load_(spec, key, false);
   if (again.found) {
     again.replaced_corrupt = damaged;
@@ -1530,6 +1696,30 @@ Result Engine::obtain(const UnitSpec& spec) {
   const std::string isa = cfg_.isa.empty() ? detect_isa() : cfg_.isa;
   const std::string src = source(spec, isa == "avx2", cfg_.residence, cfg_.specialize, cfg_.link && !spec.nolink, cfg_.fuse);
   out.source_bytes = src.size();
+  // (Patch 0212) The lock files of the compiles that may be left; a compile that this ending process would start has to fit and to get one.
+  Outlive live;
+  struct Slots {
+    int* fd;
+    ~Slots() {   // (closed, not unlocked: the lock is the compile's when it goes on)
+      for (unsigned i = 0; i < r36je::kMostMax; ++i)
+        if (fd[i] >= 0) ::close(fd[i]);
+    }
+  } slots{live.slots};
+  if (cfg_.exit.detach && cfg_.exit.cap_s) {
+    live.cap_s = cfg_.exit.cap_s;
+    live.cfg = &cfg_.exit;
+    live.whole_ms = r36je::predict_source_ms(src.size());
+    if (dir[0] == '/' && p_->cxx_path[0] == '/' && cfg_.extra_flags.empty()) live.dir = dir.c_str();
+    for (unsigned i = 0; i < cfg_.exit.most; ++i) live.slots[i] = ::open((dir + "/left-" + std::to_string(i) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    out.need_ms = live.whole_ms;
+    if (const bool late = !r36je::fits(cfg_.exit, live.whole_ms, 0); p_->let_go.load() && (late || !take_slot(live))) {
+      out.too_long = late;
+      out.status = Status::CompileFailed;
+      out.cancelled = true;
+      out.message = "the compile was cancelled";
+      return out;
+    }
+  }
   if (!write_file(tmp_cpp, src)) {
     out.status = Status::CacheUnusable;
     out.message = "cannot write to " + dir + ": " + std::strerror(errno);
@@ -1586,7 +1776,36 @@ Result Engine::obtain(const UnitSpec& spec) {
   cmd.push_back(tmp_cpp);
   // (A .gch that GCC cannot use -- damaged, made by another compiler -- is ignored by GCC itself, which then reads the header's text: the test makes one
   // of garbage. One is written under a name of its own and renamed into place, so a reader never sees half of one.)
-  const Proc pr = run_process(cmd, cfg_.timeout_s * 1000u, cfg_.mem_mb, &p_->cancel);
+  const std::string fin = dir + "/" + key + ".fin";
+  live.idle = cfg_.exit.idle || (cfg_.exit.detach && !cfg_.exit.cap_s && p_->let_go.load());   // (patch 0212: not with `cap`: see r36je::kNice)
+  if (cfg_.exit.detach) {   // (patch 0169: a shell runs the compiler and names what it made, for nobody may be left here to do it)
+    live.let_go = &p_->let_go;
+    live.keep_fd = lockfd;
+    const std::vector<std::string> sh{"/bin/sh", "-c", "o=$1 f=$2 c=$3; shift 3; \"$@\"; r=$?; if [ $r = 0 ]; then mv -f \"$o\" \"$f\"; else rm -f \"$o\"; fi; rm -f \"$c\"; exit $r",
+                                      "vgpu-jit", tmp_so, fin, std::getenv("VGPU_JIT_KEEP") ? tmp_so + ".none" : tmp_cpp};
+    cmd.insert(cmd.begin(), sh.begin(), sh.end());
+    if (live.cap_s) {   // (patch 0212)
+      cmd[2] = r36je::bounded_script(live.cap_s);
+      cmd.insert(cmd.begin() + static_cast<ptrdiff_t>(sh.size()), std::to_string(std::max(0, r36je::kNice - ::getpriority(PRIO_PROCESS, 0))));
+      cmd.insert(cmd.begin() + static_cast<ptrdiff_t>(sh.size()) + 1, std::to_string(cfg_.exit.busy ? 0u : vgpu::host_cpus()));
+    }
+  }
+  const Proc pr = run_process(cmd, cfg_.timeout_s * 1000u, cfg_.mem_mb, &p_->cancel, live);
+  if (pr.detached) {
+    unlock.leave = true;
+    out.status = Status::CompileFailed;
+    out.cancelled = out.detached = true;
+    out.compile_ms = ms_since(t0);
+    out.message = "the compile goes on after the process";
+    return out;
+  }
+  if (pr.no_slot) {   // (patch 0212: no attempt of its own was cut short, so none is noted)
+    out.status = Status::CompileFailed;
+    out.cancelled = true;
+    out.message = "the compile was cancelled";
+    return out;
+  }
+  if (cfg_.exit.detach && pr.rc == 0) ::rename(fin.c_str(), tmp_so.c_str());
   out.pch = !pch_h.empty();
   if (std::getenv("VGPU_JIT_KEEP")) ::rename(tmp_cpp.c_str(), (dir + "/" + key + ".cpp").c_str());   // (debugging: keep the generated source)
   else ::unlink(tmp_cpp.c_str());
@@ -1698,6 +1917,7 @@ struct Manager {
   bool quiet;
   unsigned max_region;
   uint64_t lookup_after;   // the section asks the cache after its regions have run this many instructions (not before: a short run costs nothing)
+  uint32_t count_batch = 0;   // (patch 0169) how many region instructions a thread counts by itself before it adds them to the section (Unit::note)
   uint64_t check_mask;     // Unit::note works out the section's total when a region's count passes a multiple of check_mask + 1
   unsigned min_region;     // shorter runs of ops stay on the tier: a call of generated code has a cost of its own
   unsigned hot_permille;   // a region is compiled if it ran at least this many thousandths of the section's counted instructions (0: every region)
@@ -1705,6 +1925,8 @@ struct Manager {
   ShareRule share;         // the share rule (jit.hpp)
   uint64_t profile;        // a section whose threshold is more than twice this far away after its lookup waits on the plain loop until it is this near (0: never waits)
   unsigned min_gen_percent;   // a region is compiled only if at least this share of its ops are computed by generated code (VGPU_JIT_MIN_GEN)
+  r36je::Cfg jx;           // (patch 0169) engine.config().exit
+  pid_t pid = ::getpid();  // (patch 0169: a forked copy of the process ends without starting the compiles it inherited)
   bool history;            // a lookup that finds a selection without its object compiles it at once (VGPU_JIT_HISTORY=0: counts to the threshold again; round sp63)
   bool worth(const Region& r) const { return r.gen * 100u >= r.k * min_gen_percent; }
   std::atomic<bool> disabled{false};
@@ -1714,6 +1936,11 @@ struct Manager {
     Job job;
     std::shared_ptr<Unit> u;
     double at;   // when it was submitted, ms since the library was loaded (the compile log)
+    // (Patch 0169) A compile that waits: not before `due` (ms since the library was loaded), its selection made and `why` known.
+    double due = 0, asked = 0;
+    const char* why = nullptr;
+    bool at_exit = false;
+    std::vector<uint32_t> sel = {};
   };
   std::deque<Item> q;
   // The compile log (VGPU_JIT_STATS, round sp64): one line a compile, printed at exit after the summary.
@@ -1721,6 +1948,7 @@ struct Manager {
   std::vector<std::string> compile_log;
   std::thread worker;
   bool stop = false, busy = false;
+  double running_since = 0, running_for = 0;   // (patch 0169, VGPU_TURBO_JITEXIT=wait=N: when the running compile started, ms, and its predicted time; under mu)
   std::set<std::string> told;
 
   static Config config() {
@@ -1729,6 +1957,7 @@ struct Manager {
   }
   Manager() : engine(config()) {
     (void)stats();   // (constructed first, so destroyed last)
+    jx = engine.config().exit;
     {
       const char* sv = std::getenv("VGPU_JIT_STATS");
       detail::g_stats_on = sv && *sv && sv[0] != '0';
@@ -1741,6 +1970,7 @@ struct Manager {
     lookup_after = std::min<uint64_t>(num("VGPU_JIT_LOOKUP_AFTER", 1000000ull), threshold);
     check_mask = (uint64_t{1} << std::min<unsigned>(12, 63 - static_cast<unsigned>(__builtin_clzll(lookup_after ? lookup_after : 1)))) - 1;
     const char* sy = std::getenv("VGPU_JIT_SYNC");
+    count_batch = static_cast<uint32_t>(std::min<uint64_t>(1024, (check_mask + 1) / 4));   // (patch 0169)
     sync = sy && sy[0] == '1';
     const char* q_ = std::getenv("VGPU_QUIET");
     quiet = q_ && *q_ && !(q_[0] == '0' && !q_[1]);
@@ -1762,12 +1992,55 @@ struct Manager {
       std::lock_guard<std::mutex> g(mu);
       stop = true;
     }
+    if (jx.wait_ms) wait_at_exit();
+    if (jx.detach) engine.let_go();
     engine.cancel();
     cv.notify_all();
     if (worker.joinable()) worker.join();
+    if (jx.on() && pid == ::getpid()) leave_behind();
     report();
   }
   void report();
+  // (Patch 0169) The exit: a running compile predicted to end within wait_ms is waited for; then the compiles still queued are started (at most kMaxAtExit, to go on
+  // without this process) or their selections recorded for the next run's lookup.
+  void wait_at_exit() {
+    std::unique_lock<std::mutex> g(mu);
+    if (!busy || running_for <= 0 || running_since + running_for > ms_since(g_loaded) + jx.wait_ms) return;
+    idle_cv.wait_for(g, std::chrono::milliseconds(jx.wait_ms), [&] { return !busy; });
+  }
+  void leave_behind() {
+    unsigned n = 0;
+    for (Item& it : q) {
+      if (it.job != Job::Compile || disabled.load()) continue;
+      if (it.sel.empty()) it.sel = select(*it.u);
+      if (it.sel.empty()) continue;
+      if (jx.detach && (it.at_exit || !it.why) && n < (jx.cap_s ? jx.most : r36je::kMaxAtExit)) {
+        ++n;
+        compile(*it.u, it.sel, it.at, "at exit", jx.cap_s && it.why ? it.asked : ms_since(g_loaded));   // (patch 0212: how long the program had is noted)
+      } else {
+        engine.record_selected(it.u->spec, it.sel);
+      }
+    }
+    q.clear();
+  }
+  // Whether the compile was put off (it is queued again, due later; the section is Queued: on the plain loop).
+  bool put_off(const std::shared_ptr<Unit>& u, const std::vector<uint32_t>& sel, double at, const char* why, const r36je::Note& note) {
+    if (sync || !(jx.defer || jx.skip)) return false;
+    size_t ops = 0;
+    for (uint32_t i : sel) ops += u->spec.regions[i].ops.size();
+    const r36je::Plan p = r36je::plan(jx, note, r36je::predict_ms(ops));
+    if (!p.delay_ms) return false;
+    std::lock_guard<std::mutex> g(mu);
+    Item it{Job::Compile, u, at};
+    it.asked = ms_since(g_loaded);
+    it.due = it.asked + static_cast<double>(p.delay_ms);
+    it.why = why;
+    it.at_exit = p.at_exit;
+    it.sel = sel;
+    q.push_back(std::move(it));
+    stats().put_off.fetch_add(1);
+    return true;
+  }
 
   // One notice of a kind a process (as before), and since round sp63 one a day: a notice that was given less than a day ago from the same cache directory
   // (a stamp file there, notice-<kind>) is not given again; where the directory cannot be used for that, every process gives it. VGPU_JIT=auto, the JIT
@@ -1890,7 +2163,7 @@ struct Manager {
         int exp = static_cast<int>(State::Looking);
         if (u->state.compare_exchange_strong(exp, static_cast<int>(State::Queued))) {
           stats().history.fetch_add(1);
-          compile(*u, sel, at, "history");
+          if (!put_off(u, sel, at, "history", r.note)) compile(*u, sel, at, "history", ms_since(g_loaded));
         }
       } else {
         // A miss. The threshold far away: the section waits on the plain loop until it is `profile` instructions short of it (State::Waiting); near: it counts on.
@@ -1912,12 +2185,22 @@ struct Manager {
         u->state.store(static_cast<int>(State::Failed), std::memory_order_release);
         return;
       }
-      compile(*u, sel, at, "threshold");
+      if (!put_off(u, sel, at, "threshold", {})) compile(*u, sel, at, "threshold", ms_since(g_loaded));
     }
   }
-  void compile(Unit& u, const std::vector<uint32_t>& sel, double at, const char* why) {
+  void compile(Unit& u, const std::vector<uint32_t>& sel, double at, const char* why, double asked) {
+    if (jx.wait_ms) {
+      size_t ops = 0;
+      for (uint32_t i : sel) ops += u.spec.regions[i].ops.size();
+      std::lock_guard<std::mutex> g(mu);
+      running_since = ms_since(g_loaded);
+      running_for = static_cast<double>(r36je::predict_ms(ops));
+    }
     const double t0 = stats_on() ? ms_since(g_loaded) : 0.0;
     Result r = engine.obtain_selected(u.spec, sel);
+    if (r.detached) stats().detached.fetch_add(1);
+    // (A detached compile counts as an attempt until its object is found: where what a process leaves behind is killed, the notes add up.)
+    if (r.cancelled && jx.skip && (r.compiled || r.detached || r.too_long)) engine.note_unfinished(u.spec, static_cast<uint64_t>(ms_since(g_loaded) - asked), r.need_ms);
     if (r.compiled) {
       stats().compiles.fetch_add(1);
       stats().compile_us.fetch_add(static_cast<uint64_t>(r.compile_ms * 1000));
@@ -1928,7 +2211,7 @@ struct Manager {
       char line[320];
       std::snprintf(line, sizeof line, "jit-compile: %s, %zu regions, %zu ops, %llu bytes of source; asked at %.0f ms, started %.0f, done %.0f (%.0f ms); %s%s\n", why, sel.size(), ops,
                     (unsigned long long)r.source_bytes, at, t0, ms_since(g_loaded), r.compile_ms,
-                    r.found ? (r.compiled ? "ok" : "found in the cache") : r.cancelled ? "cancelled" : status_name(r.status), r.pch ? ", precompiled header" : "");
+                    r.found ? (r.compiled ? "ok" : "found in the cache") : r.detached ? "left to finish after the process" : r.cancelled ? "cancelled" : status_name(r.status), r.pch ? ", precompiled header" : "");
       std::lock_guard<std::mutex> g(log_mu);
       compile_log.emplace_back(line);
     }
@@ -1944,6 +2227,7 @@ struct Manager {
   }
 
   void submit(Job job, std::shared_ptr<Unit> u) {
+    if (exec::g_sample_copy.load(std::memory_order_relaxed)) return;   // (a sample's copy of the process compiles nothing and writes no cache)
     const double at = stats_on() ? ms_since(g_loaded) : 0.0;
     if (sync) {
       run(job, u, at);
@@ -1958,15 +2242,25 @@ struct Manager {
   void loop() {
     std::unique_lock<std::mutex> g(mu);
     for (;;) {
-      cv.wait(g, [&] { return stop || !q.empty(); });
-      if (stop) return;
-      Item it = std::move(q.front());
-      q.pop_front();
+      auto next = q.begin();
+      for (;;) {   // (patch 0169: the first item that is due; without the switch every item is)
+        if (stop) return;
+        const double now = jx.on() ? ms_since(g_loaded) : 0.0;
+        double soon = 0;
+        for (next = q.begin(); next != q.end() && next->due > now; ++next) soon = soon == 0 ? next->due : std::min(soon, next->due);
+        if (next != q.end()) break;
+        if (soon == 0) cv.wait(g);
+        else cv.wait_for(g, std::chrono::duration<double, std::milli>(soon - now + 0.5));
+      }
+      Item it = std::move(*next);
+      q.erase(next);
       busy = true;
       g.unlock();
-      run(it.job, it.u, it.at);
+      if (it.why) compile(*it.u, it.sel, it.at, it.why, it.asked);
+      else run(it.job, it.u, it.at);
       g.lock();
       busy = false;
+      running_for = 0;
       idle_cv.notify_all();
     }
   }
@@ -1984,10 +2278,31 @@ Manager& manager() {
 }  // namespace
 
 
+static bool fill_unit(const std::shared_ptr<Unit>& u, const tier::Program& prog, int sm, bool late);   // (patch 0169, below)
+
 void Unit::note(uint32_t region, uint32_t k) {
   Manager& mgr = manager();
   int s = state.load(std::memory_order_relaxed);
   if (s > static_cast<int>(State::Counting)) return;
+  if (mgr.jx.batch && !sampling.load(std::memory_order_relaxed)) {
+    // (Patch 0169) Every thread adds up its own counts and brings them to the shared ones a batch at a time. One add a region call on the cache line of a hot
+    // region was a quarter of the CPU time of a run whose second section counted to its threshold (sortingNetworks, 16 threads: docs/jitexit-r36.md).
+    // What is left in a thread's slots at the end, or lost to a section of the same slot, only makes the compile a little later.
+    struct Slot {
+      const Unit* u = nullptr;
+      uint32_t region = 0, n = 0;
+    };
+    static thread_local Slot slots[256];
+    Slot& t = slots[(region * 5u + static_cast<uint32_t>(reinterpret_cast<uintptr_t>(this) >> 7)) & 255u];
+    if (t.u != this || t.region != region) {
+      if (t.u == this && t.n) counts[t.region].fetch_add(t.n, std::memory_order_relaxed);
+      t = {this, region, 0};
+    }
+    t.n += k;
+    if (t.n < mgr.count_batch) return;
+    k = t.n;
+    t.n = 0;
+  }
   const uint64_t c = counts[region].fetch_add(k, std::memory_order_relaxed) + k;
   // (The section's total is worked out only when this region's count passes a multiple of check_mask + 1: one atomic add per run, not two.)
   if ((c & mgr.check_mask) >= k) return;
@@ -2007,8 +2322,17 @@ void Unit::note(uint32_t region, uint32_t k) {
 
 void Unit::wait_note(uint64_t instr) {
   // (One section's remainder is dropped when the thread goes on to another: that only makes the first one's wait longer.)
-  static thread_local const Unit* mine = nullptr;
-  static thread_local uint64_t n = 0;
+  // (Patch 0169, `batch`: a thread keeps a remainder for each of 64 sections. A program that goes round two kernels in launches shorter than a batch never
+  // brought anything to either, and neither was ever compiled.)
+  struct Slot {
+    const Unit* u = nullptr;
+    uint64_t n = 0;
+  };
+  static thread_local Slot slots[64];
+  static thread_local Slot one;
+  Slot& at = thin_wait ? slots[(reinterpret_cast<uintptr_t>(this) >> 7) * 0x9e3779b97f4a7c15ull >> 58] : one;
+  const Unit*& mine = at.u;
+  uint64_t& n = at.n;
   if (mine != this) {
     mine = this;
     n = 0;
@@ -2026,6 +2350,15 @@ void Unit::wait_over() {
   const int then = wait_then.load(std::memory_order_relaxed);
   if (mutant(then == static_cast<int>(State::Idle) ? "prewait_stuck" : "wait_stuck")) return;
   int exp = static_cast<int>(State::Waiting);
+  if (stub.load(std::memory_order_acquire)) {   // (patch 0169: one thread fills it, the others go on on the plain loop: Queued)
+    if (!state.compare_exchange_strong(exp, static_cast<int>(State::Queued), std::memory_order_acq_rel)) return;
+    credit.fetch_add(wait_for.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    stats().wait_ends.fetch_add(1);
+    const bool ok = fill_unit(shared_from_this(), *late_prog, late_sm, true);
+    stub.store(false, std::memory_order_relaxed);
+    state.store(ok ? then : static_cast<int>(State::Declined), std::memory_order_release);
+    return;
+  }
   if (!state.compare_exchange_strong(exp, then, std::memory_order_acq_rel)) return;
   if (!mutant("wait_no_credit")) credit.fetch_add(wait_for.load(std::memory_order_relaxed), std::memory_order_relaxed);
   stats().wait_ends.fetch_add(1);
@@ -2043,7 +2376,8 @@ uint64_t Unit::gen_work() const {
 
 void Unit::sample(uint64_t instr) {
   if (!sampling.load(std::memory_order_relaxed)) return;
-  const ShareRule& r = manager().share;
+  ShareRule r = manager().share;
+  if (r36je::late_for(manager().jx, r.on, manager().lookup_after)) r.min_share_permille = r36je::late_bar(r.min_share_permille);   // (patch 0169)
   const uint64_t t = sampled.fetch_add(instr, std::memory_order_relaxed) + instr;
   if (t < r.sample_after) return;
   if (!sampling.exchange(false, std::memory_order_acq_rel)) return;   // (the thread that completes the sample decides, once)
@@ -2061,6 +2395,7 @@ void Unit::sample(uint64_t instr) {
     if (mgr.profile != 0 && !mutant("prewait_never")) {
       uint64_t done = 0;
       for (size_t i = 0; i < regions.size(); ++i) done += counts[i].load(std::memory_order_relaxed);
+      if (mgr.jx.late) done += credit.load(std::memory_order_relaxed);   // (patch 0169: what ran before the sample)
       if (mgr.lookup_after > done && mgr.lookup_after - done >= kPrewaitMin) {
         const uint64_t n = mgr.lookup_after - done;
         wait_for.store(n, std::memory_order_relaxed);
@@ -2123,6 +2458,10 @@ void Manager::report() {
   if (s.pch_used.load() || s.pch_built.load())   // (round sp64)
     std::fprintf(out, "jit-pch: %llu compiles read the precompiled runtime header, %llu made it\n", (unsigned long long)s.pch_used.load(), (unsigned long long)s.pch_built.load());
   for (const std::string& l : compile_log) std::fputs(l.c_str(), out);   // (round sp64)
+  if (s.put_off.load() || s.detached.load() || s.adopted.load())   // (patch 0169)
+    std::fprintf(out, "jit-exit: %llu compiles put off, %llu left to finish after the process, %llu objects an earlier process left installed\n", (unsigned long long)s.put_off.load(),
+                 (unsigned long long)s.detached.load(), (unsigned long long)s.adopted.load());
+  if (jx.stays) std::fprintf(out, "jit-exit: nothing is left to finish after this process: it is %s\n", jx.stays);   // (patch 0212)
   if (s.evicted.load())
     std::fprintf(out, "jit-cache: %llu objects and directories removed by the size cap and the age rule\n", (unsigned long long)s.evicted.load());
   if (out != stderr) std::fclose(out);
@@ -2237,10 +2576,11 @@ static bool link_rule_declines(const tier::Program& prog) {
   return loop;
 }
 
-std::shared_ptr<Unit> make_unit(const tier::Program& prog, int sm) {
-  if (!requested()) return nullptr;
+// (Patch 0169: what make_unit was, for a unit that exists; `late`: it has waited already.)
+static bool fill_unit(const std::shared_ptr<Unit>& u, const tier::Program& prog, int sm, bool late) {
+  if (!requested()) return false;
   Manager& mgr = manager();
-  if (mgr.disabled.load()) return nullptr;
+  if (mgr.disabled.load()) return false;
   const size_t count = prog.ops.size();
   const bool link_declined = link_requested() && link_rule_declines(prog);
   const bool link_on = link_requested() && !link_declined;
@@ -2261,7 +2601,6 @@ std::shared_ptr<Unit> make_unit(const tier::Program& prog, int sm) {
     if (op.straight) return op.fn || op.never;
     return jit_cont(op);
   };
-  auto u = std::make_shared<Unit>();
   u->spec.sm = sm;
   u->spec.nolink = link_declined;
   u->region_at.assign(count, 0);
@@ -2370,11 +2709,11 @@ std::shared_ptr<Unit> make_unit(const tier::Program& prog, int sm) {
     }
     i = j;
   }
-  if (u->regions.empty()) return nullptr;
+  if (u->regions.empty()) return false;
   if (mgr.hot_permille != 0) {   // a section none of whose regions is mostly arithmetic the generated code computes would never be compiled (select()): it costs nothing, not even its hook
     bool any = false;
     for (const Region& r : u->regions) any |= mgr.worth(r);
-    if (!any) return nullptr;
+    if (!any) return false;
   }
   // The plain runs the loop may issue back to back (MOp::run), cut short of the next entry of a region: an entry is where the loop looks for a region.
   u->jrun.assign(count, 0);
@@ -2414,14 +2753,42 @@ std::shared_ptr<Unit> make_unit(const tier::Program& prog, int sm) {
   u->active.store(u->region_at.data(), std::memory_order_release);
   u->counts.reset(new std::atomic<uint64_t>[u->regions.size()]());
   u->sampling.store(mgr.share.on, std::memory_order_relaxed);
+  u->thin_wait = mgr.jx.batch;
+  // (Patch 0169) A section starts on the plain loop and is sampled once it has run `late` warp instructions: one that never runs that many never enters the hook loop.
+  if (const uint64_t n = r36je::late_for(mgr.jx, mgr.share.on, mgr.lookup_after); n && !late) {
+    u->wait_for.store(n, std::memory_order_relaxed);
+    u->wait_batch.store(std::max<uint64_t>(n >> 6, 1), std::memory_order_relaxed);
+    u->wait_then.store(static_cast<int>(State::Idle), std::memory_order_relaxed);
+    u->state.store(static_cast<int>(State::Waiting), std::memory_order_relaxed);
+  }
   stats().units.fetch_add(1);
   stats().regions.fetch_add(nregions);
-  return u;
+  return true;
+}
+
+std::shared_ptr<Unit> make_unit(const tier::Program& prog, int sm) {
+  auto u = std::make_shared<Unit>();
+  return fill_unit(u, prog, sm, false) ? u : nullptr;
 }
 
 
 void attach(tier::Program& prog, int sm) {
-  if (requested()) prog.jit = make_unit(prog, sm);
+  if (!requested()) return;
+  Manager& mgr = manager();
+  if (const uint64_t n = r36je::late_for(mgr.jx, mgr.share.on, mgr.lookup_after); n && !mgr.disabled.load()) {   // (patch 0169)
+    auto u = std::make_shared<Unit>();
+    u->stub.store(true, std::memory_order_relaxed);
+    u->late_prog = &prog;
+    u->late_sm = sm;
+    u->thin_wait = mgr.jx.batch;
+    u->wait_for.store(n, std::memory_order_relaxed);
+    u->wait_batch.store(std::max<uint64_t>(n >> 6, 1), std::memory_order_relaxed);
+    u->wait_then.store(static_cast<int>(State::Idle), std::memory_order_relaxed);
+    u->state.store(static_cast<int>(State::Waiting), std::memory_order_relaxed);
+    prog.jit = std::move(u);
+    return;
+  }
+  prog.jit = make_unit(prog, sm);
 }
 
 }  // namespace vgpu::sass::jit

@@ -211,6 +211,9 @@ cublasStatus_t cgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t t
   if (!gemm_args_ok(ta, tb, m, n, k, lda, ldb, ldc)) return CUBLAS_STATUS_INVALID_VALUE;
   if (m == 0 || n == 0) return CUBLAS_STATUS_SUCCESS;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    if (gemm_round_kind(reinterpret_cast<const Handle*>(h), m, n, k) == vgpu::gemmround::Kind::None && !fixed_point_active(reinterpret_cast<const Handle*>(h)) &&
+        r36_gemm<T>(r28, h, ta, tb, m, n, k, static_cast<const T*>(al), A, lda, B, ldb, static_cast<const T*>(be), C, ldc)) return CUBLAS_STATUS_SUCCESS;
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
     const auto oa = to_op(ta), ob = to_op(tb);
     CMat a = load_mat(A, lda, oa == vgpu_la::Op::N ? k : m, oa == vgpu_la::Op::N ? m : k);
@@ -289,6 +292,8 @@ cublasStatus_t cgemv(cublasHandle_t h, cublasOperation_t t, int m, int n, const 
   const bool conj_only = static_cast<int>(t) == 3;
   if (t != CUBLAS_OP_N && t != CUBLAS_OP_C && !conj_only) t = CUBLAS_OP_T;
   return run_c(h, alpha, beta, sizeof(T), [=](const void* al, const void* be) {
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    if (!conj_only && r36_gemv<T>(r28, h, t, m, n, static_cast<const T*>(al), A, lda, x, incx, static_cast<const T*>(be), y, incy)) return CUBLAS_STATUS_SUCCESS;
     const cd a_ = cscalar(h, static_cast<const T*>(al)), b_ = cscalar(h, static_cast<const T*>(be));
     const auto op = conj_only ? vgpu_la::Op::N : to_op(t);
     const int rows = op == vgpu_la::Op::N ? m : n, cols = op == vgpu_la::Op::N ? n : m;
@@ -675,6 +680,8 @@ template <class T>
 cublasStatus_t cgetrf_batched(cublasHandle_t h, int n, T* const Aarray[], int lda, int* pivots, int* infos, int batch) {
   if (n < 0 || lda < std::max(1, n) || batch < 0) return CUBLAS_STATUS_INVALID_VALUE;
   return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    if (r36_getrf_batched<T>(r28, h, n, Aarray, lda, pivots, infos, batch)) return CUBLAS_STATUS_SUCCESS;
     const auto ptrs = fetch<T*>(Aarray, (size_t)batch);
     std::vector<int> all(batch, 0);
     for (int b = 0; b < batch; ++b) {
@@ -698,6 +705,9 @@ cublasStatus_t cgetrs_batched(cublasHandle_t h, cublasOperation_t t, int n, int 
     return CUBLAS_STATUS_INVALID_VALUE;
   }
   return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {
+    int ignored = 0;
+    R28Try r28;   // (round 36 part J5, patch 0174)
+    if (r36_getrs_batched<T>(r28, h, t, n, nrhs, Aarray, lda, pivots, Barray, ldb, &ignored, batch)) return CUBLAS_STATUS_SUCCESS;
     const auto pa = fetch<const T*>(Aarray, (size_t)batch);
     const auto pb = fetch<T*>(Barray, (size_t)batch);
     for (int b = 0; b < batch; ++b) {
@@ -740,6 +750,9 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
     VGPU_XERBLA(#P[0], "gemmStridedBatched", gemm_batch_bad_arg(ta, tb, m, n, k, lda, ldb, ldc, batch));          \
     if (!valid(h)) return CUBLAS_STATUS_NOT_INITIALIZED;                                                          \
     if (!gemm_args_ok(ta, tb, m, n, k, lda, ldb, ldc) || batch < 0) return CUBLAS_STATUS_INVALID_VALUE;           \
+    R28Try r28; /* (round 36 part J5, patch 0174) */                                                               \
+    if (gemm_round_kind(reinterpret_cast<const Handle*>(h), m, n, k) == vgpu::gemmround::Kind::None && !fixed_point_active(reinterpret_cast<const Handle*>(h)) && \
+        r36_gemm_strided<T>(r28, h, ta, tb, m, n, k, alpha, A, lda, sA, B, ldb, sB, beta, C, ldc, sC, batch)) return CUBLAS_STATUS_SUCCESS; \
     for (int i = 0; i < batch; ++i) {                                                                             \
       const cublasStatus_t s =                                                                                    \
           cgemm<T>(h, ta, tb, m, n, k, alpha, A + i * sA, lda, B + i * sB, ldb, beta, C + i * sC, ldc);           \
@@ -914,6 +927,8 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
     if (host_result_under_capture(h)) return CUBLAS_STATUS_NOT_SUPPORTED;                                         \
     if (n <= 0 && device_result_in_host_mode(h, result)) return refuse_device_result("?dotu");                    \
     return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {                                          \
+      R28Try r28; /* (round 36 part J5, patch 0174) */                                                             \
+      if (r36_dot<T>(r28, h, "dotu_v2", n, x, incx, y, incy, result)) return CUBLAS_STATUS_SUCCESS;                \
       const auto xv = load_vec(x, n, incx), yv = load_vec(y, n, incy);                                            \
       cd s = 0;                                                                                                   \
       for (int i = 0; i < n; ++i) s += xv[i] * yv[i];                                                             \
@@ -927,6 +942,8 @@ template <class T> void put_result(cublasHandle_t h, T* result, cd v) {
     if (host_result_under_capture(h)) return CUBLAS_STATUS_NOT_SUPPORTED;                                         \
     if (n <= 0 && device_result_in_host_mode(h, result)) return refuse_device_result("?dotc");                    \
     return run_c(h, nullptr, nullptr, 0, [=](const void*, const void*) {                                          \
+      R28Try r28; /* (round 36 part J5, patch 0174) */                                                             \
+      if (r36_dot<T>(r28, h, "dotc_v2", n, x, incx, y, incy, result)) return CUBLAS_STATUS_SUCCESS;                \
       const auto xv = load_vec(x, n, incx), yv = load_vec(y, n, incy);                                            \
       cd s = 0;                                                                                                   \
       for (int i = 0; i < n; ++i) s += std::conj(xv[i]) * yv[i];                                                  \
@@ -1137,6 +1154,8 @@ cublasStatus_t geqrf_batched(cublasHandle_t h, int m, int n, T* const Aarray[], 
         geqrf_batched<T>(h, m, n, Aarray, lda, TauArray, &ignored, batch);
       }))
     return CUBLAS_STATUS_SUCCESS;
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_geqrf_batched<T>(r28, h, m, n, Aarray, lda, TauArray, info, batch)) return CUBLAS_STATUS_SUCCESS;
   const auto pa = fetch<T*>(Aarray, (size_t)batch);
   const auto pt = fetch<T*>(TauArray, (size_t)batch);
   for (int b = 0; b < batch; ++b) {

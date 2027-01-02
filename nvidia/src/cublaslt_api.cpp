@@ -26,6 +26,7 @@
 // Blackwell GPU was available, so they are documentation-derived, not card-verified.
 // Anything not implemented returns CUBLAS_STATUS_NOT_SUPPORTED so a caller
 // falls back rather than receiving a plausible wrong answer.
+#include <chrono>
 #include <cublasLt.h>
 #include <dlfcn.h>
 
@@ -36,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -52,6 +54,20 @@
 #include "vgpu/profiling.hpp"
 #include "enum_value.hpp"
 #include "vgpu/runtime/capture.hpp"
+#include "vgpu/simd/turbo.hpp"
+#include "vgpu/simd/turbo_gemm16.hpp"
+#include "vgpu/simd/turbo_gemm16_view.hpp"
+#include "vgpu/simd/turbo_amx.hpp"   // (patch 0109)
+#include "vgpu/host_gpu_cardops.hpp"
+#include <atomic>
+
+#include "vgpu/host_gpu_r26_libs.hpp"   // (round 26 part D)
+#include "vgpu/host_gpu_r39_ltrow.hpp"   // (round 39 part f, patch 0246)
+#include "vgpu/host_gpu_r38_ltqueue.hpp"   // (round 38 part Z, patch 0235)
+
+extern "C" int vgpu_turbo_stream_wait_sim_v1(void* stream);   // (runtime_api.cpp, round 30 part F: the simulator's work on the stream only)
+extern "C" int vgpu_turbo_card_op_v1(int device, const void* op);
+extern "C" void vgpu_turbo_note_host_v1(int device, int path, long long rows, double work, double seconds);   // round 18 (runtime_api.cpp)
 
 namespace {
 
@@ -123,7 +139,9 @@ struct MatrixLayout {
   int32_t order = CUBLASLT_ORDER_COL;
 };
 
-struct Preference { size_t workspace = 0; };
+struct Preference {
+  std::map<int32_t, std::vector<uint8_t>> set;   // the attributes as set (round 36, patch 0189: for the card's own heuristic)
+};
 
 std::mutex g_mu;
 std::set<void*> g_live;
@@ -544,9 +562,15 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceDestroy(cublasLtMatmulPrefere
   delete reinterpret_cast<Preference*>(p);
   return CUBLAS_STATUS_SUCCESS;
 }
-VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t,
-                                                                cublasLtMatmulPreferenceAttributes_t,
-                                                                const void*, size_t) {
+VGPU_EXPORT cublasStatus_t cublasLtMatmulPreferenceSetAttribute(cublasLtMatmulPreference_t p,
+                                                                cublasLtMatmulPreferenceAttributes_t attr,
+                                                                const void* buf, size_t size) {
+  if (known(p) && buf && size && size <= 64) {   // (round 36, patch 0189)
+    const auto* b = static_cast<const uint8_t*>(buf);
+    int32_t a;
+    std::memcpy(&a, &attr, sizeof a);
+    reinterpret_cast<Preference*>(p)->set[a].assign(b, b + size);
+  }
   return CUBLAS_STATUS_SUCCESS;
 }
 
@@ -889,6 +913,45 @@ Scales load_scales(const void* p, int mode, size_t outer, size_t inner, int batc
       break;
   }
   return s;
+}
+
+// ---- CPU turbo (patch 0027, docs/ergo-lt.md): what the block-scaled fast path of matmul_run reads ----
+// The byte of the 16- or 32-element block `b` of outer index `o` in a tiled scale tensor (the offset Scales::at computes).
+inline uint8_t tiled_code(const Scales& s, size_t o, size_t b) {
+  const size_t dim = (s.inner_blocks + 3) / 4 * 4;
+  return s.bytes[((b / 4) * 4 + (o / 128) * dim) * 128 + (o % 32) * 16 + (o % 128 / 32) * 4 + b % 4];
+}
+// Every element value and every scale as a float, filled once by the functions the exact path decodes with (so a table entry is that
+// path's value, rounded to float: exact for all of them but a UE8M0 scale beyond the float range, which lt_turbo_scales_ok keeps out).
+struct LtTurboTables {
+  float fp4[16], e4m3[256], e5m2[256], ue4m3[256], ue8m0[256];
+  LtTurboTables() {
+    for (int i = 0; i < 16; ++i) fp4[i] = (float)from_fp4((uint8_t)i);
+    for (int i = 0; i < 256; ++i) {
+      e4m3[i] = (float)from_bits_fp8((uint8_t)i, true);
+      e5m2[i] = (float)from_bits_fp8((uint8_t)i, false);
+      ue4m3[i] = (float)from_ue4m3((uint8_t)i);
+      ue8m0[i] = (float)from_ue8m0((uint8_t)i);
+    }
+  }
+};
+const LtTurboTables& lt_turbo_tables() {
+  static const LtTurboTables t;
+  return t;
+}
+// Whether value * scale is exact in float for every block of a tiled tensor: always for UE4M3 (E2M1 times E4M3 is six bits inside the
+// float range); for UE8M0 when every code read is a power of two within 2^-32 .. 2^32 (an E5M2 value times it is then a normal float
+// or an exact zero, infinity or NaN). The bytes of the padding are zero or the caller's and are not read by the product; they are
+// checked with the rest, so a tensor with odd padding only loses the fast path.
+bool lt_turbo_scales_ok(const Scales& s) {
+  if (s.mode == kScaleVec16UE4M3) return true;
+  if (s.mode != kScaleVec32UE8M0) return false;
+  for (size_t o = 0; o < s.outer; ++o)
+    for (size_t b = 0; b < s.inner_blocks; ++b) {
+      const uint8_t c = tiled_code(s, o, b);
+      if (c < 127 - 32 || c > 127 + 32) return false;
+    }
+  return true;
 }
 
 // D's block quantization (documentation's "1D Block Quantization"): each
@@ -1391,9 +1454,11 @@ void with_loaders(const Elems& ea, const Scales* sa_or_null, const Elems& eb, F&
 }
 
 // The matrix product itself, on the host (see cublasLtMatmul).
+#include "cublaslt_r26_libs.inc"   // (round 26 part D, docs/card-libs-r26.md: the matmul on the card's own cuBLASLt in turbo mode)
+
 cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const MatrixLayout& lb, const MatrixLayout& lc,
                           const MatrixLayout& ld, const void* alpha, const void* A, const void* B, const void* beta,
-                          const void* C, void* D, cudaStream_t stream) {
+                          const void* C, void* D, cudaStream_t stream, const vgpu::hostgpu::r36ls::Choice& choice) {
   // The copies this routine makes to reach its operands on the host are not
   // the program's (see cublasLtMatmul); a recorded launch runs this too.
   vgpu::profiling::Silence silent;
@@ -1404,7 +1469,12 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
   const int pm = md.pointer_mode;
 
   // The inputs are complete once the stream has reached this call.
-  cudaStreamSynchronize(stream);
+  const bool r38_queue = vgpu::hostgpu::r38lt::on();   // (round 38 part Z, patch 0235: what is queued on the host GPU is waited for only when the product is not the card's)
+  if (r38_queue) vgpu_turbo_stream_wait_sim_v1(stream);
+  else cudaStreamSynchronize(stream);
+  R26LtTry r26;   // (round 26)
+  if (r26_lt(r26, md, la, lb, lc, ld, alpha, A, B, beta, C, D, choice)) return CUBLAS_STATUS_SUCCESS;
+  if (r38_queue) cudaStreamSynchronize(stream);
 
   // alpha and beta: scalars on the host or device, or per-row vectors on the device.
   const bool alpha_vec = pm >= CUBLASLT_POINTER_MODE_DEVICE_VECTOR;
@@ -1470,7 +1540,24 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
                           ? load_scales(md.d_scale, md.d_scale_mode == kScalePerBatch ? kScalePerBatch : kScaleScalar, 1, 1, bi).values[0]
                           : 1.0;
     Elems ea, eb, ec, ed;
-    ea.load(base(A, la), span(la), la.type);
+    // CPU turbo (patch 0027, docs/ergo-lt.md). Kind 1 and 2: half or bfloat16 operands with no scale (PyTorch's addmm and linear with a
+    // bias, any epilogue but the two that sum an operand); the operator is then streamed from device memory by the kernels of
+    // turbo_gemm16.hpp and never copied whole (1: its rows are contiguous along K; 2: its columns are). Kind 3: block-scaled FP4 or FP8
+    // operands (NVFP4, MXFP8) with both operands contiguous along K, dequantised a block at a time. The sums replace those of the strict
+    // chain; the epilogue below is the same code for all paths. Last-bit differences are allowed in turbo (docs/modes.md).
+    const bool lt_gta = ta != (la.order == CUBLASLT_ORDER_ROW), lt_gtb = tb != (lb.order == CUBLASLT_ORDER_ROW);
+    int lt_kind = 0;
+    if (m > 0 && n > 0 && k > 0 && f32_epilogue && !ep.bgrada && !ep.bgradb && vgpu::simd::turbo::cpu_turbo_enabled() &&
+        vgpu::turbo_gemm16::available(vgpu::simd::turbo::detect())) {
+      const bool unit_a = (sa.mode == kScaleScalar || sa.mode == kScalePerBatch) && (sa.values.empty() || sa.values[0] == 1.0);
+      const bool unit_b = (sb.mode == kScaleScalar || sb.mode == kScalePerBatch) && (sb.values.empty() || sb.values[0] == 1.0);
+      if (la.type == lb.type && (la.type == CUDA_R_16F || la.type == CUDA_R_16BF) && unit_a && unit_b)
+        lt_kind = lt_gta ? 1 : (m >= 64 || n <= 8) ? 2 : 0;   // short columns with a wide batch: the exact path is faster (measured)
+      else if (block_mode(sa.mode) && sa.mode == sb.mode && lt_gta && !lt_gtb && narrow(la.type) && narrow(lb.type) &&
+               is_fp4(la.type) == is_fp4(lb.type) && lt_turbo_scales_ok(sa) && lt_turbo_scales_ok(sb))
+        lt_kind = 3;
+    }
+    if (lt_kind != 1 && lt_kind != 2) ea.load(base(A, la), span(la), la.type);
     eb.load(base(B, lb), span(lb), lb.type);
     // FAST_TF32, FAST_16F and FAST_16BF: a tensor-core kernel converts the FP32 inputs first (see gemm_input_rounding.hpp;
     // the handle's math mode is not read here, as on the card).
@@ -1537,12 +1624,128 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
     // n or k, so what is held beside the device matrices' own bytes is a few MiB at any size.
     const bool unit_sb = (sb.mode == kScaleScalar || sb.mode == kScalePerBatch) && (sb.values.empty() || sb.values[0] == 1.0);
     const bool unit_sa = (sa.mode == kScaleScalar || sa.mode == kScalePerBatch) && (sa.values.empty() || sa.values[0] == 1.0);
-    const bool fast = unit_sb && m > 0 && n > 0 && k > 0;
+    const bool fast = (unit_sb || lt_kind == 3) && m > 0 && n > 0 && k > 0;
     // A stored matrix's element (r, c) is at r + c*ld, or at r*ld + c in a row-major layout, which reads as the
     // transposed operand of the column-major form host_gemm.hpp takes.
     const bool gta = ta != (la.order == CUBLASLT_ORDER_ROW), gtb = tb != (lb.order == CUBLASLT_ORDER_ROW);
     // Fills strip with the sums of columns [j0, j0 + w) of op(A) * op(B), column-major with leading dimension m.
+    // The turbo sums of columns [j0, j0 + w) into strip; false (nothing usable written) when a device copy fails.
+    auto lt_turbo_sums = [&](int64_t j0, int64_t w) {
+      namespace tg = vgpu::turbo_gemm16;
+      const auto& caps = vgpu::simd::turbo::detect();
+      const size_t sk = (size_t)k, sm = (size_t)m, sw = (size_t)w;
+      // (patch 0109, VGPU_TURBO_NN_ROWS=1) kind 2 (columns contiguous) with fewer than 4 output columns shares its rows out (same bits).
+      const unsigned threads = w >= 4                                   ? vgpu::hostpar::plan((uint64_t)sm * sk * sw, std::numeric_limits<int64_t>::max(), 1u << 25)
+                               : lt_kind == 2 && tg::nn_rows_on() ? vgpu::hostpar::thread_cap()
+                                                                  : 1u;
+      const auto pfor = [](unsigned nt, int64_t items, const auto& fn) { vgpu::hostpar::parallel_for(nt, items, fn); };
+      if (lt_kind == 3) {
+        const LtTurboTables& T = lt_turbo_tables();
+        const bool fp4 = is_fp4(la.type);
+        const float* const stab = sa.mode == kScaleVec16UE4M3 ? T.ue4m3 : T.ue8m0;
+        const float* const atab = fp4 ? T.fp4 : la.type == CUDA_R_8F_E4M3 ? T.e4m3 : T.e5m2;
+        const float* const btab = fp4 ? T.fp4 : lb.type == CUDA_R_8F_E4M3 ? T.e4m3 : T.e5m2;
+        // A UE4M3 code keeps its low seven bits (from_ue4m3); the table is indexed by the byte and holds the same value for both.
+        auto row = [&](const Elems& e, const Scales& s, const float* tab, size_t first, size_t outer, float* dst) {
+          const auto scale = [&](int64_t b) { return stab[tiled_code(s, outer, (size_t)b)]; };
+          if (fp4) tg::dequant_fp4(e.raw.data(), first, k, s.block, tab, scale, dst, caps);
+          else tg::dequant_fp8(e.raw.data() + first, k, s.block, tab, scale, dst);
+        };
+        std::vector<float> bf(sw * sk);
+        for (size_t j = 0; j < sw; ++j) row(eb, sb, btab, ((size_t)j0 + j) * (size_t)lb.ld, (size_t)j0 + j, bf.data() + j * sk);
+        return tg::gemm_tn_f32d(m, w, k, bf.data(),
+                                [&](float* dst, int64_t r0, int64_t nr) {
+                                  for (int64_t r = 0; r < nr; ++r) row(ea, sa, atab, (size_t)(r0 + r) * (size_t)la.ld, (size_t)(r0 + r), dst + (size_t)r * sk);
+                                },
+                                strip.data(), m, caps, threads, pfor);
+      }
+      const tg::Fmt fmt = la.type == CUDA_R_16F ? tg::Fmt::F16 : tg::Fmt::Bf16;
+      // Turbo with a host GPU (patch 0034, docs/ergo-cardops.md): the sums of a large strip come from the card, which keeps the operator; the epilogue below
+      // is the host's as before. 0 means nothing was touched.
+      int offered_dev = -1;   // (round 18: the card was offered the strip and declined; the host's time below is given to its rule)
+      if ((double)sm * (double)sw * (double)sk >= 2097152.0 && m <= INT32_MAX && k <= INT32_MAX) {
+        vgpu::hostgpu::CardOp c;
+        c.kind = vgpu::hostgpu::CardOp::kSums;
+        c.bf16 = la.type == CUDA_R_16BF;
+        c.ta = lt_gta, c.tb = lt_gtb;
+        c.m = (int)m, c.n = (int)w, c.kk = (int)k;
+        c.a = reinterpret_cast<uintptr_t>(base(A, la)), c.lda = (int64_t)la.ld;
+        c.b = reinterpret_cast<uintptr_t>(base(B, lb)) + (size_t)j0 * (lt_gtb ? 1 : (size_t)lb.ld) * 2, c.ldb = (int64_t)lb.ld;
+        std::vector<float> cs(sm * sw);
+        c.out = cs.data();
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (vgpu_turbo_card_op_v1(dev, &c) == 1) {
+          for (size_t i = 0; i < cs.size(); ++i) strip[i] = (double)cs[i];
+          return true;
+        }
+        offered_dev = dev;
+      }
+      const auto host_t0 = std::chrono::steady_clock::now();
+      // op(B)'s columns j0 .. j0 + w - 1 as contiguous runs of k elements: in place when B is stored that way.
+      const uint16_t* bcols = nullptr;
+      std::vector<uint16_t> bn;
+      if (!lt_gtb && (int64_t)lb.ld == k) {
+        bcols = reinterpret_cast<const uint16_t*>(eb.raw.data()) + (size_t)j0 * sk;
+      } else {
+        bn.resize(sw * sk);
+        const uint16_t* const b16 = reinterpret_cast<const uint16_t*>(eb.raw.data());
+        for (size_t j = 0; j < sw; ++j)
+          for (size_t p = 0; p < sk; ++p)
+            bn[j * sk + p] = b16[lt_gtb ? ((size_t)j0 + j) + p * (size_t)lb.ld : p + ((size_t)j0 + j) * (size_t)lb.ld];
+        bcols = bn.data();
+      }
+      const uint16_t* const a16 = reinterpret_cast<const uint16_t*>(base(A, la));
+      const auto copy = [&](uint16_t* dst, int64_t first, int64_t lines, size_t len) {
+        if ((size_t)la.ld == len)
+          return cudaMemcpy(dst, a16 + (size_t)first * len, (size_t)lines * len * 2, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int64_t r = 0; r < lines; ++r)
+          if (cudaMemcpy(dst + (size_t)r * len, a16 + (size_t)(first + r) * (size_t)la.ld, len * 2, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        return true;
+      };
+      std::vector<float> facc(sm * sw);
+      // (patch 0109, docs/cpuamx-r30.md, VGPU_TURBO_AMX=1) at least 16 rows and 16 columns: the whole operator to the host once, then the tile
+      // product; an infinity or a NaN in an operand, or a host without AMX, keeps the paths below.
+      if (m >= vgpu::turbo_amx::kMinCols && w >= vgpu::turbo_amx::kMinCols && vgpu::turbo_amx::usable(caps)) {
+        std::vector<uint16_t> ah(sm * sk);
+        if ((lt_kind == 1 ? copy(ah.data(), 0, m, sk) : copy(ah.data(), 0, k, sm)) &&
+            vgpu::turbo_amx::gemm16(fmt, lt_kind == 1, m, w, k, ah.data(), lt_kind == 1 ? k : m, bcols, facc.data(), m, caps, vgpu::hostpar::thread_cap())) {
+          if (offered_dev >= 0)
+            vgpu_turbo_note_host_v1(offered_dev, 2, (long long)sw, (double)sm * (double)sw * (double)sk,
+                                    std::chrono::duration<double>(std::chrono::steady_clock::now() - host_t0).count());
+          for (size_t i = 0; i < facc.size(); ++i) strip[i] = (double)facc[i];
+          return true;
+        }
+      }
+      // Patch 0042 (docs/ergo-moe-route.md): the operator read where it lies (0024's view), the same bits as the copying pass.
+      const bool ok = tg::view_products(lt_kind == 1, fmt, m, w, k, (int64_t)la.ld, a16, bcols, facc.data(), threads, pfor) ||
+                      (lt_kind == 1
+                           ? tg::gemm_tn(fmt, m, w, k, bcols, [&](uint16_t* d, int64_t r0, int64_t nr) { return copy(d, r0, nr, sk); }, facc.data(), m, caps, threads, pfor)
+                           : tg::gemm_nn(fmt, m, w, k, bcols, [&](uint16_t* d, int64_t p0, int64_t np) { return copy(d, p0, np, sm); }, facc.data(), m, caps, threads, pfor));
+      if (!ok) return false;
+      if (offered_dev >= 0)
+        vgpu_turbo_note_host_v1(offered_dev, 2, (long long)sw, (double)sm * (double)sw * (double)sk,
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - host_t0).count());
+      for (size_t i = 0; i < facc.size(); ++i) strip[i] = (double)facc[i];
+      return true;
+    };
     auto strip_sums = [&](int64_t j0, int64_t w) {
+      if (lt_kind) {
+        if (lt_turbo_sums(j0, w)) return;
+        // The exact path from here on: it needs the whole operator (kinds 1 and 2 did not load it), and for a block-scaled B its own loop.
+        if (ea.raw.empty()) ea.load(base(A, la), span(la), la.type);
+        if (lt_kind == 3) {
+          for (int64_t jj = 0; jj < w; ++jj)
+            for (int64_t i = 0; i < m; ++i) {
+              double acc = 0.0;
+              for (int64_t p = 0; p < k; ++p)
+                acc += ea.get(ta ? at(la, p, i) : at(la, i, p)) * sa.at((size_t)i, (size_t)p) *
+                       eb.get(tb ? at(lb, j0 + jj, p) : at(lb, p, j0 + jj)) * sb.at((size_t)(j0 + jj), (size_t)p);
+              strip[(size_t)(i + jj * m)] = acc;
+            }
+          return;
+        }
+      }
       double* const out = strip.data();
       const int64_t boff = gtb ? j0 : j0 * (int64_t)lb.ld;
       with_loaders(ea, unit_sa ? nullptr : &sa, eb, [&](const auto& LA, const auto& LB) {
@@ -1651,8 +1854,8 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
                                           cublasLtMatrixLayout_t Adesc, const void* B,
                                           cublasLtMatrixLayout_t Bdesc, const void* beta,
                                           const void* C, cublasLtMatrixLayout_t Cdesc, void* D,
-                                          cublasLtMatrixLayout_t Ddesc, const cublasLtMatmulAlgo_t*,
-                                          void*, size_t, cudaStream_t stream) {
+                                          cublasLtMatrixLayout_t Ddesc, const cublasLtMatmulAlgo_t* algo,
+                                          void*, size_t workspace, cudaStream_t stream) {
   // The copies this routine makes to reach its operands on the host are not
   // the program's: on a card the product is a kernel and whatever it moves is
   // inside it. (No kernel record is made for it either.)
@@ -1678,6 +1881,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
                    (int)verdict, (int)la.type, (int)lb.type, (int)lc.type, (int)ld.type, (int)md.epilogue);
     return verdict;
   }
+  const vgpu::hostgpu::r36ls::Choice choice = r36ls_choice(algo, workspace);   // (round 36, patch 0189)
   // Inside a captured region the call is recorded, not run: it executes at each
   // launch of the graph, over what the graph's kernels have produced by then
   // (cudaStreamSynchronize and the host copies in matmul_run are not allowed on
@@ -1702,11 +1906,11 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
     auto ha = hold(alpha), hb = hold(beta);
     const void *dalpha = alpha, *dbeta = beta;
     if (vgpu_record_host_op_if_capturing(stream, [=] {
-          matmul_run(*md2, *la2, *lb2, *lc2, *ld2, ha ? ha->data() : dalpha, A, B, hb ? hb->data() : dbeta, C, D, stream);
+          matmul_run(*md2, *la2, *lb2, *lc2, *ld2, ha ? ha->data() : dalpha, A, B, hb ? hb->data() : dbeta, C, D, stream, choice);
         }))
       return CUBLAS_STATUS_SUCCESS;
   }
-  return matmul_run(md, la, lb, lc, ld, alpha, A, B, beta, C, D, stream);
+  return matmul_run(md, la, lb, lc, ld, alpha, A, B, beta, C, D, stream, choice);
 }
 
 // One algorithm is offered: there is nothing to tune when the math runs on the
@@ -1715,7 +1919,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmul(cublasLtHandle_t h, cublasLtMatmulDesc
 // answer, as on the card.
 VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
     cublasLtHandle_t, cublasLtMatmulDesc_t desc, cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
-    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t, int requested,
+    cublasLtMatrixLayout_t Cdesc, cublasLtMatrixLayout_t Ddesc, cublasLtMatmulPreference_t pref, int requested,
     cublasLtMatmulHeuristicResult_t* results, int* returned) {
   if (!results || !returned || requested < 1) return CUBLAS_STATUS_INVALID_VALUE;
   *returned = 0;
@@ -1731,6 +1935,7 @@ VGPU_EXPORT cublasStatus_t cublasLtMatmulAlgoGetHeuristic(
   results[0].state = CUBLAS_STATUS_SUCCESS;
   results[0].workspaceSize = 0;
   results[0].wavesCount = 1.0f;
+  if (known(pref)) r36ls_mark(&results[0].algo, reinterpret_cast<Preference*>(pref)->set);   // (round 36, patch 0189)
   *returned = 1;
   return CUBLAS_STATUS_SUCCESS;
 }

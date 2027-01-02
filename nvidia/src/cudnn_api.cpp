@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "host_parallel.hpp"
+#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
 
 using namespace vgpu_cudnn;
 
@@ -2833,6 +2834,8 @@ struct BnGeom {
     });
   }
 };
+#include "cudnn_bn_r28_libs2.inc"   // (round 28 part Q, patch 0073: batch normalization on the card's own cuDNN, r28_bn)
+
 cudnnStatus_t bn_check(const char* fn, cudnnBatchNormMode_t mode, const TensorDesc* X, const TensorDesc* B,
                        BnGeom* g) {
   if (!X || !B) return BAD(fn, "a descriptor is null, destroyed or never set");
@@ -2929,6 +2932,10 @@ cudnnStatus_t bn_forward_training(const char* fn, cudnnHandle_t h, cudnnBatchNor
   if (s != CUDNN_STATUS_SUCCESS) return s;
   if (!X->l.same_dims(Y->l)) return BAD(fn, "x and y differ in shape");
   sync_handle(h);
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_bn(r28, true, mode, sc(alpha, Y->l), sc(beta, Y->l), X, x, Y, y, B, scale, bias, B, running_mean, running_var, save_mean, save_inv_var, eps, exp_avg_factor,
+             fuse.add || fuse.act))
+    return CUDNN_STATUS_SUCCESS;
   std::vector<double> vx, hs, hb, vz;
   if (!read(X->l, x, &vx) || !read(B->l, scale, &hs) || !read(B->l, bias, &hb)) return CUDNN_STATUS_EXECUTION_FAILED;
   if (fuse.add && !read(fuse.Z->l, fuse.z, &vz)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3008,6 +3015,8 @@ cudnnStatus_t bn_backward(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t 
   const double ad = sc(alpha_data, DX->l), bd = sc(beta_data, DX->l);
   const double ap = sc(alpha_param, B->l), bp = sc(beta_param, B->l);
   sync_handle(h);
+  R28Try r28;   // (round 36 part D4, patch 0167: VGPU_HOST_GPU_TRAIN)
+  if (r36_bn_backward(r28, mode, ad, bd, ap, bp, X, x, DY, dy, DX, dx, B, scale, dscale_out, dbias_out, eps, saved_mean, saved_inv, fuse.add || fuse.act)) return CUDNN_STATUS_SUCCESS;
   std::vector<double> vx, vdy, hs;
   if (!read(X->l, x, &vx) || !read(DY->l, dy, &vdy) || !read(B->l, scale, &hs)) return CUDNN_STATUS_EXECUTION_FAILED;
   if (fuse.act) {
@@ -3080,6 +3089,9 @@ cudnnStatus_t bn_inference(const char* fn, cudnnHandle_t h, cudnnBatchNormMode_t
   if (!X->l.same_dims(Y->l)) return BAD(fn, "x and y differ in shape");
   if (!M->l.same_dims(B->l)) return BAD(fn, "the mean and variance's shape is not the scale's");
   sync_handle(h);
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (r28_bn(r28, false, mode, sc(alpha, Y->l), sc(beta, Y->l), X, x, Y, y, B, scale, bias, M, mean, var, nullptr, nullptr, eps, 0.0, fuse.add || fuse.act))
+    return CUDNN_STATUS_SUCCESS;
   std::vector<double> vx, hs, hb, hm, hv, vz;
   if (!read(X->l, x, &vx) || !read(B->l, scale, &hs) || !read(B->l, bias, &hb) || !read(M->l, mean, &hm) ||
       !read(M->l, var, &hv))
@@ -3345,6 +3357,7 @@ Layout st_array(const StDesc& d, std::initializer_list<int64_t> dims) {
 // corners included (measured: a 4-wide row is -1, -1/3, 1/3, 1).
 inline double st_coord(int i, int n) { return n > 1 ? -1.0 + 2.0 * i / (n - 1) : 0.0; }
 }  // namespace
+#include "cudnn_more_r36_flat.inc"   // (round 36 part J5, patch 0174: r36_ctc, r36_st)
 
 VGPU_EXPORT cudnnStatus_t cudnnCreateSpatialTransformerDescriptor(cudnnSpatialTransformerDescriptor_t* d) {
   if (!d) return CUDNN_STATUS_BAD_PARAM;
@@ -3379,6 +3392,8 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfGridGeneratorForward(cudnnHandle_t h,
   if (!known(h) || !known(d) || !theta || !grid || !as<const StDesc>(d)->set) return CUDNN_STATUS_BAD_PARAM;
   const StDesc& D = *as<const StDesc>(d);
   const Layout tl = st_array(D, {D.n, 2, 3}), gl = st_array(D, {D.n, D.h, D.w, 2});
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_st(r28, h, D, vgpu::hostgpu::kL2StGrid, {{tl, theta}, {gl, grid}}, {}, 0x1u, 0x2u)) return CUDNN_STATUS_SUCCESS;
   sync_handle(h);
   std::vector<double> th, g(gl.count());
   if (!read(tl, theta, &th)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3401,6 +3416,8 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfGridGeneratorBackward(cudnnHandle_t h,
   if (!known(h) || !known(d) || !dgrid || !dtheta || !as<const StDesc>(d)->set) return CUDNN_STATUS_BAD_PARAM;
   const StDesc& D = *as<const StDesc>(d);
   const Layout tl = st_array(D, {D.n, 2, 3}), gl = st_array(D, {D.n, D.h, D.w, 2});
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_st(r28, h, D, vgpu::hostgpu::kL2StGridBack, {{gl, dgrid}, {tl, dtheta}}, {}, 0x1u, 0x2u)) return CUDNN_STATUS_SUCCESS;
   sync_handle(h);
   std::vector<double> g, th(tl.count(), 0.0);
   if (!read(gl, dgrid, &g)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3454,6 +3471,9 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfSamplerForward(cudnnHandle_t h, cudnnSpa
   if (!floating(X->l.type) || !floating(Y->l.type)) return UNSUPPORTED(fn, "non-floating-point data");
   const Layout gl = st_array(D, {D.n, D.h, D.w, 2});
   const int64_t Hi = X->l.dims[2], Wi = X->l.dims[3];
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  const double r36_a = sc(alpha, Y->l), r36_b = sc(beta, Y->l);
+  if (r36_st(r28, h, D, vgpu::hostgpu::kL2StSample, {{X->l, x}, {Y->l, y}, {gl, grid}}, {r36_a, r36_b}, 0x5u | (r36_b != 0.0 ? 0x2u : 0u), 0x2u)) return CUDNN_STATUS_SUCCESS;
   sync_handle(h);
   std::vector<double> vx, g;
   if (!read(X->l, x, &vx) || !read(gl, grid, &g)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3497,6 +3517,11 @@ VGPU_EXPORT cudnnStatus_t cudnnSpatialTfSamplerBackward(cudnnHandle_t h, cudnnSp
     return BAD(fn, "x, dx, dy and the transformer's dimensions do not agree");
   const Layout gl = st_array(D, {D.n, D.h, D.w, 2});
   const int64_t Hi = X->l.dims[2], Wi = X->l.dims[3];
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  const double r36_b = sc(beta, DX->l), r36_bg = scale_of(beta_grid, D.type);
+  if (r36_st(r28, h, D, vgpu::hostgpu::kL2StSampleBack, {{X->l, x}, {DX->l, dx}, {DY->l, dy}, {gl, grid}, {gl, dgrid}},
+             {sc(alpha, DX->l), r36_b, scale_of(alpha_grid, D.type), r36_bg}, 0xdu | (r36_b != 0.0 ? 0x2u : 0u) | (r36_bg != 0.0 ? 0x10u : 0u), 0x12u))
+    return CUDNN_STATUS_SUCCESS;
   sync_handle(h);
   std::vector<double> vx, vdy, g;
   if (!read(X->l, x, &vx) || !read(DY->l, dy, &vdy) || !read(gl, grid, &g)) return CUDNN_STATUS_EXECUTION_FAILED;
@@ -3762,8 +3787,10 @@ VGPU_EXPORT cudnnStatus_t cudnnCTCLoss(cudnnHandle_t h, const cudnnTensorDescrip
   std::vector<int> ll(label_len, label_len + N), il(input_len, input_len + N);
   size_t total = 0;
   for (int v : ll) total += v > 0 ? static_cast<size_t>(v) : 0;
-  return ctc(fn, h, *as<const CtcDesc>(d), pd, probs, std::vector<int>(labels, labels + total), ll, il, costs, gd,
-             grads);
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  const std::vector<int> lb(labels, labels + total);
+  if (known(h) && r36_ctc(r28, h, algo, *as<const CtcDesc>(d), P, probs, lb, ll, il, costs, tdesc(gd), grads)) return CUDNN_STATUS_SUCCESS;
+  return ctc(fn, h, *as<const CtcDesc>(d), pd, probs, lb, ll, il, costs, gd, grads);
 }
 // Labels and lengths in device memory.
 VGPU_EXPORT cudnnStatus_t cudnnCTCLoss_v8(cudnnHandle_t h, cudnnCTCLossAlgo_t algo, cudnnCTCLossDescriptor_t d,
@@ -3783,7 +3810,10 @@ VGPU_EXPORT cudnnStatus_t cudnnCTCLoss_v8(cudnnHandle_t h, cudnnCTCLossAlgo_t al
   const std::vector<int> ll = device_ints(label_len, N), il = device_ints(input_len, N);
   size_t total = 0;
   for (int v : ll) total += v > 0 ? static_cast<size_t>(v) : 0;
-  return ctc(fn, h, *as<const CtcDesc>(d), pd, probs, device_ints(labels, total), ll, il, costs, gd, grads);
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  const std::vector<int> lb = device_ints(labels, total);
+  if (r36_ctc(r28, h, algo, *as<const CtcDesc>(d), P, probs, lb, ll, il, costs, tdesc(gd), grads)) return CUDNN_STATUS_SUCCESS;
+  return ctc(fn, h, *as<const CtcDesc>(d), pd, probs, lb, ll, il, costs, gd, grads);
 }
 
 /* ---- dropout ---- */

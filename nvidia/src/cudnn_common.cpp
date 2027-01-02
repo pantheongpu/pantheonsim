@@ -12,6 +12,8 @@
 #include <set>
 
 #include "host_conv.hpp"
+#include "vgpu/host_gpu_r30_libq.hpp"   // (round 30 part F, patch 0105)
+extern "C" int vgpu_turbo_stream_wait_sim_v1(void* stream);
 #include "host_parallel.hpp"
 #include "vgpu/runtime/capture.hpp"
 
@@ -860,11 +862,23 @@ bool dropout_draw(DropoutDesc* d, size_t n, std::vector<uint8_t>* keep) {
   return cudaMemcpy(d->states, words.data(), T * 48, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+void sync_stream(cudaStream_t s) {   // (sync_handle's wait: patch 0201 asks it for a stream)
+  // (round 30 part F, patch 0105, VGPU_HOST_GPU_LIBQ with its LIB2 part: the launches queued on the host GPU are not waited for here; the call on the
+  // card is queued behind them, and a host path reads what the card holds through the gate, which waits)
+  static const bool r30_libq = [] {
+    const char* v = std::getenv("VGPU_HOST_GPU");
+    const vgpu::hostgpu::R30LibqSwitches q = vgpu::hostgpu::r30libq_switches([](const char* n) -> const char* { return std::getenv(n); });
+    return v && std::string(v) == "turbo" && q.on && q.lib2;
+  }();
+  if (r30_libq) vgpu_turbo_stream_wait_sim_v1(s);
+  else cudaStreamSynchronize(s);
+}
+
 void sync_handle(cudnnHandle_t h) {
   if (t_probe) throw ProbeCommit{};   // see defer_call
   if (t_replay) return;               // a graph runs its nodes in order
   cudaStream_t s = nullptr;
-  if (cudnnGetStream(h, &s) == CUDNN_STATUS_SUCCESS) cudaStreamSynchronize(s);
+  if (cudnnGetStream(h, &s) == CUDNN_STATUS_SUCCESS) sync_stream(s);
 }
 
 }  // namespace vgpu_cudnn

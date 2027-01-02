@@ -27,11 +27,10 @@ void* runtime_symbol(const char* name) {
       dir = here.dli_fname;
       dir = dir.substr(0, dir.find_last_of('/') + 1);
     }
-    for (const char* so : {"libcudart.so.13", "libcudart.so.12", "libcudart.so"}) {
-      if (!dir.empty())
-        if (void* h = dlopen((dir + so).c_str(), RTLD_NOW | RTLD_GLOBAL)) return h;
-      if (void* h = dlopen(so, RTLD_NOW | RTLD_GLOBAL)) return h;
-    }
+    // (this library's own folder first, for every name: driver_graph.cpp's rt_symbol)
+    for (const std::string& at : {dir, std::string()})
+      for (const char* so : {"libcudart.so.13", "libcudart.so.12", "libcudart.so"})
+        if (void* h = dlopen((at + so).c_str(), RTLD_NOW | RTLD_GLOBAL)) return h;
     return static_cast<void*>(nullptr);
   }();
   return lib ? dlsym(lib, name) : nullptr;

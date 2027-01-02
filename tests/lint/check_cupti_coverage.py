@@ -28,6 +28,9 @@ RUNTIME_EXEMPT = {
     "cudaCreateChannelDesc": "returns a structure; reported by hand with its return value",
     "cudaGetErrorString": "returns a string; reported by hand with its return value",
     "cudaGetErrorName": "returns a string; reported by hand with its return value",
+    # Turbo mode's launch lane (VGPU_HOST_GPU_LAUNCHLANE) is asked first; every other launch goes through
+    # cudaLaunchKernel_ordinary, which reports it with traced_call under this name.
+    "cudaLaunchKernel": "reported by cudaLaunchKernel_ordinary, which it calls",
 }
 DRIVER_EXEMPT = {
     "vgpu_driver_bind_primary_v1": "the runtime shim's private hook, not a CUDA function",

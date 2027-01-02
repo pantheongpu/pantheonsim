@@ -49,11 +49,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>   // (round 36 part J5)
 #include <mutex>
 #include <set>
 #include <vector>
 
 #include <cuda_runtime.h>
+
+#include "r28_libs2_try.inc"                 // (round 36 part J5, patch 0174)
+#include "vgpu/host_gpu_r36_libs2more.hpp"
 
 namespace {
 
@@ -466,6 +470,8 @@ cudnnStatus_t resolve(cudnnRNNDescriptor_t rd, cudnnRNNDataDescriptor_t xd, cudn
   return check(r, *out->x, *out->y);
 }
 
+#include "cudnn_rnn_r36_libs2more.inc"   // (round 36 part J5, patch 0174: r36_forward, r36_backward_data, r36_backward_weights)
+
 }  // namespace
 
 #define VGPU_EXPORT extern "C" __attribute__((visibility("default")))
@@ -719,6 +725,12 @@ VGPU_EXPORT cudnnStatus_t cudnnRNNForward(cudnnHandle_t h, cudnnRNNDescriptor_t 
   const Reserve rv(r, d.x->T, d.x->B);
   if (training && (!reserve || rsize < rv.total * sizeof(real))) return CUDNN_STATUS_BAD_PARAM;
   drain(h);
+  if (training) r36_res_drop(reserve);   // (round 36 part J5, patch 0174: VGPU_HOST_GPU_LIBS2_MORE)
+  R28Try r28;
+  if (r36_forward(r28, r, training, *d.x, x, *d.y, y, hx, hy, cx, cy, w, rsize, reserve)) {
+    if (training) r36_res_keep(r, *d.x, x, hx, cx, w, reserve);
+    return CUDNN_STATUS_SUCCESS;
+  }
   const size_t hs = (size_t)r.layers * r.dirs * d.x->B * r.out(), cs = (size_t)r.layers * r.dirs * d.x->B * r.hid;
   const auto hw = fetch(w, r.weights(), r.type);
   const auto hx_ = hx ? fetch(hx, hs, r.type) : std::vector<real>(hs, 0.0f);
@@ -755,6 +767,11 @@ VGPU_EXPORT cudnnStatus_t cudnnRNNBackwardData_v8(cudnnHandle_t h, cudnnRNNDescr
   const Reserve rv(r, d.x->T, d.x->B);
   if (wsize < r.weights() * r.esize() || !reserve || rsize < rv.total * sizeof(real)) return CUDNN_STATUS_BAD_PARAM;
   drain(h);
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_res_card(reserve)) {
+    if (r36_backward_data(r28, r, *d.x, dx, *d.y, unused4, dy, hx, dhy, dhx, cx, dcy, dcx, w, rsize, reserve)) return CUDNN_STATUS_SUCCESS;
+    if (!r36_refill(reserve)) return CUDNN_STATUS_EXECUTION_FAILED;
+  }
   const int T = d.x->T, B = d.x->B, H = r.hid, G = r.gates(), D = r.dirs, O = r.out();
   const size_t hs = (size_t)r.layers * D * B * O, cs = (size_t)r.layers * D * B * H;
   const auto hw = fetch(w, r.weights(), r.type);
@@ -874,6 +891,9 @@ VGPU_EXPORT cudnnStatus_t cudnnRNNBackwardWeights_v8(cudnnHandle_t h, cudnnRNNDe
   const Reserve rv(r, d.x->T, d.x->B);
   if (wsize < r.weights() * r.esize() || !reserve || rsize < rv.total * sizeof(real)) return CUDNN_STATUS_BAD_PARAM;
   drain(h);
+  R28Try r28;   // (round 36 part J5, patch 0174)
+  if (r36_res_card(reserve) && r36_backward_weights(r28, r, add == CUDNN_WGRAD_MODE_ADD, *d.x, unused5, *d.y, unused9, hx, dw, rsize, reserve)) return CUDNN_STATUS_SUCCESS;
+  if (r36_res_card(reserve)) return refuse("cudnnRNNBackwardWeights_v8", "the card stopped between this network's backward passes"), CUDNN_STATUS_EXECUTION_FAILED;
   const int B = d.x->B, H = r.hid, G = r.gates(), D = r.dirs, O = r.out();
   const size_t hs = (size_t)r.layers * D * B * O;
   const auto res = fetch_res(reserve, rv.total);

@@ -27,13 +27,32 @@ namespace vgpu::mufu {
 // VGPU_MUFU_EXACT=0 turns the model off: the instructions are then the function at the host's precision, rounded once, as
 // every release before the model computed them. Unset or anything else: the model. Read when the process starts and again
 // at each launch (as VGPU_TC_EXACT is), so a test can set it between launches.
-inline bool parse_enabled(const char* v) { return !(v && v[0] == '0'); }
-inline std::atomic<bool>& enabled_flag() {
-  static std::atomic<bool> f{parse_enabled(std::getenv("VGPU_MUFU_EXACT"))};
+//
+// A third value, Turbo (enterprise turbo layer: --mode turbo): the host's own vector instructions, a few ulp from the model
+// (turbo/files/src/simd/lanes_turbo_sfu.cpp), where an executor has a 32-lane kernel for the instruction. It is the default under
+// --mode turbo when VGPU_MUFU_EXACT is unset; VGPU_MUFU_EXACT=1 keeps the model there. enabled() stays "the model is available"
+// (true in Turbo too), so every other executor path keeps computing the model.
+enum class Mode : uint8_t { Exact, Host, Turbo };
+}  // namespace vgpu::mufu
+namespace vgpu::simd::turbo { bool cpu_turbo_enabled(); }   // turbo/files/include/vgpu/simd/turbo.hpp: the one gate (VGPU_ENTERPRISE_MODE=turbo)
+namespace vgpu::mufu {
+inline bool turbo_requested() { return vgpu::simd::turbo::cpu_turbo_enabled(); }
+inline Mode parse_mode(const char* v) { return v && v[0] == '0' ? Mode::Host : !v && turbo_requested() ? Mode::Turbo : Mode::Exact; }
+inline std::atomic<uint8_t>& mode_flag() {
+  static std::atomic<uint8_t> f{static_cast<uint8_t>(parse_mode(std::getenv("VGPU_MUFU_EXACT")))};
   return f;
 }
-inline void refresh(const char* v) { enabled_flag().store(parse_enabled(v), std::memory_order_relaxed); }
-inline bool enabled() { return enabled_flag().load(std::memory_order_relaxed); }
+// Set by install_sfu when a kernel table carries the turbo kernels (kTurboKind + the sub-operation): without them Turbo is not on.
+inline std::atomic<bool>& turbo_kernels() { static std::atomic<bool> f{false}; return f; }
+inline void refresh(const char* v) { mode_flag().store(static_cast<uint8_t>(parse_mode(v)), std::memory_order_relaxed); }
+inline Mode mode() {
+  const Mode m = static_cast<Mode>(mode_flag().load(std::memory_order_relaxed));
+  return m == Mode::Turbo && !turbo_kernels().load(std::memory_order_relaxed) ? Mode::Exact : m;
+}
+inline bool enabled() { return mode() != Mode::Host; }
+inline bool turbo() { return mode() == Mode::Turbo; }
+// Kernels::mufu kinds 4, 5 and 8 are the host-precision RCP, RSQ and SQRT; kTurboKind + op is the turbo kernel of sub-operation op.
+inline constexpr unsigned kTurboKind = 16;
 
 struct Coef { uint64_t c0; int32_t c1, c2; };
 #include "mufu_tables.inc"
@@ -198,6 +217,8 @@ inline uint32_t rsq64h(uint32_t hi) {
 
 // Whether the model has the sub-operation: all ten that the instruction encodes.
 inline bool has(unsigned op) { return op <= OpTanh; }
+// Whether the turbo kernels have it: the eight single-precision ones (not the 64H forms).
+inline bool has_turbo(unsigned op) { return op <= OpTanh && op != OpRcp64h && op != OpRsq64h; }
 
 // The instruction on a raw 32-bit operand (a float's bits; for the 64H forms the upper word of a double).
 inline uint32_t eval(unsigned op, uint32_t x) {

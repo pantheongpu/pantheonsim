@@ -11,8 +11,13 @@
 #include <vector>
 
 #include "args.hpp"
+#include "mode.hpp"
 #include "vgpu/error.hpp"
 #include "vgpu/registry.hpp"
+#include "vgpu/host_gpu_r36_cutguard.hpp"   // (round 36 part Z7, patch 0191: the helper of VGPU_HOST_GPU_CUTGUARD)
+#include "vgpu/host_gpu_r36_helper.hpp"   // (round 36 part V, patch 0158: the helper of VGPU_HOST_GPU_HELPER)
+#include "vgpu/host_gpu_r34_secondrun.hpp"   // (round 34 part F, patch 0132: the helper of VGPU_HOST_GPU_SECONDRUN)
+#include "vgpu/host_gpu_r39_trialahead.hpp"   // (round 39 part a, patch 0257: the helper of VGPU_HOST_GPU_TRIALAHEAD)
 
 namespace {
 
@@ -342,7 +347,10 @@ int main(int argc, char** argv) {
   try {
     // The settings file: fills in VGPU_* variables nothing has set (flags and the
     // environment still win). Strips a leading --config PATH.
+    // `--mode simple|turbo`, before or after --config: the mode's settings count as set, so the file does not replace them.
+    if (int rc = vgpu::mode::take_mode(args); rc >= 0) return rc;
     if (int rc = config_prepare(args); rc >= 0) return rc;
+    if (int rc = vgpu::mode::take_mode(args); rc >= 0) return rc;
     if (args.empty()) return usage(stderr);
     const std::string& cmd = args[0];
     if (cmd == "--help" || cmd == "-h" || cmd == "help") return usage(stdout);
@@ -358,6 +366,10 @@ int main(int argc, char** argv) {
     if (cmd == "regs") return cmd_regs({args.begin() + 1, args.end()});
     if (cmd == "config") return cmd_config({args.begin() + 1, args.end()});
     if (cmd == "shell") return cmd_shell({args.begin() + 1, args.end()});
+    if (cmd == "__turbo-secondrun" || cmd == "__turbo-secondrun-load" || cmd == "__turbo-secondrun-lib") return vgpu::hostgpu::r34sr::helper_main(args);   // (patch 0132; not in the usage text)
+    if (cmd == "__turbo-trialahead") return vgpu::hostgpu::r39ta::child_main(args);   // (patch 0257; not in the usage text)
+    if (cmd == "__turbo-cutguard") return vgpu::hostgpu::r36cg::helper_main(args);   // (patch 0191; not in the usage text)
+    if (cmd == "__turbo-helper") return vgpu::hostgpu::r36h::helper_main(args);   // (patch 0158; not in the usage text)
     if (cmd == "run") return cmd_run({args.begin() + 1, args.end()});
     if (cmd == "debug") return cmd_debug({args.begin() + 1, args.end()});
     if (cmd == "test") return cmd_test({args.begin() + 1, args.end()});

@@ -1,4 +1,5 @@
 #include <cstring>
+#include "vgpu/host_gpu_r36_prefill.hpp"   // (round 36 part K5, patch 0175)
 #include "vgpu/ptx/regalloc.hpp"
 
 #include <algorithm>
@@ -180,12 +181,56 @@ void instr_registers(const Instr& ins, std::vector<uint32_t>& defs, std::vector<
   collect(ins, defs, uses, /*keyed=*/true);
 }
 
+// (round 36 part K5, patch 0175, VGPU_HOST_GPU_FRONT, docs/prefill-r36.md) analyze_registers below with its equations solved over basic blocks
+// (vgpu/host_gpu_r36_prefill.hpp, pressure). tests/unit/test_turbo_prefill_r36.cpp compares the two.
+static RegisterUsage analyze_registers_r36(const EntryFn& fn, RegisterUsage out) {
+  const size_t n = fn.body.size();
+  hostgpu::r36pf::RegLists defs, uses;
+  std::vector<uint32_t> d, u;
+  size_t cap = 2;
+  for (const Instr& ins : fn.body) {
+    d.clear(), u.clear();
+    collect(ins, d, u);
+    for (uint32_t id : d) if (id < fn.num_regs) defs.ids.push_back(id);
+    for (uint32_t id : u) if (id < fn.num_regs) uses.ids.push_back(id);
+    defs.end(), uses.end();
+    if (const auto* bx = std::get_if<OpBrx>(&ins.op)) cap = std::max(cap, bx->targets.size() + 1);
+  }
+  const auto succ = [&](size_t i, size_t* buf) -> int {
+    const Instr& ins = fn.body[i];
+    int cnt = 0;
+    if (std::holds_alternative<OpRet>(ins.op)) return 0;
+    const auto* br = std::get_if<OpBra>(&ins.op);
+    const auto* bx = std::get_if<OpBrx>(&ins.op);
+    if (br && br->target < n) buf[cnt++] = br->target;
+    if (bx)
+      for (size_t t : bx->targets)
+        if (t < n) buf[cnt++] = t;
+    if (((!br && !bx) || ins.has_pred) && i + 1 < n) buf[cnt++] = i + 1;
+    return cnt;
+  };
+  std::vector<uint32_t> width(fn.num_regs, 1), is_pred(fn.num_regs, 0);
+  for (const auto& [name, id] : fn.reg_ids) {
+    if (id >= fn.num_regs) continue;
+    auto it = fn.reg_decls.find(name);
+    if (it == fn.reg_decls.end()) continue;
+    if (it->second.kind == Type::Kind::Pred) is_pred[id] = 1;
+    width[id] = slots_for(it->second);
+  }
+  const hostgpu::r36pf::Pressure p = hostgpu::r36pf::pressure(n, fn.num_regs, defs, uses, width, is_pred, cap, succ);
+  out.peak_live = p.live;
+  out.pred_regs = p.pred;
+  out.regs_per_thread = std::max(((p.live + kAllocGranularity - 1) / kAllocGranularity) * kAllocGranularity, uint32_t{kAllocGranularity});
+  return out;
+}
+
 RegisterUsage analyze_registers(const EntryFn& fn) {
   RegisterUsage out;
   out.local_bytes = fn.local_frame_size;
   if (fn.num_regs == 0 || fn.body.empty()) return out;
 
   const size_t n = fn.body.size();
+  if (hostgpu::r36pf::front_on()) return analyze_registers_r36(fn, out);   // (round 36 part K5, patch 0175: the same numbers, over basic blocks)
 
   // Per-instruction definitions and uses, deduplicated.
   std::vector<std::vector<uint32_t>> defs(n), uses(n);

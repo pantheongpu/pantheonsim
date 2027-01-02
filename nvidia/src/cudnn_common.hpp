@@ -305,6 +305,7 @@ bool dropout_draw(DropoutDesc* d, size_t n, std::vector<uint8_t>* keep);
 // computes on the host, and the inputs must be there first. (During a probe, or
 // when a call is replayed from a graph, see defer_call below.)
 void sync_handle(cudnnHandle_t h);
+void sync_stream(cudaStream_t s);   // (its wait, for a stream; round 37 part G, patch 0201)
 
 /* ---- stream capture ------------------------------------------------------------- */
 

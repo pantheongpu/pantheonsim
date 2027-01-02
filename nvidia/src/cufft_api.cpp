@@ -46,6 +46,7 @@
 #include <vector>
 
 #include <cuda_runtime.h>
+#include "r28_libs2_try.inc"   // (round 28 part Q, patch 0073)
 
 #include "capture_defer.hpp"
 #include "fatbin.hpp"
@@ -53,6 +54,7 @@
 #include "host_parallel.hpp"
 #include "ptx_link.hpp"
 #include "toolkit_nvjitlink.hpp"
+#include "vgpu/host_gpu_r37_fwspeed.hpp"
 
 namespace {
 
@@ -370,14 +372,24 @@ struct Geometry {
   size_t in_span, out_span;         // elements a whole call touches, batches included
 };
 
-Geometry geometry(const Plan& p) {
+// (patch 0201) The offset of the last of those points alone: all that a call made by the card's cuFFT needs of them.
+std::vector<size_t> layout_last(const std::vector<int>& shape, const std::vector<long long>& embed, long long stride) {
+  size_t pitch = 1, off = 0;
+  for (size_t d = shape.size(); d-- > 0;) {
+    off += (size_t)(shape[d] - 1) * pitch;
+    if (d) pitch *= (size_t)(embed.empty() ? shape[d] : embed[d]);
+  }
+  return {off * (embed.empty() ? 1 : (size_t)stride)};
+}
+
+Geometry geometry(const Plan& p, bool last_only = false) {
   const bool c2r = is_c2r(p.type), r2c = is_r2c(p.type);
   Geometry g{Elems{p.prec, !r2c}, Elems{p.prec, !c2r}, p.n, {}, {}, 0, 0, 0, 0};
   g.half.back() = g.half.back() / 2 + 1;
   const std::vector<int>& ishape = c2r ? g.half : p.n;
   const std::vector<int>& oshape = r2c ? g.half : p.n;
-  g.ioff = layout(ishape, p.iembed, p.istride);
-  g.ooff = layout(oshape, p.oembed, p.ostride);
+  g.ioff = last_only ? layout_last(ishape, p.iembed, p.istride) : layout(ishape, p.iembed, p.istride);
+  g.ooff = last_only ? layout_last(oshape, p.oembed, p.ostride) : layout(oshape, p.oembed, p.ostride);
   g.idist = !p.iembed.empty() && p.idist ? (size_t)p.idist : logical_elems(ishape);
   g.odist = !p.oembed.empty() && p.odist ? (size_t)p.odist : logical_elems(oshape);
   // The exact number of elements the user's buffer must hold: the last batch's
@@ -467,6 +479,8 @@ cufftResult exec(cufftHandle handle, const void* idata, void* odata, int directi
   return exec_plan(p, idata, odata, direction, true);
 }
 
+#include "cufft_r28_libs2.inc"   // (round 28 part Q, patch 0073: a transform on the card's own cuFFT, r28_fft)
+
 // The transform itself, past the checks. `wait` is whether the stream is waited for first (not when the
 // graph that runs this is itself on that stream).
 cufftResult exec_plan(const Plan* plan, const void* idata, void* odata, int direction, bool wait) {
@@ -482,7 +496,11 @@ cufftResult exec_plan(const Plan* plan, const void* idata, void* odata, int dire
     padded = host_plan(*plan, false);
     p = &padded;
   }
-  const Geometry g = geometry(*p);
+  const bool plan_part = wait && vgpu::hostgpu::r37fw::parts().plan;   // (patch 0201: the offer looks at the buffers' lengths, not at every element)
+  Geometry g = geometry(*p, plan_part);
+  R28Try r28;   // (round 28 part Q, patch 0073)
+  if (wait && r28_fft(r28, *plan, g, idata, odata, direction)) return CUFFT_SUCCESS;
+  if (plan_part) g = geometry(*p);
   // The output is read first so the gaps a strided or padded layout leaves
   // keep what they held; an in-place transform reads the input just after.
   std::vector<char> hout(g.out_span * g.oe.size()), hin(g.in_span * g.ie.size());

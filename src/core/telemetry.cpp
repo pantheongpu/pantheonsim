@@ -156,6 +156,16 @@ void Publisher::note_kernel(uint32_t ordinal, double seconds_busy) {
   refresh_locked(ordinal, end_update());
 }
 
+// (patch 0184: the launches note_kernel_later has counted since the last write)
+void Publisher::flush_kernels(uint32_t ordinal) {
+  if (!shared_ || ordinal >= kMaxDevices || later_[ordinal].load(std::memory_order_relaxed) == 0) return;
+  std::lock_guard<std::mutex> lock(writers_);
+  DeviceSample* d = device(ordinal);
+  begin_update();
+  d->kernels_launched += later_[ordinal].exchange(0, std::memory_order_relaxed);
+  refresh_locked(ordinal, end_update());
+}
+
 void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_busy, int64_t now) {
   std::lock_guard<std::mutex> lock(writers_);
   DeviceSample* d = device(ordinal);
@@ -164,6 +174,7 @@ void Publisher::note_transfer(uint32_t ordinal, uint64_t bytes, double seconds_b
   a.busy_seconds += seconds_busy;
   a.mem_busy_seconds += seconds_busy;
   begin_update();
+  if (later_[ordinal].load(std::memory_order_relaxed)) d->kernels_launched += later_[ordinal].exchange(0, std::memory_order_relaxed);   // (patch 0184)
   d->bytes_moved += bytes;
   refresh_locked(ordinal, end_update(now));
 }

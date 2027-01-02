@@ -27,9 +27,14 @@ import pathlib
 import re
 import statistics
 import sys
+import zlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TSV = ROOT / "tests/ci/test-profile.tsv"
+# (patch 0210) The rows of the turbo layer's tests: read with TSV's as one profile, written back to their own file.
+TURBO_TSV = ROOT / "tests/ci/test-profile-turbo.tsv"
+# A row whose note starts so is of a test that not every machine or compiler registers: check-ctest does not ask for the test.
+OPTIONAL = "registered only"
 # The first columns are the ones CMakeLists.txt reads (labels, lock, memory); the order is part of the contract (see "The CI profile" there).
 COLUMNS = ["test", "asan_pr", "tsan_pr", "asan_full", "tsan_full", "asan_pr_shard", "asan_full_shard", "pure", "threads", "lock", "mem_mib",
            "kind", "normal_s", "asan_s", "tsan_s", "ml_s", "amdco_s", "jobs", "skipped_in", "peak_mib", "evidence", "note"]
@@ -229,10 +234,16 @@ def read_tsv(path=TSV):
             f = l.split("\t")
             f += [""] * (len(head) - len(f))
             rows[f[0]] = dict(zip(head, f))
+    if pathlib.Path(path) == TSV:
+        rows.update(read_tsv(TURBO_TSV))
     return rows
 
 
 def write_tsv(rows, path=TSV):
+    if pathlib.Path(path) == TSV and TURBO_TSV.exists():
+        turbo = read_tsv(TURBO_TSV)
+        write_tsv({t: r for t, r in rows.items() if t in turbo}, TURBO_TSV)
+        rows = {t: r for t, r in rows.items() if t not in turbo}
     out = ["\t".join(COLUMNS)]
     for name in sorted(rows):
         r = rows[name]
@@ -341,10 +352,17 @@ def balance(rows, names, n):
     return shard, load
 
 
+def turbo_shard(name):
+    """The ASan shard of a turbo test: by its name alone, so a new test moves no other row (two branches that each add one merge)."""
+    return zlib.crc32(name.encode()) % ASAN_SHARDS + 1
+
+
 def assign_shards(rows):
+    turbo = read_tsv(TURBO_TSV)
     for col, sel in (("asan_pr_shard", "asan_pr"), ("asan_full_shard", "asan_full")):
-        names = [t for t, r in rows.items() if r[sel] == "yes"]
+        names = [t for t, r in rows.items() if r[sel] == "yes" and t not in turbo]
         shard, _ = balance(rows, names, ASAN_SHARDS)
+        shard.update({t: turbo_shard(t) for t, r in rows.items() if r[sel] == "yes" and t in turbo})
         for t, r in rows.items():
             r[col] = str(shard[t]) if t in shard else ""
 
@@ -448,7 +466,8 @@ def check_ctest(args):
         print("check_ci_profile: no row in tests/ci/test-profile.tsv for the ctest test %s (add one: tests/ci/ci_profile.py seed, or copy a similar row)" % n)
         bad = True
     if not args.subset:
-        for n in sorted(have - want):
+        rows = read_tsv()
+        for n in sorted(n for n in have - want if not rows[n]["note"].startswith(OPTIONAL)):
             print("check_ci_profile: the profile lists %s, which ctest does not know (removed or renamed: delete the row)" % n)
             bad = True
     print("check_ci_profile: %d ctest tests, %d rows%s" % (len(want), len(have), "" if not bad else " -- FAIL"))
