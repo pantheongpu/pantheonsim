@@ -1486,12 +1486,13 @@ cublasStatus_t matmul_run(const MatmulDesc& md, const MatrixLayout& la, const Ma
       if (rk == Kind::Tf32) {
         if (vgpu::gemmtc::model_of(dev).cc < 80) rk = Kind::None;
       }
-      auto round_f32 = [rk](Elems& e) {
+      const bool even = vgpu_cublas_tf32_ties_even_v1(dev) != 0;
+      auto round_f32 = [rk, even](Elems& e) {
         if (e.t != CUDA_R_32F || e.raw.size() < 4) return;
         for (size_t i = 0; i < e.raw.size() / 4; ++i) {
           float x;
           std::memcpy(&x, e.raw.data() + 4 * i, 4);
-          x = vgpu::gemmround::round_to(x, rk);
+          x = vgpu::gemmround::round_to(x, rk, even);
           std::memcpy(e.raw.data() + 4 * i, &x, 4);
         }
       };

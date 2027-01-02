@@ -219,11 +219,12 @@ cublasStatus_t cgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t t
     if constexpr (std::is_same_v<T, cuComplex>) {
       // Tensor-core inputs (see gemm_input_rounding.hpp): both parts of every element of A and B.
       const auto kind = gemm_round_kind(reinterpret_cast<const Handle*>(h), m, n, k);
+      const bool even = tf32_ties_even();
       if (kind != vgpu::gemmround::Kind::None)
         for (CMat* x : {&a, &b})
           for (auto& e : x->v)
-            e = cd(vgpu::gemmround::round_to(static_cast<float>(e.real()), kind),
-                   vgpu::gemmround::round_to(static_cast<float>(e.imag()), kind));
+            e = cd(vgpu::gemmround::round_to(static_cast<float>(e.real()), kind, even),
+                   vgpu::gemmround::round_to(static_cast<float>(e.imag()), kind, even));
     }
     if constexpr (std::is_same_v<T, cuDoubleComplex>) {
       // Fixed-point emulation (see "fixed-point emulation" in cublas_api.cpp):

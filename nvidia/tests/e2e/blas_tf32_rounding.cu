@@ -6,6 +6,7 @@
 // the other way round) and compares the result with k * round(x), where x sits exactly on a rounding tie of the
 // format, so the answer shows the format AND its rounding mode:
 //   TF32  10 mantissa bits, nearest with ties AWAY from zero   (1 + 2^-11 -> 1 + 2^-10)
+//         on compute capability 12.0, ties to EVEN             (1 + 2^-11 -> 1; measured on an RTX PRO 6000, issue #860)
 //   FP16  10 mantissa bits, nearest even                       (1 + 2^-11 -> 1)
 //   BF16  7 mantissa bits, nearest even                        (1 + 2^-8  -> 1)
 // Every expectation here was measured on an RTX 3060 (cuBLAS 13.0) and this program passes there; see
@@ -47,10 +48,13 @@ static uint32_t ub(float f) { uint32_t u; std::memcpy(&u, &f, 4); return u; }
 enum Kind { NONE, TF32, FP16, BF16 };
 static const char* kname(Kind k) { return k == NONE ? "fp32" : k == TF32 ? "tf32" : k == FP16 ? "fp16" : "bf16"; }
 
+// Set from the device: compute capability 12.0 rounds a TF32 tie to even.
+static bool g_tf32_even = false;
+
 // The formats, written out here independently of the library: x is positive and in range.
 static float model(float x, Kind k) {
   switch (k) {
-    case TF32: { uint32_t u = ub(x); u += 0x1000u; return fb(u & ~0x1fffu); }                 // ties away
+    case TF32: { uint32_t u = ub(x); u += g_tf32_even ? 0x0fffu + ((u >> 13) & 1u) : 0x1000u; return fb(u & ~0x1fffu); }
     case FP16: return __half2float(__float2half(x));                                           // ties to even
     case BF16: return __bfloat162float(__float2bfloat16(x));                                   // ties to even
     default: return x;
@@ -131,6 +135,9 @@ static const char* cname(cublasComputeType_t ct) {
 }
 
 int main() {
+  cudaDeviceProp prop;
+  if (cudaGetDeviceProperties(&prop, 0)) { std::printf("FAIL: cannot read the device\nFAIL\n"); return 1; }
+  g_tf32_even = prop.major == 12 && prop.minor == 0;
   Ctx c;
   if (cublasCreate(&c.h) || cublasLtCreate(&c.lt)) { std::printf("FAIL: cannot create handles\nFAIL\n"); return 1; }
   const float one = 1.0f, zero = 0.0f;

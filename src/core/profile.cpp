@@ -107,7 +107,7 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
         key != "tensor_sum_published" && key != "tensor_sum_fp8" && key != "tensor_sum_fp8_chunk" && key != "tensor_sum_fp8_grid" &&
         key != "tensor_sum_fp8_out_bits" && key != "tensor_sum_wgmma_fp8" && key != "tensor_sum_wgmma_fp8_chunk" &&
         key != "tensor_sum_wgmma_fp8_grid" && key != "tensor_sum_wgmma_fp8_out_bits" && key != "tensor_sum_wgmma" &&
-        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_recorded" && key != "cublas_tf32_min_mnk" &&
+        key != "tensor_sum_tcgen05" && key != "tensor_sum_m8n8k4" && key != "tensor_sum_sparse" && key != "tensor_int_sat_blocks" && key != "cublas_splitk" && key != "cublas_recorded" && key != "cublas_tf32_min_mnk" && key != "cublas_tf32_ties" &&
         key != "cudnn_rope_alone" && key != "cublaslt_outer_vector_align" && key != "cublaslt_hopper_scale_n_any" && key != "cublaslt_outer_vector_refused" && key != "cublaslt_fp8_out_align")
       fail(origin, "numerics: unknown key '" + key + "'");
   }
@@ -231,6 +231,11 @@ void parse_numerics(const Value& doc, DeviceProfile& p, const std::string& origi
     const int64_t v = get_int(n, "cublas_tf32_min_mnk", origin);
     if (v < 1 || v > (int64_t(1) << 40)) fail(origin, "numerics.cublas_tf32_min_mnk must be between 1 and 2^40");
     p.numerics.cublas_tf32_min_mnk = v;
+  }
+  if (n.map.count("cublas_tf32_ties")) {
+    const std::string name = get_str(n, "cublas_tf32_ties", origin);
+    if (name != "away" && name != "even") fail(origin, "numerics.cublas_tf32_ties must be away or even, got: " + name);
+    p.numerics.cublas_tf32_ties_even = name == "even";
   }
   if (n.map.count("cudnn_rope_alone")) p.numerics.cudnn_rope_alone = get_bool(n, "cudnn_rope_alone", origin);
   if (n.map.count("cublaslt_outer_vector_align")) p.numerics.cublaslt_outer_vector_align = get_bool(n, "cublaslt_outer_vector_align", origin);

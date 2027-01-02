@@ -1,0 +1,7 @@
+# TF32 input rounding of FP32 values half way between two TF32 values (pantheonsim issue #860, measured 2027-01-01).
+# C = A * I, every element of A an exact tie whose two neighbours differ in "to even" and "away from zero"; the probe program is in the issue.
+# The same counts for cublasLtMatmul, cublasGemmEx and cublasSgemm, with the ties in A or in B.
+# card            arch    cuBLAS versions                              n     to_even  away_from_zero
+RTX PRO 6000      sm_120  12.9.2,12.9.3,13.1.1,13.10.0                 2048  2096990  0
+A10G              sm_86   12.8.4,13.1.1,13.3.0,13.6.0,13.8.0,13.10.0   2048  0        2096990
+L4                sm_89   12.8.4,13.1.1,13.3.0,13.6.0,13.8.0,13.10.0   2048  0        2096990

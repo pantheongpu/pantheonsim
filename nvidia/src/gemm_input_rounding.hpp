@@ -7,7 +7,9 @@
 //
 // Measured on an RTX 3060 (GA106, cuBLAS 13.0), c = a * 1 with probe values around every rounding point:
 //   * TF32 is round to nearest with ties AWAY from zero (cvt.rna.tf32.f32), 10 stored mantissa bits: 1 + 2^-11
-//     becomes 1 + 2^-10 (round-to-even would give 1, truncation 1). Infinities and NaNs pass, and a value
+//     becomes 1 + 2^-10 (round-to-even would give 1, truncation 1). The tie rule follows the card (pantheonsim issue #860): an A10G
+//     (sm_86) and an L4 (sm_89) round away as here, an RTX PRO 6000 (sm_120) rounds ties to EVEN, with the same cuBLAS versions.
+//     The profile key numerics.cublas_tf32_ties carries it (absent: away). Infinities and NaNs pass, and a value
 //     within half a TF32 step of FLT_MAX rounds to infinity; subnormals are not flushed.
 //   * Random 256^3 products against a double-precision reference on rounded inputs: error 4e-5 with the TF32
 //     RNA model, 2e-3 with round-to-even, 7e-2 with truncation, 2.7e-2 unrounded.
@@ -39,6 +41,8 @@
 
 // Defined by the runtime (nvidia/src/runtime_api.cpp): the profile's numerics.cublas_tf32_min_mnk for a device. Only the cuBLAS shims call it.
 extern "C" long long vgpu_cublas_tf32_min_mnk_v1(int device);
+// ... and its numerics.cublas_tf32_ties: 1 for even, 0 for away from zero.
+extern "C" int vgpu_cublas_tf32_ties_even_v1(int device);
 
 namespace vgpu::gemmround {
 
@@ -55,11 +59,12 @@ inline uint32_t to_bits(float f) {
   return u;
 }
 
-// Round to a 10-bit mantissa, ties away from zero; inf and NaN are kept.
-inline float to_tf32(float x) {
+// Round to a 10-bit mantissa, nearest; a tie goes away from zero, or to even where `ties_even`; inf and NaN are kept.
+inline float to_tf32(float x, bool ties_even = false) {
   uint32_t u = to_bits(x);
   if ((u & 0x7f800000u) == 0x7f800000u) return x;
-  u += 0x1000u;       // half a step: carries into the kept bits exactly when the dropped bits are >= half
+  // Half a step carries into the kept bits when the dropped bits are >= half; to even, one less unless the last kept bit is set.
+  u += ties_even ? 0x0fffu + ((u >> 13) & 1u) : 0x1000u;
   return from_bits(u & ~0x1fffu);
 }
 
@@ -89,18 +94,18 @@ inline float to_fp16(float x) {
   return from_bits(sign | to_bits(r));
 }
 
-inline float round_to(float x, Kind k) {
+inline float round_to(float x, Kind k, bool tf32_ties_even = false) {
   switch (k) {
-    case Kind::Tf32: return to_tf32(x);
+    case Kind::Tf32: return to_tf32(x, tf32_ties_even);
     case Kind::Fp16: return to_fp16(x);
     case Kind::Bf16: return to_bf16(x);
     default: return x;
   }
 }
 
-inline void round_in_place(float* p, size_t n, Kind k) {
+inline void round_in_place(float* p, size_t n, Kind k, bool tf32_ties_even = false) {
   if (k == Kind::None) return;
-  for (size_t i = 0; i < n; ++i) p[i] = round_to(p[i], k);
+  for (size_t i = 0; i < n; ++i) p[i] = round_to(p[i], k, tf32_ties_even);
 }
 
 // NVIDIA_TF32_OVERRIDE=0 disables TF32 for the process. Read on first use.

@@ -3740,6 +3740,14 @@ if(TARGET vgpucublas)
     SKIP_REGULAR_EXPRESSION "^SKIP:"
     TIMEOUT 300)
 
+  # ... and on a compute capability 12.0 card, which rounds a TF32 tie to even (numerics.cublas_tf32_ties, issue #860).
+  add_test(NAME e2e_blas_tf32_ties_even
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_lib_check.sh blas_tf32_rounding cublas cublasLt)
+  set_tests_properties(e2e_blas_tf32_ties_even PROPERTIES
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_E2E_GPU=nvidia/rtx-pro-6000-server"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 300)
+
   # cuSOLVER's Jacobi solvers (syevd, syevj, gesvd, gesvdj), each result checked by its defining property and, on the
   # simulator, bit for bit against what the plain loops gave before their sweeps were put on vector lanes.
   add_test(NAME e2e_solver_jacobi_paths

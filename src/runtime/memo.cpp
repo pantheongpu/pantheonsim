@@ -584,6 +584,7 @@ Hash128 profile_hash(const DeviceProfile& p) {
   h.u64(static_cast<uint64_t>(n.cublas_splitk));
   if (n.tensor_int_sat_once) h.str("tensor_int_sat_once");   // only when named: the others keep their hash
   if (n.cublas_tf32_min_mnk != (int64_t(1) << 21)) h.u64(static_cast<uint64_t>(n.cublas_tf32_min_mnk));   // only when named: the others keep their hash
+  if (n.cublas_tf32_ties_even) h.str("cublas_tf32_ties_even");   // likewise
   if (n.cudnn_rope_alone) h.u64(1);   // likewise
   if (n.cublaslt_outer_vector_align) h.str("cublaslt_outer_vector_align");   // likewise: only the profile that names it changes
   if (n.cublaslt_hopper_scale_n_any) h.str("cublaslt_hopper_scale_n_any");

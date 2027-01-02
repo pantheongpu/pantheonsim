@@ -765,6 +765,12 @@ vgpu::gemmround::Kind gemm_round_kind(const Handle* h, int64_t m, int64_t n, int
   }
   return kind;
 }
+// The current device's TF32 tie rule (numerics.cublas_tf32_ties).
+bool tf32_ties_even() {
+  int dev = 0;
+  cudaGetDevice(&dev);
+  return vgpu_cublas_tf32_ties_even_v1(dev) != 0;
+}
 // CUBLAS_EMULATION_STRATEGY is read once, when the library is first used: on
 // the card a variable set later in the process, before a new handle or a
 // call, changed nothing.
@@ -818,8 +824,9 @@ cublasStatus_t do_gemm(cublasHandle_t handle, cublasOperation_t transa, cublasOp
   if constexpr (std::is_same_v<T, float>) {
     // Tensor-core inputs (TF32 and the FP16/BF16 fast types): A and B are rounded, C is not.
     const auto kind = gemm_round_kind(reinterpret_cast<const Handle*>(handle), m, n, k);
-    vgpu::gemmround::round_in_place(hA.data(), hA.size(), kind);
-    vgpu::gemmround::round_in_place(hB.data(), hB.size(), kind);
+    const bool even = tf32_ties_even();
+    vgpu::gemmround::round_in_place(hA.data(), hA.size(), kind, even);
+    vgpu::gemmround::round_in_place(hB.data(), hB.size(), kind, even);
     if (kind != vgpu::gemmround::Kind::None) {
       // A tensor-core kernel: the architecture's chunked sum of the rounded operands (gemm_tensor_sum.hpp).
       using vgpu::gemmround::Kind;
