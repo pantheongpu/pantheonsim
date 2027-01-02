@@ -5156,27 +5156,30 @@ set_tests_properties(e2e_host_gpu_graph_stub PROPERTIES
   ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
   SKIP_REGULAR_EXPRESSION "^SKIP:"
   TIMEOUT 600)
-add_test(NAME e2e_host_gpu_r36_setenv_card
-         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_setenv_card.sh)
-set_tests_properties(e2e_host_gpu_r36_setenv_card PROPERTIES
-  DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
-  SKIP_REGULAR_EXPRESSION "^SKIP:"
-  TIMEOUT 3600)
-add_test(NAME e2e_host_gpu_r36_train_card
-         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_train_card.sh)
-set_tests_properties(e2e_host_gpu_r36_train_card PROPERTIES
-  DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
-  SKIP_REGULAR_EXPRESSION "^SKIP:"
-  TIMEOUT 7200)
-add_test(NAME e2e_host_gpu_graph
-         COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph.sh)
-set_tests_properties(e2e_host_gpu_graph PROPERTIES
-  DEPENDS vgpucudart
-  ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
-  SKIP_REGULAR_EXPRESSION "^SKIP:"
-  TIMEOUT 900)
+# These three need a real NVIDIA card too, and are registered as e2e_host_gpu is: only where nvidia-smi is installed.
+if(VGPU_NVIDIA_SMI)
+  add_test(NAME e2e_host_gpu_r36_setenv_card
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_setenv_card.sh)
+  set_tests_properties(e2e_host_gpu_r36_setenv_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 3600)
+  add_test(NAME e2e_host_gpu_r36_train_card
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_r36_train_card.sh)
+  set_tests_properties(e2e_host_gpu_r36_train_card PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 7200)
+  add_test(NAME e2e_host_gpu_graph
+           COMMAND ${CMAKE_SOURCE_DIR}/nvidia/tests/e2e/run_host_gpu_graph.sh)
+  set_tests_properties(e2e_host_gpu_graph PROPERTIES
+    DEPENDS vgpucudart
+    ENVIRONMENT "VGPU_BUILD_DIR=${CMAKE_BINARY_DIR};VGPU_ENTERPRISE_MODE=turbo"
+    SKIP_REGULAR_EXPRESSION "^SKIP:"
+    TIMEOUT 900)
+endif()
 
 # The host-GPU benchmark harness (tools/bench/hostgpu/run.py, docs/perf-design/12-host-gpu-turbo.md): its self-test parses canned summary lines, classes
 # canned outputs, builds the table and kills a child that hangs. No card, no simulator, no nvcc.
