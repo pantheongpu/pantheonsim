@@ -871,14 +871,15 @@ jobs:
           key: ml-release
           persistent: true
 
-      # At most 3 compiles: the server's memory is shared with what else it runs, and 4 took it below the memory guard's floor (2027-01-02).
+      # 4 GiB of free memory for each compile, not the release profile's 3: the server's memory is shared with what else it runs, and 4 compiles in
+      # 13.5 GiB took it below the memory guard's floor (2027-01-02). The count is still read from the machine's free memory.
       - name: Build
         env:
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
           CMAKE_C_COMPILER_LAUNCHER: ${{ steps.ccache.outputs.launcher }}
         run: |
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(ci/jobs.sh -p release -m 3)"
+          cmake --build build -j"$(ci/jobs.sh -g 4)"
 
       - name: PyTorch, rocBLAS and hipSPARSELt
         # A test that skips fails the job: here each has what it needs, so a
